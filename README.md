@@ -34,7 +34,7 @@ cmake --build build/debug
 ```
 
 #### PowerShell (Windows)
----
+
 ```powershell
 # Configure, build (Debug), and run unit tests
 .\build.ps1 -Test
