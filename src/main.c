@@ -1,3 +1,6 @@
+#include "backend/driver.h"
+#include "backend/target.h"
+#include "backend/x64_codegen.h"
 #include "common/common.h"
 #include "common/diag.h"
 #include "common/fs.h"
@@ -20,8 +23,12 @@ typedef struct {
     bool dump_tokens;
     bool dump_ast;
     bool dump_ir;
+    bool dump_asm;
+    bool emit_asm;
+    bool check_only;
     bool audit_unsafe;
     OcOptLevel opt_level;
+    OcTargetKind target;
     bool show_help;
     bool show_version;
 } OcCliOptions;
@@ -33,18 +40,23 @@ static void print_usage(FILE *stream) {
             "The Octopus Programming Language Compiler\n"
             "\n"
             "Options:\n"
-            "  -o <path>       Write output binary to <path>\n"
-            "  -O0, -O1, -O2   Set optimization level (default: -O0)\n"
-            "  --dump-tokens   Print the lexed token stream and exit\n"
-            "  --dump-ast      Print the parsed AST and exit\n"
-            "  --dump-ir       Print the lowered/optimized SSA IR and exit\n"
-            "  --audit-unsafe  Report every unsafe block and extern FFI boundary\n"
-            "  -h, --help      Show this help message\n"
-            "  -V, --version   Print compiler version\n");
+            "  -o <path>           Write output binary (or assembly with -S) to <path>\n"
+            "  -O0, -O1, -O2       Set optimization level (default: -O0)\n"
+            "  -S                  Emit x86-64 assembly (.s) instead of linking a binary\n"
+            "  --target <abi>      Target ABI: win64 or sysv (default: host)\n"
+            "  --check             Type-check and verify IR without emitting a binary\n"
+            "  --dump-tokens       Print the lexed token stream and exit\n"
+            "  --dump-ast          Print the parsed AST and exit\n"
+            "  --dump-ir           Print the lowered/optimized SSA IR and exit\n"
+            "  --dump-asm          Print generated x86-64 assembly and exit\n"
+            "  --audit-unsafe      Report every unsafe block and extern FFI boundary\n"
+            "  -h, --help          Show this help message\n"
+            "  -V, --version       Print compiler version\n");
 }
 
 static bool parse_args(int argc, char **argv, OcCliOptions *opts, OcDiagEngine *diag) {
     memset(opts, 0, sizeof(*opts));
+    opts->target = oc_target_host_default();
 
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
@@ -68,8 +80,33 @@ static bool parse_args(int argc, char **argv, OcCliOptions *opts, OcDiagEngine *
             opts->dump_ir = true;
             continue;
         }
+        if (strcmp(arg, "--dump-asm") == 0) {
+            opts->dump_asm = true;
+            continue;
+        }
+        if (strcmp(arg, "-S") == 0) {
+            opts->emit_asm = true;
+            continue;
+        }
+        if (strcmp(arg, "--check") == 0) {
+            opts->check_only = true;
+            continue;
+        }
         if (strcmp(arg, "--audit-unsafe") == 0) {
             opts->audit_unsafe = true;
+            continue;
+        }
+        if (strcmp(arg, "--target") == 0) {
+            if (i + 1 >= argc) {
+                oc_diag_report(diag, OC_DIAG_ERROR, NULL, oc_span_make(0, 0),
+                               "missing ABI name after '--target' (expected 'win64' or 'sysv')");
+                return false;
+            }
+            if (!oc_target_parse(argv[++i], &opts->target)) {
+                oc_diag_report(diag, OC_DIAG_ERROR, NULL, oc_span_make(0, 0),
+                               "unknown target ABI '%s' (expected 'win64' or 'sysv')", argv[i]);
+                return false;
+            }
             continue;
         }
         if (strcmp(arg, "-O0") == 0) {
@@ -208,15 +245,59 @@ int main(int argc, char **argv) {
         ran_ir = true;
     }
 
-    oc_diag_print_all(&diag, stderr);
-
     if (opts.audit_unsafe && ran_sema) {
+        oc_diag_print_all(&diag, stderr);
         oc_sema_print_unsafe_audit(&sema, stdout);
     } else if (opts.dump_ir && ran_ir && !oc_diag_has_errors(&diag)) {
+        oc_diag_print_all(&diag, stderr);
         oc_ir_dump_module(&ir, stdout);
-    } else if (!oc_diag_has_errors(&diag)) {
-        printf("oc: compiled '%s' to IR (%zu functions, %zu items, -O%d)\n",
-               src.path, ran_ir ? ir.fn_count : 0u, mod.item_count, (int)opts.opt_level);
+    } else if (opts.check_only) {
+        oc_diag_print_all(&diag, stderr);
+        if (!oc_diag_has_errors(&diag)) {
+            printf("oc: checked '%s' (%zu functions, -O%d)\n",
+                   src.path, ran_ir ? ir.fn_count : 0u, (int)opts.opt_level);
+        }
+    } else if (ran_ir && !oc_diag_has_errors(&diag)) {
+        OcStrBuf asm_buf;
+        oc_strbuf_init(&asm_buf);
+        oc_x64_emit_module(&ir, opts.target, &asm_buf, NULL, &diag);
+
+        if (opts.dump_asm) {
+            oc_diag_print_all(&diag, stderr);
+            fwrite(oc_strbuf_cstr(&asm_buf), 1u, asm_buf.len, stdout);
+        } else if (opts.emit_asm) {
+            OcStrBuf out_path_buf;
+            oc_strbuf_init(&out_path_buf);
+            const char *out_path = opts.output_path;
+            if (out_path == NULL) {
+                OcStr p = oc_str_from_cstr(opts.input_path);
+                if (oc_str_ends_with(p, OC_STR_LIT(".oct"))) {
+                    p = oc_str_slice(p, 0u, p.len - 4u);
+                }
+                oc_strbuf_push_str(&out_path_buf, p);
+                oc_strbuf_push_cstr(&out_path_buf, ".s");
+                out_path = oc_strbuf_cstr(&out_path_buf);
+            }
+            oc_write_text_file(out_path, oc_strbuf_as_str(&asm_buf), &diag);
+            oc_diag_print_all(&diag, stderr);
+            oc_strbuf_free(&out_path_buf);
+        } else {
+            OcStrBuf out_path_buf;
+            oc_strbuf_init(&out_path_buf);
+            const char *out_path = opts.output_path;
+            if (out_path == NULL) {
+                oc_backend_default_output_path(opts.input_path, opts.target, &out_path_buf);
+                out_path = oc_strbuf_cstr(&out_path_buf);
+            }
+            oc_backend_assemble_and_link(oc_strbuf_as_str(&asm_buf), opts.target,
+                                         out_path, false, &diag);
+            oc_diag_print_all(&diag, stderr);
+            oc_strbuf_free(&out_path_buf);
+        }
+
+        oc_strbuf_free(&asm_buf);
+    } else {
+        oc_diag_print_all(&diag, stderr);
     }
 
     int exit_code = oc_diag_has_errors(&diag) ? 1 : 0;

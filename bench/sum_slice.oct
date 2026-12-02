@@ -1,0 +1,17 @@
+fn sum_array(nums: []i64) -> i64 {
+    var acc: i64 = 0
+    for i in 0..nums.len {
+        acc += nums[i]
+    }
+    return acc
+}
+
+fn main() -> i32 {
+    var data: [16]i64 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    var total: i64 = 0
+    for r in 0..8000000 {
+        total += sum_array(data)
+        data[0] = (r as i64) & 7
+    }
+    return (total % 251) as i32
+}
