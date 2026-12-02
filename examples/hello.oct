@@ -1,11 +1,6 @@
-fn add(a: i32, b: i32) -> i32 {
-    return a + b
-}
+import std.io
 
 fn main() -> i32 {
-    let result = add(20, 22)
-    if result == 42 {
-        return 0
-    }
-    return 1
+    io.print("hello world")
+    return 0
 }
