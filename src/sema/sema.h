@@ -49,6 +49,7 @@ typedef struct {
     OcPtrMap expr_types;
     OcPtrMap expr_symbols;
     OcPtrMap item_types;
+    OcPtrMap stmt_types;
 
     OcUnsafeEntry *unsafe_entries;
     size_t unsafe_count;
@@ -68,6 +69,7 @@ void oc_sema_result_destroy(OcSemaResult *res);
 const OcType *oc_sema_expr_type(const OcSemaResult *res, const OcExpr *expr);
 const OcSymbol *oc_sema_expr_symbol(const OcSemaResult *res, const OcExpr *expr);
 const OcType *oc_sema_item_type(const OcSemaResult *res, const OcItem *item);
+const OcType *oc_sema_stmt_type(const OcSemaResult *res, const OcStmt *stmt);
 
 void oc_sema_format_unsafe_audit(const OcSemaResult *res, OcStrBuf *out);
 void oc_sema_print_unsafe_audit(const OcSemaResult *res, FILE *stream);

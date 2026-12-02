@@ -1,0 +1,1768 @@
+#include "ir/ir_lower.h"
+#include "sema/sema_internal.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+    OcStr name;
+    OcSlotId slot;
+    const OcType *type;
+    uint32_t scope_depth;
+} OcLowerVar;
+
+typedef struct {
+    const OcStmt *stmt;
+    bool is_errdefer;
+    uint32_t scope_depth;
+} OcDeferEntry;
+
+typedef struct {
+    OcBlockId break_bb;
+    OcBlockId continue_bb;
+    uint32_t scope_depth;
+} OcLoopTarget;
+
+typedef struct {
+    const OcModule *ast_mod;
+    const OcSemaResult *sema;
+    const OcTypeTable *types;
+    OcDiagEngine *diag;
+    OcIrModule *ir;
+
+    OcIrFn *fn;
+    OcBlockId cur_bb;
+    const OcStructInfo *cur_struct;
+    OcSlotId cur_self_slot;
+    const OcType *cur_self_type;
+    bool cur_self_is_ptr;
+
+    uint32_t scope_depth;
+
+    OcLowerVar *vars;
+    size_t var_count;
+    size_t var_cap;
+
+    OcDeferEntry *defers;
+    size_t defer_count;
+    size_t defer_cap;
+
+    OcLoopTarget *loops;
+    size_t loop_count;
+    size_t loop_cap;
+} OcLowerCtx;
+
+/* --- Scope & Variable Table --- */
+
+static void lower_push_var(OcLowerCtx *c, OcStr name, OcSlotId slot, const OcType *type) {
+    if (c->var_count >= c->var_cap) {
+        size_t nc = c->var_cap == 0 ? 32u : c->var_cap * 2u;
+        OcLowerVar *next = (OcLowerVar *)realloc(c->vars, nc * sizeof(OcLowerVar));
+        OC_ASSERT(next != NULL);
+        c->vars = next;
+        c->var_cap = nc;
+    }
+    c->vars[c->var_count++] = (OcLowerVar){
+        .name = name,
+        .slot = slot,
+        .type = type,
+        .scope_depth = c->scope_depth
+    };
+}
+
+static const OcLowerVar *lower_find_var(const OcLowerCtx *c, OcStr name) {
+    for (size_t i = c->var_count; i > 0; i--) {
+        if (oc_str_eq(c->vars[i - 1u].name, name)) {
+            return &c->vars[i - 1u];
+        }
+    }
+    return NULL;
+}
+
+static void lower_push_defer(OcLowerCtx *c, const OcStmt *stmt, bool is_errdefer) {
+    if (c->defer_count >= c->defer_cap) {
+        size_t nc = c->defer_cap == 0 ? 16u : c->defer_cap * 2u;
+        OcDeferEntry *next = (OcDeferEntry *)realloc(c->defers, nc * sizeof(OcDeferEntry));
+        OC_ASSERT(next != NULL);
+        c->defers = next;
+        c->defer_cap = nc;
+    }
+    c->defers[c->defer_count++] = (OcDeferEntry){
+        .stmt = stmt,
+        .is_errdefer = is_errdefer,
+        .scope_depth = c->scope_depth
+    };
+}
+
+static void lower_push_loop(OcLowerCtx *c, OcBlockId break_bb, OcBlockId continue_bb) {
+    if (c->loop_count >= c->loop_cap) {
+        size_t nc = c->loop_cap == 0 ? 8u : c->loop_cap * 2u;
+        OcLoopTarget *next = (OcLoopTarget *)realloc(c->loops, nc * sizeof(OcLoopTarget));
+        OC_ASSERT(next != NULL);
+        c->loops = next;
+        c->loop_cap = nc;
+    }
+    c->loops[c->loop_count++] = (OcLoopTarget){
+        .break_bb = break_bb,
+        .continue_bb = continue_bb,
+        .scope_depth = c->scope_depth
+    };
+}
+
+static void lower_pop_loop(OcLowerCtx *c) {
+    OC_ASSERT(c->loop_count > 0);
+    c->loop_count--;
+}
+
+static void lower_stmt(OcLowerCtx *c, const OcStmt *stmt);
+static OcValId lower_expr(OcLowerCtx *c, const OcExpr *expr);
+static OcValId lower_lvalue_addr(OcLowerCtx *c, const OcExpr *expr, const OcType **out_elem_ty);
+
+static void emit_defers_down_to(OcLowerCtx *c, uint32_t min_depth, bool include_errdefer) {
+    for (size_t i = c->defer_count; i > 0; i--) {
+        OcDeferEntry d = c->defers[i - 1u];
+        if (d.scope_depth < min_depth) break;
+        if (d.is_errdefer && !include_errdefer) continue;
+        if (!oc_ir_block_is_terminated(c->fn, c->cur_bb)) {
+            lower_stmt(c, d.stmt);
+        }
+    }
+}
+
+static void pop_scope(OcLowerCtx *c, bool emit_defers) {
+    if (emit_defers && !oc_ir_block_is_terminated(c->fn, c->cur_bb)) {
+        emit_defers_down_to(c, c->scope_depth, false);
+    }
+    while (c->defer_count > 0 && c->defers[c->defer_count - 1u].scope_depth >= c->scope_depth) {
+        c->defer_count--;
+    }
+    while (c->var_count > 0 && c->vars[c->var_count - 1u].scope_depth >= c->scope_depth) {
+        c->var_count--;
+    }
+    OC_ASSERT(c->scope_depth > 0);
+    c->scope_depth--;
+}
+
+/* --- Type & Constant Helpers --- */
+
+static const OcType *expr_type(const OcLowerCtx *c, const OcExpr *expr) {
+    const OcType *t = oc_sema_expr_type(c->sema, expr);
+    if (t == NULL) return c->types->ty_i32;
+    if (t->kind == OC_TY_UNTYPED_INT) return c->types->ty_i32;
+    if (t->kind == OC_TY_UNTYPED_FLOAT) return c->types->ty_f64;
+    return t;
+}
+
+static OcValId emit_zero_value(OcLowerCtx *c, const OcType *t) {
+    if (t == NULL || t->kind == OC_TY_VOID || t->kind == OC_TY_NORETURN) {
+        return OC_VAL_INVALID;
+    }
+    if (oc_type_is_int(t)) {
+        return oc_ir_emit_const_int(c->fn, c->cur_bb, t, 0u);
+    }
+    if (oc_type_is_float(t)) {
+        return oc_ir_emit_const_float(c->fn, c->cur_bb, t, 0.0);
+    }
+    if (t->kind == OC_TY_BOOL) {
+        return oc_ir_emit_const_bool(c->fn, c->cur_bb, c->types->ty_bool, false);
+    }
+    if (t->kind == OC_TY_OPTIONAL) {
+        return oc_ir_emit_const_null(c->fn, c->cur_bb, t);
+    }
+    if (t->kind == OC_TY_STR) {
+        return oc_ir_emit_const_str(c->fn, c->cur_bb, c->types->ty_str, OC_STR_LIT("\"\""));
+    }
+    /* Aggregate / pointer default via zeroed temp slot */
+    OcSlotId tmp = oc_ir_slot_new(c->fn, OC_STR_LIT(".zero"), t);
+    return oc_ir_emit_slot_load(c->fn, c->cur_bb, t, tmp);
+}
+
+static OcValId emit_cast_if_needed(OcLowerCtx *c, OcValId val, const OcType *dst) {
+    if (val == OC_VAL_INVALID || dst == NULL || dst->kind == OC_TY_VOID || dst->kind == OC_TY_NORETURN) {
+        return val;
+    }
+    const OcType *src = c->fn->values[val].type;
+    if (oc_type_eq(src, dst)) {
+        return val;
+    }
+    /* T -> ?T */
+    if (dst->kind == OC_TY_OPTIONAL) {
+        if (src->kind == OC_TY_NULL) {
+            return oc_ir_emit_const_null(c->fn, c->cur_bb, dst);
+        }
+        OcValId inner = emit_cast_if_needed(c, val, dst->as.optional.inner);
+        return oc_ir_emit_unary(c->fn, c->cur_bb, OC_IR_OPT_SOME, dst, inner);
+    }
+    /* T / E -> T ! E */
+    if (dst->kind == OC_TY_ERROR_UNION) {
+        if (src->kind == OC_TY_ERROR_SET || src->kind == OC_TY_ANY_ERROR) {
+            return oc_ir_emit_unary(c->fn, c->cur_bb, OC_IR_CAST, dst, val);
+        }
+        if (dst->as.error_union.ok_type->kind == OC_TY_VOID) {
+            OcValId z = oc_ir_emit_const_int(c->fn, c->cur_bb, c->types->ty_u8, 0u);
+            return oc_ir_emit_unary(c->fn, c->cur_bb, OC_IR_ERR_OK, dst, z);
+        }
+        OcValId ok_v = emit_cast_if_needed(c, val, dst->as.error_union.ok_type);
+        return oc_ir_emit_unary(c->fn, c->cur_bb, OC_IR_ERR_OK, dst, ok_v);
+    }
+    /* [N]T -> []T / []mut T */
+    if (dst->kind == OC_TY_SLICE && src->kind == OC_TY_ARRAY) {
+        OcSlotId tmp = oc_ir_slot_new(c->fn, OC_STR_LIT(".arr_slice"), src);
+        oc_ir_emit_slot_store(c->fn, c->cur_bb, tmp, val);
+        const OcType *many_ty = oc_type_many_ptr((OcTypeTable *)c->types,
+                                                 dst->as.ptr.elem, dst->as.ptr.is_mut);
+        OcValId ptr = oc_ir_emit_slot_addr(c->fn, c->cur_bb, many_ty, tmp);
+        OcValId len = oc_ir_emit_const_int(c->fn, c->cur_bb, c->types->ty_usize, src->as.array.len);
+        return oc_ir_emit_binary(c->fn, c->cur_bb, OC_IR_SLICE_MAKE, dst, ptr, len);
+    }
+    /* Mutability weakening or explicit conversion */
+    return oc_ir_emit_unary(c->fn, c->cur_bb, OC_IR_CAST, dst, val);
+}
+
+static OcValId lower_expr_as(OcLowerCtx *c, const OcExpr *expr, const OcType *dst) {
+    if (dst != NULL && dst->kind == OC_TY_SLICE && expr != NULL) {
+        const OcType *et = expr_type(c, expr);
+        if (et->kind == OC_TY_ARRAY && expr->kind == OC_EXPR_IDENT) {
+            const OcLowerVar *v = lower_find_var(c, expr->as.ident.name);
+            if (v != NULL) {
+                const OcType *many_ty = oc_type_many_ptr((OcTypeTable *)c->types,
+                                                         dst->as.ptr.elem, dst->as.ptr.is_mut);
+                OcValId ptr = oc_ir_emit_slot_addr(c->fn, c->cur_bb, many_ty, v->slot);
+                OcValId len = oc_ir_emit_const_int(c->fn, c->cur_bb, c->types->ty_usize,
+                                                   et->as.array.len);
+                return oc_ir_emit_binary(c->fn, c->cur_bb, OC_IR_SLICE_MAKE, dst, ptr, len);
+            }
+        }
+    }
+    OcValId v = lower_expr(c, expr);
+    return emit_cast_if_needed(c, v, dst);
+}
+
+/* --- Lvalue Address Lowering --- */
+
+static OcValId lower_lvalue_addr(OcLowerCtx *c, const OcExpr *expr, const OcType **out_elem_ty) {
+    if (expr == NULL) return OC_VAL_INVALID;
+    if (expr->kind == OC_EXPR_GROUP) {
+        return lower_lvalue_addr(c, expr->as.group.inner, out_elem_ty);
+    }
+
+    if (expr->kind == OC_EXPR_SELF) {
+        if (c->cur_self_is_ptr) {
+            OcValId p = oc_ir_emit_slot_load(c->fn, c->cur_bb, c->cur_self_type, c->cur_self_slot);
+            if (out_elem_ty != NULL) *out_elem_ty = c->cur_self_type->as.ptr.elem;
+            return p;
+        }
+        const OcType *pty = oc_type_ptr((OcTypeTable *)c->types, (OcType *)c->cur_self_type, false);
+        if (out_elem_ty != NULL) *out_elem_ty = c->cur_self_type;
+        return oc_ir_emit_slot_addr(c->fn, c->cur_bb, pty, c->cur_self_slot);
+    }
+
+    if (expr->kind == OC_EXPR_IDENT) {
+        const OcLowerVar *v = lower_find_var(c, expr->as.ident.name);
+        if (v != NULL) {
+            const OcType *pty = oc_type_ptr((OcTypeTable *)c->types, (OcType *)v->type, true);
+            if (out_elem_ty != NULL) *out_elem_ty = v->type;
+            return oc_ir_emit_slot_addr(c->fn, c->cur_bb, pty, v->slot);
+        }
+    }
+
+    if (expr->kind == OC_EXPR_DEREF) {
+        OcValId ptr = lower_expr(c, expr->as.deref.target);
+        const OcType *pt = c->fn->values[ptr].type;
+        if (out_elem_ty != NULL) {
+            *out_elem_ty = oc_type_is_pointer_like(pt) ? pt->as.ptr.elem : expr_type(c, expr);
+        }
+        return ptr;
+    }
+
+    if (expr->kind == OC_EXPR_FIELD) {
+        const OcType *t_ty = expr_type(c, expr->as.field.target);
+        OcValId base_ptr = OC_VAL_INVALID;
+        const OcType *struct_ty = t_ty;
+        if (t_ty->kind == OC_TY_PTR) {
+            base_ptr = lower_expr(c, expr->as.field.target);
+            struct_ty = t_ty->as.ptr.elem;
+        } else {
+            const OcType *et = NULL;
+            base_ptr = lower_lvalue_addr(c, expr->as.field.target, &et);
+            if (et != NULL) struct_ty = et;
+        }
+        if (struct_ty != NULL && struct_ty->kind == OC_TY_STRUCT) {
+            const OcStructInfo *si = struct_ty->as.struct_info;
+            uint32_t fidx = 0;
+            uint64_t foff = 0;
+            const OcType *fty = expr_type(c, expr);
+            for (size_t i = 0; i < si->field_count; i++) {
+                if (oc_str_eq(si->fields[i].name, expr->as.field.field.name)) {
+                    fidx = (uint32_t)i;
+                    foff = si->fields[i].offset;
+                    fty = si->fields[i].type;
+                    break;
+                }
+            }
+            const OcType *fpty = oc_type_ptr((OcTypeTable *)c->types, (OcType *)fty, true);
+            OcValId res = oc_ir_val_new(c->fn, fpty, OC_VAL_INST, c->cur_bb, 0);
+            OcIrInst inst;
+            memset(&inst, 0, sizeof(inst));
+            inst.op = OC_IR_FIELD_ADDR;
+            inst.result = res;
+            inst.type = fpty;
+            inst.op0 = base_ptr;
+            inst.op1 = OC_VAL_INVALID;
+            inst.slot = OC_SLOT_INVALID;
+            inst.field_idx = fidx;
+            inst.imm_u64 = foff;
+            inst.br_true.target = OC_BLOCK_INVALID;
+            inst.br_false.target = OC_BLOCK_INVALID;
+            oc_ir_block_append(c->fn, c->cur_bb, inst);
+            if (out_elem_ty != NULL) *out_elem_ty = fty;
+            return res;
+        }
+    }
+
+    if (expr->kind == OC_EXPR_INDEX) {
+        const OcType *t_ty = expr_type(c, expr->as.index.target);
+        OcValId idx = lower_expr(c, expr->as.index.index);
+        OcValId base_ptr = OC_VAL_INVALID;
+        const OcType *elem_ty = expr_type(c, expr);
+
+        if (t_ty->kind == OC_TY_SLICE) {
+            OcValId sl = lower_expr(c, expr->as.index.target);
+            OcValId len = oc_ir_emit_unary(c->fn, c->cur_bb, OC_IR_SLICE_LEN, c->types->ty_usize, sl);
+            oc_ir_emit_bounds_check(c->fn, c->cur_bb, idx, len);
+            const OcType *mpty = oc_type_many_ptr((OcTypeTable *)c->types, t_ty->as.ptr.elem, t_ty->as.ptr.is_mut);
+            base_ptr = oc_ir_emit_unary(c->fn, c->cur_bb, OC_IR_SLICE_PTR, mpty, sl);
+            elem_ty = t_ty->as.ptr.elem;
+        } else if (t_ty->kind == OC_TY_ARRAY) {
+            const OcType *et = NULL;
+            base_ptr = lower_lvalue_addr(c, expr->as.index.target, &et);
+            OcValId len = oc_ir_emit_const_int(c->fn, c->cur_bb, c->types->ty_usize, t_ty->as.array.len);
+            oc_ir_emit_bounds_check(c->fn, c->cur_bb, idx, len);
+            elem_ty = t_ty->as.array.elem;
+        } else if (t_ty->kind == OC_TY_MANY_PTR) {
+            base_ptr = lower_expr(c, expr->as.index.target);
+            elem_ty = t_ty->as.ptr.elem;
+        }
+
+        const OcType *epty = oc_type_ptr((OcTypeTable *)c->types, (OcType *)elem_ty, true);
+        if (out_elem_ty != NULL) *out_elem_ty = elem_ty;
+        return oc_ir_emit_binary(c->fn, c->cur_bb, OC_IR_INDEX_ADDR, epty, base_ptr, idx);
+    }
+
+    /* Fallback: materialize rvalue into temp slot and take its address */
+    OcValId val = lower_expr(c, expr);
+    const OcType *vt = val != OC_VAL_INVALID ? c->fn->values[val].type : c->types->ty_i32;
+    OcSlotId tmp = oc_ir_slot_new(c->fn, OC_STR_LIT(".tmp"), vt);
+    if (val != OC_VAL_INVALID) {
+        oc_ir_emit_slot_store(c->fn, c->cur_bb, tmp, val);
+    }
+    const OcType *pty = oc_type_ptr((OcTypeTable *)c->types, (OcType *)vt, true);
+    if (out_elem_ty != NULL) *out_elem_ty = vt;
+    return oc_ir_emit_slot_addr(c->fn, c->cur_bb, pty, tmp);
+}
+
+/* --- Expression Lowering --- */
+
+static OcIrOp binop_to_ir(OcBinaryOp op) {
+    switch (op) {
+        case OC_BIN_ADD:      return OC_IR_ADD;
+        case OC_BIN_SUB:      return OC_IR_SUB;
+        case OC_BIN_MUL:      return OC_IR_MUL;
+        case OC_BIN_DIV:      return OC_IR_DIV;
+        case OC_BIN_MOD:      return OC_IR_MOD;
+        case OC_BIN_WRAP_ADD: return OC_IR_WRAP_ADD;
+        case OC_BIN_WRAP_SUB: return OC_IR_WRAP_SUB;
+        case OC_BIN_WRAP_MUL: return OC_IR_WRAP_MUL;
+        case OC_BIN_SHL:      return OC_IR_SHL;
+        case OC_BIN_SHR:      return OC_IR_SHR;
+        case OC_BIN_BIT_AND:  return OC_IR_BIT_AND;
+        case OC_BIN_BIT_XOR:  return OC_IR_BIT_XOR;
+        case OC_BIN_BIT_OR:   return OC_IR_BIT_OR;
+        case OC_BIN_EQ:       return OC_IR_CMP_EQ;
+        case OC_BIN_NEQ:      return OC_IR_CMP_NE;
+        case OC_BIN_LT:       return OC_IR_CMP_LT;
+        case OC_BIN_LE:       return OC_IR_CMP_LE;
+        case OC_BIN_GT:       return OC_IR_CMP_GT;
+        case OC_BIN_GE:       return OC_IR_CMP_GE;
+        default:              return OC_IR_ADD;
+    }
+}
+
+static OcValId lower_short_circuit(OcLowerCtx *c, const OcExpr *expr) {
+    bool is_and = (expr->as.binary.op == OC_BIN_LOG_AND);
+    OcValId lhs = lower_expr(c, expr->as.binary.lhs);
+
+    OcBlockId rhs_bb = oc_ir_block_new(c->fn, is_and ? OC_STR_LIT("and.rhs") : OC_STR_LIT("or.rhs"));
+    OcBlockId merge_bb = oc_ir_block_new(c->fn, is_and ? OC_STR_LIT("and.end") : OC_STR_LIT("or.end"));
+    OcValId result = oc_ir_block_add_param(c->fn, merge_bb, c->types->ty_bool);
+
+    OcValId short_val = oc_ir_emit_const_bool(c->fn, c->cur_bb, c->types->ty_bool, !is_and);
+    if (is_and) {
+        oc_ir_emit_br_cond(c->fn, c->cur_bb, lhs, rhs_bb, NULL, 0, merge_bb, &short_val, 1u);
+    } else {
+        oc_ir_emit_br_cond(c->fn, c->cur_bb, lhs, merge_bb, &short_val, 1u, rhs_bb, NULL, 0);
+    }
+
+    c->cur_bb = rhs_bb;
+    OcValId rhs = lower_expr(c, expr->as.binary.rhs);
+    if (!oc_ir_block_is_terminated(c->fn, c->cur_bb)) {
+        oc_ir_emit_br(c->fn, c->cur_bb, merge_bb, &rhs, 1u);
+    }
+
+    c->cur_bb = merge_bb;
+    return result;
+}
+
+static OcValId emit_call_inst(OcLowerCtx *c, OcStr callee_name, const OcType *ret_ty,
+                              const OcValId *args, size_t arg_count) {
+    bool has_res = (ret_ty != NULL && ret_ty->kind != OC_TY_VOID && ret_ty->kind != OC_TY_NORETURN);
+    OcValId res = has_res ? oc_ir_val_new(c->fn, ret_ty, OC_VAL_INST, c->cur_bb, 0) : OC_VAL_INVALID;
+
+    OcIrInst inst;
+    memset(&inst, 0, sizeof(inst));
+    inst.op = OC_IR_CALL;
+    inst.result = res;
+    inst.type = ret_ty;
+    inst.op0 = OC_VAL_INVALID;
+    inst.op1 = OC_VAL_INVALID;
+    inst.slot = OC_SLOT_INVALID;
+    inst.str_val = callee_name;
+    inst.br_true.target = OC_BLOCK_INVALID;
+    inst.br_false.target = OC_BLOCK_INVALID;
+
+    if (arg_count > 0) {
+        inst.args = (OcValId *)malloc(arg_count * sizeof(OcValId));
+        OC_ASSERT(inst.args != NULL);
+        memcpy(inst.args, args, arg_count * sizeof(OcValId));
+        inst.arg_count = arg_count;
+    }
+
+    oc_ir_block_append(c->fn, c->cur_bb, inst);
+    if (ret_ty != NULL && ret_ty->kind == OC_TY_NORETURN) {
+        oc_ir_emit_unreachable(c->fn, c->cur_bb);
+    }
+    return res;
+}
+
+static OcStr make_method_symbol_name(OcArena *arena, OcStr struct_name, OcStr method_name) {
+    OcStrBuf buf;
+    oc_strbuf_init(&buf);
+    oc_strbuf_push_str(&buf, struct_name);
+    oc_strbuf_push_char(&buf, '.');
+    oc_strbuf_push_str(&buf, method_name);
+    char *copy = oc_arena_strdup_n(arena, oc_strbuf_cstr(&buf), buf.len);
+    OcStr res = copy != NULL ? oc_str_from_parts(copy, buf.len) : method_name;
+    oc_strbuf_free(&buf);
+    return res;
+}
+
+static OcValId lower_call_expr(OcLowerCtx *c, const OcExpr *expr) {
+    const OcExpr *callee = expr->as.call.callee;
+    size_t argc = expr->as.call.arg_count;
+    const OcType *ret_ty = expr_type(c, expr);
+
+    /* Method call, static method call, or enum variant constructor */
+    if (callee != NULL && callee->kind == OC_EXPR_FIELD) {
+        const OcSymbol *tsym = oc_sema_expr_symbol(c->sema, callee->as.field.target);
+        const OcType *tty = expr_type(c, callee->as.field.target);
+        OcStr mname = callee->as.field.field.name;
+
+        if (tsym != NULL && tsym->kind == OC_SYM_TYPE) {
+            if (tty->kind == OC_TY_ENUM) {
+                const OcEnumInfo *ei = tty->as.enum_info;
+                const OcEnumVariantInfo *v = oc_enum_find_variant(ei, mname);
+                uint32_t tag = v != NULL ? v->tag_value : 0u;
+                OcValId *pargs = NULL;
+                if (argc > 0) {
+                    pargs = (OcValId *)malloc(argc * sizeof(OcValId));
+                    OC_ASSERT(pargs != NULL);
+                    for (size_t i = 0; i < argc; i++) {
+                        const OcType *pt = (v != NULL && i < v->payload_count) ? v->payload_types[i] : NULL;
+                        pargs[i] = lower_expr_as(c, expr->as.call.args[i], pt);
+                    }
+                }
+                OcValId res = oc_ir_val_new(c->fn, tty, OC_VAL_INST, c->cur_bb, 0);
+                OcIrInst inst;
+                memset(&inst, 0, sizeof(inst));
+                inst.op = OC_IR_ENUM_MAKE;
+                inst.result = res;
+                inst.type = tty;
+                inst.op0 = OC_VAL_INVALID;
+                inst.op1 = OC_VAL_INVALID;
+                inst.slot = OC_SLOT_INVALID;
+                inst.field_idx = tag;
+                inst.args = pargs;
+                inst.arg_count = argc;
+                inst.br_true.target = OC_BLOCK_INVALID;
+                inst.br_false.target = OC_BLOCK_INVALID;
+                oc_ir_block_append(c->fn, c->cur_bb, inst);
+                return res;
+            }
+
+            if (tty->kind == OC_TY_STRUCT) {
+                const OcStructInfo *si = tty->as.struct_info;
+                const OcMethodInfo *m = oc_struct_find_method(si, mname);
+                OcValId *args = argc > 0 ? (OcValId *)malloc(argc * sizeof(OcValId)) : NULL;
+                for (size_t i = 0; i < argc; i++) {
+                    const OcType *pt = (m != NULL && i < m->fn_type->as.fn_type.param_count)
+                        ? m->fn_type->as.fn_type.params[i] : NULL;
+                    args[i] = lower_expr_as(c, expr->as.call.args[i], pt);
+                }
+                OcStr qname = make_method_symbol_name(&c->ir->arena, si->name, mname);
+                OcValId r = emit_call_inst(c, qname, ret_ty, args, argc);
+                free(args);
+                return r;
+            }
+        }
+
+        /* Instance method call */
+        const OcType *struct_ty = tty->kind == OC_TY_PTR ? tty->as.ptr.elem : tty;
+        if (struct_ty->kind == OC_TY_STRUCT) {
+            const OcStructInfo *si = struct_ty->as.struct_info;
+            const OcMethodInfo *m = oc_struct_find_method(si, mname);
+            if (m != NULL) {
+                size_t total = argc + 1u;
+                OcValId *args = (OcValId *)malloc(total * sizeof(OcValId));
+                OC_ASSERT(args != NULL);
+
+                if (m->self_is_mut) {
+                    if (tty->kind == OC_TY_PTR) {
+                        args[0] = lower_expr(c, callee->as.field.target);
+                    } else {
+                        args[0] = lower_lvalue_addr(c, callee->as.field.target, NULL);
+                    }
+                } else {
+                    if (tty->kind == OC_TY_PTR) {
+                        OcValId p = lower_expr(c, callee->as.field.target);
+                        args[0] = oc_ir_emit_unary(c->fn, c->cur_bb, OC_IR_LOAD, struct_ty, p);
+                    } else {
+                        args[0] = lower_expr(c, callee->as.field.target);
+                    }
+                }
+
+                for (size_t i = 0; i < argc; i++) {
+                    const OcType *pt = i < m->fn_type->as.fn_type.param_count
+                        ? m->fn_type->as.fn_type.params[i] : NULL;
+                    args[i + 1u] = lower_expr_as(c, expr->as.call.args[i], pt);
+                }
+                OcStr qname = make_method_symbol_name(&c->ir->arena, si->name, mname);
+                OcValId r = emit_call_inst(c, qname, ret_ty, args, total);
+                free(args);
+                return r;
+            }
+        }
+    }
+
+    /* Direct named function call */
+    const OcSymbol *csym = oc_sema_expr_symbol(c->sema, callee);
+    const OcType *cty = expr_type(c, callee);
+    OcValId *args = argc > 0 ? (OcValId *)malloc(argc * sizeof(OcValId)) : NULL;
+    for (size_t i = 0; i < argc; i++) {
+        const OcType *pt = (cty != NULL && cty->kind == OC_TY_FN && i < cty->as.fn_type.param_count)
+            ? cty->as.fn_type.params[i] : NULL;
+        args[i] = lower_expr_as(c, expr->as.call.args[i], pt);
+    }
+
+    if (csym != NULL && csym->kind == OC_SYM_FN) {
+        OcValId r = emit_call_inst(c, csym->name, ret_ty, args, argc);
+        free(args);
+        return r;
+    }
+
+    /* Indirect function pointer call */
+    OcValId fn_val = lower_expr(c, callee);
+    bool has_res = (ret_ty != NULL && ret_ty->kind != OC_TY_VOID && ret_ty->kind != OC_TY_NORETURN);
+    OcValId res = has_res ? oc_ir_val_new(c->fn, ret_ty, OC_VAL_INST, c->cur_bb, 0) : OC_VAL_INVALID;
+    OcIrInst inst;
+    memset(&inst, 0, sizeof(inst));
+    inst.op = OC_IR_CALL_INDIRECT;
+    inst.result = res;
+    inst.type = ret_ty;
+    inst.op0 = fn_val;
+    inst.op1 = OC_VAL_INVALID;
+    inst.slot = OC_SLOT_INVALID;
+    inst.args = args;
+    inst.arg_count = argc;
+    inst.br_true.target = OC_BLOCK_INVALID;
+    inst.br_false.target = OC_BLOCK_INVALID;
+    oc_ir_block_append(c->fn, c->cur_bb, inst);
+    if (ret_ty != NULL && ret_ty->kind == OC_TY_NORETURN) {
+        oc_ir_emit_unreachable(c->fn, c->cur_bb);
+    }
+    return res;
+}
+
+static OcValId lower_expr(OcLowerCtx *c, const OcExpr *expr) {
+    if (expr == NULL) return OC_VAL_INVALID;
+    const OcType *ty = expr_type(c, expr);
+
+    switch (expr->kind) {
+        case OC_EXPR_GROUP:
+            return lower_expr(c, expr->as.group.inner);
+
+        case OC_EXPR_INT_LIT: {
+            uint64_t val = 0;
+            oc_parse_int_literal(expr->as.lit_text, &val);
+            return oc_ir_emit_const_int(c->fn, c->cur_bb, ty, val);
+        }
+
+        case OC_EXPR_FLOAT_LIT: {
+            /* Strip underscores before strtod */
+            char buf[128];
+            size_t k = 0;
+            for (size_t i = 0; i < expr->as.lit_text.len && k + 1u < sizeof(buf); i++) {
+                if (expr->as.lit_text.data[i] != '_') {
+                    buf[k++] = expr->as.lit_text.data[i];
+                }
+            }
+            buf[k] = '\0';
+            double fv = strtod(buf, NULL);
+            return oc_ir_emit_const_float(c->fn, c->cur_bb, ty, fv);
+        }
+
+        case OC_EXPR_CHAR_LIT: {
+            uint32_t cp = 0;
+            oc_parse_char_literal(expr->as.lit_text, &cp);
+            return oc_ir_emit_const_int(c->fn, c->cur_bb, ty, (uint64_t)cp);
+        }
+
+        case OC_EXPR_STRING_LIT:
+            return oc_ir_emit_const_str(c->fn, c->cur_bb, c->types->ty_str, expr->as.lit_text);
+
+        case OC_EXPR_BOOL_LIT:
+            return oc_ir_emit_const_bool(c->fn, c->cur_bb, c->types->ty_bool, expr->as.bool_val);
+
+        case OC_EXPR_NULL_LIT:
+            return oc_ir_emit_const_null(c->fn, c->cur_bb, ty);
+
+        case OC_EXPR_SELF: {
+            OcValId v = oc_ir_emit_slot_load(c->fn, c->cur_bb, c->cur_self_type, c->cur_self_slot);
+            if (c->cur_self_is_ptr && ty->kind != OC_TY_PTR) {
+                return oc_ir_emit_unary(c->fn, c->cur_bb, OC_IR_LOAD, ty, v);
+            }
+            return v;
+        }
+
+        case OC_EXPR_IDENT: {
+            const OcLowerVar *lv = lower_find_var(c, expr->as.ident.name);
+            if (lv != NULL) {
+                OcValId loaded = oc_ir_emit_slot_load(c->fn, c->cur_bb, lv->type, lv->slot);
+                /* If flow-sensitive narrowing unwrapped ?T -> T, emit explicit null_check + unwrap! */
+                if (lv->type->kind == OC_TY_OPTIONAL && !oc_type_eq(lv->type, ty) &&
+                    oc_type_eq(lv->type->as.optional.inner, ty)) {
+                    oc_ir_emit_null_check(c->fn, c->cur_bb, loaded);
+                    return oc_ir_emit_unary(c->fn, c->cur_bb, OC_IR_OPT_UNWRAP, ty, loaded);
+                }
+                return loaded;
+            }
+            const OcSymbol *sym = oc_sema_expr_symbol(c->sema, expr);
+            if (sym != NULL) {
+                if (sym->kind == OC_SYM_CONST && sym->const_val.kind == OC_CONST_INT) {
+                    uint64_t v = sym->const_val.is_negative
+                        ? (uint64_t)(-(int64_t)sym->const_val.u64_val)
+                        : sym->const_val.u64_val;
+                    return oc_ir_emit_const_int(c->fn, c->cur_bb, ty, v);
+                }
+                if (sym->kind == OC_SYM_CONST && sym->const_val.kind == OC_CONST_BOOL) {
+                    return oc_ir_emit_const_bool(c->fn, c->cur_bb, c->types->ty_bool, sym->const_val.bool_val);
+                }
+                if (sym->kind == OC_SYM_FN) {
+                    return oc_ir_emit_const_fn(c->fn, c->cur_bb, ty, sym->name);
+                }
+            }
+            return emit_zero_value(c, ty);
+        }
+
+        case OC_EXPR_UNARY: {
+            OcUnaryOp op = expr->as.unary.op;
+            if (op == OC_UNARY_NEG && expr->as.unary.operand != NULL &&
+                expr->as.unary.operand->kind == OC_EXPR_INT_LIT) {
+                uint64_t mag = 0;
+                oc_parse_int_literal(expr->as.unary.operand->as.lit_text, &mag);
+                uint64_t neg_bits = (uint64_t)(0u - mag);
+                return oc_ir_emit_const_int(c->fn, c->cur_bb, ty, neg_bits);
+            }
+            if (op == OC_UNARY_ADDR || op == OC_UNARY_ADDR_MUT) {
+                OcValId addr = lower_lvalue_addr(c, expr->as.unary.operand, NULL);
+                return emit_cast_if_needed(c, addr, ty);
+            }
+            if (op == OC_UNARY_TRY) {
+                OcValId eu = lower_expr(c, expr->as.unary.operand);
+                OcValId is_err = oc_ir_emit_unary(c->fn, c->cur_bb, OC_IR_ERR_IS_ERR,
+                                                  c->types->ty_bool, eu);
+                OcBlockId err_bb = oc_ir_block_new(c->fn, OC_STR_LIT("try.err"));
+                OcBlockId ok_bb = oc_ir_block_new(c->fn, OC_STR_LIT("try.ok"));
+                oc_ir_emit_br_cond(c->fn, c->cur_bb, is_err, err_bb, NULL, 0, ok_bb, NULL, 0);
+
+                c->cur_bb = err_bb;
+                emit_defers_down_to(c, 1u, true);
+                if (!oc_ir_block_is_terminated(c->fn, c->cur_bb)) {
+                    OcValId ret_eu = emit_cast_if_needed(c, eu, c->fn->ret_type);
+                    oc_ir_emit_ret(c->fn, c->cur_bb, ret_eu);
+                }
+
+                c->cur_bb = ok_bb;
+                if (ty->kind == OC_TY_VOID) {
+                    return OC_VAL_INVALID;
+                }
+                return oc_ir_emit_unary(c->fn, c->cur_bb, OC_IR_ERR_UNWRAP_OK, ty, eu);
+            }
+            OcValId operand = lower_expr(c, expr->as.unary.operand);
+            if (op == OC_UNARY_POS) return operand;
+            OcIrOp irop = (op == OC_UNARY_NEG) ? OC_IR_NEG
+                        : (op == OC_UNARY_BIT_NOT) ? OC_IR_BIT_NOT
+                        : OC_IR_LOG_NOT;
+            return oc_ir_emit_unary(c->fn, c->cur_bb, irop, ty, operand);
+        }
+
+        case OC_EXPR_BINARY: {
+            OcBinaryOp op = expr->as.binary.op;
+            if (op == OC_BIN_LOG_AND || op == OC_BIN_LOG_OR) {
+                return lower_short_circuit(c, expr);
+            }
+
+            /* Optional == null / != null -> opt.is_some (clean for Value-Range / Null-Check elision!) */
+            if (op == OC_BIN_EQ || op == OC_BIN_NEQ) {
+                const OcExpr *le = expr->as.binary.lhs;
+                const OcExpr *re = expr->as.binary.rhs;
+                while (le != NULL && le->kind == OC_EXPR_GROUP) le = le->as.group.inner;
+                while (re != NULL && re->kind == OC_EXPR_GROUP) re = re->as.group.inner;
+
+                const OcExpr *opt_side = NULL;
+                if (le != NULL && re != NULL && re->kind == OC_EXPR_NULL_LIT &&
+                    expr_type(c, le)->kind == OC_TY_OPTIONAL) {
+                    opt_side = le;
+                } else if (le != NULL && re != NULL && le->kind == OC_EXPR_NULL_LIT &&
+                           expr_type(c, re)->kind == OC_TY_OPTIONAL) {
+                    opt_side = re;
+                }
+                if (opt_side != NULL) {
+                    OcValId ov = lower_expr(c, opt_side);
+                    OcValId is_some = oc_ir_emit_unary(c->fn, c->cur_bb, OC_IR_OPT_IS_SOME,
+                                                       c->types->ty_bool, ov);
+                    if (op == OC_BIN_EQ) {
+                        return oc_ir_emit_unary(c->fn, c->cur_bb, OC_IR_LOG_NOT,
+                                                c->types->ty_bool, is_some);
+                    }
+                    return is_some;
+                }
+            }
+
+            const OcType *lt = expr_type(c, expr->as.binary.lhs);
+            const OcType *rt = expr_type(c, expr->as.binary.rhs);
+
+            /* Raw pointer arithmetic */
+            if ((op == OC_BIN_ADD || op == OC_BIN_SUB) && lt->kind == OC_TY_MANY_PTR) {
+                OcValId p = lower_expr(c, expr->as.binary.lhs);
+                OcValId off = lower_expr(c, expr->as.binary.rhs);
+                if (op == OC_BIN_SUB) {
+                    off = oc_ir_emit_unary(c->fn, c->cur_bb, OC_IR_NEG, c->fn->values[off].type, off);
+                }
+                return oc_ir_emit_binary(c->fn, c->cur_bb, OC_IR_PTR_ADD, ty, p, off);
+            }
+
+            OcValId lv = lower_expr(c, expr->as.binary.lhs);
+            OcValId rv = lower_expr(c, expr->as.binary.rhs);
+
+            /* Ensure matching operand types for comparisons / shifts if untyped literal defaulted differently */
+            if (op >= OC_BIN_EQ && op <= OC_BIN_GE) {
+                if (!oc_type_eq(c->fn->values[lv].type, c->fn->values[rv].type)) {
+                    if (lt->kind == OC_TY_OPTIONAL) {
+                        rv = emit_cast_if_needed(c, rv, lt);
+                    } else if (rt->kind == OC_TY_OPTIONAL) {
+                        lv = emit_cast_if_needed(c, lv, rt);
+                    } else {
+                        rv = emit_cast_if_needed(c, rv, c->fn->values[lv].type);
+                    }
+                }
+            } else if (op != OC_BIN_SHL && op != OC_BIN_SHR) {
+                lv = emit_cast_if_needed(c, lv, ty);
+                rv = emit_cast_if_needed(c, rv, ty);
+            }
+
+            /* Integer division / modulo safety check */
+            if ((op == OC_BIN_DIV || op == OC_BIN_MOD) && oc_type_is_int(ty)) {
+                oc_ir_emit_div_zero_check(c->fn, c->cur_bb, rv);
+            }
+
+            return oc_ir_emit_binary(c->fn, c->cur_bb, binop_to_ir(op), ty, lv, rv);
+        }
+
+        case OC_EXPR_CAST: {
+            OcValId src = lower_expr(c, expr->as.cast_expr.expr);
+            return emit_cast_if_needed(c, src, ty);
+        }
+
+        case OC_EXPR_CALL:
+            return lower_call_expr(c, expr);
+
+        case OC_EXPR_FIELD: {
+            const OcSymbol *tsym = oc_sema_expr_symbol(c->sema, expr->as.field.target);
+            const OcType *tty = expr_type(c, expr->as.field.target);
+            OcStr fname = expr->as.field.field.name;
+
+            if (tsym != NULL && tsym->kind == OC_SYM_TYPE) {
+                if (tty->kind == OC_TY_ENUM) {
+                    const OcEnumVariantInfo *v = oc_enum_find_variant(tty->as.enum_info, fname);
+                    OcValId res = oc_ir_val_new(c->fn, tty, OC_VAL_INST, c->cur_bb, 0);
+                    OcIrInst inst;
+                    memset(&inst, 0, sizeof(inst));
+                    inst.op = OC_IR_ENUM_MAKE;
+                    inst.result = res;
+                    inst.type = tty;
+                    inst.op0 = OC_VAL_INVALID;
+                    inst.op1 = OC_VAL_INVALID;
+                    inst.slot = OC_SLOT_INVALID;
+                    inst.field_idx = v != NULL ? v->tag_value : 0u;
+                    inst.br_true.target = OC_BLOCK_INVALID;
+                    inst.br_false.target = OC_BLOCK_INVALID;
+                    oc_ir_block_append(c->fn, c->cur_bb, inst);
+                    return res;
+                }
+                if (tty->kind == OC_TY_ERROR_SET) {
+                    uint32_t tag = 0;
+                    const OcErrorSetInfo *ei = tty->as.error_set_info;
+                    for (size_t i = 0; i < ei->variant_count; i++) {
+                        if (oc_str_eq(ei->variants[i].name, fname)) {
+                            tag = (uint32_t)(i + 1u);
+                            break;
+                        }
+                    }
+                    OcValId res = oc_ir_val_new(c->fn, tty, OC_VAL_INST, c->cur_bb, 0);
+                    OcIrInst inst;
+                    memset(&inst, 0, sizeof(inst));
+                    inst.op = OC_IR_ERR_FAIL;
+                    inst.result = res;
+                    inst.type = tty;
+                    inst.op0 = OC_VAL_INVALID;
+                    inst.op1 = OC_VAL_INVALID;
+                    inst.slot = OC_SLOT_INVALID;
+                    inst.field_idx = tag;
+                    inst.br_true.target = OC_BLOCK_INVALID;
+                    inst.br_false.target = OC_BLOCK_INVALID;
+                    oc_ir_block_append(c->fn, c->cur_bb, inst);
+                    return res;
+                }
+            }
+
+            if (tty->kind == OC_TY_SLICE || tty->kind == OC_TY_STR) {
+                OcValId sv = lower_expr(c, expr->as.field.target);
+                if (oc_str_eq_cstr(fname, "len")) {
+                    return oc_ir_emit_unary(c->fn, c->cur_bb, OC_IR_SLICE_LEN, c->types->ty_usize, sv);
+                }
+                return oc_ir_emit_unary(c->fn, c->cur_bb, OC_IR_SLICE_PTR, ty, sv);
+            }
+
+            if (tty->kind == OC_TY_ARRAY && oc_str_eq_cstr(fname, "len")) {
+                return oc_ir_emit_const_int(c->fn, c->cur_bb, c->types->ty_usize, tty->as.array.len);
+            }
+
+            OcValId faddr = lower_lvalue_addr(c, expr, NULL);
+            return oc_ir_emit_unary(c->fn, c->cur_bb, OC_IR_LOAD, ty, faddr);
+        }
+
+        case OC_EXPR_INDEX: {
+            const OcType *tty = expr_type(c, expr->as.index.target);
+            if (tty->kind == OC_TY_STR) {
+                OcValId sv = lower_expr(c, expr->as.index.target);
+                OcValId idx = lower_expr(c, expr->as.index.index);
+                OcValId len = oc_ir_emit_unary(c->fn, c->cur_bb, OC_IR_SLICE_LEN, c->types->ty_usize, sv);
+                oc_ir_emit_bounds_check(c->fn, c->cur_bb, idx, len);
+                const OcType *u8p = oc_type_many_ptr((OcTypeTable *)c->types, (OcType *)c->types->ty_u8, false);
+                OcValId ptr = oc_ir_emit_unary(c->fn, c->cur_bb, OC_IR_SLICE_PTR, u8p, sv);
+                const OcType *ep = oc_type_ptr((OcTypeTable *)c->types, (OcType *)c->types->ty_u8, false);
+                OcValId eaddr = oc_ir_emit_binary(c->fn, c->cur_bb, OC_IR_INDEX_ADDR, ep, ptr, idx);
+                return oc_ir_emit_unary(c->fn, c->cur_bb, OC_IR_LOAD, c->types->ty_u8, eaddr);
+            }
+            OcValId addr = lower_lvalue_addr(c, expr, NULL);
+            return oc_ir_emit_unary(c->fn, c->cur_bb, OC_IR_LOAD, ty, addr);
+        }
+
+        case OC_EXPR_DEREF: {
+            OcValId ptr = lower_expr(c, expr->as.deref.target);
+            return oc_ir_emit_unary(c->fn, c->cur_bb, OC_IR_LOAD, ty, ptr);
+        }
+
+        case OC_EXPR_ARRAY_LIT: {
+            OcSlotId tmp = oc_ir_slot_new(c->fn, OC_STR_LIT(".arr"), ty);
+            const OcType *et = ty->kind == OC_TY_ARRAY ? ty->as.array.elem : c->types->ty_i32;
+            const OcType *base_pty = oc_type_many_ptr((OcTypeTable *)c->types, (OcType *)et, true);
+            const OcType *elem_pty = oc_type_ptr((OcTypeTable *)c->types, (OcType *)et, true);
+            OcValId base = oc_ir_emit_slot_addr(c->fn, c->cur_bb, base_pty, tmp);
+            for (size_t i = 0; i < expr->as.array_lit.elem_count; i++) {
+                OcValId ev = lower_expr_as(c, expr->as.array_lit.elems[i], et);
+                OcValId idx = oc_ir_emit_const_int(c->fn, c->cur_bb, c->types->ty_usize, (uint64_t)i);
+                OcValId ea = oc_ir_emit_binary(c->fn, c->cur_bb, OC_IR_INDEX_ADDR, elem_pty, base, idx);
+                OcIrInst st;
+                memset(&st, 0, sizeof(st));
+                st.op = OC_IR_STORE;
+                st.result = OC_VAL_INVALID;
+                st.type = et;
+                st.op0 = ea;
+                st.op1 = ev;
+                st.slot = OC_SLOT_INVALID;
+                st.br_true.target = OC_BLOCK_INVALID;
+                st.br_false.target = OC_BLOCK_INVALID;
+                oc_ir_block_append(c->fn, c->cur_bb, st);
+            }
+            return oc_ir_emit_slot_load(c->fn, c->cur_bb, ty, tmp);
+        }
+
+        case OC_EXPR_STRUCT_LIT: {
+            OcSlotId tmp = oc_ir_slot_new(c->fn, OC_STR_LIT(".struct"), ty);
+            const OcType *spty = oc_type_ptr((OcTypeTable *)c->types, (OcType *)ty, true);
+            OcValId base = oc_ir_emit_slot_addr(c->fn, c->cur_bb, spty, tmp);
+            const OcStructInfo *si = ty->kind == OC_TY_STRUCT ? ty->as.struct_info : NULL;
+
+            for (size_t i = 0; i < expr->as.struct_lit.field_count; i++) {
+                const OcFieldInit *fi = &expr->as.struct_lit.fields[i];
+                uint32_t fidx = (uint32_t)i;
+                uint64_t foff = 0;
+                const OcType *fty = NULL;
+                if (si != NULL) {
+                    for (size_t f = 0; f < si->field_count; f++) {
+                        if (oc_str_eq(si->fields[f].name, fi->name.name)) {
+                            fidx = (uint32_t)f;
+                            foff = si->fields[f].offset;
+                            fty = si->fields[f].type;
+                            break;
+                        }
+                    }
+                }
+                OcValId fv = lower_expr_as(c, fi->value, fty);
+                if (fty == NULL && fv != OC_VAL_INVALID) fty = c->fn->values[fv].type;
+                const OcType *fpty = oc_type_ptr((OcTypeTable *)c->types, (OcType *)fty, true);
+                OcValId fa = oc_ir_val_new(c->fn, fpty, OC_VAL_INST, c->cur_bb, 0);
+                OcIrInst fa_inst;
+                memset(&fa_inst, 0, sizeof(fa_inst));
+                fa_inst.op = OC_IR_FIELD_ADDR;
+                fa_inst.result = fa;
+                fa_inst.type = fpty;
+                fa_inst.op0 = base;
+                fa_inst.op1 = OC_VAL_INVALID;
+                fa_inst.slot = OC_SLOT_INVALID;
+                fa_inst.field_idx = fidx;
+                fa_inst.imm_u64 = foff;
+                fa_inst.br_true.target = OC_BLOCK_INVALID;
+                fa_inst.br_false.target = OC_BLOCK_INVALID;
+                oc_ir_block_append(c->fn, c->cur_bb, fa_inst);
+
+                OcIrInst st;
+                memset(&st, 0, sizeof(st));
+                st.op = OC_IR_STORE;
+                st.result = OC_VAL_INVALID;
+                st.type = fty;
+                st.op0 = fa;
+                st.op1 = fv;
+                st.slot = OC_SLOT_INVALID;
+                st.br_true.target = OC_BLOCK_INVALID;
+                st.br_false.target = OC_BLOCK_INVALID;
+                oc_ir_block_append(c->fn, c->cur_bb, st);
+            }
+            return oc_ir_emit_slot_load(c->fn, c->cur_bb, ty, tmp);
+        }
+
+        case OC_EXPR_ORELSE: {
+            OcValId opt = lower_expr(c, expr->as.orelse_expr.lhs);
+            OcValId is_some = oc_ir_emit_unary(c->fn, c->cur_bb, OC_IR_OPT_IS_SOME,
+                                               c->types->ty_bool, opt);
+            OcBlockId some_bb = oc_ir_block_new(c->fn, OC_STR_LIT("orelse.some"));
+            OcBlockId none_bb = oc_ir_block_new(c->fn, OC_STR_LIT("orelse.none"));
+            OcBlockId merge_bb = oc_ir_block_new(c->fn, OC_STR_LIT("orelse.end"));
+            OcValId res = oc_ir_block_add_param(c->fn, merge_bb, ty);
+
+            oc_ir_emit_br_cond(c->fn, c->cur_bb, is_some, some_bb, NULL, 0, none_bb, NULL, 0);
+
+            c->cur_bb = some_bb;
+            OcValId unwrapped = oc_ir_emit_unary(c->fn, c->cur_bb, OC_IR_OPT_UNWRAP, ty, opt);
+            oc_ir_emit_br(c->fn, c->cur_bb, merge_bb, &unwrapped, 1u);
+
+            c->cur_bb = none_bb;
+            OcValId fb = lower_expr_as(c, expr->as.orelse_expr.fallback, ty);
+            if (!oc_ir_block_is_terminated(c->fn, c->cur_bb)) {
+                oc_ir_emit_br(c->fn, c->cur_bb, merge_bb, &fb, 1u);
+            }
+
+            c->cur_bb = merge_bb;
+            return res;
+        }
+
+        case OC_EXPR_CATCH: {
+            OcValId eu = lower_expr(c, expr->as.catch_expr.lhs);
+            const OcType *eu_ty = c->fn->values[eu].type;
+            const OcType *err_ty = (eu_ty->kind == OC_TY_ERROR_UNION && eu_ty->as.error_union.err_type != NULL)
+                ? eu_ty->as.error_union.err_type
+                : c->types->ty_any_error;
+            OcValId is_err = oc_ir_emit_unary(c->fn, c->cur_bb, OC_IR_ERR_IS_ERR,
+                                              c->types->ty_bool, eu);
+            OcBlockId err_bb = oc_ir_block_new(c->fn, OC_STR_LIT("catch.err"));
+            OcBlockId ok_bb = oc_ir_block_new(c->fn, OC_STR_LIT("catch.ok"));
+            OcBlockId merge_bb = oc_ir_block_new(c->fn, OC_STR_LIT("catch.end"));
+            bool has_val = (ty->kind != OC_TY_VOID);
+            OcValId res = has_val ? oc_ir_block_add_param(c->fn, merge_bb, ty) : OC_VAL_INVALID;
+
+            oc_ir_emit_br_cond(c->fn, c->cur_bb, is_err, err_bb, NULL, 0, ok_bb, NULL, 0);
+
+            c->cur_bb = ok_bb;
+            if (has_val) {
+                OcValId okv = oc_ir_emit_unary(c->fn, c->cur_bb, OC_IR_ERR_UNWRAP_OK, ty, eu);
+                oc_ir_emit_br(c->fn, c->cur_bb, merge_bb, &okv, 1u);
+            } else {
+                oc_ir_emit_br(c->fn, c->cur_bb, merge_bb, NULL, 0);
+            }
+
+            c->cur_bb = err_bb;
+            c->scope_depth++;
+            if (expr->as.catch_expr.has_binding &&
+                !oc_str_eq_cstr(expr->as.catch_expr.err_binding.name, "_")) {
+                OcValId ev = oc_ir_emit_unary(c->fn, c->cur_bb, OC_IR_ERR_UNWRAP_ERR, err_ty, eu);
+                OcSlotId es = oc_ir_slot_new(c->fn, expr->as.catch_expr.err_binding.name, err_ty);
+                oc_ir_emit_slot_store(c->fn, c->cur_bb, es, ev);
+                lower_push_var(c, expr->as.catch_expr.err_binding.name, es, err_ty);
+            }
+            if (expr->as.catch_expr.handler_block != NULL) {
+                lower_stmt(c, expr->as.catch_expr.handler_block);
+                pop_scope(c, true);
+                if (!oc_ir_block_is_terminated(c->fn, c->cur_bb)) {
+                    if (has_val) {
+                        OcValId z = emit_zero_value(c, ty);
+                        oc_ir_emit_br(c->fn, c->cur_bb, merge_bb, &z, 1u);
+                    } else {
+                        oc_ir_emit_br(c->fn, c->cur_bb, merge_bb, NULL, 0);
+                    }
+                }
+            } else if (expr->as.catch_expr.handler_expr != NULL) {
+                OcValId hv = lower_expr_as(c, expr->as.catch_expr.handler_expr, ty);
+                pop_scope(c, true);
+                if (!oc_ir_block_is_terminated(c->fn, c->cur_bb)) {
+                    if (has_val) {
+                        oc_ir_emit_br(c->fn, c->cur_bb, merge_bb, &hv, 1u);
+                    } else {
+                        oc_ir_emit_br(c->fn, c->cur_bb, merge_bb, NULL, 0);
+                    }
+                }
+            } else {
+                pop_scope(c, true);
+            }
+
+            c->cur_bb = merge_bb;
+            return res;
+        }
+
+        case OC_EXPR_SIZEOF:
+        case OC_EXPR_ALIGNOF: {
+            /* Layout value computed directly via sema type resolution */
+            uint64_t val = 0;
+            /* Resolve via type layout on a temporary look-up from sema AST/module */
+            OcConstVal cv;
+            OcType *dummy = NULL;
+            /* Re-evaluate layout from expression's type_arg if named/known */
+            OC_UNUSED(cv);
+            OC_UNUSED(dummy);
+            /* Use target pointer size fallback if not resolved; otherwise query sema */
+            if (expr->as.type_query.type_arg != NULL &&
+                expr->as.type_query.type_arg->kind == OC_TYPE_NAMED &&
+                expr->as.type_query.type_arg->as.named.segment_count == 1u) {
+                OcSymbol *sym = oc_scope_lookup(c->sema->module_scope,
+                                                expr->as.type_query.type_arg->as.named.segments[0].name);
+                if (sym != NULL && sym->type != NULL) {
+                    uint64_t sz = 0, al = 1;
+                    if (oc_type_layout(sym->type, &sz, &al)) {
+                        val = (expr->kind == OC_EXPR_SIZEOF) ? sz : al;
+                    }
+                }
+            }
+            return oc_ir_emit_const_int(c->fn, c->cur_bb, c->types->ty_usize, val);
+        }
+
+        case OC_EXPR_RANGE:
+            return OC_VAL_INVALID;
+    }
+
+    return OC_VAL_INVALID;
+}
+
+/* --- Statement Lowering --- */
+
+static OcIrOp assign_op_to_ir(OcAssignOp op) {
+    switch (op) {
+        case OC_ASSIGN_ADD:     return OC_IR_ADD;
+        case OC_ASSIGN_SUB:     return OC_IR_SUB;
+        case OC_ASSIGN_MUL:     return OC_IR_MUL;
+        case OC_ASSIGN_DIV:     return OC_IR_DIV;
+        case OC_ASSIGN_MOD:     return OC_IR_MOD;
+        case OC_ASSIGN_BIT_AND: return OC_IR_BIT_AND;
+        case OC_ASSIGN_BIT_OR:  return OC_IR_BIT_OR;
+        case OC_ASSIGN_BIT_XOR: return OC_IR_BIT_XOR;
+        case OC_ASSIGN_SHL:     return OC_IR_SHL;
+        case OC_ASSIGN_SHR:     return OC_IR_SHR;
+        default:                return OC_IR_ADD;
+    }
+}
+
+static void lower_block_body(OcLowerCtx *c, const OcStmt *blk) {
+    if (blk == NULL || blk->kind != OC_STMT_BLOCK) return;
+    for (size_t i = 0; i < blk->as.block.stmt_count; i++) {
+        if (oc_ir_block_is_terminated(c->fn, c->cur_bb)) break;
+        lower_stmt(c, blk->as.block.stmts[i]);
+    }
+}
+
+static void lower_for_stmt(OcLowerCtx *c, const OcStmt *stmt) {
+    const OcExpr *iterable = stmt->as.for_stmt.iterable;
+    const OcType *iter_ty = expr_type(c, iterable);
+    OcIdent iv = stmt->as.for_stmt.iter_var;
+    bool bind_iv = !oc_str_eq_cstr(iv.name, "_");
+
+    if (iterable != NULL && iterable->kind == OC_EXPR_RANGE) {
+        const OcType *elem_ty = iter_ty->kind == OC_TY_RANGE ? iter_ty->as.range.elem : c->types->ty_i32;
+        OcValId start_v = lower_expr_as(c, iterable->as.range.start, elem_ty);
+        OcValId end_v = lower_expr_as(c, iterable->as.range.end, elem_ty);
+        OcValId one = oc_ir_emit_const_int(c->fn, c->cur_bb, elem_ty, 1u);
+
+        OcSlotId idx_slot = oc_ir_slot_new(c->fn, bind_iv ? iv.name : OC_STR_LIT(".for_i"), elem_ty);
+        oc_ir_emit_slot_store(c->fn, c->cur_bb, idx_slot, start_v);
+
+        OcBlockId cond_bb = oc_ir_block_new(c->fn, OC_STR_LIT("for.cond"));
+        OcBlockId body_bb = oc_ir_block_new(c->fn, OC_STR_LIT("for.body"));
+        OcBlockId step_bb = oc_ir_block_new(c->fn, OC_STR_LIT("for.step"));
+        OcBlockId exit_bb = oc_ir_block_new(c->fn, OC_STR_LIT("for.exit"));
+
+        oc_ir_emit_br(c->fn, c->cur_bb, cond_bb, NULL, 0);
+
+        c->cur_bb = cond_bb;
+        OcValId cur_i = oc_ir_emit_slot_load(c->fn, c->cur_bb, elem_ty, idx_slot);
+        OcIrOp cmp_op = iterable->as.range.inclusive ? OC_IR_CMP_LE : OC_IR_CMP_LT;
+        OcValId cond = oc_ir_emit_binary(c->fn, c->cur_bb, cmp_op, c->types->ty_bool, cur_i, end_v);
+        oc_ir_emit_br_cond(c->fn, c->cur_bb, cond, body_bb, NULL, 0, exit_bb, NULL, 0);
+
+        c->cur_bb = body_bb;
+        c->scope_depth++;
+        if (bind_iv) {
+            lower_push_var(c, iv.name, idx_slot, elem_ty);
+        }
+        lower_push_loop(c, exit_bb, step_bb);
+        lower_block_body(c, stmt->as.for_stmt.body);
+        lower_pop_loop(c);
+        pop_scope(c, true);
+        if (!oc_ir_block_is_terminated(c->fn, c->cur_bb)) {
+            oc_ir_emit_br(c->fn, c->cur_bb, step_bb, NULL, 0);
+        }
+
+        c->cur_bb = step_bb;
+        OcValId step_i = oc_ir_emit_slot_load(c->fn, c->cur_bb, elem_ty, idx_slot);
+        OcValId next_i = oc_ir_emit_binary(c->fn, c->cur_bb, OC_IR_ADD, elem_ty, step_i, one);
+        oc_ir_emit_slot_store(c->fn, c->cur_bb, idx_slot, next_i);
+        oc_ir_emit_br(c->fn, c->cur_bb, cond_bb, NULL, 0);
+
+        c->cur_bb = exit_bb;
+        return;
+    }
+
+    /* Slice / array / str iteration */
+    OcValId base_ptr = OC_VAL_INVALID;
+    OcValId len_val = OC_VAL_INVALID;
+    const OcType *elem_ty = c->types->ty_i32;
+
+    if (iter_ty->kind == OC_TY_SLICE || iter_ty->kind == OC_TY_STR) {
+        OcValId sv = lower_expr(c, iterable);
+        elem_ty = iter_ty->kind == OC_TY_SLICE ? iter_ty->as.ptr.elem : c->types->ty_u8;
+        bool is_mut = iter_ty->kind == OC_TY_SLICE ? iter_ty->as.ptr.is_mut : false;
+        const OcType *mpty = oc_type_many_ptr((OcTypeTable *)c->types, (OcType *)elem_ty, is_mut);
+        len_val = oc_ir_emit_unary(c->fn, c->cur_bb, OC_IR_SLICE_LEN, c->types->ty_usize, sv);
+        base_ptr = oc_ir_emit_unary(c->fn, c->cur_bb, OC_IR_SLICE_PTR, mpty, sv);
+    } else if (iter_ty->kind == OC_TY_ARRAY) {
+        elem_ty = iter_ty->as.array.elem;
+        base_ptr = lower_lvalue_addr(c, iterable, NULL);
+        len_val = oc_ir_emit_const_int(c->fn, c->cur_bb, c->types->ty_usize, iter_ty->as.array.len);
+    } else {
+        return;
+    }
+
+    OcValId zero = oc_ir_emit_const_int(c->fn, c->cur_bb, c->types->ty_usize, 0u);
+    OcValId one = oc_ir_emit_const_int(c->fn, c->cur_bb, c->types->ty_usize, 1u);
+    OcSlotId idx_slot = oc_ir_slot_new(c->fn, OC_STR_LIT(".iter_idx"), c->types->ty_usize);
+    oc_ir_emit_slot_store(c->fn, c->cur_bb, idx_slot, zero);
+
+    OcBlockId cond_bb = oc_ir_block_new(c->fn, OC_STR_LIT("for.cond"));
+    OcBlockId body_bb = oc_ir_block_new(c->fn, OC_STR_LIT("for.body"));
+    OcBlockId step_bb = oc_ir_block_new(c->fn, OC_STR_LIT("for.step"));
+    OcBlockId exit_bb = oc_ir_block_new(c->fn, OC_STR_LIT("for.exit"));
+
+    oc_ir_emit_br(c->fn, c->cur_bb, cond_bb, NULL, 0);
+
+    c->cur_bb = cond_bb;
+    OcValId cur_i = oc_ir_emit_slot_load(c->fn, c->cur_bb, c->types->ty_usize, idx_slot);
+    OcValId cond = oc_ir_emit_binary(c->fn, c->cur_bb, OC_IR_CMP_LT, c->types->ty_bool, cur_i, len_val);
+    oc_ir_emit_br_cond(c->fn, c->cur_bb, cond, body_bb, NULL, 0, exit_bb, NULL, 0);
+
+    c->cur_bb = body_bb;
+    oc_ir_emit_bounds_check(c->fn, c->cur_bb, cur_i, len_val);
+    const OcType *epty = oc_type_ptr((OcTypeTable *)c->types, (OcType *)elem_ty, false);
+    OcValId ea = oc_ir_emit_binary(c->fn, c->cur_bb, OC_IR_INDEX_ADDR, epty, base_ptr, cur_i);
+    OcValId elem = oc_ir_emit_unary(c->fn, c->cur_bb, OC_IR_LOAD, elem_ty, ea);
+
+    c->scope_depth++;
+    if (bind_iv) {
+        OcSlotId elem_slot = oc_ir_slot_new(c->fn, iv.name, elem_ty);
+        oc_ir_emit_slot_store(c->fn, c->cur_bb, elem_slot, elem);
+        lower_push_var(c, iv.name, elem_slot, elem_ty);
+    }
+    lower_push_loop(c, exit_bb, step_bb);
+    lower_block_body(c, stmt->as.for_stmt.body);
+    lower_pop_loop(c);
+    pop_scope(c, true);
+    if (!oc_ir_block_is_terminated(c->fn, c->cur_bb)) {
+        oc_ir_emit_br(c->fn, c->cur_bb, step_bb, NULL, 0);
+    }
+
+    c->cur_bb = step_bb;
+    OcValId step_i = oc_ir_emit_slot_load(c->fn, c->cur_bb, c->types->ty_usize, idx_slot);
+    OcValId next_i = oc_ir_emit_binary(c->fn, c->cur_bb, OC_IR_ADD, c->types->ty_usize, step_i, one);
+    oc_ir_emit_slot_store(c->fn, c->cur_bb, idx_slot, next_i);
+    oc_ir_emit_br(c->fn, c->cur_bb, cond_bb, NULL, 0);
+
+    c->cur_bb = exit_bb;
+}
+
+static void lower_match_stmt(OcLowerCtx *c, const OcStmt *stmt) {
+    OcValId subj = lower_expr(c, stmt->as.match_stmt.subject);
+    const OcType *sty = subj != OC_VAL_INVALID ? c->fn->values[subj].type : c->types->ty_i32;
+    OcBlockId merge_bb = oc_ir_block_new(c->fn, OC_STR_LIT("match.end"));
+    bool merge_reachable = false;
+
+    for (size_t i = 0; i < stmt->as.match_stmt.arm_count; i++) {
+        if (oc_ir_block_is_terminated(c->fn, c->cur_bb)) break;
+        const OcMatchArm *arm = &stmt->as.match_stmt.arms[i];
+        const OcPattern *pat = arm->pattern;
+        bool is_catchall = (pat == NULL || pat->kind == OC_PAT_WILDCARD ||
+                            (pat->kind == OC_PAT_PATH && sty->kind != OC_TY_ENUM &&
+                             sty->kind != OC_TY_ERROR_SET && pat->as.path.segment_count == 1u));
+
+        OcBlockId arm_bb = oc_ir_block_new(c->fn, OC_STR_LIT("match.arm"));
+        OcBlockId next_bb = OC_BLOCK_INVALID;
+        const OcEnumVariantInfo *matched_variant = NULL;
+
+        if (is_catchall) {
+            oc_ir_emit_br(c->fn, c->cur_bb, arm_bb, NULL, 0);
+        } else {
+            next_bb = oc_ir_block_new(c->fn, OC_STR_LIT("match.next"));
+            OcValId cond = OC_VAL_INVALID;
+
+            if (pat->kind == OC_PAT_LIT) {
+                if (pat->as.lit_expr->kind == OC_EXPR_NULL_LIT && sty->kind == OC_TY_OPTIONAL) {
+                    OcValId is_some = oc_ir_emit_unary(c->fn, c->cur_bb, OC_IR_OPT_IS_SOME,
+                                                       c->types->ty_bool, subj);
+                    cond = oc_ir_emit_unary(c->fn, c->cur_bb, OC_IR_LOG_NOT,
+                                            c->types->ty_bool, is_some);
+                } else {
+                    OcValId lv = lower_expr_as(c, pat->as.lit_expr, sty);
+                    cond = oc_ir_emit_binary(c->fn, c->cur_bb, OC_IR_CMP_EQ,
+                                             c->types->ty_bool, subj, lv);
+                }
+            } else if (pat->kind == OC_PAT_PATH && sty->kind == OC_TY_ENUM) {
+                OcIdent vname = pat->as.path.segments[pat->as.path.segment_count - 1u];
+                matched_variant = oc_enum_find_variant(sty->as.enum_info, vname.name);
+                uint32_t tag_v = matched_variant != NULL ? matched_variant->tag_value : 0u;
+                OcValId tag = oc_ir_emit_unary(c->fn, c->cur_bb, OC_IR_ENUM_TAG,
+                                               c->types->ty_u32, subj);
+                OcValId expected_tag = oc_ir_emit_const_int(c->fn, c->cur_bb,
+                                                            c->types->ty_u32, tag_v);
+                cond = oc_ir_emit_binary(c->fn, c->cur_bb, OC_IR_CMP_EQ,
+                                         c->types->ty_bool, tag, expected_tag);
+            } else {
+                cond = oc_ir_emit_const_bool(c->fn, c->cur_bb, c->types->ty_bool, true);
+            }
+
+            oc_ir_emit_br_cond(c->fn, c->cur_bb, cond, arm_bb, NULL, 0, next_bb, NULL, 0);
+        }
+
+        c->cur_bb = arm_bb;
+        c->scope_depth++;
+
+        if (matched_variant != NULL && pat->kind == OC_PAT_PATH) {
+            size_t nb = oc_min_size(pat->as.path.binding_count, matched_variant->payload_count);
+            for (size_t b = 0; b < nb; b++) {
+                OcIdent bid = pat->as.path.bindings[b];
+                if (oc_str_eq_cstr(bid.name, "_")) continue;
+                const OcType *pty = matched_variant->payload_types[b];
+                OcValId pval = oc_ir_val_new(c->fn, pty, OC_VAL_INST, c->cur_bb, 0);
+                OcIrInst pi;
+                memset(&pi, 0, sizeof(pi));
+                pi.op = OC_IR_ENUM_PAYLOAD;
+                pi.result = pval;
+                pi.type = pty;
+                pi.op0 = subj;
+                pi.op1 = OC_VAL_INVALID;
+                pi.slot = OC_SLOT_INVALID;
+                pi.field_idx = (uint32_t)b;
+                pi.br_true.target = OC_BLOCK_INVALID;
+                pi.br_false.target = OC_BLOCK_INVALID;
+                oc_ir_block_append(c->fn, c->cur_bb, pi);
+
+                OcSlotId pslot = oc_ir_slot_new(c->fn, bid.name, pty);
+                oc_ir_emit_slot_store(c->fn, c->cur_bb, pslot, pval);
+                lower_push_var(c, bid.name, pslot, pty);
+            }
+        } else if (pat != NULL && pat->kind == OC_PAT_PATH && is_catchall) {
+            OcIdent bid = pat->as.path.segments[0];
+            if (!oc_str_eq_cstr(bid.name, "_")) {
+                OcSlotId bslot = oc_ir_slot_new(c->fn, bid.name, sty);
+                oc_ir_emit_slot_store(c->fn, c->cur_bb, bslot, subj);
+                lower_push_var(c, bid.name, bslot, sty);
+            }
+        }
+
+        if (arm->body_block != NULL) {
+            lower_block_body(c, arm->body_block);
+        } else if (arm->body_stmt != NULL) {
+            lower_stmt(c, arm->body_stmt);
+        } else if (arm->body_expr != NULL) {
+            lower_expr(c, arm->body_expr);
+        }
+
+        pop_scope(c, true);
+        if (!oc_ir_block_is_terminated(c->fn, c->cur_bb)) {
+            oc_ir_emit_br(c->fn, c->cur_bb, merge_bb, NULL, 0);
+            merge_reachable = true;
+        }
+
+        if (next_bb != OC_BLOCK_INVALID) {
+            c->cur_bb = next_bb;
+        }
+    }
+
+    if (!oc_ir_block_is_terminated(c->fn, c->cur_bb)) {
+        oc_ir_emit_br(c->fn, c->cur_bb, merge_bb, NULL, 0);
+        merge_reachable = true;
+    }
+
+    c->cur_bb = merge_bb;
+    if (!merge_reachable) {
+        oc_ir_emit_unreachable(c->fn, c->cur_bb);
+    }
+}
+
+static void lower_stmt(OcLowerCtx *c, const OcStmt *stmt) {
+    if (stmt == NULL || oc_ir_block_is_terminated(c->fn, c->cur_bb)) {
+        return;
+    }
+
+    switch (stmt->kind) {
+        case OC_STMT_BLOCK:
+            c->scope_depth++;
+            lower_block_body(c, stmt);
+            pop_scope(c, true);
+            break;
+
+        case OC_STMT_LET:
+        case OC_STMT_VAR:
+        case OC_STMT_CONST: {
+            OcIdent name = stmt->as.binding.name;
+            bool is_discard = oc_str_eq_cstr(name.name, "_");
+            const OcType *var_ty = oc_sema_stmt_type(c->sema, stmt);
+            if (var_ty == NULL && stmt->as.binding.init != NULL) {
+                var_ty = expr_type(c, stmt->as.binding.init);
+            }
+            if (var_ty == NULL) {
+                var_ty = c->types->ty_i32;
+            }
+
+            if (is_discard) {
+                if (stmt->as.binding.init != NULL) {
+                    lower_expr(c, stmt->as.binding.init);
+                }
+                break;
+            }
+
+            OcSlotId slot = oc_ir_slot_new(c->fn, name.name, var_ty);
+            if (stmt->as.binding.init != NULL) {
+                OcValId iv = lower_expr_as(c, stmt->as.binding.init, var_ty);
+                if (iv != OC_VAL_INVALID && !oc_ir_block_is_terminated(c->fn, c->cur_bb)) {
+                    oc_ir_emit_slot_store(c->fn, c->cur_bb, slot, iv);
+                }
+            }
+            lower_push_var(c, name.name, slot, var_ty);
+            break;
+        }
+
+        case OC_STMT_ASSIGN: {
+            const OcExpr *lhs = stmt->as.assign.lhs;
+            const OcExpr *rhs = stmt->as.assign.rhs;
+            OcAssignOp op = stmt->as.assign.op;
+            while (lhs != NULL && lhs->kind == OC_EXPR_GROUP) lhs = lhs->as.group.inner;
+
+            if (lhs != NULL && lhs->kind == OC_EXPR_IDENT) {
+                if (oc_str_eq_cstr(lhs->as.ident.name, "_")) {
+                    lower_expr(c, rhs);
+                    break;
+                }
+                const OcLowerVar *lv = lower_find_var(c, lhs->as.ident.name);
+                if (lv != NULL) {
+                    if (op == OC_ASSIGN_EQ) {
+                        OcValId rv = lower_expr_as(c, rhs, lv->type);
+                        if (rv != OC_VAL_INVALID && !oc_ir_block_is_terminated(c->fn, c->cur_bb)) {
+                            oc_ir_emit_slot_store(c->fn, c->cur_bb, lv->slot, rv);
+                        }
+                    } else {
+                        OcValId cur = oc_ir_emit_slot_load(c->fn, c->cur_bb, lv->type, lv->slot);
+                        OcValId rv = lower_expr_as(c, rhs, (op == OC_ASSIGN_SHL || op == OC_ASSIGN_SHR)
+                                                   ? NULL : lv->type);
+                        if ((op == OC_ASSIGN_DIV || op == OC_ASSIGN_MOD) && oc_type_is_int(lv->type)) {
+                            oc_ir_emit_div_zero_check(c->fn, c->cur_bb, rv);
+                        }
+                        OcValId updated = oc_ir_emit_binary(c->fn, c->cur_bb, assign_op_to_ir(op),
+                                                            lv->type, cur, rv);
+                        oc_ir_emit_slot_store(c->fn, c->cur_bb, lv->slot, updated);
+                    }
+                    break;
+                }
+            }
+
+            const OcType *elem_ty = NULL;
+            OcValId addr = lower_lvalue_addr(c, lhs, &elem_ty);
+            if (elem_ty == NULL) elem_ty = expr_type(c, lhs);
+            OcValId val = OC_VAL_INVALID;
+            if (op == OC_ASSIGN_EQ) {
+                val = lower_expr_as(c, rhs, elem_ty);
+            } else {
+                OcValId cur = oc_ir_emit_unary(c->fn, c->cur_bb, OC_IR_LOAD, elem_ty, addr);
+                OcValId rv = lower_expr_as(c, rhs, (op == OC_ASSIGN_SHL || op == OC_ASSIGN_SHR)
+                                           ? NULL : elem_ty);
+                if ((op == OC_ASSIGN_DIV || op == OC_ASSIGN_MOD) && oc_type_is_int(elem_ty)) {
+                    oc_ir_emit_div_zero_check(c->fn, c->cur_bb, rv);
+                }
+                val = oc_ir_emit_binary(c->fn, c->cur_bb, assign_op_to_ir(op), elem_ty, cur, rv);
+            }
+            if (val != OC_VAL_INVALID && !oc_ir_block_is_terminated(c->fn, c->cur_bb)) {
+                OcIrInst st;
+                memset(&st, 0, sizeof(st));
+                st.op = OC_IR_STORE;
+                st.result = OC_VAL_INVALID;
+                st.type = elem_ty;
+                st.op0 = addr;
+                st.op1 = val;
+                st.slot = OC_SLOT_INVALID;
+                st.br_true.target = OC_BLOCK_INVALID;
+                st.br_false.target = OC_BLOCK_INVALID;
+                oc_ir_block_append(c->fn, c->cur_bb, st);
+            }
+            break;
+        }
+
+        case OC_STMT_RETURN: {
+            OcValId rv = OC_VAL_INVALID;
+            bool is_err_return = false;
+            if (stmt->as.ret.value != NULL) {
+                const OcType *vt = expr_type(c, stmt->as.ret.value);
+                if (vt->kind == OC_TY_ERROR_SET || vt->kind == OC_TY_ANY_ERROR) {
+                    is_err_return = true;
+                }
+                rv = lower_expr_as(c, stmt->as.ret.value, c->fn->ret_type);
+            } else if (c->fn->ret_type->kind == OC_TY_ERROR_UNION &&
+                       c->fn->ret_type->as.error_union.ok_type->kind == OC_TY_VOID) {
+                OcValId z = oc_ir_emit_const_int(c->fn, c->cur_bb, c->types->ty_u8, 0u);
+                rv = oc_ir_emit_unary(c->fn, c->cur_bb, OC_IR_ERR_OK, c->fn->ret_type, z);
+            }
+            emit_defers_down_to(c, 1u, is_err_return);
+            if (!oc_ir_block_is_terminated(c->fn, c->cur_bb)) {
+                oc_ir_emit_ret(c->fn, c->cur_bb, rv);
+            }
+            break;
+        }
+
+        case OC_STMT_DEFER:
+            lower_push_defer(c, stmt->as.defer_stmt.body, false);
+            break;
+
+        case OC_STMT_ERRDEFER:
+            lower_push_defer(c, stmt->as.defer_stmt.body, true);
+            break;
+
+        case OC_STMT_BREAK:
+            if (c->loop_count > 0) {
+                OcLoopTarget lt = c->loops[c->loop_count - 1u];
+                emit_defers_down_to(c, lt.scope_depth, false);
+                if (!oc_ir_block_is_terminated(c->fn, c->cur_bb)) {
+                    oc_ir_emit_br(c->fn, c->cur_bb, lt.break_bb, NULL, 0);
+                }
+            }
+            break;
+
+        case OC_STMT_CONTINUE:
+            if (c->loop_count > 0) {
+                OcLoopTarget lt = c->loops[c->loop_count - 1u];
+                emit_defers_down_to(c, lt.scope_depth, false);
+                if (!oc_ir_block_is_terminated(c->fn, c->cur_bb)) {
+                    oc_ir_emit_br(c->fn, c->cur_bb, lt.continue_bb, NULL, 0);
+                }
+            }
+            break;
+
+        case OC_STMT_IF: {
+            OcBlockId then_bb = oc_ir_block_new(c->fn, OC_STR_LIT("if.then"));
+            OcBlockId else_bb = stmt->as.if_stmt.else_branch != NULL
+                ? oc_ir_block_new(c->fn, OC_STR_LIT("if.else"))
+                : OC_BLOCK_INVALID;
+            OcBlockId merge_bb = oc_ir_block_new(c->fn, OC_STR_LIT("if.end"));
+            OcBlockId false_target = else_bb != OC_BLOCK_INVALID ? else_bb : merge_bb;
+
+            OcValId opt_val = OC_VAL_INVALID;
+            const OcType *unwrapped_ty = NULL;
+
+            if (stmt->as.if_stmt.is_if_let) {
+                opt_val = lower_expr(c, stmt->as.if_stmt.cond);
+                const OcType *ot = c->fn->values[opt_val].type;
+                unwrapped_ty = (ot->kind == OC_TY_OPTIONAL) ? ot->as.optional.inner : c->types->ty_i32;
+                OcValId is_some = oc_ir_emit_unary(c->fn, c->cur_bb, OC_IR_OPT_IS_SOME,
+                                                   c->types->ty_bool, opt_val);
+                oc_ir_emit_br_cond(c->fn, c->cur_bb, is_some, then_bb, NULL, 0, false_target, NULL, 0);
+            } else {
+                OcValId cond = lower_expr(c, stmt->as.if_stmt.cond);
+                oc_ir_emit_br_cond(c->fn, c->cur_bb, cond, then_bb, NULL, 0, false_target, NULL, 0);
+            }
+
+            bool merge_reachable = (else_bb == OC_BLOCK_INVALID);
+
+            c->cur_bb = then_bb;
+            c->scope_depth++;
+            if (stmt->as.if_stmt.is_if_let &&
+                !oc_str_eq_cstr(stmt->as.if_stmt.binding_name.name, "_")) {
+                OcValId uv = oc_ir_emit_unary(c->fn, c->cur_bb, OC_IR_OPT_UNWRAP, unwrapped_ty, opt_val);
+                OcSlotId s = oc_ir_slot_new(c->fn, stmt->as.if_stmt.binding_name.name, unwrapped_ty);
+                oc_ir_emit_slot_store(c->fn, c->cur_bb, s, uv);
+                lower_push_var(c, stmt->as.if_stmt.binding_name.name, s, unwrapped_ty);
+            }
+            lower_block_body(c, stmt->as.if_stmt.then_block);
+            pop_scope(c, true);
+            if (!oc_ir_block_is_terminated(c->fn, c->cur_bb)) {
+                oc_ir_emit_br(c->fn, c->cur_bb, merge_bb, NULL, 0);
+                merge_reachable = true;
+            }
+
+            if (else_bb != OC_BLOCK_INVALID) {
+                c->cur_bb = else_bb;
+                lower_stmt(c, stmt->as.if_stmt.else_branch);
+                if (!oc_ir_block_is_terminated(c->fn, c->cur_bb)) {
+                    oc_ir_emit_br(c->fn, c->cur_bb, merge_bb, NULL, 0);
+                    merge_reachable = true;
+                }
+            }
+
+            c->cur_bb = merge_bb;
+            if (!merge_reachable) {
+                oc_ir_emit_unreachable(c->fn, c->cur_bb);
+            }
+            break;
+        }
+
+        case OC_STMT_WHILE: {
+            OcBlockId cond_bb = oc_ir_block_new(c->fn, OC_STR_LIT("while.cond"));
+            OcBlockId body_bb = oc_ir_block_new(c->fn, OC_STR_LIT("while.body"));
+            OcBlockId exit_bb = oc_ir_block_new(c->fn, OC_STR_LIT("while.exit"));
+
+            oc_ir_emit_br(c->fn, c->cur_bb, cond_bb, NULL, 0);
+
+            c->cur_bb = cond_bb;
+            OcValId cond = lower_expr(c, stmt->as.while_stmt.cond);
+            oc_ir_emit_br_cond(c->fn, c->cur_bb, cond, body_bb, NULL, 0, exit_bb, NULL, 0);
+
+            c->cur_bb = body_bb;
+            c->scope_depth++;
+            lower_push_loop(c, exit_bb, cond_bb);
+            lower_block_body(c, stmt->as.while_stmt.body);
+            lower_pop_loop(c);
+            pop_scope(c, true);
+            if (!oc_ir_block_is_terminated(c->fn, c->cur_bb)) {
+                oc_ir_emit_br(c->fn, c->cur_bb, cond_bb, NULL, 0);
+            }
+
+            c->cur_bb = exit_bb;
+            break;
+        }
+
+        case OC_STMT_FOR:
+            lower_for_stmt(c, stmt);
+            break;
+
+        case OC_STMT_LOOP: {
+            OcBlockId body_bb = oc_ir_block_new(c->fn, OC_STR_LIT("loop.body"));
+            OcBlockId exit_bb = oc_ir_block_new(c->fn, OC_STR_LIT("loop.exit"));
+
+            oc_ir_emit_br(c->fn, c->cur_bb, body_bb, NULL, 0);
+
+            c->cur_bb = body_bb;
+            c->scope_depth++;
+            lower_push_loop(c, exit_bb, body_bb);
+            lower_block_body(c, stmt->as.loop_stmt.body);
+            lower_pop_loop(c);
+            pop_scope(c, true);
+            if (!oc_ir_block_is_terminated(c->fn, c->cur_bb)) {
+                oc_ir_emit_br(c->fn, c->cur_bb, body_bb, NULL, 0);
+            }
+
+            c->cur_bb = exit_bb;
+            break;
+        }
+
+        case OC_STMT_MATCH:
+            lower_match_stmt(c, stmt);
+            break;
+
+        case OC_STMT_UNSAFE:
+            c->scope_depth++;
+            lower_block_body(c, stmt->as.unsafe_stmt.body);
+            pop_scope(c, true);
+            break;
+
+        case OC_STMT_EXPR:
+            lower_expr(c, stmt->as.expr_stmt.expr);
+            break;
+    }
+}
+
+/* --- Function & Module Lowering --- */
+
+static void lower_fn_item(OcLowerCtx *c, const OcItem *item, const OcStructInfo *owner_struct) {
+    const OcType *fty = oc_sema_item_type(c->sema, item);
+    if (fty == NULL || fty->kind != OC_TY_FN) return;
+
+    OcStr fn_name = item->as.fn_decl.name.name;
+    if (owner_struct != NULL) {
+        fn_name = make_method_symbol_name(&c->ir->arena, owner_struct->name, fn_name);
+    }
+
+    bool has_self = false;
+    bool self_is_mut = false;
+    if (owner_struct != NULL && item->as.fn_decl.param_count > 0 &&
+        item->as.fn_decl.params[0].is_self) {
+        has_self = true;
+        self_is_mut = item->as.fn_decl.params[0].is_mut;
+    }
+
+    size_t sig_pc = fty->as.fn_type.param_count;
+    size_t total_pc = sig_pc + (has_self ? 1u : 0u);
+    const OcType **ptypes = NULL;
+    const OcType *self_param_ty = NULL;
+
+    if (total_pc > 0) {
+        ptypes = (const OcType **)malloc(total_pc * sizeof(const OcType *));
+        OC_ASSERT(ptypes != NULL);
+        size_t dst = 0;
+        if (has_self) {
+            OcSymbol *ssym = oc_scope_lookup(c->sema->module_scope, owner_struct->name);
+            const OcType *st = ssym != NULL ? ssym->type : c->types->ty_i32;
+            self_param_ty = self_is_mut
+                ? oc_type_ptr((OcTypeTable *)c->types, (OcType *)st, true)
+                : st;
+            ptypes[dst++] = self_param_ty;
+        }
+        for (size_t i = 0; i < sig_pc; i++) {
+            ptypes[dst++] = fty->as.fn_type.params[i];
+        }
+    }
+
+    OcIrFn *fn = oc_ir_fn_new(c->ir, fn_name, ptypes, total_pc,
+                              fty->as.fn_type.ret_type,
+                              item->kind == OC_ITEM_EXTERN_FN,
+                              item->as.fn_decl.abi);
+    free(ptypes);
+
+    if (item->kind == OC_ITEM_EXTERN_FN || item->as.fn_decl.body == NULL) {
+        return;
+    }
+
+    c->fn = fn;
+    c->cur_struct = owner_struct;
+    c->cur_self_slot = OC_SLOT_INVALID;
+    c->cur_self_type = NULL;
+    c->cur_self_is_ptr = false;
+    c->var_count = 0;
+    c->defer_count = 0;
+    c->loop_count = 0;
+    c->scope_depth = 1u;
+
+    OcBlockId entry = oc_ir_block_new(fn, OC_STR_LIT("entry"));
+    c->cur_bb = entry;
+
+    /* Add entry block parameters and store into initial parameter slots (promoted by mem2reg at -O1) */
+    size_t p_idx = 0;
+    for (size_t i = 0; i < item->as.fn_decl.param_count; i++) {
+        const OcParam *p = &item->as.fn_decl.params[i];
+        const OcType *pt = fn->param_types[p_idx];
+        OcValId pval = oc_ir_block_add_param(fn, entry, pt);
+        p_idx++;
+
+        if (p->is_self) {
+            OcSlotId slot = oc_ir_slot_new(fn, OC_STR_LIT("self"), pt);
+            oc_ir_emit_slot_store(fn, entry, slot, pval);
+            c->cur_self_slot = slot;
+            c->cur_self_type = pt;
+            c->cur_self_is_ptr = self_is_mut;
+            lower_push_var(c, OC_STR_LIT("self"), slot, pt);
+        } else if (!oc_str_eq_cstr(p->name.name, "_")) {
+            OcSlotId slot = oc_ir_slot_new(fn, p->name.name, pt);
+            oc_ir_emit_slot_store(fn, entry, slot, pval);
+            lower_push_var(c, p->name.name, slot, pt);
+        }
+    }
+
+    lower_block_body(c, item->as.fn_decl.body);
+
+    /* Ensure trailing block is terminated */
+    if (!oc_ir_block_is_terminated(fn, c->cur_bb)) {
+        emit_defers_down_to(c, 1u, false);
+        if (!oc_ir_block_is_terminated(fn, c->cur_bb)) {
+            if (fn->ret_type->kind == OC_TY_VOID) {
+                oc_ir_emit_ret(fn, c->cur_bb, OC_VAL_INVALID);
+            } else if (fn->ret_type->kind == OC_TY_ERROR_UNION &&
+                       fn->ret_type->as.error_union.ok_type->kind == OC_TY_VOID) {
+                OcValId z = oc_ir_emit_const_int(fn, c->cur_bb, c->types->ty_u8, 0u);
+                OcValId okv = oc_ir_emit_unary(fn, c->cur_bb, OC_IR_ERR_OK, fn->ret_type, z);
+                oc_ir_emit_ret(fn, c->cur_bb, okv);
+            } else {
+                oc_ir_emit_unreachable(fn, c->cur_bb);
+            }
+        }
+    }
+
+    c->var_count = 0;
+    c->defer_count = 0;
+    c->loop_count = 0;
+    c->scope_depth = 0;
+}
+
+bool oc_ir_lower_module(const OcModule *ast_mod, const OcSemaResult *sema,
+                        OcDiagEngine *diag, OcIrModule *out_ir) {
+    OC_ASSERT(ast_mod != NULL && sema != NULL && out_ir != NULL);
+    oc_ir_module_init(out_ir, ast_mod->source, &sema->types);
+
+    OcLowerCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.ast_mod = ast_mod;
+    ctx.sema = sema;
+    ctx.types = &sema->types;
+    ctx.diag = diag;
+    ctx.ir = out_ir;
+
+    for (size_t i = 0; i < ast_mod->item_count; i++) {
+        const OcItem *item = ast_mod->items[i];
+        if (item->kind == OC_ITEM_FN || item->kind == OC_ITEM_EXTERN_FN) {
+            lower_fn_item(&ctx, item, NULL);
+        } else if (item->kind == OC_ITEM_STRUCT) {
+            const OcType *st = oc_sema_item_type(sema, item);
+            if (st != NULL && st->kind == OC_TY_STRUCT) {
+                const OcStructInfo *si = st->as.struct_info;
+                for (size_t m = 0; m < si->method_count; m++) {
+                    lower_fn_item(&ctx, si->methods[m].item, si);
+                }
+            }
+        }
+    }
+
+    free(ctx.vars);
+    free(ctx.defers);
+    free(ctx.loops);
+
+    return oc_ir_verify_module(out_ir, diag);
+}

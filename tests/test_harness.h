@@ -71,5 +71,6 @@ void oc_register_common_tests(OcTestCtx *ctx);
 void oc_register_lexer_tests(OcTestCtx *ctx);
 void oc_register_parser_tests(OcTestCtx *ctx);
 void oc_register_sema_tests(OcTestCtx *ctx);
+void oc_register_ir_tests(OcTestCtx *ctx);
 
 #endif /* OC_TEST_HARNESS_H */

@@ -965,6 +965,7 @@ bool oc_sema_analyze(const OcModule *mod, OcDiagEngine *diag, OcSemaResult *out_
     oc_ptrmap_init(&out_result->expr_types, &out_result->arena, 512u);
     oc_ptrmap_init(&out_result->expr_symbols, &out_result->arena, 512u);
     oc_ptrmap_init(&out_result->item_types, &out_result->arena, 128u);
+    oc_ptrmap_init(&out_result->stmt_types, &out_result->arena, 256u);
 
     OcSemaCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
@@ -1011,6 +1012,11 @@ const OcSymbol *oc_sema_expr_symbol(const OcSemaResult *res, const OcExpr *expr)
 const OcType *oc_sema_item_type(const OcSemaResult *res, const OcItem *item) {
     if (res == NULL || item == NULL) return NULL;
     return (const OcType *)oc_ptrmap_get(&res->item_types, item);
+}
+
+const OcType *oc_sema_stmt_type(const OcSemaResult *res, const OcStmt *stmt) {
+    if (res == NULL || stmt == NULL) return NULL;
+    return (const OcType *)oc_ptrmap_get(&res->stmt_types, stmt);
 }
 
 static void format_unsafe_ops(uint32_t flags, OcStrBuf *out) {

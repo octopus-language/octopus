@@ -508,6 +508,8 @@ static void check_binding_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
         return;
     }
 
+    oc_ptrmap_put(&ctx->res->stmt_types, &ctx->res->arena, stmt, final_ty);
+
     OcSymbol *existing = oc_scope_lookup_local(ctx->scope, name.name);
     if (existing != NULL) {
         oc_sema_error(ctx, name.span, "duplicate declaration of '" OC_STR_FMT "' in this scope",

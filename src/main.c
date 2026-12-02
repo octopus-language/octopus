@@ -5,6 +5,9 @@
 #include "frontend/ast.h"
 #include "frontend/lexer.h"
 #include "frontend/parser.h"
+#include "ir/ir.h"
+#include "ir/ir_lower.h"
+#include "ir/ir_opt.h"
 #include "sema/sema.h"
 
 #include <inttypes.h>
@@ -16,7 +19,9 @@ typedef struct {
     const char *output_path;
     bool dump_tokens;
     bool dump_ast;
+    bool dump_ir;
     bool audit_unsafe;
+    OcOptLevel opt_level;
     bool show_help;
     bool show_version;
 } OcCliOptions;
@@ -29,8 +34,10 @@ static void print_usage(FILE *stream) {
             "\n"
             "Options:\n"
             "  -o <path>       Write output binary to <path>\n"
+            "  -O0, -O1, -O2   Set optimization level (default: -O0)\n"
             "  --dump-tokens   Print the lexed token stream and exit\n"
             "  --dump-ast      Print the parsed AST and exit\n"
+            "  --dump-ir       Print the lowered/optimized SSA IR and exit\n"
             "  --audit-unsafe  Report every unsafe block and extern FFI boundary\n"
             "  -h, --help      Show this help message\n"
             "  -V, --version   Print compiler version\n");
@@ -57,8 +64,24 @@ static bool parse_args(int argc, char **argv, OcCliOptions *opts, OcDiagEngine *
             opts->dump_ast = true;
             continue;
         }
+        if (strcmp(arg, "--dump-ir") == 0) {
+            opts->dump_ir = true;
+            continue;
+        }
         if (strcmp(arg, "--audit-unsafe") == 0) {
             opts->audit_unsafe = true;
+            continue;
+        }
+        if (strcmp(arg, "-O0") == 0) {
+            opts->opt_level = OC_OPT_O0;
+            continue;
+        }
+        if (strcmp(arg, "-O1") == 0) {
+            opts->opt_level = OC_OPT_O1;
+            continue;
+        }
+        if (strcmp(arg, "-O2") == 0) {
+            opts->opt_level = OC_OPT_O2;
             continue;
         }
         if (strcmp(arg, "-o") == 0) {
@@ -176,17 +199,31 @@ int main(int argc, char **argv) {
         ran_sema = true;
     }
 
+    OcIrModule ir;
+    bool ran_ir = false;
+    if (ran_sema && !oc_diag_has_errors(&diag)) {
+        if (oc_ir_lower_module(&mod, &sema, &diag, &ir)) {
+            oc_ir_optimize_module(&ir, opts.opt_level, NULL, &diag);
+        }
+        ran_ir = true;
+    }
+
     oc_diag_print_all(&diag, stderr);
 
     if (opts.audit_unsafe && ran_sema) {
         oc_sema_print_unsafe_audit(&sema, stdout);
+    } else if (opts.dump_ir && ran_ir && !oc_diag_has_errors(&diag)) {
+        oc_ir_dump_module(&ir, stdout);
     } else if (!oc_diag_has_errors(&diag)) {
-        printf("oc: checked '%s' (%zu items, %zu tokens, %" PRIu32 " bytes)\n",
-               src.path, mod.item_count, tokens.count, src.len);
+        printf("oc: compiled '%s' to IR (%zu functions, %zu items, -O%d)\n",
+               src.path, ran_ir ? ir.fn_count : 0u, mod.item_count, (int)opts.opt_level);
     }
 
     int exit_code = oc_diag_has_errors(&diag) ? 1 : 0;
 
+    if (ran_ir) {
+        oc_ir_module_destroy(&ir);
+    }
     if (ran_sema) {
         oc_sema_result_destroy(&sema);
     }
