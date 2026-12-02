@@ -2,7 +2,9 @@
 #include "common/diag.h"
 #include "common/fs.h"
 #include "common/str.h"
+#include "frontend/ast.h"
 #include "frontend/lexer.h"
+#include "frontend/parser.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -12,6 +14,7 @@ typedef struct {
     const char *input_path;
     const char *output_path;
     bool dump_tokens;
+    bool dump_ast;
     bool show_help;
     bool show_version;
 } OcCliOptions;
@@ -25,6 +28,7 @@ static void print_usage(FILE *stream) {
             "Options:\n"
             "  -o <path>       Write output binary to <path>\n"
             "  --dump-tokens   Print the lexed token stream and exit\n"
+            "  --dump-ast      Print the parsed AST and exit\n"
             "  -h, --help      Show this help message\n"
             "  -V, --version   Print compiler version\n");
 }
@@ -44,6 +48,10 @@ static bool parse_args(int argc, char **argv, OcCliOptions *opts, OcDiagEngine *
         }
         if (strcmp(arg, "--dump-tokens") == 0) {
             opts->dump_tokens = true;
+            continue;
+        }
+        if (strcmp(arg, "--dump-ast") == 0) {
+            opts->dump_ast = true;
             continue;
         }
         if (strcmp(arg, "-o") == 0) {
@@ -128,19 +136,33 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    oc_diag_print_all(&diag, stderr);
-
     if (opts.dump_tokens) {
+        oc_diag_print_all(&diag, stderr);
         for (size_t i = 0; i < tokens.count; i++) {
             oc_token_dump(&tokens.items[i], &src, stdout);
         }
+        int code = oc_diag_has_errors(&diag) ? 1 : 0;
+        oc_token_list_free(&tokens);
+        oc_source_free(&src);
+        oc_diag_destroy(&diag);
+        return code;
+    }
+
+    OcModule mod;
+    oc_parse_module(&src, &tokens, &diag, &mod);
+
+    oc_diag_print_all(&diag, stderr);
+
+    if (opts.dump_ast) {
+        oc_ast_dump_module(&mod, stdout);
     } else if (!oc_diag_has_errors(&diag)) {
-        printf("oc: lexed '%s' (%zu tokens, %" PRIu32 " bytes, %" PRIu32 " lines)\n",
-               src.path, tokens.count, src.len, src.line_count);
+        printf("oc: parsed '%s' (%zu items, %zu tokens, %" PRIu32 " bytes)\n",
+               src.path, mod.item_count, tokens.count, src.len);
     }
 
     int exit_code = oc_diag_has_errors(&diag) ? 1 : 0;
 
+    oc_module_destroy(&mod);
     oc_token_list_free(&tokens);
     oc_source_free(&src);
     oc_diag_destroy(&diag);

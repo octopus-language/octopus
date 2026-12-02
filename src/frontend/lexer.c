@@ -146,6 +146,7 @@ static bool continue_block_comment(OcLexer *lex) {
         if (!lex->is_chunk_mode) {
             report_error(lex, lex->open_comment_start, lex->open_comment_start + 2u,
                          "unterminated block comment");
+            lex->block_comment_depth = 0u;
         }
         return false;
     }

@@ -47,6 +47,8 @@ add_library(oc_core STATIC
     src/common/thread.c
     src/frontend/token.c
     src/frontend/lexer.c
+    src/frontend/ast.c
+    src/frontend/parser.c
 )
 
 target_include_directories(oc_core PUBLIC
@@ -76,6 +78,7 @@ if(BUILD_TESTING)
         tests/test_main.c
         tests/test_common.c
         tests/test_lexer.c
+        tests/test_parser.c
     )
     target_link_libraries(oc_tests PRIVATE oc_core oc_warnings)
     target_include_directories(oc_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
