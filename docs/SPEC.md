@@ -125,6 +125,7 @@ struct Vec2 {
 ```
 
 - Fields are laid out predictably; `extern struct` guarantees exact C ABI layout.
+- Layout attributes `@align(N)` and `@packed` give explicit cache-line and wire-format control.
 - Methods live inside the `struct` body. `self` passes an immutable receiver; `mut self` takes a mutable pointer receiver (`*mut Self`).
 
 ### 3.4 Enums & Tagged Unions
@@ -273,6 +274,12 @@ if let idx = find_first(items, 42) {
 
 // Inline fallback with orelse
 let port = parse_port(arg) orelse 8080
+
+// Flow-sensitive narrowing: after a diverging null guard, ptr narrows from ?*Node to *Node
+if ptr == null {
+    return
+}
+let value = ptr.value
 ```
 
 ### 6.2 Loops
@@ -352,15 +359,17 @@ fn process_file(path: str) -> !void {
 
 ## 7. Memory & Safety Model
 
-Octopus enforces defensive guarantees at compile time wherever possible and inserts minimal, predictable checks at runtime where needed:
+Octopus enforces defensive guarantees at compile time wherever possible and uses static analysis to remove redundant runtime checks:
 
 1. **Immutability by default**: Bindings (`let`), pointers (`*T`), and slices (`[]T`) are immutable unless marked `var` or `mut`.
 2. **Definite initialization**: Reading a variable before every control-flow path initializes it is a compile-time error.
-3. **Bounds-checked indexing**: Indexing into `[N]T`, `[]T`, or `[]mut T` checks `index < len` (elided when statically proven in bounds, e.g. `for i in 0..slice.len`).
-4. **Non-null pointers**: `*T` and `*mut T` cannot be `null`; optionality is encoded explicitly as `?*T`.
-5. **No implicit narrowing or signed/unsigned mixing**: Conversions between different widths, signedness, or float/int types require explicit `as`.
-6. **Explicit allocators & `defer`**: Dynamic memory is passed explicitly via allocator values rather than hidden global state, paired with `defer` / `errdefer` for deterministic lifetime cleanup.
-7. **Scoped `unsafe`**: Raw pointer arithmetic (`[*]T`), dereferencing raw pointers, calling `extern` C functions, and unchecked casts live inside explicit `unsafe { ... }` blocks so safety-critical code is immediately auditable.
+3. **Flow-sensitive narrowing**: Null guards (`if p == null { return }`), `if let`, `match`, and bounds checks refine types and value ranges automatically in subsequent branches.
+4. **Bounds-checked indexing with static elision**: Indexing into `[N]T`, `[]T`, or `[]mut T` checks `index < len`, and the compiler eliminates checks proven safe by range analysis (such as `for i in 0..slice.len`).
+5. **Non-null pointers**: `*T` and `*mut T` cannot be `null`; optionality is encoded explicitly as `?*T`.
+6. **Scoped aliasing & escape safety**: Overlapping mutable aliases (`*mut T`, `[]mut T`) within a scope and returning pointers/slices that escape a local stack frame or shorter-lived arena are rejected at compile time. These non-aliasing guarantees also allow aggressive compiler optimization and vectorization.
+7. **No implicit narrowing or signed/unsigned mixing**: Conversions between different widths, signedness, or float/int types require explicit `as`.
+8. **Explicit allocators & `defer`**: Dynamic memory is passed explicitly via allocator/arena values rather than hidden global state, paired with `defer` / `errdefer` for deterministic cleanup.
+9. **Scoped `unsafe`**: Raw pointer arithmetic (`[*]T`), dereferencing raw pointers, calling `extern` C functions, and unchecked casts live inside explicit `unsafe { ... }` blocks so safety-critical code is immediately auditable.
 
 ---
 
