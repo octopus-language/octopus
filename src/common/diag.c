@@ -101,6 +101,16 @@ void oc_diag_report(OcDiagEngine *engine, OcDiagSeverity severity,
     };
 }
 
+void oc_diag_append(OcDiagEngine *dst, const OcDiagEngine *src) {
+    OC_ASSERT(dst != NULL);
+    OC_ASSERT(src != NULL);
+
+    for (size_t i = 0; i < src->count; i++) {
+        const OcDiag *d = &src->items[i];
+        oc_diag_report(dst, d->severity, d->source, d->span, "%s", d->message);
+    }
+}
+
 bool oc_diag_has_errors(const OcDiagEngine *engine) {
     OC_ASSERT(engine != NULL);
     return engine->error_count > 0;

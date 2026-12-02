@@ -2,6 +2,7 @@
 #include "common/diag.h"
 #include "common/fs.h"
 #include "common/str.h"
+#include "frontend/lexer.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -10,6 +11,7 @@
 typedef struct {
     const char *input_path;
     const char *output_path;
+    bool dump_tokens;
     bool show_help;
     bool show_version;
 } OcCliOptions;
@@ -21,9 +23,10 @@ static void print_usage(FILE *stream) {
             "The Octopus Programming Language Compiler\n"
             "\n"
             "Options:\n"
-            "  -o <path>     Write output binary to <path>\n"
-            "  -h, --help    Show this help message\n"
-            "  -V, --version Print compiler version\n");
+            "  -o <path>       Write output binary to <path>\n"
+            "  --dump-tokens   Print the lexed token stream and exit\n"
+            "  -h, --help      Show this help message\n"
+            "  -V, --version   Print compiler version\n");
 }
 
 static bool parse_args(int argc, char **argv, OcCliOptions *opts, OcDiagEngine *diag) {
@@ -38,6 +41,10 @@ static bool parse_args(int argc, char **argv, OcCliOptions *opts, OcDiagEngine *
         if (strcmp(arg, "-V") == 0 || strcmp(arg, "--version") == 0) {
             opts->show_version = true;
             return true;
+        }
+        if (strcmp(arg, "--dump-tokens") == 0) {
+            opts->dump_tokens = true;
+            continue;
         }
         if (strcmp(arg, "-o") == 0) {
             if (i + 1 >= argc) {
@@ -109,11 +116,33 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    oc_diag_print_all(&diag, stderr);
-    printf("oc: loaded '%s' (%" PRIu32 " bytes, %" PRIu32 " lines)\n",
-           src.path, src.len, src.line_count);
+    OcTokenList tokens;
+    oc_token_list_init(&tokens);
+    if (!oc_lexer_tokenize_parallel(&src, &diag, &tokens, 0u)) {
+        oc_diag_report(&diag, OC_DIAG_ERROR, NULL, oc_span_make(0, 0),
+                       "out of memory while tokenizing '%s'", src.path);
+        oc_diag_print_all(&diag, stderr);
+        oc_token_list_free(&tokens);
+        oc_source_free(&src);
+        oc_diag_destroy(&diag);
+        return 1;
+    }
 
+    oc_diag_print_all(&diag, stderr);
+
+    if (opts.dump_tokens) {
+        for (size_t i = 0; i < tokens.count; i++) {
+            oc_token_dump(&tokens.items[i], &src, stdout);
+        }
+    } else if (!oc_diag_has_errors(&diag)) {
+        printf("oc: lexed '%s' (%zu tokens, %" PRIu32 " bytes, %" PRIu32 " lines)\n",
+               src.path, tokens.count, src.len, src.line_count);
+    }
+
+    int exit_code = oc_diag_has_errors(&diag) ? 1 : 0;
+
+    oc_token_list_free(&tokens);
     oc_source_free(&src);
     oc_diag_destroy(&diag);
-    return 0;
+    return exit_code;
 }

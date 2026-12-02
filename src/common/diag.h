@@ -51,6 +51,7 @@ void oc_diag_clear(OcDiagEngine *engine);
 void oc_diag_report(OcDiagEngine *engine, OcDiagSeverity severity,
                     const OcSourceFile *source, OcSpan span,
                     const char *fmt, ...);
+void oc_diag_append(OcDiagEngine *dst, const OcDiagEngine *src);
 
 bool oc_diag_has_errors(const OcDiagEngine *engine);
 

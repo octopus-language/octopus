@@ -37,18 +37,23 @@ else()
 endif()
 
 # Core compiler library (reused by both the `oc` CLI and unit tests)
+find_package(Threads REQUIRED)
+
 add_library(oc_core STATIC
     src/common/arena.c
     src/common/str.c
     src/common/fs.c
     src/common/diag.c
+    src/common/thread.c
+    src/frontend/token.c
+    src/frontend/lexer.c
 )
 
 target_include_directories(oc_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
-target_link_libraries(oc_core PRIVATE oc_warnings)
+target_link_libraries(oc_core PRIVATE oc_warnings PUBLIC Threads::Threads)
 
 target_compile_definitions(oc_core PUBLIC
     OC_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
@@ -70,6 +75,7 @@ if(BUILD_TESTING)
     add_executable(oc_tests
         tests/test_main.c
         tests/test_common.c
+        tests/test_lexer.c
     )
     target_link_libraries(oc_tests PRIVATE oc_core oc_warnings)
     target_include_directories(oc_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
