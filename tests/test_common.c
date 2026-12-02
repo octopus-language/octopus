@@ -43,9 +43,9 @@ static void test_arena_basic_and_alignment(OcTestCtx *ctx) {
 }
 
 static void test_str_and_strbuf(OcTestCtx *ctx) {
-    OcStr full = OC_STR_LIT("octopus.oc");
+    OcStr full = OC_STR_LIT("octopus.oct");
     OC_EXPECT(ctx, oc_str_starts_with(full, OC_STR_LIT("octo")));
-    OC_EXPECT(ctx, oc_str_ends_with(full, OC_STR_LIT(".oc")));
+    OC_EXPECT(ctx, oc_str_ends_with(full, OC_STR_LIT(".oct")));
     OC_EXPECT(ctx, !oc_str_ends_with(full, OC_STR_LIT(".rs")));
 
     OcStr slice = oc_str_slice(full, 0u, 7u);
@@ -72,7 +72,7 @@ static void test_str_and_strbuf(OcTestCtx *ctx) {
 static void test_source_line_lookup(OcTestCtx *ctx) {
     OcStr text = OC_STR_LIT("fn main() {\r\n    let x = 10;\n    return x;\n}");
     OcSourceFile src;
-    OC_EXPECT_EQ_U64(ctx, (uint64_t)oc_source_from_memory("test.oc", text, &src), (uint64_t)OC_FILE_OK);
+    OC_EXPECT_EQ_U64(ctx, (uint64_t)oc_source_from_memory("test.oct", text, &src), (uint64_t)OC_FILE_OK);
     OC_EXPECT_EQ_U64(ctx, src.line_count, 4u);
 
     /* Line 1, col 1 -> 'f' */
@@ -101,7 +101,7 @@ static void test_source_line_lookup(OcTestCtx *ctx) {
 static void test_diag_formatting(OcTestCtx *ctx) {
     OcStr text = OC_STR_LIT("fn main() {\n    let x = 10 + bad;\n}\n");
     OcSourceFile src;
-    OC_EXPECT_EQ_U64(ctx, (uint64_t)oc_source_from_memory("sample.oc", text, &src), (uint64_t)OC_FILE_OK);
+    OC_EXPECT_EQ_U64(ctx, (uint64_t)oc_source_from_memory("sample.oct", text, &src), (uint64_t)OC_FILE_OK);
 
     OcDiagEngine diag;
     oc_diag_init(&diag);
@@ -120,7 +120,7 @@ static void test_diag_formatting(OcTestCtx *ctx) {
     oc_diag_format_one(&diag.items[0], &rendered);
 
     const char *expected =
-        "sample.oc:2:18: error: undefined identifier 'bad'\n"
+        "sample.oct:2:18: error: undefined identifier 'bad'\n"
         "  2 |     let x = 10 + bad;\n"
         "    |                  ^~~\n";
     OC_EXPECT_STR_EQ(ctx, oc_strbuf_cstr(&rendered), expected);

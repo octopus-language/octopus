@@ -5,7 +5,7 @@ See [SPEC.md](SPEC.md) for the v0.1 language specification and grammar.
 ## Pipeline Overview
 
 ```
-Source (.oc)
+Source (.oct)
    │
    ▼
 [ Source Loader ]   src/common/fs.*       (UTF-8 bytes + line/column index)

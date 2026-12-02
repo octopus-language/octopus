@@ -51,9 +51,9 @@ cmake --build build/debug
 ```sh
 # Linux
 ./build/debug/oc --version
-./build/debug/oc examples/hello.oc
+./build/debug/oc examples/hello.oct
 
 # Windows
 .\build\debug\oc.exe --version
-.\build\debug\oc.exe examples\hello.oc
+.\build\debug\oc.exe examples\hello.oct
 ```

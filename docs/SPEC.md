@@ -1,6 +1,6 @@
 # Octopus Language Specification (v0.1)
 
-Octopus (`.oc`) is a low-level, multipurpose systems programming language designed to be **fast**, **smart**, **defensive**, and **readable**. It combines approachable syntax with transparent memory layout, explicit control over allocation, strong compile-time safety checks, and native compilation to standalone executables (Windows PE `.exe` and Linux ELF).
+Octopus (`.oct`) is a low-level, multipurpose systems programming language designed to be **fast**, **smart**, **defensive**, and **readable**. It combines approachable syntax with transparent memory layout, explicit control over allocation, strong compile-time safety checks, and native compilation to standalone executables (Windows PE `.exe` and Linux ELF).
 
 ---
 
@@ -15,7 +15,7 @@ Octopus (`.oc`) is a low-level, multipurpose systems programming language design
 
 ## 2. Lexical Structure
 
-Source files are UTF-8 encoded and use the `.oc` file extension.
+Source files are UTF-8 encoded and use the `.oct` file extension.
 
 ### 2.1 Comments
 

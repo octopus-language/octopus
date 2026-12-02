@@ -19,7 +19,7 @@ typedef struct {
 
 static bool analyze_fixture(const char *code, SemaFixture *out) {
     memset(out, 0, sizeof(*out));
-    if (oc_source_from_memory("test.oc", oc_str_from_cstr(code), &out->src) != OC_FILE_OK) {
+    if (oc_source_from_memory("test.oct", oc_str_from_cstr(code), &out->src) != OC_FILE_OK) {
         return false;
     }
     oc_diag_init(&out->diag);

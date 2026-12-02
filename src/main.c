@@ -23,7 +23,7 @@ typedef struct {
 
 static void print_usage(FILE *stream) {
     fprintf(stream,
-            "Usage: oc [options] <source.oc>\n"
+            "Usage: oc [options] <source.oct>\n"
             "\n"
             "The Octopus Programming Language Compiler\n"
             "\n"
@@ -116,9 +116,9 @@ int main(int argc, char **argv) {
     }
 
     OcStr path_view = oc_str_from_cstr(opts.input_path);
-    if (!oc_str_ends_with(path_view, OC_STR_LIT(".oc"))) {
+    if (!oc_str_ends_with(path_view, OC_STR_LIT(".oct"))) {
         oc_diag_report(&diag, OC_DIAG_WARNING, NULL, oc_span_make(0, 0),
-                       "input file '%s' does not have a '.oc' extension", opts.input_path);
+                       "input file '%s' does not have a '.oct' extension", opts.input_path);
     }
 
     OcSourceFile src;

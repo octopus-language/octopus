@@ -13,7 +13,7 @@ static void check_tokens(OcTestCtx *ctx, const char *input,
                          const ExpectedTok *expected, size_t expected_count,
                          size_t expected_errors) {
     OcSourceFile src;
-    OC_EXPECT_EQ_U64(ctx, (uint64_t)oc_source_from_memory("test.oc", oc_str_from_cstr(input), &src),
+    OC_EXPECT_EQ_U64(ctx, (uint64_t)oc_source_from_memory("test.oct", oc_str_from_cstr(input), &src),
                      (uint64_t)OC_FILE_OK);
 
     OcDiagEngine diag;
@@ -44,7 +44,7 @@ static void check_tokens(OcTestCtx *ctx, const char *input,
 
 static void check_parallel_matches_serial(OcTestCtx *ctx, const char *input, uint32_t threads) {
     OcSourceFile src;
-    OC_EXPECT_EQ_U64(ctx, (uint64_t)oc_source_from_memory("par.oc", oc_str_from_cstr(input), &src),
+    OC_EXPECT_EQ_U64(ctx, (uint64_t)oc_source_from_memory("par.oct", oc_str_from_cstr(input), &src),
                      (uint64_t)OC_FILE_OK);
 
     OcDiagEngine diag_serial;
@@ -341,7 +341,7 @@ static void test_lexer_error_recovery(OcTestCtx *ctx) {
         "/* unclosed /* nested */";
 
     OcSourceFile file;
-    OC_EXPECT_EQ_U64(ctx, (uint64_t)oc_source_from_memory("bad.oc", oc_str_from_cstr(src), &file),
+    OC_EXPECT_EQ_U64(ctx, (uint64_t)oc_source_from_memory("bad.oct", oc_str_from_cstr(src), &file),
                      (uint64_t)OC_FILE_OK);
 
     OcDiagEngine diag;
