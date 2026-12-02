@@ -1,0 +1,77 @@
+cmake_minimum_required(VERSION 3.20)
+
+project(octopus
+    VERSION 0.1.0
+    DESCRIPTION "The Octopus Systems Programming Language Compiler"
+    LANGUAGES C
+)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+option(OC_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
+
+# Shared strict warning flags
+add_library(oc_warnings INTERFACE)
+if(MSVC)
+    target_compile_options(oc_warnings INTERFACE /W4)
+    if(OC_WARNINGS_AS_ERRORS)
+        target_compile_options(oc_warnings INTERFACE /WX)
+    endif()
+else()
+    target_compile_options(oc_warnings INTERFACE
+        -Wall
+        -Wextra
+        -Wpedantic
+        -Wshadow
+        -Wconversion
+        -Wstrict-prototypes
+        -Wmissing-prototypes
+        -Wundef
+    )
+    if(OC_WARNINGS_AS_ERRORS)
+        target_compile_options(oc_warnings INTERFACE -Werror)
+    endif()
+endif()
+
+# Core compiler library (reused by both the `oc` CLI and unit tests)
+add_library(oc_core STATIC
+    src/common/arena.c
+    src/common/str.c
+    src/common/fs.c
+    src/common/diag.c
+)
+
+target_include_directories(oc_core PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+
+target_link_libraries(oc_core PRIVATE oc_warnings)
+
+target_compile_definitions(oc_core PUBLIC
+    OC_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
+    OC_VERSION_MINOR=${PROJECT_VERSION_MINOR}
+    OC_VERSION_PATCH=${PROJECT_VERSION_PATCH}
+    OC_VERSION_STRING="${PROJECT_VERSION}"
+)
+
+# Compiler CLI executable (`oc`)
+add_executable(oc
+    src/main.c
+)
+
+target_link_libraries(oc PRIVATE oc_core oc_warnings)
+
+# Unit tests via CTest
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(oc_tests
+        tests/test_main.c
+        tests/test_common.c
+    )
+    target_link_libraries(oc_tests PRIVATE oc_core oc_warnings)
+    target_include_directories(oc_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    add_test(NAME oc_unit_tests COMMAND oc_tests)
+endif()

@@ -1,1 +1,23 @@
+# Build artifacts
+build/
+out/
 *.exe
+*.o
+*.obj
+*.a
+*.lib
+*.dll
+*.so
+*.pdb
+*.ilk
+*.exp
+
+# Editor / IDE / Tooling
+.vscode/
+.vs/
+.idea/
+.cache/
+compile_commands.json
+
+# Other
+/exclude

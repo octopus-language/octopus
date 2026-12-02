@@ -1,0 +1,38 @@
+#ifndef OC_COMMON_FS_H
+#define OC_COMMON_FS_H
+
+#include "common/common.h"
+#include "common/str.h"
+
+typedef enum {
+    OC_FILE_OK = 0,
+    OC_FILE_ERR_NOT_FOUND,
+    OC_FILE_ERR_IO,
+    OC_FILE_ERR_TOO_LARGE,
+    OC_FILE_ERR_OOM
+} OcFileError;
+
+typedef struct {
+    uint32_t line; /* 1-based */
+    uint32_t col;  /* 1-based byte column */
+} OcLineCol;
+
+typedef struct {
+    char *path;
+    char *content;
+    uint32_t len;
+    uint32_t *line_offsets; /* Byte offset of start of each 1-based line */
+    uint32_t line_count;
+} OcSourceFile;
+
+const char *oc_file_error_str(OcFileError err);
+
+OcFileError oc_source_load(const char *path, OcSourceFile *out_file);
+OcFileError oc_source_from_memory(const char *virtual_path, OcStr content, OcSourceFile *out_file);
+void oc_source_free(OcSourceFile *file);
+
+OcStr oc_source_as_str(const OcSourceFile *file);
+OcLineCol oc_source_line_col(const OcSourceFile *file, uint32_t offset);
+OcStr oc_source_line_text(const OcSourceFile *file, uint32_t line_1based);
+
+#endif /* OC_COMMON_FS_H */
