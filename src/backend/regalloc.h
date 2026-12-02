@@ -32,6 +32,7 @@ typedef struct {
 
     uint32_t local_bytes;
     uint32_t max_call_bytes;
+    uint32_t sret_save_off; /* Non-zero if function receives hidden sret pointer */
     uint32_t frame_size; /* Exact `sub rsp, frame_size` keeping 16-byte alignment */
 
     size_t regs_assigned;

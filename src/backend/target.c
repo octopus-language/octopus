@@ -136,16 +136,29 @@ OcValClass oc_type_val_class(const OcType *t) {
         case OC_TY_F64:
             return OC_VCLASS_FLOAT;
 
-        case OC_TY_OPTIONAL:
-            if (t->as.optional.inner != NULL && t->as.optional.inner->kind == OC_TY_PTR) {
+        case OC_TY_OPTIONAL: {
+            const OcType *inner = t->as.optional.inner;
+            if (inner != NULL &&
+                (inner->kind == OC_TY_PTR || inner->kind == OC_TY_MANY_PTR)) {
                 return OC_VCLASS_INT; /* Null-pointer optimization: single 64-bit pointer */
             }
+            if (inner != NULL && oc_type_storage_size(inner) > 8u) {
+                return OC_VCLASS_AGGREGATE;
+            }
             return OC_VCLASS_PAIR;
+        }
 
         case OC_TY_SLICE:
         case OC_TY_STR:
-        case OC_TY_ERROR_UNION:
             return OC_VCLASS_PAIR;
+
+        case OC_TY_ERROR_UNION: {
+            const OcType *ok = t->as.error_union.ok_type;
+            if (ok != NULL && oc_type_storage_size(ok) > 8u) {
+                return OC_VCLASS_AGGREGATE;
+            }
+            return OC_VCLASS_PAIR;
+        }
 
         case OC_TY_ENUM:
             return t->as.enum_info->has_payloads ? OC_VCLASS_AGGREGATE : OC_VCLASS_INT;
@@ -188,6 +201,18 @@ uint64_t oc_type_storage_size(const OcType *t) {
     if (vc == OC_VCLASS_VOID) return 0u;
     if (vc == OC_VCLASS_INT || vc == OC_VCLASS_FLOAT) return 8u;
     if (vc == OC_VCLASS_PAIR) return 16u;
+
+    if (t->kind == OC_TY_OPTIONAL) {
+        uint64_t isz = oc_type_storage_size(t->as.optional.inner);
+        if (isz < 8u) isz = 8u;
+        return isz + 8u;
+    }
+
+    if (t->kind == OC_TY_ERROR_UNION) {
+        uint64_t osz = oc_type_storage_size(t->as.error_union.ok_type);
+        if (osz < 8u) osz = 8u;
+        return osz + 8u;
+    }
 
     if (t->kind == OC_TY_ENUM && t->as.enum_info->has_payloads) {
         size_t max_p = 1u;

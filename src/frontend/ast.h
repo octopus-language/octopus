@@ -258,6 +258,7 @@ typedef enum {
     OC_STMT_LOOP,
     OC_STMT_MATCH,
     OC_STMT_UNSAFE,
+    OC_STMT_WITH,
     OC_STMT_ASSIGN,
     OC_STMT_EXPR
 } OcStmtKind;
@@ -322,6 +323,11 @@ struct OcStmt {
         struct {
             OcStmt *body;
         } unsafe_stmt;
+        struct {
+            OcIdent binding_name;
+            OcExpr *init;
+            OcStmt *body;
+        } with_stmt;
         struct {
             OcAssignOp op;
             OcExpr *lhs;

@@ -39,7 +39,8 @@ typedef struct OcSymbol {
     uint32_t local_id;      /* Dense index within enclosing function (UINT32_MAX if non-local) */
     uint32_t scope_depth;   /* Lexical nesting depth (0 = root, 1 = module, 2+ = fn/block) */
 
-    bool is_mut;            /* true for `var` or `mut self` */
+    bool is_mut;            /* true for `var`, `mut self`, or `with` resource */
+    bool is_scoped_resource;/* true for `with arena = ... { ... }` bindings */
     bool is_param;
     bool is_self;
     bool is_extern;
@@ -48,6 +49,8 @@ typedef struct OcSymbol {
     bool is_resolved;
 
     OcConstVal const_val;
+    struct OcScope *module_scope; /* For OC_SYM_IMPORT: exported scope of imported module */
+    OcStr module_prefix;          /* Mangling prefix for imported module symbols */
     const OcItem *item_decl;
     const OcStmt *stmt_decl;
 

@@ -241,6 +241,15 @@ void oc_sema_check_escape_return(OcSemaCtx *ctx, OcRefOrigin origin, OcSpan span
     if (ctx->unsafe_depth > 0u || !origin.is_local || origin.local == NULL) {
         return;
     }
+    if (origin.local->is_scoped_resource) {
+        oc_sema_error(ctx, span,
+                      "reference allocated from scoped arena '" OC_STR_FMT "' escapes function '" OC_STR_FMT "'",
+                      OC_STR_ARG(origin.local->name), OC_STR_ARG(ctx->current_fn_name));
+        oc_sema_note(ctx, origin.local->span,
+                     "scoped arena '" OC_STR_FMT "' is destroyed when its 'with' block exits",
+                     OC_STR_ARG(origin.local->name));
+        return;
+    }
     oc_sema_error(ctx, span,
                   "reference to local variable '" OC_STR_FMT "' escapes function '" OC_STR_FMT "'",
                   OC_STR_ARG(origin.local->name), OC_STR_ARG(ctx->current_fn_name));
@@ -256,14 +265,31 @@ void oc_sema_check_escape_assign(OcSemaCtx *ctx, uint32_t target_depth, const Oc
     }
     if (target_through_deref) {
         oc_sema_error(ctx, span,
-                      "reference to local variable '" OC_STR_FMT "' escapes through pointer or slice assignment",
+                      "reference %s'" OC_STR_FMT "' escapes through pointer or slice assignment",
+                      rhs_origin.local->is_scoped_resource ? "from scoped arena " : "to local variable ",
                       OC_STR_ARG(rhs_origin.local->name));
         oc_sema_note(ctx, rhs_origin.local->span,
-                     "local variable '" OC_STR_FMT "' declared here",
+                     "%s '" OC_STR_FMT "' declared here",
+                     rhs_origin.local->is_scoped_resource ? "scoped arena" : "local variable",
                      OC_STR_ARG(rhs_origin.local->name));
         return;
     }
     if (rhs_origin.scope_depth > target_depth) {
+        if (rhs_origin.local->is_scoped_resource) {
+            if (target_sym != NULL) {
+                oc_sema_error(ctx, span,
+                              "reference allocated from scoped arena '" OC_STR_FMT "' escapes its 'with' scope into '" OC_STR_FMT "'",
+                              OC_STR_ARG(rhs_origin.local->name), OC_STR_ARG(target_sym->name));
+            } else {
+                oc_sema_error(ctx, span,
+                              "reference allocated from scoped arena '" OC_STR_FMT "' escapes its 'with' scope",
+                              OC_STR_ARG(rhs_origin.local->name));
+            }
+            oc_sema_note(ctx, rhs_origin.local->span,
+                         "scoped arena '" OC_STR_FMT "' is destroyed when its 'with' block exits",
+                         OC_STR_ARG(rhs_origin.local->name));
+            return;
+        }
         if (target_sym != NULL) {
             oc_sema_error(ctx, span,
                           "reference to local variable '" OC_STR_FMT "' escapes its enclosing scope into '" OC_STR_FMT "'",
@@ -1363,6 +1389,39 @@ void oc_sema_check_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
             break;
         }
 
+        case OC_STMT_WITH: {
+            OcExprInfo init_info = oc_sema_check_expr_rvalue(ctx, stmt->as.with_stmt.init, NULL);
+            OcType *res_ty = oc_sema_default_type(ctx, init_info.type);
+            oc_ptrmap_put(&ctx->res->stmt_types, &ctx->res->arena, stmt, res_ty);
+
+            OcScope *prev_scope = ctx->scope;
+            ctx->scope = oc_scope_new(&ctx->res->arena, prev_scope, OC_SCOPE_BLOCK);
+            uint32_t with_depth = ctx->scope->depth;
+
+            OcIdent bname = stmt->as.with_stmt.binding_name;
+            if (!oc_str_eq_cstr(bname.name, "_")) {
+                OcSymbol *sym = oc_sema_alloc_symbol(ctx, OC_SYM_VAR, bname.name, bname.span);
+                sym->type = res_ty;
+                sym->is_mut = true;
+                sym->is_scoped_resource = true;
+                sym->stmt_decl = stmt;
+                sym->is_resolved = true;
+                oc_scope_insert(ctx->scope, sym);
+                uint32_t id = oc_sema_register_local(ctx, sym, OC_INIT_INIT);
+                ctx->flow.vars[id].origin = init_info.origin;
+            }
+
+            if (stmt->as.with_stmt.body != NULL && stmt->as.with_stmt.body->kind == OC_STMT_BLOCK) {
+                for (size_t i = 0; i < stmt->as.with_stmt.body->as.block.stmt_count; i++) {
+                    oc_sema_check_stmt(ctx, stmt->as.with_stmt.body->as.block.stmts[i]);
+                }
+            }
+
+            oc_flow_release_scope_borrows(ctx, with_depth);
+            ctx->scope = prev_scope;
+            break;
+        }
+
         case OC_STMT_ASSIGN:
             check_assign_stmt(ctx, stmt);
             break;
@@ -1421,7 +1480,7 @@ void oc_sema_check_fn_body(OcSemaCtx *ctx, const OcItem *fn_item, OcType *fn_typ
         const OcParam *p = &fn_item->as.fn_decl.params[i];
         if (p->is_self) {
             if (owner_struct != NULL) {
-                OcSymbol *struct_sym = oc_scope_lookup(ctx->res->module_scope, owner_struct->name);
+                OcSymbol *struct_sym = oc_scope_lookup(ctx->cur_module_scope, owner_struct->name);
                 OcType *self_ty = struct_sym != NULL ? struct_sym->type : ctx->res->types.ty_error;
                 OcSymbol *ss = oc_sema_alloc_symbol(ctx, OC_SYM_VAR, OC_STR_LIT("self"), p->span);
                 ss->type = self_ty;

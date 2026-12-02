@@ -1,0 +1,101 @@
+// Standard UTF-8 string slice utilities for Octopus.
+
+pub fn eq(a: str, b: str) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+pub fn starts_with(s: str, prefix: str) -> bool {
+    if prefix.len > s.len {
+        return false
+    }
+    for i in 0..prefix.len {
+        if s[i] != prefix[i] {
+            return false
+        }
+    }
+    return true
+}
+
+pub fn ends_with(s: str, suffix: str) -> bool {
+    if suffix.len > s.len {
+        return false
+    }
+    let start: usize = s.len - suffix.len
+    for i in 0..suffix.len {
+        if s[start + i] != suffix[i] {
+            return false
+        }
+    }
+    return true
+}
+
+pub fn find_byte(s: str, needle: u8) -> ?usize {
+    for i in 0..s.len {
+        if s[i] == needle {
+            return i
+        }
+    }
+    return null
+}
+
+pub fn contains_byte(s: str, needle: u8) -> bool {
+    if let _ = find_byte(s, needle) {
+        return true
+    }
+    return false
+}
+
+pub fn parse_u64(s: str) -> ?u64 {
+    if s.len == 0 {
+        return null
+    }
+    var acc: u64 = 0
+    for i in 0..s.len {
+        let ch: u8 = s[i]
+        if ch < '0' or ch > '9' {
+            return null
+        }
+        let digit: u64 = (ch - '0') as u64
+        acc = acc * 10 + digit
+    }
+    return acc
+}
+
+pub fn parse_i64(s: str) -> ?i64 {
+    if s.len == 0 {
+        return null
+    }
+    var neg: bool = false
+    var start: usize = 0
+    if s[0] == '-' {
+        neg = true
+        start = 1
+    } else if s[0] == '+' {
+        start = 1
+    }
+    if start >= s.len {
+        return null
+    }
+    var acc: u64 = 0
+    for i in start..s.len {
+        let ch: u8 = s[i]
+        if ch < '0' or ch > '9' {
+            return null
+        }
+        let digit: u64 = (ch - '0') as u64
+        acc = acc * 10 + digit
+    }
+    if neg {
+        let negated: u64 = (0 as u64) -% acc
+        return negated as i64
+    }
+    return acc as i64
+}

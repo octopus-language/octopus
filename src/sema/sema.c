@@ -109,6 +109,7 @@ size_t oc_sema_add_unsafe_entry(OcSemaCtx *ctx, OcUnsafeKind kind, OcSpan span,
     size_t idx = res->unsafe_count++;
     res->unsafe_entries[idx] = (OcUnsafeEntry){
         .kind = kind,
+        .source = ctx->source,
         .span = span,
         .enclosing_fn = enclosing_fn,
         .detail = detail,
@@ -347,9 +348,37 @@ OcType *oc_sema_resolve_type(OcSemaCtx *ctx, const OcTypeNode *node) {
                 }
                 return tt->ty_error;
             }
-            if (sym->kind == OC_SYM_IMPORT && node->as.named.segment_count > 1u) {
-                /* External module type reference (multi-file loading is deferred) */
-                return tt->ty_error;
+            if (sym->kind == OC_SYM_IMPORT && node->as.named.segment_count == 2u) {
+                if (sym->module_scope == NULL) {
+                    return tt->ty_error;
+                }
+                OcIdent member_id = node->as.named.segments[1];
+                OcSymbol *msym = oc_scope_lookup_local(sym->module_scope, member_id.name);
+                if (msym == NULL) {
+                    OcStr sug = oc_scope_find_closest(sym->module_scope, member_id.name, true);
+                    if (sug.len > 0) {
+                        oc_sema_error(ctx, member_id.span,
+                                      "module '" OC_STR_FMT "' has no type '" OC_STR_FMT "'; did you mean '" OC_STR_FMT "'?",
+                                      OC_STR_ARG(first.name), OC_STR_ARG(member_id.name), OC_STR_ARG(sug));
+                    } else {
+                        oc_sema_error(ctx, member_id.span,
+                                      "module '" OC_STR_FMT "' has no type '" OC_STR_FMT "'",
+                                      OC_STR_ARG(first.name), OC_STR_ARG(member_id.name));
+                    }
+                    return tt->ty_error;
+                }
+                if (!msym->is_pub) {
+                    oc_sema_error(ctx, member_id.span,
+                                  "type '" OC_STR_FMT "' in module '" OC_STR_FMT "' is private; mark it 'pub' to export",
+                                  OC_STR_ARG(member_id.name), OC_STR_ARG(first.name));
+                }
+                if (msym->kind != OC_SYM_TYPE) {
+                    oc_sema_error(ctx, member_id.span,
+                                  "'" OC_STR_FMT "." OC_STR_FMT "' is not a type",
+                                  OC_STR_ARG(first.name), OC_STR_ARG(member_id.name));
+                    return tt->ty_error;
+                }
+                return msym->type != NULL ? msym->type : tt->ty_error;
             }
             if (sym->kind != OC_SYM_TYPE) {
                 oc_sema_error(ctx, first.span, "'" OC_STR_FMT "' is not a type",
@@ -483,7 +512,8 @@ static void predeclare_primitives(OcSemaCtx *ctx) {
 }
 
 static void insert_top_symbol(OcSemaCtx *ctx, OcSymbol *sym) {
-    OcSymbol *existing = oc_scope_lookup_local(ctx->res->module_scope, sym->name);
+    OcScope *mscope = ctx->cur_module_scope;
+    OcSymbol *existing = oc_scope_lookup_local(mscope, sym->name);
     if (existing != NULL) {
         oc_sema_error(ctx, sym->span, "duplicate declaration of '" OC_STR_FMT "'",
                       OC_STR_ARG(sym->name));
@@ -491,7 +521,8 @@ static void insert_top_symbol(OcSemaCtx *ctx, OcSymbol *sym) {
                      OC_STR_ARG(existing->name));
         return;
     }
-    oc_scope_insert(ctx->res->module_scope, sym);
+    sym->module_prefix = ctx->cur_module_prefix;
+    oc_scope_insert(mscope, sym);
 }
 
 static void pass1_collect_decls(OcSemaCtx *ctx) {
@@ -510,6 +541,14 @@ static void pass1_collect_decls(OcSemaCtx *ctx) {
                 sym->is_pub = item->is_pub;
                 sym->is_resolved = true;
                 sym->item_decl = item;
+                if (ctx->prog != NULL && ctx->cur_mod_index < ctx->prog->module_count) {
+                    const OcLoadedModule *lm = &ctx->prog->modules[ctx->cur_mod_index];
+                    if (lm->item_import_mod != NULL && lm->item_import_mod[i] < ctx->res->module_scope_count) {
+                        size_t dep_idx = lm->item_import_mod[i];
+                        sym->module_scope = ctx->res->module_scopes[dep_idx];
+                        sym->module_prefix = oc_str_from_cstr(ctx->prog->modules[dep_idx].symbol_prefix);
+                    }
+                }
                 insert_top_symbol(ctx, sym);
                 break;
             }
@@ -518,6 +557,7 @@ static void pass1_collect_decls(OcSemaCtx *ctx) {
                 OcStructInfo *info = (OcStructInfo *)oc_arena_alloc_zero(arena, sizeof(OcStructInfo));
                 OC_ASSERT(info != NULL);
                 info->name = item->as.struct_decl.name.name;
+                info->module_prefix = ctx->cur_module_prefix;
                 info->span = item->as.struct_decl.name.span;
                 info->item = item;
                 info->is_extern = item->as.struct_decl.is_extern;
@@ -739,7 +779,7 @@ static void pass2_resolve_signatures(OcSemaCtx *ctx) {
     for (size_t i = 0; i < ctx->mod->item_count; i++) {
         const OcItem *item = ctx->mod->items[i];
         if (item->kind != OC_ITEM_CONST) continue;
-        OcSymbol *sym = oc_scope_lookup_local(ctx->res->module_scope, item->as.const_decl.name.name);
+        OcSymbol *sym = oc_scope_lookup_local(ctx->cur_module_scope, item->as.const_decl.name.name);
         if (sym == NULL || sym->item_decl != item) continue;
 
         OcType *ann_ty = item->as.const_decl.type_ann != NULL
@@ -770,7 +810,7 @@ static void pass2_resolve_signatures(OcSemaCtx *ctx) {
     for (size_t i = 0; i < ctx->mod->item_count; i++) {
         const OcItem *item = ctx->mod->items[i];
         if (item->kind != OC_ITEM_TYPE_ALIAS) continue;
-        OcSymbol *sym = oc_scope_lookup_local(ctx->res->module_scope, item->as.type_alias.name.name);
+        OcSymbol *sym = oc_scope_lookup_local(ctx->cur_module_scope, item->as.type_alias.name.name);
         if (sym == NULL || sym->item_decl != item) continue;
         OcType *resolved = resolve_type_alias_sym(ctx, sym);
         oc_ptrmap_put(&ctx->res->item_types, arena, item, resolved);
@@ -781,7 +821,7 @@ static void pass2_resolve_signatures(OcSemaCtx *ctx) {
         const OcItem *item = ctx->mod->items[i];
         switch (item->kind) {
             case OC_ITEM_STRUCT: {
-                OcSymbol *sym = oc_scope_lookup_local(ctx->res->module_scope, item->as.struct_decl.name.name);
+                OcSymbol *sym = oc_scope_lookup_local(ctx->cur_module_scope, item->as.struct_decl.name.name);
                 if (sym == NULL || sym->item_decl != item || sym->type->kind != OC_TY_STRUCT) break;
                 OcStructInfo *info = sym->type->as.struct_info;
 
@@ -843,7 +883,7 @@ static void pass2_resolve_signatures(OcSemaCtx *ctx) {
             }
 
             case OC_ITEM_ENUM: {
-                OcSymbol *sym = oc_scope_lookup_local(ctx->res->module_scope, item->as.enum_decl.name.name);
+                OcSymbol *sym = oc_scope_lookup_local(ctx->cur_module_scope, item->as.enum_decl.name.name);
                 if (sym == NULL || sym->item_decl != item || sym->type->kind != OC_TY_ENUM) break;
                 OcEnumInfo *info = sym->type->as.enum_info;
                 size_t vc = item->as.enum_decl.variant_count;
@@ -883,7 +923,7 @@ static void pass2_resolve_signatures(OcSemaCtx *ctx) {
 
             case OC_ITEM_FN:
             case OC_ITEM_EXTERN_FN: {
-                OcSymbol *sym = oc_scope_lookup_local(ctx->res->module_scope, item->as.fn_decl.name.name);
+                OcSymbol *sym = oc_scope_lookup_local(ctx->cur_module_scope, item->as.fn_decl.name.name);
                 if (sym == NULL || sym->item_decl != item) break;
                 sym->type = resolve_fn_signature(ctx, item, NULL, NULL, NULL);
                 sym->is_resolved = true;
@@ -900,7 +940,7 @@ static void pass2_resolve_signatures(OcSemaCtx *ctx) {
     for (size_t i = 0; i < ctx->mod->item_count; i++) {
         const OcItem *item = ctx->mod->items[i];
         if (item->kind == OC_ITEM_STRUCT) {
-            OcSymbol *sym = oc_scope_lookup_local(ctx->res->module_scope, item->as.struct_decl.name.name);
+            OcSymbol *sym = oc_scope_lookup_local(ctx->cur_module_scope, item->as.struct_decl.name.name);
             if (sym != NULL && sym->item_decl == item && sym->type->kind == OC_TY_STRUCT) {
                 uint64_t sz = 0, al = 1;
                 if (!oc_type_layout(sym->type, &sz, &al)) {
@@ -911,7 +951,7 @@ static void pass2_resolve_signatures(OcSemaCtx *ctx) {
                 }
             }
         } else if (item->kind == OC_ITEM_ENUM) {
-            OcSymbol *sym = oc_scope_lookup_local(ctx->res->module_scope, item->as.enum_decl.name.name);
+            OcSymbol *sym = oc_scope_lookup_local(ctx->cur_module_scope, item->as.enum_decl.name.name);
             if (sym != NULL && sym->item_decl == item && sym->type->kind == OC_TY_ENUM) {
                 uint64_t sz = 0, al = 1;
                 if (!oc_type_layout(sym->type, &sz, &al)) {
@@ -929,14 +969,14 @@ static void pass3_check_bodies(OcSemaCtx *ctx) {
     for (size_t i = 0; i < ctx->mod->item_count; i++) {
         const OcItem *item = ctx->mod->items[i];
         if (item->kind == OC_ITEM_FN) {
-            OcSymbol *sym = oc_scope_lookup_local(ctx->res->module_scope, item->as.fn_decl.name.name);
+            OcSymbol *sym = oc_scope_lookup_local(ctx->cur_module_scope, item->as.fn_decl.name.name);
             if (sym == NULL || sym->item_decl != item || sym->type == NULL ||
                 sym->type->kind != OC_TY_FN) {
                 continue;
             }
             oc_sema_check_fn_body(ctx, item, sym->type, NULL);
         } else if (item->kind == OC_ITEM_STRUCT) {
-            OcSymbol *sym = oc_scope_lookup_local(ctx->res->module_scope, item->as.struct_decl.name.name);
+            OcSymbol *sym = oc_scope_lookup_local(ctx->cur_module_scope, item->as.struct_decl.name.name);
             if (sym == NULL || sym->item_decl != item || sym->type->kind != OC_TY_STRUCT) {
                 continue;
             }
@@ -950,22 +990,27 @@ static void pass3_check_bodies(OcSemaCtx *ctx) {
 
 /* --- Public Entry Points --- */
 
+static void init_sema_result_base(OcSemaResult *out_result, const OcModule *root_mod) {
+    memset(out_result, 0, sizeof(*out_result));
+    oc_arena_init(&out_result->arena, OC_ARENA_DEFAULT_BLOCK_SIZE);
+    out_result->module = root_mod;
+
+    oc_type_table_init(&out_result->types, &out_result->arena);
+    out_result->root_scope = oc_scope_new(&out_result->arena, NULL, OC_SCOPE_ROOT);
+
+    oc_ptrmap_init(&out_result->expr_types, &out_result->arena, 512u);
+    oc_ptrmap_init(&out_result->expr_symbols, &out_result->arena, 512u);
+    oc_ptrmap_init(&out_result->expr_consts, &out_result->arena, 256u);
+    oc_ptrmap_init(&out_result->item_types, &out_result->arena, 128u);
+    oc_ptrmap_init(&out_result->stmt_types, &out_result->arena, 256u);
+}
+
 bool oc_sema_analyze(const OcModule *mod, OcDiagEngine *diag, OcSemaResult *out_result) {
     OC_ASSERT(mod != NULL);
     OC_ASSERT(out_result != NULL);
 
-    memset(out_result, 0, sizeof(*out_result));
-    oc_arena_init(&out_result->arena, OC_ARENA_DEFAULT_BLOCK_SIZE);
-    out_result->module = mod;
-
-    oc_type_table_init(&out_result->types, &out_result->arena);
-    out_result->root_scope = oc_scope_new(&out_result->arena, NULL, OC_SCOPE_ROOT);
+    init_sema_result_base(out_result, mod);
     out_result->module_scope = oc_scope_new(&out_result->arena, out_result->root_scope, OC_SCOPE_MODULE);
-
-    oc_ptrmap_init(&out_result->expr_types, &out_result->arena, 512u);
-    oc_ptrmap_init(&out_result->expr_symbols, &out_result->arena, 512u);
-    oc_ptrmap_init(&out_result->item_types, &out_result->arena, 128u);
-    oc_ptrmap_init(&out_result->stmt_types, &out_result->arena, 256u);
 
     OcSemaCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
@@ -973,6 +1018,7 @@ bool oc_sema_analyze(const OcModule *mod, OcDiagEngine *diag, OcSemaResult *out_
     ctx.source = mod->source;
     ctx.diag = diag;
     ctx.res = out_result;
+    ctx.cur_module_scope = out_result->module_scope;
     ctx.scope = out_result->module_scope;
     oc_flow_init(&ctx.flow);
 
@@ -980,6 +1026,53 @@ bool oc_sema_analyze(const OcModule *mod, OcDiagEngine *diag, OcSemaResult *out_
     pass1_collect_decls(&ctx);
     pass2_resolve_signatures(&ctx);
     pass3_check_bodies(&ctx);
+
+    oc_flow_free(&ctx.flow);
+    free(ctx.locals);
+    for (size_t i = 0; i < ctx.loop_stack_count; i++) {
+        oc_flow_free(&ctx.loop_stack[i].break_flow);
+    }
+    free(ctx.loop_stack);
+
+    out_result->ok = !ctx.had_error;
+    return out_result->ok;
+}
+
+bool oc_sema_analyze_program(const OcProgram *prog, OcDiagEngine *diag, OcSemaResult *out_result) {
+    OC_ASSERT(prog != NULL && prog->module_count > 0 && out_result != NULL);
+
+    const OcModule *root_mod = &prog->modules[prog->root_index].ast;
+    init_sema_result_base(out_result, root_mod);
+
+    out_result->module_scope_count = prog->module_count;
+    out_result->module_scopes = OC_ARENA_NEW_ARRAY(&out_result->arena, OcScope *, prog->module_count);
+    OC_ASSERT(out_result->module_scopes != NULL);
+    for (size_t m = 0; m < prog->module_count; m++) {
+        out_result->module_scopes[m] = oc_scope_new(&out_result->arena, out_result->root_scope, OC_SCOPE_MODULE);
+    }
+    out_result->module_scope = out_result->module_scopes[prog->root_index];
+
+    OcSemaCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.prog = prog;
+    ctx.diag = diag;
+    ctx.res = out_result;
+    oc_flow_init(&ctx.flow);
+    predeclare_primitives(&ctx);
+
+    /* Analyze modules in topological order (dependencies before dependents) */
+    for (size_t m = 0; m < prog->module_count; m++) {
+        ctx.cur_mod_index = m;
+        ctx.mod = &prog->modules[m].ast;
+        ctx.source = prog->modules[m].source;
+        ctx.cur_module_scope = out_result->module_scopes[m];
+        ctx.scope = ctx.cur_module_scope;
+        ctx.cur_module_prefix = oc_str_from_cstr(prog->modules[m].symbol_prefix);
+
+        pass1_collect_decls(&ctx);
+        pass2_resolve_signatures(&ctx);
+        pass3_check_bodies(&ctx);
+    }
 
     oc_flow_free(&ctx.flow);
     free(ctx.locals);
@@ -1017,6 +1110,14 @@ const OcType *oc_sema_item_type(const OcSemaResult *res, const OcItem *item) {
 const OcType *oc_sema_stmt_type(const OcSemaResult *res, const OcStmt *stmt) {
     if (res == NULL || stmt == NULL) return NULL;
     return (const OcType *)oc_ptrmap_get(&res->stmt_types, stmt);
+}
+
+bool oc_sema_expr_const_u64(const OcSemaResult *res, const OcExpr *expr, uint64_t *out_val) {
+    if (res == NULL || expr == NULL) return false;
+    const uint64_t *p = (const uint64_t *)oc_ptrmap_get(&res->expr_consts, expr);
+    if (p == NULL) return false;
+    if (out_val != NULL) *out_val = *p;
+    return true;
 }
 
 static void format_unsafe_ops(uint32_t flags, OcStrBuf *out) {
@@ -1066,10 +1167,11 @@ void oc_sema_format_unsafe_audit(const OcSemaResult *res, OcStrBuf *out) {
 
     for (size_t i = 0; i < res->unsafe_count; i++) {
         const OcUnsafeEntry *e = &res->unsafe_entries[i];
-        OcLineCol lc = src != NULL ? oc_source_line_col(src, e->span.start)
-                                   : (OcLineCol){ .line = 0, .col = 0 };
+        const OcSourceFile *esrc = e->source != NULL ? e->source : src;
+        OcLineCol lc = esrc != NULL ? oc_source_line_col(esrc, e->span.start)
+                                    : (OcLineCol){ .line = 0, .col = 0 };
         oc_strbuf_push_fmt(out, "  %s:%" PRIu32 ":%" PRIu32 " ",
-                           src != NULL ? src->path : "<module>", lc.line, lc.col);
+                           esrc != NULL ? esrc->path : "<module>", lc.line, lc.col);
         switch (e->kind) {
             case OC_UNSAFE_BLOCK:
                 oc_strbuf_push_fmt(out, "[unsafe block] in fn '" OC_STR_FMT "' (ops: ",

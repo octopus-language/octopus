@@ -171,8 +171,13 @@ void oc_regalloc_run(const OcIrFn *fn, const OcTargetInfo *target, OcRegAllocRes
                         call_pts = (uint32_t *)realloc(call_pts, call_pt_cap * sizeof(uint32_t));
                     }
                     call_pts[call_pt_count++] = pos;
-                    /* Estimate worst-case argument slots (each PAIR arg takes 2 regs) */
+                    /* Estimate worst-case argument slots (each PAIR arg takes 2 regs, sret takes 1) */
                     uint32_t arg_slots = 0;
+                    if (inst->result != OC_VAL_INVALID &&
+                        oc_type_val_class(inst->type) == OC_VCLASS_AGGREGATE &&
+                        oc_type_storage_size(inst->type) > 16u) {
+                        arg_slots++;
+                    }
                     for (size_t a = 0; a < inst->arg_count; a++) {
                         OcValClass vc = oc_type_val_class(fn->values[inst->args[a]].type);
                         arg_slots += (vc == OC_VCLASS_PAIR) ? 2u : 1u;
@@ -346,6 +351,11 @@ void oc_regalloc_run(const OcIrFn *fn, const OcTargetInfo *target, OcRegAllocRes
 
     /* 4. Allocate stack homes for non-promoted slots and non-GPR value classes */
     uint32_t stack_cur = 0;
+    if (fn->ret_type != NULL &&
+        oc_type_val_class(fn->ret_type) == OC_VCLASS_AGGREGATE &&
+        oc_type_storage_size(fn->ret_type) > 16u) {
+        out->sret_save_off = alloc_stack_bytes(&stack_cur, 8u, 8u);
+    }
     for (size_t s = 0; s < ns; s++) {
         if (fn->slots[s].promoted) continue;
         uint64_t sz = oc_type_storage_size(fn->slots[s].type);

@@ -45,6 +45,9 @@ OcTokenKind oc_keyword_lookup(const char *s, size_t len) {
                     if (memcmp(s + 1, "rue", 3u) == 0) return OC_TOK_KW_TRUE;
                     if (memcmp(s + 1, "ype", 3u) == 0) return OC_TOK_KW_TYPE;
                     break;
+                case 'w':
+                    if (memcmp(s + 1, "ith", 3u) == 0) return OC_TOK_KW_WITH;
+                    break;
                 default: break;
             }
             return OC_TOK_IDENT;
@@ -131,6 +134,7 @@ const char *oc_token_kind_name(OcTokenKind kind) {
         case OC_TOK_KW_RETURN:     return "KW_RETURN";
         case OC_TOK_KW_DEFER:      return "KW_DEFER";
         case OC_TOK_KW_ERRDEFER:   return "KW_ERRDEFER";
+        case OC_TOK_KW_WITH:       return "KW_WITH";
 
         case OC_TOK_KW_TRUE:       return "KW_TRUE";
         case OC_TOK_KW_FALSE:      return "KW_FALSE";

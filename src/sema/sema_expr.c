@@ -424,6 +424,65 @@ static OcExprInfo check_call_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
             return make_expr_info(tt->ty_error);
         }
 
+        /* Imported module function call: `mod.fn(args...)` */
+        if (tinfo.sym != NULL && tinfo.sym->kind == OC_SYM_IMPORT && tinfo.sym->module_scope != NULL) {
+            OcSymbol *msym = oc_scope_lookup_local(tinfo.sym->module_scope, member.name);
+            if (msym == NULL) {
+                OcStr sug = oc_scope_find_closest(tinfo.sym->module_scope, member.name, false);
+                if (sug.len > 0) {
+                    oc_sema_error(ctx, member.span,
+                                  "module '" OC_STR_FMT "' has no member '" OC_STR_FMT "'; did you mean '" OC_STR_FMT "'?",
+                                  OC_STR_ARG(tinfo.sym->name), OC_STR_ARG(member.name), OC_STR_ARG(sug));
+                } else {
+                    oc_sema_error(ctx, member.span,
+                                  "module '" OC_STR_FMT "' has no member '" OC_STR_FMT "'",
+                                  OC_STR_ARG(tinfo.sym->name), OC_STR_ARG(member.name));
+                }
+                return make_expr_info(tt->ty_error);
+            }
+            if (!msym->is_pub) {
+                oc_sema_error(ctx, member.span,
+                              "symbol '" OC_STR_FMT "' in module '" OC_STR_FMT "' is private; mark it 'pub' to export",
+                              OC_STR_ARG(member.name), OC_STR_ARG(tinfo.sym->name));
+            }
+            /* Record resolved symbol on the field callee so IR lowering gets exact module_prefix */
+            oc_ptrmap_put(&ctx->res->expr_symbols, &ctx->res->arena, callee, msym);
+            oc_ptrmap_put(&ctx->res->expr_types, &ctx->res->arena, callee, msym->type);
+
+            if (msym->is_extern) {
+                OcStrBuf desc;
+                oc_strbuf_init(&desc);
+                oc_strbuf_push_fmt(&desc, "calling extern function '" OC_STR_FMT "'", OC_STR_ARG(msym->name));
+                oc_sema_record_unsafe_op(ctx, OC_UNSAFE_OP_EXTERN_CALL, expr->span, oc_strbuf_cstr(&desc));
+                oc_strbuf_free(&desc);
+            }
+            if (msym->type == NULL || msym->type->kind != OC_TY_FN) {
+                oc_sema_error(ctx, callee->span, "cannot call non-function '" OC_STR_FMT "." OC_STR_FMT "'",
+                              OC_STR_ARG(tinfo.sym->name), OC_STR_ARG(member.name));
+                return make_expr_info(tt->ty_error);
+            }
+            size_t pc = msym->type->as.fn_type.param_count;
+            if (argc != pc) {
+                oc_sema_error(ctx, expr->span,
+                              "function '" OC_STR_FMT "." OC_STR_FMT "' expects %zu argument%s, got %zu",
+                              OC_STR_ARG(tinfo.sym->name), OC_STR_ARG(member.name),
+                              pc, pc == 1u ? "" : "s", argc);
+            }
+            for (size_t i = 0; i < argc; i++) {
+                OcType *pt = i < pc ? msym->type->as.fn_type.params[i] : NULL;
+                OcExprInfo ai = oc_sema_check_expr_rvalue(ctx, expr->as.call.args[i], pt);
+                if (pt != NULL) {
+                    oc_sema_check_coerce(ctx, expr->as.call.args[i], &ai, pt, "function argument");
+                    record_arg_borrow_if_any(&ai, pt, expr->as.call.args[i]->span,
+                                             call_borrows, &call_borrow_count, OC_ARRAY_LEN(call_borrows));
+                }
+            }
+            check_call_arg_aliasing(ctx, call_borrows, call_borrow_count);
+            OcType *ret = msym->type->as.fn_type.ret_type;
+            if (ret->kind == OC_TY_NORETURN) ctx->flow.terminated = true;
+            return make_expr_info(ret);
+        }
+
         /* Type-qualified call: Enum.Variant(payload...) or Struct.static_method(...) */
         if (tinfo.sym != NULL && tinfo.sym->kind == OC_SYM_TYPE) {
             if (tinfo.type->kind == OC_TY_ENUM) {
@@ -487,7 +546,19 @@ static OcExprInfo check_call_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
                 check_call_arg_aliasing(ctx, call_borrows, call_borrow_count);
                 OcType *ret = fty->as.fn_type.ret_type;
                 if (ret->kind == OC_TY_NORETURN) ctx->flow.terminated = true;
-                return make_expr_info(ret);
+                OcExprInfo mres = make_expr_info(ret);
+                /* If receiver is a `with`-scoped arena/resource and return holds refs, bind origin to that scope! */
+                if (tinfo.lvalue_root != NULL && tinfo.lvalue_root->is_scoped_resource &&
+                    oc_type_can_hold_ref(ret)) {
+                    mres.origin = (OcRefOrigin){
+                        .is_local = true,
+                        .scope_depth = tinfo.lvalue_root->scope_depth,
+                        .local = tinfo.lvalue_root,
+                        .field_name = OC_STR_LIT(""),
+                        .has_field = false
+                    };
+                }
+                return mres;
             }
 
             oc_sema_error(ctx, callee->span, "cannot call member '" OC_STR_FMT "' on type",
@@ -581,7 +652,19 @@ static OcExprInfo check_call_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
                 check_call_arg_aliasing(ctx, call_borrows, call_borrow_count);
                 OcType *ret = fty->as.fn_type.ret_type;
                 if (ret->kind == OC_TY_NORETURN) ctx->flow.terminated = true;
-                return make_expr_info(ret);
+                OcExprInfo mres = make_expr_info(ret);
+                /* If receiver is a `with`-scoped arena/resource and return holds refs, bind origin to that scope! */
+                if (tinfo.lvalue_root != NULL && tinfo.lvalue_root->is_scoped_resource &&
+                    oc_type_can_hold_ref(ret)) {
+                    mres.origin = (OcRefOrigin){
+                        .is_local = true,
+                        .scope_depth = tinfo.lvalue_root->scope_depth,
+                        .local = tinfo.lvalue_root,
+                        .field_name = OC_STR_LIT(""),
+                        .has_field = false
+                    };
+                }
+                return mres;
             }
 
             /* Maybe it's a function-pointer field on the struct (fall through if field exists) */
@@ -654,6 +737,37 @@ static OcExprInfo check_field_expr(OcSemaCtx *ctx, const OcExpr *expr) {
     OcIdent field = expr->as.field.field;
     if (oc_type_is_error(tinfo.type)) {
         return make_expr_info(tt->ty_error);
+    }
+
+    /* Imported module member access: `mod.Symbol` (const, type, enum, error set, fn) */
+    if (tinfo.sym != NULL && tinfo.sym->kind == OC_SYM_IMPORT && tinfo.sym->module_scope != NULL) {
+        OcSymbol *msym = oc_scope_lookup_local(tinfo.sym->module_scope, field.name);
+        if (msym == NULL) {
+            OcStr sug = oc_scope_find_closest(tinfo.sym->module_scope, field.name, false);
+            if (sug.len == 0) sug = oc_scope_find_closest(tinfo.sym->module_scope, field.name, true);
+            if (sug.len > 0) {
+                oc_sema_error(ctx, field.span,
+                              "module '" OC_STR_FMT "' has no member '" OC_STR_FMT "'; did you mean '" OC_STR_FMT "'?",
+                              OC_STR_ARG(tinfo.sym->name), OC_STR_ARG(field.name), OC_STR_ARG(sug));
+            } else {
+                oc_sema_error(ctx, field.span,
+                              "module '" OC_STR_FMT "' has no member '" OC_STR_FMT "'",
+                              OC_STR_ARG(tinfo.sym->name), OC_STR_ARG(field.name));
+            }
+            return make_expr_info(tt->ty_error);
+        }
+        if (!msym->is_pub) {
+            oc_sema_error(ctx, field.span,
+                          "symbol '" OC_STR_FMT "' in module '" OC_STR_FMT "' is private; mark it 'pub' to export",
+                          OC_STR_ARG(field.name), OC_STR_ARG(tinfo.sym->name));
+        }
+        OcExprInfo res = make_expr_info(msym->type != NULL ? msym->type : tt->ty_error);
+        res.sym = msym;
+        if (msym->kind == OC_SYM_CONST && msym->const_val.kind != OC_CONST_NONE) {
+            res.is_const = true;
+            res.const_val = msym->const_val;
+        }
+        return res;
     }
 
     /* Type-level member access: Enum.Variant or ErrorSet.Variant */
@@ -1075,6 +1189,11 @@ static OcExprInfo check_cast_expr(OcSemaCtx *ctx, const OcExpr *expr) {
                ((src->kind == OC_TY_USIZE || src->kind == OC_TY_ISIZE) && oc_type_is_pointer_like(dst))) {
         valid = true;
         requires_unsafe = true;
+    } else if ((src->kind == OC_TY_SLICE && src->as.ptr.elem->kind == OC_TY_U8 && dst->kind == OC_TY_STR) ||
+               (src->kind == OC_TY_STR && dst->kind == OC_TY_SLICE &&
+                !dst->as.ptr.is_mut && dst->as.ptr.elem->kind == OC_TY_U8)) {
+        valid = true;
+        requires_unsafe = (dst->kind == OC_TY_STR);
     } else if (src->kind == OC_TY_OPTIONAL && dst->kind == OC_TY_PTR &&
                src->as.optional.inner->kind == OC_TY_PTR) {
         oc_sema_error(ctx, expr->span,
@@ -1460,6 +1579,53 @@ static OcExprInfo check_expr_impl(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
 
         case OC_EXPR_INDEX: {
             OcExprInfo ti = check_expr_impl(ctx, expr->as.index.target, NULL, true);
+
+            /* Range slicing: `target[start..end]` */
+            if (expr->as.index.index != NULL && expr->as.index.index->kind == OC_EXPR_RANGE) {
+                const OcExpr *rng = expr->as.index.index;
+                OcExprInfo ri = oc_sema_check_expr_rvalue(ctx, rng, NULL);
+                OC_UNUSED(ri);
+                if (rng->as.range.inclusive) {
+                    oc_sema_error(ctx, rng->span, "slice syntax requires half-open range 'start..end'");
+                }
+                if (oc_type_is_error(ti.type)) {
+                    info.type = tt->ty_error;
+                    break;
+                }
+                if (ti.type->kind == OC_TY_MANY_PTR) {
+                    oc_sema_record_unsafe_op(ctx, OC_UNSAFE_OP_RAW_INDEX, expr->span,
+                                             "slicing raw multi-item pointer");
+                    info.type = oc_type_slice(tt, ti.type->as.ptr.elem, ti.type->as.ptr.is_mut);
+                    info.origin = ti.origin;
+                } else if (ti.type->kind == OC_TY_SLICE) {
+                    info.type = ti.type;
+                    info.origin = ti.origin;
+                } else if (ti.type->kind == OC_TY_ARRAY) {
+                    bool is_mut = ti.is_lvalue && ti.is_mut_lvalue;
+                    info.type = oc_type_slice(tt, ti.type->as.array.elem, is_mut);
+                    if (ti.lvalue_root != NULL && !ti.lvalue_through_deref &&
+                        ti.lvalue_root->local_id != UINT32_MAX) {
+                        info.origin = (OcRefOrigin){
+                            .is_local = true,
+                            .scope_depth = ti.lvalue_root->scope_depth,
+                            .local = ti.lvalue_root,
+                            .field_name = ti.lvalue_field,
+                            .has_field = ti.has_lvalue_field
+                        };
+                    } else {
+                        info.origin = ti.origin;
+                    }
+                } else if (ti.type->kind == OC_TY_STR) {
+                    info.type = tt->ty_str;
+                    info.origin = ti.origin;
+                } else {
+                    oc_sema_error(ctx, expr->span, "cannot slice value of type '%s'",
+                                  oc_type_to_cstr(&ctx->res->arena, ti.type));
+                    info.type = tt->ty_error;
+                }
+                break;
+            }
+
             OcExprInfo ii = oc_sema_check_expr_rvalue(ctx, expr->as.index.index, tt->ty_usize);
 
             if (!oc_type_is_error(ii.type)) {
@@ -1497,7 +1663,7 @@ static OcExprInfo check_expr_impl(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
                 info.is_mut_lvalue = ti.type->as.ptr.is_mut;
                 info.lvalue_root = ti.lvalue_root;
                 info.lvalue_through_deref = true;
-                info.origin = ti.origin;
+                info.origin = oc_type_can_hold_ref(info.type) ? ti.origin : oc_origin_none();
             } else if (ti.type->kind == OC_TY_STR) {
                 info.type = tt->ty_u8;
                 info.is_lvalue = false;
@@ -1508,7 +1674,7 @@ static OcExprInfo check_expr_impl(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
                 info.is_lvalue = true;
                 info.is_mut_lvalue = ti.type->as.ptr.is_mut;
                 info.lvalue_through_deref = true;
-                info.origin = ti.origin;
+                info.origin = oc_type_can_hold_ref(info.type) ? ti.origin : oc_origin_none();
             } else if (ti.type->kind == OC_TY_OPTIONAL) {
                 oc_sema_error(ctx, expr->span,
                               "cannot index optional type '%s'; unwrap with 'if let', 'orelse', or a null check first",
@@ -1792,6 +1958,10 @@ static OcExprInfo check_expr_impl(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
                 break;
             }
             uint64_t val = (expr->kind == OC_EXPR_SIZEOF) ? sz : al;
+            uint64_t *stored = OC_ARENA_NEW(&ctx->res->arena, uint64_t);
+            OC_ASSERT(stored != NULL);
+            *stored = val;
+            oc_ptrmap_put(&ctx->res->expr_consts, &ctx->res->arena, expr, stored);
             info.type = tt->ty_usize;
             info.is_const = true;
             info.const_val = (OcConstVal){

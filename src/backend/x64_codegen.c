@@ -435,6 +435,11 @@ static void emit_block_label(OcX64Ctx *cg, OcBlockId bid) {
 
 /* --- Call Emission --- */
 
+static bool type_uses_sret(const OcType *t) {
+    return t != NULL && oc_type_val_class(t) == OC_VCLASS_AGGREGATE &&
+           oc_type_storage_size(t) > 16u;
+}
+
 static void emit_call(OcX64Ctx *cg, const OcIrInst *inst) {
     const OcTargetInfo *t = cg->target;
 
@@ -447,6 +452,13 @@ static void emit_call(OcX64Ctx *cg, const OcIrInst *inst) {
     uint32_t gpr_idx = 0;
     uint32_t xmm_idx = 0;
     uint32_t stack_slot = 0;
+
+    bool uses_sret = (inst->result != OC_VAL_INVALID && type_uses_sret(inst->type));
+    if (uses_sret) {
+        post_leas[post_lea_count].reg = t->arg_gprs[gpr_idx++];
+        post_leas[post_lea_count].rbp_off = cg->ra.val_locs[inst->result].stack_off;
+        post_lea_count++;
+    }
 
     for (size_t i = 0; i < inst->arg_count; i++) {
         OcValId av = inst->args[i];
@@ -565,7 +577,13 @@ static void emit_call(OcX64Ctx *cg, const OcIrInst *inst) {
             oc_strbuf_push_fmt(cg->out, "    mov qword ptr [rbp - %" PRIu32 "], rax\n", rloc->stack_off);
             oc_strbuf_push_fmt(cg->out, "    mov qword ptr [rbp - %" PRIu32 "], rdx\n", rloc->stack_off - 8u);
         } else if (rvc == OC_VCLASS_AGGREGATE) {
-            oc_strbuf_push_fmt(cg->out, "    mov qword ptr [rbp - %" PRIu32 "], rax\n", rloc->stack_off);
+            if (rloc->size <= 8u) {
+                oc_strbuf_push_fmt(cg->out, "    mov qword ptr [rbp - %" PRIu32 "], rax\n", rloc->stack_off);
+            } else if (rloc->size <= 16u) {
+                oc_strbuf_push_fmt(cg->out, "    mov qword ptr [rbp - %" PRIu32 "], rax\n", rloc->stack_off);
+                oc_strbuf_push_fmt(cg->out, "    mov qword ptr [rbp - %" PRIu32 "], rdx\n", rloc->stack_off - 8u);
+            }
+            /* For size > 16 (sret), callee wrote directly into [rbp - rloc->stack_off] */
         }
     }
 }
@@ -634,8 +652,11 @@ static void emit_inst(OcX64Ctx *cg, OcBlockId bid, const OcIrInst *inst, OcBlock
                 emit_load_imm64(cg, dst, 0u);
                 if (loc->kind == OC_LOC_STACK) emit_store_reg_to_val(cg, dst, inst->result);
             } else {
-                oc_strbuf_push_fmt(cg->out, "    mov qword ptr [rbp - %" PRIu32 "], 0\n", loc->stack_off);
-                oc_strbuf_push_fmt(cg->out, "    mov qword ptr [rbp - %" PRIu32 "], 0\n", loc->stack_off - 8u);
+                uint32_t sz = loc->size >= 8u ? loc->size : 16u;
+                for (uint32_t off = 0; off < sz; off += 8u) {
+                    oc_strbuf_push_fmt(cg->out, "    mov qword ptr [rbp - %" PRIu32 "], 0\n",
+                                       loc->stack_off - off);
+                }
             }
             break;
         }
@@ -1158,9 +1179,11 @@ static void emit_inst(OcX64Ctx *cg, OcBlockId bid, const OcIrInst *inst, OcBlock
                 emit_single_loc_copy(cg, cg->ra.val_locs[inst->result], cg->ra.val_locs[inst->op0]);
             } else {
                 const OcValLoc *dloc = &cg->ra.val_locs[inst->result];
-                emit_load_val_to_reg(cg, inst->op0, OC_REG_RAX);
-                oc_strbuf_push_fmt(cg->out, "    mov qword ptr [rbp - %" PRIu32 "], rax\n", dloc->stack_off);
-                oc_strbuf_push_fmt(cg->out, "    mov qword ptr [rbp - %" PRIu32 "], 1\n", dloc->stack_off - 8u);
+                uint32_t payload_sz = dloc->size >= 16u ? (dloc->size - 8u) : 8u;
+                OcValLoc pdst = { .kind = OC_LOC_STACK, .stack_off = dloc->stack_off, .size = payload_sz };
+                emit_single_loc_copy(cg, pdst, cg->ra.val_locs[inst->op0]);
+                oc_strbuf_push_fmt(cg->out, "    mov qword ptr [rbp - %" PRIu32 "], 1\n",
+                                   dloc->stack_off - payload_sz);
             }
             break;
         }
@@ -1173,8 +1196,9 @@ static void emit_inst(OcX64Ctx *cg, OcBlockId bid, const OcIrInst *inst, OcBlock
                                    oc_x64_reg_name(r, 8u), oc_x64_reg_name(r, 8u));
             } else {
                 const OcValLoc *oloc = &cg->ra.val_locs[inst->op0];
+                uint32_t payload_sz = oloc->size >= 16u ? (oloc->size - 8u) : 8u;
                 oc_strbuf_push_fmt(cg->out, "    cmp qword ptr [rbp - %" PRIu32 "], 0\n    setne al\n    movzx eax, al\n",
-                                   oloc->stack_off - 8u);
+                                   oloc->stack_off - payload_sz);
             }
             emit_store_reg_to_val(cg, OC_REG_RAX, inst->result);
             break;
@@ -1186,7 +1210,8 @@ static void emit_inst(OcX64Ctx *cg, OcBlockId bid, const OcIrInst *inst, OcBlock
                 emit_single_loc_copy(cg, cg->ra.val_locs[inst->result], cg->ra.val_locs[inst->op0]);
             } else {
                 const OcValLoc *oloc = &cg->ra.val_locs[inst->op0];
-                OcValLoc src = { .kind = OC_LOC_STACK, .stack_off = oloc->stack_off, .size = 8u };
+                uint32_t payload_sz = oloc->size >= 16u ? (oloc->size - 8u) : 8u;
+                OcValLoc src = { .kind = OC_LOC_STACK, .stack_off = oloc->stack_off, .size = payload_sz };
                 emit_single_loc_copy(cg, cg->ra.val_locs[inst->result], src);
             }
             break;
@@ -1194,9 +1219,11 @@ static void emit_inst(OcX64Ctx *cg, OcBlockId bid, const OcIrInst *inst, OcBlock
 
         case OC_IR_ERR_OK: {
             const OcValLoc *dloc = &cg->ra.val_locs[inst->result];
-            emit_load_val_to_reg(cg, inst->op0, OC_REG_RAX);
-            oc_strbuf_push_fmt(cg->out, "    mov qword ptr [rbp - %" PRIu32 "], rax\n", dloc->stack_off);
-            oc_strbuf_push_fmt(cg->out, "    mov qword ptr [rbp - %" PRIu32 "], 0\n", dloc->stack_off - 8u);
+            uint32_t payload_sz = dloc->size >= 16u ? (dloc->size - 8u) : 8u;
+            OcValLoc pdst = { .kind = OC_LOC_STACK, .stack_off = dloc->stack_off, .size = payload_sz };
+            emit_single_loc_copy(cg, pdst, cg->ra.val_locs[inst->op0]);
+            oc_strbuf_push_fmt(cg->out, "    mov qword ptr [rbp - %" PRIu32 "], 0\n",
+                               dloc->stack_off - payload_sz);
             break;
         }
 
@@ -1209,18 +1236,20 @@ static void emit_inst(OcX64Ctx *cg, OcBlockId bid, const OcIrInst *inst, OcBlock
                 if (dloc.kind == OC_LOC_STACK) emit_store_reg_to_val(cg, dst, inst->result);
             } else {
                 const OcValLoc *dloc = &cg->ra.val_locs[inst->result];
+                uint32_t payload_sz = dloc->size >= 16u ? (dloc->size - 8u) : 8u;
                 oc_strbuf_push_fmt(cg->out, "    mov qword ptr [rbp - %" PRIu32 "], %" PRIu32 "\n",
                                    dloc->stack_off, inst->field_idx);
                 oc_strbuf_push_fmt(cg->out, "    mov qword ptr [rbp - %" PRIu32 "], 1\n",
-                                   dloc->stack_off - 8u);
+                                   dloc->stack_off - payload_sz);
             }
             break;
         }
 
         case OC_IR_ERR_IS_ERR: {
             const OcValLoc *eloc = &cg->ra.val_locs[inst->op0];
+            uint32_t payload_sz = eloc->size >= 16u ? (eloc->size - 8u) : 8u;
             oc_strbuf_push_fmt(cg->out, "    cmp qword ptr [rbp - %" PRIu32 "], 0\n    setne al\n    movzx eax, al\n",
-                               eloc->stack_off - 8u);
+                               eloc->stack_off - payload_sz);
             emit_store_reg_to_val(cg, OC_REG_RAX, inst->result);
             break;
         }
@@ -1228,7 +1257,9 @@ static void emit_inst(OcX64Ctx *cg, OcBlockId bid, const OcIrInst *inst, OcBlock
         case OC_IR_ERR_UNWRAP_OK:
         case OC_IR_ERR_UNWRAP_ERR: {
             const OcValLoc *eloc = &cg->ra.val_locs[inst->op0];
-            OcValLoc src = { .kind = OC_LOC_STACK, .stack_off = eloc->stack_off, .size = 8u };
+            uint32_t payload_sz = (inst->op == OC_IR_ERR_UNWRAP_OK && eloc->size >= 16u)
+                ? (eloc->size - 8u) : 8u;
+            OcValLoc src = { .kind = OC_LOC_STACK, .stack_off = eloc->stack_off, .size = payload_sz };
             emit_single_loc_copy(cg, cg->ra.val_locs[inst->result], src);
             break;
         }
@@ -1420,7 +1451,18 @@ static void emit_inst(OcX64Ctx *cg, OcBlockId bid, const OcIrInst *inst, OcBlock
                     oc_strbuf_push_fmt(cg->out, "    mov rax, qword ptr [rbp - %" PRIu32 "]\n", loc->stack_off);
                     oc_strbuf_push_fmt(cg->out, "    mov rdx, qword ptr [rbp - %" PRIu32 "]\n", loc->stack_off - 8u);
                 } else if (vc == OC_VCLASS_AGGREGATE) {
-                    oc_strbuf_push_fmt(cg->out, "    mov rax, qword ptr [rbp - %" PRIu32 "]\n", loc->stack_off);
+                    if (loc->size <= 8u) {
+                        oc_strbuf_push_fmt(cg->out, "    mov rax, qword ptr [rbp - %" PRIu32 "]\n", loc->stack_off);
+                    } else if (loc->size <= 16u) {
+                        oc_strbuf_push_fmt(cg->out, "    mov rax, qword ptr [rbp - %" PRIu32 "]\n", loc->stack_off);
+                        oc_strbuf_push_fmt(cg->out, "    mov rdx, qword ptr [rbp - %" PRIu32 "]\n", loc->stack_off - 8u);
+                    } else if (cg->ra.sret_save_off > 0u) {
+                        oc_strbuf_push_fmt(cg->out, "    mov r10, qword ptr [rbp - %" PRIu32 "]\n",
+                                           cg->ra.sret_save_off);
+                        emit_mem_copy_words(cg, OC_REG_R10, 0u, OC_REG_RBP, loc->stack_off,
+                                            loc->size, false, true);
+                        oc_strbuf_push_cstr(cg->out, "    mov rax, r10\n");
+                    }
                 }
             }
             emit_epilogue(cg);
@@ -1528,6 +1570,12 @@ static void emit_function(OcX64Ctx *cg, const OcIrFn *fn, uint32_t fn_idx) {
     uint32_t gpr_idx = 0;
     uint32_t xmm_idx = 0;
     uint32_t stack_slot = 0;
+
+    if (cg->ra.sret_save_off > 0u) {
+        oc_strbuf_push_fmt(cg->out, "    mov qword ptr [rbp - %" PRIu32 "], %s\n",
+                           cg->ra.sret_save_off, oc_x64_reg_name(t->arg_gprs[gpr_idx], 8u));
+        gpr_idx++;
+    }
 
     for (size_t p = 0; p < entry->param_count; p++) {
         OcValId pv = entry->params[p];

@@ -60,6 +60,7 @@ typedef enum {
 
 typedef struct {
     OcStr name;
+    OcStr module_prefix;
     OcSpan span;
     OcType *type;
     uint64_t offset;
@@ -67,6 +68,7 @@ typedef struct {
 
 typedef struct {
     OcStr name;
+    OcStr module_prefix;
     OcSpan span;
     const OcItem *item;
     OcType *fn_type;
@@ -77,6 +79,7 @@ typedef struct {
 
 typedef struct {
     OcStr name;
+    OcStr module_prefix;
     OcSpan span;
     const OcItem *item;
     bool is_extern;
@@ -93,6 +96,7 @@ typedef struct {
 
 typedef struct {
     OcStr name;
+    OcStr module_prefix;
     OcSpan span;
     OcType **payload_types;
     size_t payload_count;
@@ -101,6 +105,7 @@ typedef struct {
 
 typedef struct {
     OcStr name;
+    OcStr module_prefix;
     OcSpan span;
     const OcItem *item;
     OcEnumVariantInfo *variants;
@@ -113,6 +118,7 @@ typedef struct {
 
 typedef struct {
     OcStr name;
+    OcStr module_prefix;
     OcSpan span;
     const OcItem *item;
     OcIdent *variants;

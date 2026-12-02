@@ -14,6 +14,10 @@ typedef struct {
 typedef struct {
     const OcStmt *stmt;
     bool is_errdefer;
+    bool is_resource_deinit;
+    OcSlotId resource_slot;
+    OcStr deinit_fn_name;
+    const OcType *resource_ptr_type;
     uint32_t scope_depth;
 } OcDeferEntry;
 
@@ -27,6 +31,8 @@ typedef struct {
     const OcModule *ast_mod;
     const OcSemaResult *sema;
     const OcTypeTable *types;
+    OcScope *cur_module_scope;
+    OcStr cur_module_prefix;
     OcDiagEngine *diag;
     OcIrModule *ir;
 
@@ -90,6 +96,30 @@ static void lower_push_defer(OcLowerCtx *c, const OcStmt *stmt, bool is_errdefer
     c->defers[c->defer_count++] = (OcDeferEntry){
         .stmt = stmt,
         .is_errdefer = is_errdefer,
+        .is_resource_deinit = false,
+        .resource_slot = OC_SLOT_INVALID,
+        .deinit_fn_name = OC_STR_LIT(""),
+        .resource_ptr_type = NULL,
+        .scope_depth = c->scope_depth
+    };
+}
+
+static void lower_push_resource_deinit(OcLowerCtx *c, OcSlotId slot, OcStr deinit_fn,
+                                       const OcType *ptr_ty) {
+    if (c->defer_count >= c->defer_cap) {
+        size_t nc = c->defer_cap == 0 ? 16u : c->defer_cap * 2u;
+        OcDeferEntry *next = (OcDeferEntry *)realloc(c->defers, nc * sizeof(OcDeferEntry));
+        OC_ASSERT(next != NULL);
+        c->defers = next;
+        c->defer_cap = nc;
+    }
+    c->defers[c->defer_count++] = (OcDeferEntry){
+        .stmt = NULL,
+        .is_errdefer = false,
+        .is_resource_deinit = true,
+        .resource_slot = slot,
+        .deinit_fn_name = deinit_fn,
+        .resource_ptr_type = ptr_ty,
         .scope_depth = c->scope_depth
     };
 }
@@ -117,6 +147,8 @@ static void lower_pop_loop(OcLowerCtx *c) {
 static void lower_stmt(OcLowerCtx *c, const OcStmt *stmt);
 static OcValId lower_expr(OcLowerCtx *c, const OcExpr *expr);
 static OcValId lower_lvalue_addr(OcLowerCtx *c, const OcExpr *expr, const OcType **out_elem_ty);
+static OcValId emit_call_inst(OcLowerCtx *c, OcStr callee_name, const OcType *ret_ty,
+                              const OcValId *args, size_t arg_count);
 
 static void emit_defers_down_to(OcLowerCtx *c, uint32_t min_depth, bool include_errdefer) {
     for (size_t i = c->defer_count; i > 0; i--) {
@@ -124,7 +156,12 @@ static void emit_defers_down_to(OcLowerCtx *c, uint32_t min_depth, bool include_
         if (d.scope_depth < min_depth) break;
         if (d.is_errdefer && !include_errdefer) continue;
         if (!oc_ir_block_is_terminated(c->fn, c->cur_bb)) {
-            lower_stmt(c, d.stmt);
+            if (d.is_resource_deinit) {
+                OcValId addr = oc_ir_emit_slot_addr(c->fn, c->cur_bb, d.resource_ptr_type, d.resource_slot);
+                emit_call_inst(c, d.deinit_fn_name, c->types->ty_void, &addr, 1u);
+            } else {
+                lower_stmt(c, d.stmt);
+            }
         }
     }
 }
@@ -444,9 +481,24 @@ static OcValId emit_call_inst(OcLowerCtx *c, OcStr callee_name, const OcType *re
     return res;
 }
 
-static OcStr make_method_symbol_name(OcArena *arena, OcStr struct_name, OcStr method_name) {
+static OcStr make_prefixed_symbol_name(OcArena *arena, OcStr prefix, OcStr name) {
+    if (prefix.len == 0) return name;
     OcStrBuf buf;
     oc_strbuf_init(&buf);
+    oc_strbuf_push_str(&buf, prefix);
+    oc_strbuf_push_str(&buf, name);
+    char *copy = oc_arena_strdup_n(arena, oc_strbuf_cstr(&buf), buf.len);
+    OcStr res = copy != NULL ? oc_str_from_parts(copy, buf.len) : name;
+    oc_strbuf_free(&buf);
+    return res;
+}
+
+static OcStr make_method_symbol_name(OcArena *arena, OcStr mod_prefix, OcStr struct_name, OcStr method_name) {
+    OcStrBuf buf;
+    oc_strbuf_init(&buf);
+    if (mod_prefix.len > 0) {
+        oc_strbuf_push_str(&buf, mod_prefix);
+    }
     oc_strbuf_push_str(&buf, struct_name);
     oc_strbuf_push_char(&buf, '.');
     oc_strbuf_push_str(&buf, method_name);
@@ -508,11 +560,29 @@ static OcValId lower_call_expr(OcLowerCtx *c, const OcExpr *expr) {
                         ? m->fn_type->as.fn_type.params[i] : NULL;
                     args[i] = lower_expr_as(c, expr->as.call.args[i], pt);
                 }
-                OcStr qname = make_method_symbol_name(&c->ir->arena, si->name, mname);
+                OcStr qname = make_method_symbol_name(&c->ir->arena, si->module_prefix, si->name, mname);
                 OcValId r = emit_call_inst(c, qname, ret_ty, args, argc);
                 free(args);
                 return r;
             }
+        }
+
+        /* Imported module function call: `mod.fn(...)` */
+        if (tsym != NULL && tsym->kind == OC_SYM_IMPORT) {
+            const OcSymbol *msym = oc_sema_expr_symbol(c->sema, callee);
+            const OcType *mty = expr_type(c, callee);
+            OcValId *args = argc > 0 ? (OcValId *)malloc(argc * sizeof(OcValId)) : NULL;
+            for (size_t i = 0; i < argc; i++) {
+                const OcType *pt = (mty != NULL && mty->kind == OC_TY_FN && i < mty->as.fn_type.param_count)
+                    ? mty->as.fn_type.params[i] : NULL;
+                args[i] = lower_expr_as(c, expr->as.call.args[i], pt);
+            }
+            OcStr cname = (msym != NULL && !msym->is_extern)
+                ? make_prefixed_symbol_name(&c->ir->arena, msym->module_prefix, msym->name)
+                : (msym != NULL ? msym->name : mname);
+            OcValId r = emit_call_inst(c, cname, ret_ty, args, argc);
+            free(args);
+            return r;
         }
 
         /* Instance method call */
@@ -545,7 +615,7 @@ static OcValId lower_call_expr(OcLowerCtx *c, const OcExpr *expr) {
                         ? m->fn_type->as.fn_type.params[i] : NULL;
                     args[i + 1u] = lower_expr_as(c, expr->as.call.args[i], pt);
                 }
-                OcStr qname = make_method_symbol_name(&c->ir->arena, si->name, mname);
+                OcStr qname = make_method_symbol_name(&c->ir->arena, si->module_prefix, si->name, mname);
                 OcValId r = emit_call_inst(c, qname, ret_ty, args, total);
                 free(args);
                 return r;
@@ -564,7 +634,10 @@ static OcValId lower_call_expr(OcLowerCtx *c, const OcExpr *expr) {
     }
 
     if (csym != NULL && csym->kind == OC_SYM_FN) {
-        OcValId r = emit_call_inst(c, csym->name, ret_ty, args, argc);
+        OcStr cname = csym->is_extern
+            ? csym->name
+            : make_prefixed_symbol_name(&c->ir->arena, csym->module_prefix, csym->name);
+        OcValId r = emit_call_inst(c, cname, ret_ty, args, argc);
         free(args);
         return r;
     }
@@ -667,7 +740,10 @@ static OcValId lower_expr(OcLowerCtx *c, const OcExpr *expr) {
                     return oc_ir_emit_const_bool(c->fn, c->cur_bb, c->types->ty_bool, sym->const_val.bool_val);
                 }
                 if (sym->kind == OC_SYM_FN) {
-                    return oc_ir_emit_const_fn(c->fn, c->cur_bb, ty, sym->name);
+                    OcStr cname = sym->is_extern
+                        ? sym->name
+                        : make_prefixed_symbol_name(&c->ir->arena, sym->module_prefix, sym->name);
+                    return oc_ir_emit_const_fn(c->fn, c->cur_bb, ty, cname);
                 }
             }
             return emit_zero_value(c, ty);
@@ -801,6 +877,28 @@ static OcValId lower_expr(OcLowerCtx *c, const OcExpr *expr) {
             const OcType *tty = expr_type(c, expr->as.field.target);
             OcStr fname = expr->as.field.field.name;
 
+            if (tsym != NULL && tsym->kind == OC_SYM_IMPORT) {
+                const OcSymbol *msym = oc_sema_expr_symbol(c->sema, expr);
+                if (msym != NULL) {
+                    if (msym->kind == OC_SYM_CONST && msym->const_val.kind == OC_CONST_INT) {
+                        uint64_t v = msym->const_val.is_negative
+                            ? (uint64_t)(-(int64_t)msym->const_val.u64_val)
+                            : msym->const_val.u64_val;
+                        return oc_ir_emit_const_int(c->fn, c->cur_bb, ty, v);
+                    }
+                    if (msym->kind == OC_SYM_CONST && msym->const_val.kind == OC_CONST_BOOL) {
+                        return oc_ir_emit_const_bool(c->fn, c->cur_bb, c->types->ty_bool, msym->const_val.bool_val);
+                    }
+                    if (msym->kind == OC_SYM_FN) {
+                        OcStr cname = msym->is_extern
+                            ? msym->name
+                            : make_prefixed_symbol_name(&c->ir->arena, msym->module_prefix, msym->name);
+                        return oc_ir_emit_const_fn(c->fn, c->cur_bb, ty, cname);
+                    }
+                }
+                return emit_zero_value(c, ty);
+            }
+
             if (tsym != NULL && tsym->kind == OC_SYM_TYPE) {
                 if (tty->kind == OC_TY_ENUM) {
                     const OcEnumVariantInfo *v = oc_enum_find_variant(tty->as.enum_info, fname);
@@ -863,6 +961,46 @@ static OcValId lower_expr(OcLowerCtx *c, const OcExpr *expr) {
 
         case OC_EXPR_INDEX: {
             const OcType *tty = expr_type(c, expr->as.index.target);
+            /* Range slicing: target[start..end] */
+            if (expr->as.index.index != NULL && expr->as.index.index->kind == OC_EXPR_RANGE) {
+                const OcExpr *rng = expr->as.index.index;
+                OcValId start_v = lower_expr_as(c, rng->as.range.start, c->types->ty_usize);
+                OcValId end_v = lower_expr_as(c, rng->as.range.end, c->types->ty_usize);
+                OcValId base_ptr = OC_VAL_INVALID;
+                const OcType *elem_ty = c->types->ty_u8;
+                bool is_mut = false;
+
+                if (tty->kind == OC_TY_MANY_PTR) {
+                    base_ptr = lower_expr(c, expr->as.index.target);
+                    elem_ty = tty->as.ptr.elem;
+                    is_mut = tty->as.ptr.is_mut;
+                } else if (tty->kind == OC_TY_SLICE || tty->kind == OC_TY_STR) {
+                    OcValId sv = lower_expr(c, expr->as.index.target);
+                    elem_ty = tty->kind == OC_TY_SLICE ? tty->as.ptr.elem : c->types->ty_u8;
+                    is_mut = tty->kind == OC_TY_SLICE ? tty->as.ptr.is_mut : false;
+                    OcValId slen = oc_ir_emit_unary(c->fn, c->cur_bb, OC_IR_SLICE_LEN, c->types->ty_usize, sv);
+                    OcValId one = oc_ir_emit_const_int(c->fn, c->cur_bb, c->types->ty_usize, 1u);
+                    OcValId slen_plus1 = oc_ir_emit_binary(c->fn, c->cur_bb, OC_IR_ADD, c->types->ty_usize, slen, one);
+                    oc_ir_emit_bounds_check(c->fn, c->cur_bb, end_v, slen_plus1);
+                    oc_ir_emit_bounds_check(c->fn, c->cur_bb, start_v,
+                                            oc_ir_emit_binary(c->fn, c->cur_bb, OC_IR_ADD, c->types->ty_usize, end_v, one));
+                    const OcType *mpty = oc_type_many_ptr((OcTypeTable *)c->types, (OcType *)elem_ty, is_mut);
+                    base_ptr = oc_ir_emit_unary(c->fn, c->cur_bb, OC_IR_SLICE_PTR, mpty, sv);
+                } else if (tty->kind == OC_TY_ARRAY) {
+                    elem_ty = tty->as.array.elem;
+                    is_mut = (ty->kind == OC_TY_SLICE) ? ty->as.ptr.is_mut : false;
+                    base_ptr = lower_lvalue_addr(c, expr->as.index.target, NULL);
+                    OcValId alen_plus1 = oc_ir_emit_const_int(c->fn, c->cur_bb, c->types->ty_usize,
+                                                              tty->as.array.len + 1u);
+                    oc_ir_emit_bounds_check(c->fn, c->cur_bb, end_v, alen_plus1);
+                }
+
+                const OcType *mpty = oc_type_many_ptr((OcTypeTable *)c->types, (OcType *)elem_ty, is_mut);
+                OcValId sub_ptr = oc_ir_emit_binary(c->fn, c->cur_bb, OC_IR_INDEX_ADDR, mpty, base_ptr, start_v);
+                OcValId sub_len = oc_ir_emit_binary(c->fn, c->cur_bb, OC_IR_SUB, c->types->ty_usize, end_v, start_v);
+                return oc_ir_emit_binary(c->fn, c->cur_bb, OC_IR_SLICE_MAKE, ty, sub_ptr, sub_len);
+            }
+
             if (tty->kind == OC_TY_STR) {
                 OcValId sv = lower_expr(c, expr->as.index.target);
                 OcValId idx = lower_expr(c, expr->as.index.index);
@@ -1051,27 +1189,8 @@ static OcValId lower_expr(OcLowerCtx *c, const OcExpr *expr) {
 
         case OC_EXPR_SIZEOF:
         case OC_EXPR_ALIGNOF: {
-            /* Layout value computed directly via sema type resolution */
             uint64_t val = 0;
-            /* Resolve via type layout on a temporary look-up from sema AST/module */
-            OcConstVal cv;
-            OcType *dummy = NULL;
-            /* Re-evaluate layout from expression's type_arg if named/known */
-            OC_UNUSED(cv);
-            OC_UNUSED(dummy);
-            /* Use target pointer size fallback if not resolved; otherwise query sema */
-            if (expr->as.type_query.type_arg != NULL &&
-                expr->as.type_query.type_arg->kind == OC_TYPE_NAMED &&
-                expr->as.type_query.type_arg->as.named.segment_count == 1u) {
-                OcSymbol *sym = oc_scope_lookup(c->sema->module_scope,
-                                                expr->as.type_query.type_arg->as.named.segments[0].name);
-                if (sym != NULL && sym->type != NULL) {
-                    uint64_t sz = 0, al = 1;
-                    if (oc_type_layout(sym->type, &sz, &al)) {
-                        val = (expr->kind == OC_EXPR_SIZEOF) ? sz : al;
-                    }
-                }
-            }
+            oc_sema_expr_const_u64(c->sema, expr, &val);
             return oc_ir_emit_const_int(c->fn, c->cur_bb, c->types->ty_usize, val);
         }
 
@@ -1615,6 +1734,37 @@ static void lower_stmt(OcLowerCtx *c, const OcStmt *stmt) {
             pop_scope(c, true);
             break;
 
+        case OC_STMT_WITH: {
+            const OcType *res_ty = oc_sema_stmt_type(c->sema, stmt);
+            if (res_ty == NULL) res_ty = expr_type(c, stmt->as.with_stmt.init);
+            OcValId iv = lower_expr_as(c, stmt->as.with_stmt.init, res_ty);
+
+            c->scope_depth++;
+            OcSlotId slot = oc_ir_slot_new(c->fn, stmt->as.with_stmt.binding_name.name, res_ty);
+            if (iv != OC_VAL_INVALID) {
+                oc_ir_emit_slot_store(c->fn, c->cur_bb, slot, iv);
+            }
+            if (!oc_str_eq_cstr(stmt->as.with_stmt.binding_name.name, "_")) {
+                lower_push_var(c, stmt->as.with_stmt.binding_name.name, slot, res_ty);
+            }
+
+            /* Register automatic `deinit(mut self)` cleanup on scope exit if present */
+            if (res_ty != NULL && res_ty->kind == OC_TY_STRUCT) {
+                const OcStructInfo *si = res_ty->as.struct_info;
+                const OcMethodInfo *dm = oc_struct_find_method(si, OC_STR_LIT("deinit"));
+                if (dm != NULL && dm->has_self && dm->self_is_mut &&
+                    dm->fn_type->as.fn_type.param_count == 0u) {
+                    OcStr qname = make_method_symbol_name(&c->ir->arena, si->module_prefix, si->name, dm->name);
+                    const OcType *pty = oc_type_ptr((OcTypeTable *)c->types, (OcType *)res_ty, true);
+                    lower_push_resource_deinit(c, slot, qname, pty);
+                }
+            }
+
+            lower_block_body(c, stmt->as.with_stmt.body);
+            pop_scope(c, true);
+            break;
+        }
+
         case OC_STMT_EXPR:
             lower_expr(c, stmt->as.expr_stmt.expr);
             break;
@@ -1629,7 +1779,19 @@ static void lower_fn_item(OcLowerCtx *c, const OcItem *item, const OcStructInfo 
 
     OcStr fn_name = item->as.fn_decl.name.name;
     if (owner_struct != NULL) {
-        fn_name = make_method_symbol_name(&c->ir->arena, owner_struct->name, fn_name);
+        fn_name = make_method_symbol_name(&c->ir->arena, owner_struct->module_prefix,
+                                          owner_struct->name, fn_name);
+    } else if (item->kind != OC_ITEM_EXTERN_FN) {
+        fn_name = make_prefixed_symbol_name(&c->ir->arena, c->cur_module_prefix, fn_name);
+    }
+
+    /* Deduplicate extern C declarations shared across multiple modules */
+    if (item->kind == OC_ITEM_EXTERN_FN) {
+        for (size_t i = 0; i < c->ir->fn_count; i++) {
+            if (c->ir->fns[i]->is_extern && oc_str_eq(c->ir->fns[i]->name, fn_name)) {
+                return;
+            }
+        }
     }
 
     bool has_self = false;
@@ -1650,7 +1812,7 @@ static void lower_fn_item(OcLowerCtx *c, const OcItem *item, const OcStructInfo 
         OC_ASSERT(ptypes != NULL);
         size_t dst = 0;
         if (has_self) {
-            OcSymbol *ssym = oc_scope_lookup(c->sema->module_scope, owner_struct->name);
+            OcSymbol *ssym = oc_scope_lookup(c->cur_module_scope, owner_struct->name);
             const OcType *st = ssym != NULL ? ssym->type : c->types->ty_i32;
             self_param_ty = self_is_mut
                 ? oc_type_ptr((OcTypeTable *)c->types, (OcType *)st, true)
@@ -1732,6 +1894,28 @@ static void lower_fn_item(OcLowerCtx *c, const OcItem *item, const OcStructInfo 
     c->scope_depth = 0;
 }
 
+static void lower_ast_items(OcLowerCtx *ctx, const OcModule *ast_mod,
+                            OcScope *mod_scope, OcStr mod_prefix) {
+    ctx->ast_mod = ast_mod;
+    ctx->cur_module_scope = mod_scope;
+    ctx->cur_module_prefix = mod_prefix;
+
+    for (size_t i = 0; i < ast_mod->item_count; i++) {
+        const OcItem *item = ast_mod->items[i];
+        if (item->kind == OC_ITEM_FN || item->kind == OC_ITEM_EXTERN_FN) {
+            lower_fn_item(ctx, item, NULL);
+        } else if (item->kind == OC_ITEM_STRUCT) {
+            const OcType *st = oc_sema_item_type(ctx->sema, item);
+            if (st != NULL && st->kind == OC_TY_STRUCT) {
+                const OcStructInfo *si = st->as.struct_info;
+                for (size_t m = 0; m < si->method_count; m++) {
+                    lower_fn_item(ctx, si->methods[m].item, si);
+                }
+            }
+        }
+    }
+}
+
 bool oc_ir_lower_module(const OcModule *ast_mod, const OcSemaResult *sema,
                         OcDiagEngine *diag, OcIrModule *out_ir) {
     OC_ASSERT(ast_mod != NULL && sema != NULL && out_ir != NULL);
@@ -1739,25 +1923,39 @@ bool oc_ir_lower_module(const OcModule *ast_mod, const OcSemaResult *sema,
 
     OcLowerCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
-    ctx.ast_mod = ast_mod;
     ctx.sema = sema;
     ctx.types = &sema->types;
     ctx.diag = diag;
     ctx.ir = out_ir;
 
-    for (size_t i = 0; i < ast_mod->item_count; i++) {
-        const OcItem *item = ast_mod->items[i];
-        if (item->kind == OC_ITEM_FN || item->kind == OC_ITEM_EXTERN_FN) {
-            lower_fn_item(&ctx, item, NULL);
-        } else if (item->kind == OC_ITEM_STRUCT) {
-            const OcType *st = oc_sema_item_type(sema, item);
-            if (st != NULL && st->kind == OC_TY_STRUCT) {
-                const OcStructInfo *si = st->as.struct_info;
-                for (size_t m = 0; m < si->method_count; m++) {
-                    lower_fn_item(&ctx, si->methods[m].item, si);
-                }
-            }
-        }
+    lower_ast_items(&ctx, ast_mod, sema->module_scope, OC_STR_LIT(""));
+
+    free(ctx.vars);
+    free(ctx.defers);
+    free(ctx.loops);
+
+    return oc_ir_verify_module(out_ir, diag);
+}
+
+bool oc_ir_lower_program(const OcProgram *prog, const OcSemaResult *sema,
+                         OcDiagEngine *diag, OcIrModule *out_ir) {
+    OC_ASSERT(prog != NULL && prog->module_count > 0 && sema != NULL && out_ir != NULL);
+    const OcLoadedModule *root = &prog->modules[prog->root_index];
+    oc_ir_module_init(out_ir, root->source, &sema->types);
+
+    OcLowerCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.sema = sema;
+    ctx.types = &sema->types;
+    ctx.diag = diag;
+    ctx.ir = out_ir;
+
+    for (size_t m = 0; m < prog->module_count; m++) {
+        OcScope *ms = (sema->module_scopes != NULL && m < sema->module_scope_count)
+            ? sema->module_scopes[m]
+            : sema->module_scope;
+        lower_ast_items(&ctx, &prog->modules[m].ast, ms,
+                        oc_str_from_cstr(prog->modules[m].symbol_prefix));
     }
 
     free(ctx.vars);

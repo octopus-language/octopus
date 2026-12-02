@@ -71,6 +71,10 @@ typedef struct {
 typedef struct {
     const OcModule *mod;
     const OcSourceFile *source;
+    const OcProgram *prog;
+    size_t cur_mod_index;
+    OcStr cur_module_prefix;
+    OcScope *cur_module_scope;
     OcDiagEngine *diag;
     OcSemaResult *res;
     OcScope *scope;

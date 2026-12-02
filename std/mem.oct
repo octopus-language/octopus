@@ -1,0 +1,140 @@
+// Standard memory utilities and bump-allocated scoped Arena for Octopus.
+
+extern "C" fn malloc(size: usize) -> ?[*]mut u8
+extern "C" fn free(ptr: ?[*]mut u8)
+
+pub fn copy_bytes(dst: []mut u8, src: []u8) -> usize {
+    var n: usize = dst.len
+    if src.len < n {
+        n = src.len
+    }
+    for i in 0..n {
+        dst[i] = src[i]
+    }
+    return n
+}
+
+pub fn zero_bytes(dst: []mut u8) {
+    for i in 0..dst.len {
+        dst[i] = 0
+    }
+}
+
+pub fn eq_bytes(a: []u8, b: []u8) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+pub struct Arena {
+    base: ?[*]mut u8,
+    offset: usize,
+    capacity: usize,
+
+    pub fn new(capacity: usize) -> Arena {
+        if capacity == 0 {
+            return Arena { base: null, offset: 0, capacity: 0 }
+        }
+        var raw: ?[*]mut u8 = null
+        unsafe {
+            raw = malloc(capacity)
+        }
+        if raw == null {
+            return Arena { base: null, offset: 0, capacity: 0 }
+        }
+        return Arena { base: raw, offset: 0, capacity: capacity }
+    }
+
+    pub fn alloc_bytes(mut self, size: usize) -> ?[]mut u8 {
+        let mask: usize = 7
+        let aligned: usize = (self.offset + mask) & (~mask)
+        if aligned > self.capacity {
+            return null
+        }
+        if size > self.capacity - aligned {
+            return null
+        }
+        if let base = self.base {
+            self.offset = aligned + size
+            unsafe {
+                let ptr: [*]mut u8 = base + aligned
+                return ptr[0..size]
+            }
+        }
+        return null
+    }
+
+    pub fn alloc_zeroed(mut self, size: usize) -> ?[]mut u8 {
+        if let buf = self.alloc_bytes(size) {
+            zero_bytes(buf)
+            return buf
+        }
+        return null
+    }
+
+    pub fn alloc_i64(mut self, count: usize) -> ?[]mut i64 {
+        let elem_size: usize = sizeof(i64)
+        let byte_size: usize = count * elem_size
+        let mask: usize = 7
+        let aligned: usize = (self.offset + mask) & (~mask)
+        if aligned > self.capacity {
+            return null
+        }
+        if byte_size > self.capacity - aligned {
+            return null
+        }
+        if let base = self.base {
+            self.offset = aligned + byte_size
+            unsafe {
+                let raw_u8: [*]mut u8 = base + aligned
+                let typed: [*]mut i64 = raw_u8 as [*]mut i64
+                return typed[0..count]
+            }
+        }
+        return null
+    }
+
+    pub fn alloc_str_copy(mut self, s: str) -> ?str {
+        if let buf = self.alloc_bytes(s.len) {
+            for i in 0..s.len {
+                buf[i] = s[i]
+            }
+            unsafe {
+                return buf as str
+            }
+        }
+        return null
+    }
+
+    pub fn reset(mut self) {
+        self.offset = 0
+    }
+
+    pub fn used(self) -> usize {
+        return self.offset
+    }
+
+    pub fn remaining(self) -> usize {
+        if self.offset >= self.capacity {
+            return 0
+        }
+        return self.capacity - self.offset
+    }
+
+    pub fn deinit(mut self) {
+        if self.base != null {
+            unsafe {
+                free(self.base)
+            }
+            self.base = null
+        }
+        self.offset = 0
+        self.capacity = 0
+    }
+}

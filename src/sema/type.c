@@ -432,8 +432,8 @@ bool oc_type_layout(OcType *t, uint64_t *out_size, uint64_t *out_align) {
 
         case OC_TY_OPTIONAL: {
             OcType *inner = t->as.optional.inner;
-            /* Null-pointer optimization for ?*T and ?*mut T */
-            if (inner != NULL && inner->kind == OC_TY_PTR) {
+            /* Null-pointer optimization for ?*T, ?*mut T, ?[*]T, and ?[*]mut T */
+            if (inner != NULL && (inner->kind == OC_TY_PTR || inner->kind == OC_TY_MANY_PTR)) {
                 size = OC_TARGET_PTR_SIZE;
                 align = OC_TARGET_PTR_ALIGN;
                 break;

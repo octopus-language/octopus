@@ -45,6 +45,7 @@ typedef enum {
     OC_TOK_KW_RETURN,
     OC_TOK_KW_DEFER,
     OC_TOK_KW_ERRDEFER,
+    OC_TOK_KW_WITH,
 
     /* Keywords: Types, Values & Operators */
     OC_TOK_KW_TRUE,

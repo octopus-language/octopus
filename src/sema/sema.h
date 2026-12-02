@@ -6,6 +6,7 @@
 #include "common/diag.h"
 #include "common/str.h"
 #include "frontend/ast.h"
+#include "frontend/loader.h"
 #include "sema/symtab.h"
 #include "sema/type.h"
 
@@ -26,6 +27,7 @@ enum {
 
 typedef struct {
     OcUnsafeKind kind;
+    const OcSourceFile *source;
     OcSpan span;
     OcStr enclosing_fn;
     OcStr detail;
@@ -45,9 +47,12 @@ typedef struct {
     OcTypeTable types;
     OcScope *root_scope;
     OcScope *module_scope;
+    OcScope **module_scopes;
+    size_t module_scope_count;
 
     OcPtrMap expr_types;
     OcPtrMap expr_symbols;
+    OcPtrMap expr_consts;
     OcPtrMap item_types;
     OcPtrMap stmt_types;
 
@@ -64,12 +69,14 @@ typedef struct {
  * Returns true if analysis completed with zero errors.
  */
 bool oc_sema_analyze(const OcModule *mod, OcDiagEngine *diag, OcSemaResult *out_result);
+bool oc_sema_analyze_program(const OcProgram *prog, OcDiagEngine *diag, OcSemaResult *out_result);
 void oc_sema_result_destroy(OcSemaResult *res);
 
 const OcType *oc_sema_expr_type(const OcSemaResult *res, const OcExpr *expr);
 const OcSymbol *oc_sema_expr_symbol(const OcSemaResult *res, const OcExpr *expr);
 const OcType *oc_sema_item_type(const OcSemaResult *res, const OcItem *item);
 const OcType *oc_sema_stmt_type(const OcSemaResult *res, const OcStmt *stmt);
+bool oc_sema_expr_const_u64(const OcSemaResult *res, const OcExpr *expr, uint64_t *out_val);
 
 void oc_sema_format_unsafe_audit(const OcSemaResult *res, OcStrBuf *out);
 void oc_sema_print_unsafe_audit(const OcSemaResult *res, FILE *stream);

@@ -7,6 +7,7 @@
 #include "common/str.h"
 #include "frontend/ast.h"
 #include "frontend/lexer.h"
+#include "frontend/loader.h"
 #include "frontend/parser.h"
 #include "ir/ir.h"
 #include "ir/ir_lower.h"
@@ -20,6 +21,8 @@
 typedef struct {
     const char *input_path;
     const char *output_path;
+    const char *search_paths[32];
+    size_t search_path_count;
     bool dump_tokens;
     bool dump_ast;
     bool dump_ir;
@@ -41,6 +44,7 @@ static void print_usage(FILE *stream) {
             "\n"
             "Options:\n"
             "  -o <path>           Write output binary (or assembly with -S) to <path>\n"
+            "  -I <dir>            Add a module import search directory (repeatable)\n"
             "  -O0, -O1, -O2       Set optimization level (default: -O0)\n"
             "  -S                  Emit x86-64 assembly (.s) instead of linking a binary\n"
             "  --target <abi>      Target ABI: win64 or sysv (default: host)\n"
@@ -130,6 +134,29 @@ static bool parse_args(int argc, char **argv, OcCliOptions *opts, OcDiagEngine *
             opts->output_path = argv[++i];
             continue;
         }
+        if (strcmp(arg, "-I") == 0) {
+            if (i + 1 >= argc) {
+                oc_diag_report(diag, OC_DIAG_ERROR, NULL, oc_span_make(0, 0),
+                               "missing directory path after '-I'");
+                return false;
+            }
+            if (opts->search_path_count >= OC_ARRAY_LEN(opts->search_paths)) {
+                oc_diag_report(diag, OC_DIAG_ERROR, NULL, oc_span_make(0, 0),
+                               "too many '-I' search directories (maximum 32)");
+                return false;
+            }
+            opts->search_paths[opts->search_path_count++] = argv[++i];
+            continue;
+        }
+        if (strncmp(arg, "-I", 2u) == 0 && arg[2] != '\0') {
+            if (opts->search_path_count >= OC_ARRAY_LEN(opts->search_paths)) {
+                oc_diag_report(diag, OC_DIAG_ERROR, NULL, oc_span_make(0, 0),
+                               "too many '-I' search directories (maximum 32)");
+                return false;
+            }
+            opts->search_paths[opts->search_path_count++] = arg + 2;
+            continue;
+        }
         if (arg[0] == '-') {
             oc_diag_report(diag, OC_DIAG_ERROR, NULL, oc_span_make(0, 0),
                            "unknown option '%s'", arg);
@@ -181,44 +208,43 @@ int main(int argc, char **argv) {
                        "input file '%s' does not have a '.oct' extension", opts.input_path);
     }
 
-    OcSourceFile src;
-    OcFileError err = oc_source_load(opts.input_path, &src);
-    if (err != OC_FILE_OK) {
-        oc_diag_report(&diag, OC_DIAG_ERROR, NULL, oc_span_make(0, 0),
-                       "could not open '%s': %s", opts.input_path, oc_file_error_str(err));
-        oc_diag_print_all(&diag, stderr);
-        oc_diag_destroy(&diag);
-        return 1;
-    }
-
-    OcTokenList tokens;
-    oc_token_list_init(&tokens);
-    if (!oc_lexer_tokenize_parallel(&src, &diag, &tokens, 0u)) {
-        oc_diag_report(&diag, OC_DIAG_ERROR, NULL, oc_span_make(0, 0),
-                       "out of memory while tokenizing '%s'", src.path);
-        oc_diag_print_all(&diag, stderr);
-        oc_token_list_free(&tokens);
-        oc_source_free(&src);
-        oc_diag_destroy(&diag);
-        return 1;
-    }
-
-    if (opts.dump_tokens) {
-        oc_diag_print_all(&diag, stderr);
-        for (size_t i = 0; i < tokens.count; i++) {
-            oc_token_dump(&tokens.items[i], &src, stdout);
+    if (opts.dump_tokens || opts.dump_ast) {
+        OcSourceFile src;
+        OcFileError err = oc_source_load(opts.input_path, &src);
+        if (err != OC_FILE_OK) {
+            oc_diag_report(&diag, OC_DIAG_ERROR, NULL, oc_span_make(0, 0),
+                           "could not open '%s': %s", opts.input_path, oc_file_error_str(err));
+            oc_diag_print_all(&diag, stderr);
+            oc_diag_destroy(&diag);
+            return 1;
         }
-        int code = oc_diag_has_errors(&diag) ? 1 : 0;
-        oc_token_list_free(&tokens);
-        oc_source_free(&src);
-        oc_diag_destroy(&diag);
-        return code;
-    }
 
-    OcModule mod;
-    oc_parse_module(&src, &tokens, &diag, &mod);
+        OcTokenList tokens;
+        oc_token_list_init(&tokens);
+        if (!oc_lexer_tokenize_parallel(&src, &diag, &tokens, 0u)) {
+            oc_diag_report(&diag, OC_DIAG_ERROR, NULL, oc_span_make(0, 0),
+                           "out of memory while tokenizing '%s'", src.path);
+            oc_diag_print_all(&diag, stderr);
+            oc_token_list_free(&tokens);
+            oc_source_free(&src);
+            oc_diag_destroy(&diag);
+            return 1;
+        }
 
-    if (opts.dump_ast) {
+        if (opts.dump_tokens) {
+            oc_diag_print_all(&diag, stderr);
+            for (size_t i = 0; i < tokens.count; i++) {
+                oc_token_dump(&tokens.items[i], &src, stdout);
+            }
+            int code = oc_diag_has_errors(&diag) ? 1 : 0;
+            oc_token_list_free(&tokens);
+            oc_source_free(&src);
+            oc_diag_destroy(&diag);
+            return code;
+        }
+
+        OcModule mod;
+        oc_parse_module(&src, &tokens, &diag, &mod);
         oc_diag_print_all(&diag, stderr);
         oc_ast_dump_module(&mod, stdout);
         int exit_code = oc_diag_has_errors(&diag) ? 1 : 0;
@@ -229,17 +255,24 @@ int main(int argc, char **argv) {
         return exit_code;
     }
 
+    OcLoadOptions load_opts = {
+        .search_paths = opts.search_paths,
+        .search_path_count = opts.search_path_count
+    };
+    OcProgram prog;
+    bool loaded = oc_program_load(opts.input_path, &load_opts, &diag, &prog);
+
     OcSemaResult sema;
     bool ran_sema = false;
-    if (!oc_diag_has_errors(&diag)) {
-        oc_sema_analyze(&mod, &diag, &sema);
+    if (loaded && !oc_diag_has_errors(&diag)) {
+        oc_sema_analyze_program(&prog, &diag, &sema);
         ran_sema = true;
     }
 
     OcIrModule ir;
     bool ran_ir = false;
     if (ran_sema && !oc_diag_has_errors(&diag)) {
-        if (oc_ir_lower_module(&mod, &sema, &diag, &ir)) {
+        if (oc_ir_lower_program(&prog, &sema, &diag, &ir)) {
             oc_ir_optimize_module(&ir, opts.opt_level, NULL, &diag);
         }
         ran_ir = true;
@@ -254,8 +287,10 @@ int main(int argc, char **argv) {
     } else if (opts.check_only) {
         oc_diag_print_all(&diag, stderr);
         if (!oc_diag_has_errors(&diag)) {
-            printf("oc: checked '%s' (%zu functions, -O%d)\n",
-                   src.path, ran_ir ? ir.fn_count : 0u, (int)opts.opt_level);
+            printf("oc: checked '%s' (%zu module%s, %zu functions, -O%d)\n",
+                   opts.input_path, prog.module_count,
+                   prog.module_count == 1u ? "" : "s",
+                   ran_ir ? ir.fn_count : 0u, (int)opts.opt_level);
         }
     } else if (ran_ir && !oc_diag_has_errors(&diag)) {
         OcStrBuf asm_buf;
@@ -308,9 +343,7 @@ int main(int argc, char **argv) {
     if (ran_sema) {
         oc_sema_result_destroy(&sema);
     }
-    oc_module_destroy(&mod);
-    oc_token_list_free(&tokens);
-    oc_source_free(&src);
+    oc_program_destroy(&prog);
     oc_diag_destroy(&diag);
     return exit_code;
 }

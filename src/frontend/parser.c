@@ -218,6 +218,7 @@ static bool is_stmt_sync_token(OcTokenKind k) {
         case OC_TOK_KW_BREAK:
         case OC_TOK_KW_CONTINUE:
         case OC_TOK_KW_UNSAFE:
+        case OC_TOK_KW_WITH:
         case OC_TOK_KW_FN:
         case OC_TOK_KW_STRUCT:
         case OC_TOK_KW_ENUM:
@@ -1335,6 +1336,22 @@ static OcStmt *parse_stmt(OcParser *p) {
             OcSpan end_sp = body != NULL ? body->span : prev_tok(p).span;
             OcStmt *st = alloc_stmt(p, OC_STMT_UNSAFE, oc_span_merge(t.span, end_sp));
             st->as.unsafe_stmt.body = body;
+            return st;
+        }
+
+        case OC_TOK_KW_WITH: {
+            advance_tok(p);
+            OcIdent binding;
+            expect_ident(p, &binding);
+            expect_tok(p, OC_TOK_EQ, "'='");
+            skip_newlines(p);
+            OcExpr *init = parse_expr_no_struct(p);
+            OcStmt *body = parse_block(p);
+            OcSpan end_sp = body != NULL ? body->span : prev_tok(p).span;
+            OcStmt *st = alloc_stmt(p, OC_STMT_WITH, oc_span_merge(t.span, end_sp));
+            st->as.with_stmt.binding_name = binding;
+            st->as.with_stmt.init = init;
+            st->as.with_stmt.body = body;
             return st;
         }
 

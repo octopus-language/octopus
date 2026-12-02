@@ -425,6 +425,11 @@ static void dump_stmt(const OcStmt *stmt, FILE *out, int depth) {
             fputs("Unsafe\n", out);
             dump_stmt(stmt->as.unsafe_stmt.body, out, depth + 1);
             break;
+        case OC_STMT_WITH:
+            fprintf(out, "With(" OC_STR_FMT ")\n", OC_STR_ARG(stmt->as.with_stmt.binding_name.name));
+            dump_expr(stmt->as.with_stmt.init, out, depth + 1);
+            dump_stmt(stmt->as.with_stmt.body, out, depth + 1);
+            break;
         case OC_STMT_ASSIGN:
             fprintf(out, "Assign(%s)\n", oc_assign_op_str(stmt->as.assign.op));
             dump_expr(stmt->as.assign.lhs, out, depth + 1);

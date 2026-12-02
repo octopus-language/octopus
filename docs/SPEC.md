@@ -355,6 +355,25 @@ fn process_file(path: str) -> !void {
 }
 ```
 
+### 6.6 Scoped Arenas & Resources (`with`)
+
+`with name = expr { ... }` binds a mutable scoped resource (such as `std.mem.Arena` or `std.vec.VecI64`) for the lifetime of the block, automatically invokes `name.deinit()` on every exit path (normal exit, `return`, `break`, `continue`, or error propagation), and statically rejects any reference or slice allocated from `name` that attempts to escape the `with` block:
+
+```octopus
+import std.mem as mem
+
+fn scratch_sum() -> i64 {
+    with arena = mem.Arena.new(4096) {
+        if let buf = arena.alloc_i64(4) {
+            buf[0] = 10
+            buf[1] = 32
+            return buf[0] + buf[1] // ok: integer value copy; arena.deinit() runs before return
+        }
+    }
+    return 0
+}
+```
+
 ---
 
 ## 7. Memory & Safety Model
@@ -413,6 +432,7 @@ Block          = "{" { Stmt } "}" ;
 Stmt           = LetStmt
                | VarStmt
                | ConstDecl
+               | WithStmt
                | ReturnStmt
                | DeferStmt
                | IfStmt
@@ -427,6 +447,7 @@ Stmt           = LetStmt
 
 LetStmt        = "let" Ident [ ":" Type ] "=" Expr Term ;
 VarStmt        = "var" Ident [ ":" Type ] [ "=" Expr ] Term ;
+WithStmt       = "with" Ident "=" Expr Block ;
 ReturnStmt     = "return" [ Expr ] Term ;
 DeferStmt      = ( "defer" | "errdefer" ) ( Block | Stmt ) ;
 BreakStmt      = "break" Term ;

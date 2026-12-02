@@ -1,0 +1,75 @@
+// Standard I/O module for Octopus.
+
+extern "C" fn putchar(c: i32) -> i32
+
+pub fn putc(b: u8) {
+    unsafe {
+        let _ = putchar(b as i32)
+    }
+}
+
+pub fn print(s: str) {
+    for i in 0..s.len {
+        putc(s[i])
+    }
+}
+
+pub fn println(s: str) {
+    print(s)
+    putc('\n')
+}
+
+pub fn print_u64(n: u64) {
+    if n == 0 {
+        putc('0')
+        return
+    }
+    var digits: [24]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                          0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    var count: usize = 0
+    var cur: u64 = n
+    while cur > 0 {
+        let d: u64 = cur % 10
+        digits[count] = (48 + d) as u8
+        count += 1
+        cur = cur / 10
+    }
+    var i: usize = count
+    while i > 0 {
+        i -= 1
+        putc(digits[i])
+    }
+}
+
+pub fn println_u64(n: u64) {
+    print_u64(n)
+    putc('\n')
+}
+
+pub fn print_i64(n: i64) {
+    if n < 0 {
+        putc('-')
+        let mag: u64 = (0 as u64) -% (n as u64)
+        print_u64(mag)
+    } else {
+        print_u64(n as u64)
+    }
+}
+
+pub fn println_i64(n: i64) {
+    print_i64(n)
+    putc('\n')
+}
+
+pub fn print_bool(b: bool) {
+    if b {
+        print("true")
+    } else {
+        print("false")
+    }
+}
+
+pub fn println_bool(b: bool) {
+    print_bool(b)
+    putc('\n')
+}

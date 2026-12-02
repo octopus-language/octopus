@@ -49,6 +49,7 @@ add_library(oc_core STATIC
     src/frontend/lexer.c
     src/frontend/ast.c
     src/frontend/parser.c
+    src/frontend/loader.c
     src/sema/type.c
     src/sema/symtab.c
     src/sema/sema.c
@@ -96,8 +97,10 @@ if(BUILD_TESTING)
         tests/test_sema.c
         tests/test_ir.c
         tests/test_backend.c
+        tests/test_modules.c
     )
     target_link_libraries(oc_tests PRIVATE oc_core oc_warnings)
     target_include_directories(oc_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    target_compile_definitions(oc_tests PRIVATE OC_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     add_test(NAME oc_unit_tests COMMAND oc_tests)
 endif()
