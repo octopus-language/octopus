@@ -1187,6 +1187,15 @@ static OcValId lower_expr(OcLowerCtx *c, const OcExpr *expr) {
             return res;
         }
 
+        case OC_EXPR_COMPTIME: {
+            uint64_t val = 0;
+            oc_sema_expr_const_u64(c->sema, expr, &val);
+            if (ty->kind == OC_TY_BOOL) {
+                return oc_ir_emit_const_bool(c->fn, c->cur_bb, c->types->ty_bool, val != 0u);
+            }
+            return oc_ir_emit_const_int(c->fn, c->cur_bb, ty, val);
+        }
+
         case OC_EXPR_SIZEOF:
         case OC_EXPR_ALIGNOF: {
             uint64_t val = 0;
@@ -1465,6 +1474,13 @@ static void lower_match_stmt(OcLowerCtx *c, const OcStmt *stmt) {
 static void lower_stmt(OcLowerCtx *c, const OcStmt *stmt) {
     if (stmt == NULL || oc_ir_block_is_terminated(c->fn, c->cur_bb)) {
         return;
+    }
+
+    OcBlockId start_bb = c->cur_bb;
+    size_t start_inst = c->fn->blocks[start_bb].inst_count;
+    uint32_t stmt_line = 0;
+    if (c->ir != NULL && c->ir->source != NULL) {
+        stmt_line = oc_source_line_col(c->ir->source, stmt->span.start).line;
     }
 
     switch (stmt->kind) {
@@ -1765,9 +1781,31 @@ static void lower_stmt(OcLowerCtx *c, const OcStmt *stmt) {
             break;
         }
 
+        case OC_STMT_COMPTIME_IF:
+            if (oc_sema_comptime_if_taken(c->sema, stmt)) {
+                c->scope_depth++;
+                lower_block_body(c, stmt->as.comptime_if.then_block);
+                pop_scope(c, true);
+            } else if (stmt->as.comptime_if.else_branch != NULL) {
+                lower_stmt(c, stmt->as.comptime_if.else_branch);
+            }
+            break;
+
+        case OC_STMT_COMPTIME_ASSERT:
+            break;
+
         case OC_STMT_EXPR:
             lower_expr(c, stmt->as.expr_stmt.expr);
             break;
+    }
+
+    if (stmt_line > 0 && start_bb < c->fn->block_count) {
+        OcIrBlock *blk = &c->fn->blocks[start_bb];
+        for (size_t k = start_inst; k < blk->inst_count; k++) {
+            if (blk->insts[k].debug_line == 0) {
+                blk->insts[k].debug_line = stmt_line;
+            }
+        }
     }
 }
 

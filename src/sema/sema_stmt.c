@@ -1,4 +1,5 @@
 #include "sema/sema_internal.h"
+#include "sema/comptime.h"
 
 #include <string.h>
 
@@ -1419,6 +1420,55 @@ void oc_sema_check_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
 
             oc_flow_release_scope_borrows(ctx, with_depth);
             ctx->scope = prev_scope;
+            break;
+        }
+
+        case OC_STMT_COMPTIME_IF: {
+            OcExprInfo ci = oc_sema_check_expr_rvalue(ctx, stmt->as.comptime_if.cond, ctx->res->types.ty_bool);
+            if (!oc_type_is_error(ci.type) && ci.type->kind != OC_TY_BOOL) {
+                oc_sema_report_type_mismatch(ctx, stmt->as.comptime_if.cond->span, "'comptime if' condition",
+                                             ctx->res->types.ty_bool, ci.type);
+            }
+            OcConstVal cv;
+            memset(&cv, 0, sizeof(cv));
+            bool taken = false;
+            if (oc_comptime_eval_expr(ctx, stmt->as.comptime_if.cond, &cv)) {
+                taken = (cv.kind == OC_CONST_BOOL) ? cv.bool_val : (cv.u64_val != 0u);
+            }
+            uint64_t *stored = OC_ARENA_NEW(&ctx->res->arena, uint64_t);
+            OC_ASSERT(stored != NULL);
+            *stored = taken ? 1u : 0u;
+            oc_ptrmap_put(&ctx->res->expr_consts, &ctx->res->arena, stmt, stored);
+            if (taken) {
+                if (stmt->as.comptime_if.then_block != NULL) {
+                    oc_sema_check_block(ctx, stmt->as.comptime_if.then_block, OC_SCOPE_BLOCK);
+                }
+            } else if (stmt->as.comptime_if.else_branch != NULL) {
+                oc_sema_check_stmt(ctx, stmt->as.comptime_if.else_branch);
+            }
+            break;
+        }
+
+        case OC_STMT_COMPTIME_ASSERT: {
+            OcExprInfo ci = oc_sema_check_expr_rvalue(ctx, stmt->as.comptime_assert.cond, ctx->res->types.ty_bool);
+            if (!oc_type_is_error(ci.type) && ci.type->kind != OC_TY_BOOL) {
+                oc_sema_report_type_mismatch(ctx, stmt->as.comptime_assert.cond->span, "'comptime assert' condition",
+                                             ctx->res->types.ty_bool, ci.type);
+                break;
+            }
+            OcConstVal cv;
+            memset(&cv, 0, sizeof(cv));
+            if (oc_comptime_eval_expr(ctx, stmt->as.comptime_assert.cond, &cv)) {
+                bool ok = (cv.kind == OC_CONST_BOOL) ? cv.bool_val : (cv.u64_val != 0u);
+                if (!ok) {
+                    if (stmt->as.comptime_assert.has_msg) {
+                        oc_sema_error(ctx, stmt->span, "comptime assertion failed: " OC_STR_FMT,
+                                      OC_STR_ARG(stmt->as.comptime_assert.msg));
+                    } else {
+                        oc_sema_error(ctx, stmt->span, "comptime assertion failed");
+                    }
+                }
+            }
             break;
         }
 

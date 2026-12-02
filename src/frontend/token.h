@@ -58,6 +58,7 @@ typedef enum {
     OC_TOK_KW_CATCH,
     OC_TOK_KW_ORELSE,
     OC_TOK_KW_UNSAFE,
+    OC_TOK_KW_COMPTIME,
     OC_TOK_KW_SIZEOF,
     OC_TOK_KW_ALIGNOF,
     OC_TOK_KW_AND,

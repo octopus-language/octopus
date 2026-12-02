@@ -89,6 +89,7 @@ OcTokenKind oc_keyword_lookup(const char *s, size_t len) {
 
         case 8u:
             if (s[0] == 'c' && memcmp(s + 1, "ontinue", 7u) == 0) return OC_TOK_KW_CONTINUE;
+            if (s[0] == 'c' && memcmp(s + 1, "omptime", 7u) == 0) return OC_TOK_KW_COMPTIME;
             if (s[0] == 'e' && memcmp(s + 1, "rrdefer", 7u) == 0) return OC_TOK_KW_ERRDEFER;
             return OC_TOK_IDENT;
 
@@ -146,6 +147,7 @@ const char *oc_token_kind_name(OcTokenKind kind) {
         case OC_TOK_KW_CATCH:      return "KW_CATCH";
         case OC_TOK_KW_ORELSE:     return "KW_ORELSE";
         case OC_TOK_KW_UNSAFE:     return "KW_UNSAFE";
+        case OC_TOK_KW_COMPTIME:   return "KW_COMPTIME";
         case OC_TOK_KW_SIZEOF:     return "KW_SIZEOF";
         case OC_TOK_KW_ALIGNOF:    return "KW_ALIGNOF";
         case OC_TOK_KW_AND:        return "KW_AND";

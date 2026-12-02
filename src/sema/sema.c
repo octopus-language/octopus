@@ -775,10 +775,13 @@ static void pass2_resolve_signatures(OcSemaCtx *ctx) {
     OcArena *arena = &ctx->res->arena;
     OcTypeTable *tt = &ctx->res->types;
 
-    /* 2a: Resolve top-level constants first so array lengths & @align can use them */
+    /* 2a: Resolve non-comptime top-level constants first so array lengths & @align can use them */
     for (size_t i = 0; i < ctx->mod->item_count; i++) {
         const OcItem *item = ctx->mod->items[i];
         if (item->kind != OC_ITEM_CONST) continue;
+        if (item->as.const_decl.value != NULL && item->as.const_decl.value->kind == OC_EXPR_COMPTIME) {
+            continue;
+        }
         OcSymbol *sym = oc_scope_lookup_local(ctx->cur_module_scope, item->as.const_decl.name.name);
         if (sym == NULL || sym->item_decl != item) continue;
 
@@ -963,6 +966,31 @@ static void pass2_resolve_signatures(OcSemaCtx *ctx) {
             }
         }
     }
+    /* 2e: Resolve deferred comptime top-level constants (after function & struct signatures are known) */
+    for (size_t i = 0; i < ctx->mod->item_count; i++) {
+        const OcItem *item = ctx->mod->items[i];
+        if (item->kind != OC_ITEM_CONST) continue;
+        OcSymbol *sym = oc_scope_lookup_local(ctx->cur_module_scope, item->as.const_decl.name.name);
+        if (sym == NULL || sym->item_decl != item || sym->is_resolved) continue;
+
+        OcType *ann_ty = item->as.const_decl.type_ann != NULL
+            ? oc_sema_resolve_type(ctx, item->as.const_decl.type_ann)
+            : NULL;
+
+        OcExprInfo init_info = oc_sema_check_expr_rvalue(ctx, item->as.const_decl.value, ann_ty);
+        if (ann_ty != NULL) {
+            oc_sema_check_coerce(ctx, item->as.const_decl.value, &init_info, ann_ty, "constant declaration");
+            sym->type = ann_ty;
+        } else {
+            sym->type = oc_sema_default_type(ctx, init_info.type);
+        }
+
+        if (init_info.is_const) {
+            sym->const_val = init_info.const_val;
+        }
+        sym->is_resolved = true;
+        oc_ptrmap_put(&ctx->res->item_types, arena, item, sym->type);
+    }
 }
 
 static void pass3_check_bodies(OcSemaCtx *ctx) {
@@ -1118,6 +1146,12 @@ bool oc_sema_expr_const_u64(const OcSemaResult *res, const OcExpr *expr, uint64_
     if (p == NULL) return false;
     if (out_val != NULL) *out_val = *p;
     return true;
+}
+
+bool oc_sema_comptime_if_taken(const OcSemaResult *res, const OcStmt *stmt) {
+    if (res == NULL || stmt == NULL) return false;
+    const uint64_t *p = (const uint64_t *)oc_ptrmap_get(&res->expr_consts, stmt);
+    return p != NULL && *p != 0u;
 }
 
 static void format_unsafe_ops(uint32_t flags, OcStrBuf *out) {

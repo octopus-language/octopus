@@ -1482,6 +1482,71 @@ bool oc_ir_pass_cfg_simplify(OcIrFn *fn, OcIrOptStats *stats) {
  * Optimization Pipeline Drivers
  * ========================================================================= */
 
+static bool run_tier1_cleanup(OcIrFn *fn, const OcTypeTable *types, OcIrOptStats *stats) {
+    bool any = false;
+    for (int iter = 0; iter < 4; iter++) {
+        bool c1 = oc_ir_pass_const_fold_and_simplify(fn, types, stats);
+        bool c2 = oc_ir_pass_dce(fn, stats);
+        bool c3 = oc_ir_pass_cfg_simplify(fn, stats);
+        if (!c1 && !c2 && !c3) break;
+        any = true;
+    }
+    return any;
+}
+
+static bool run_tier2_passes(OcIrFn *fn, const OcTypeTable *types,
+                             OcIrOptStats *stats, OcDiagEngine *verify_diag) {
+    if (oc_ir_pass_sroa(fn, stats)) {
+        oc_ir_pass_mem2reg(fn, stats);
+        run_tier1_cleanup(fn, types, stats);
+    }
+    if (verify_diag != NULL && !oc_ir_verify_fn(fn, verify_diag)) return false;
+
+    if (oc_ir_pass_tco(fn, stats)) {
+        oc_ir_pass_cfg_simplify(fn, stats);
+    }
+    if (verify_diag != NULL && !oc_ir_verify_fn(fn, verify_diag)) return false;
+
+    if (oc_ir_pass_escape_stack_promote(fn, types, stats)) {
+        run_tier1_cleanup(fn, types, stats);
+    }
+    if (verify_diag != NULL && !oc_ir_verify_fn(fn, verify_diag)) return false;
+
+    if (oc_ir_pass_sccp(fn, types, stats)) {
+        run_tier1_cleanup(fn, types, stats);
+    }
+    if (verify_diag != NULL && !oc_ir_verify_fn(fn, verify_diag)) return false;
+
+    if (oc_ir_pass_gvn(fn, stats)) {
+        run_tier1_cleanup(fn, types, stats);
+    }
+    if (verify_diag != NULL && !oc_ir_verify_fn(fn, verify_diag)) return false;
+
+    if (oc_ir_pass_licm(fn, stats)) {
+        run_tier1_cleanup(fn, types, stats);
+    }
+    if (verify_diag != NULL && !oc_ir_verify_fn(fn, verify_diag)) return false;
+
+    if (oc_ir_pass_iv_simplify(fn, stats)) {
+        run_tier1_cleanup(fn, types, stats);
+    }
+    if (verify_diag != NULL && !oc_ir_verify_fn(fn, verify_diag)) return false;
+
+    if (oc_ir_pass_value_range(fn, stats)) {
+        oc_ir_pass_dce(fn, stats);
+        oc_ir_pass_cfg_simplify(fn, stats);
+    }
+    if (verify_diag != NULL && !oc_ir_verify_fn(fn, verify_diag)) return false;
+
+    if (oc_ir_pass_auto_vectorize(fn, stats)) {
+        oc_ir_pass_dce(fn, stats);
+        oc_ir_pass_cfg_simplify(fn, stats);
+    }
+    if (verify_diag != NULL && !oc_ir_verify_fn(fn, verify_diag)) return false;
+
+    return true;
+}
+
 bool oc_ir_optimize_fn(OcIrFn *fn, const OcTypeTable *types, OcOptLevel level,
                        OcIrOptStats *stats, OcDiagEngine *verify_diag) {
     if (fn == NULL || fn->is_extern || level == OC_OPT_O0) {
@@ -1489,31 +1554,18 @@ bool oc_ir_optimize_fn(OcIrFn *fn, const OcTypeTable *types, OcOptLevel level,
     }
 
     /* Tier 1 (-O1 and above) */
+    if (level >= OC_OPT_O2) {
+        oc_ir_pass_sroa(fn, stats);
+    }
     oc_ir_pass_mem2reg(fn, stats);
     if (verify_diag != NULL && !oc_ir_verify_fn(fn, verify_diag)) return false;
 
-    for (int iter = 0; iter < 4; iter++) {
-        bool c1 = oc_ir_pass_const_fold_and_simplify(fn, types, stats);
-        bool c2 = oc_ir_pass_dce(fn, stats);
-        bool c3 = oc_ir_pass_cfg_simplify(fn, stats);
-        if (!c1 && !c2 && !c3) break;
-    }
+    run_tier1_cleanup(fn, types, stats);
     if (verify_diag != NULL && !oc_ir_verify_fn(fn, verify_diag)) return false;
 
     /* Tier 2 (-O2) */
     if (level >= OC_OPT_O2) {
-        if (oc_ir_pass_sccp(fn, types, stats)) {
-            oc_ir_pass_const_fold_and_simplify(fn, types, stats);
-            oc_ir_pass_dce(fn, stats);
-            oc_ir_pass_cfg_simplify(fn, stats);
-        }
-        if (verify_diag != NULL && !oc_ir_verify_fn(fn, verify_diag)) return false;
-
-        if (oc_ir_pass_value_range(fn, stats)) {
-            oc_ir_pass_dce(fn, stats);
-            oc_ir_pass_cfg_simplify(fn, stats);
-        }
-        if (verify_diag != NULL && !oc_ir_verify_fn(fn, verify_diag)) return false;
+        if (!run_tier2_passes(fn, types, stats, verify_diag)) return false;
     }
 
     return true;
@@ -1526,6 +1578,20 @@ bool oc_ir_optimize_module(OcIrModule *mod, OcOptLevel level,
     for (size_t i = 0; i < mod->fn_count; i++) {
         if (!oc_ir_optimize_fn(mod->fns[i], mod->types, level, stats, verify_diag)) {
             ok = false;
+        }
+    }
+    if (ok && level >= OC_OPT_O2) {
+        if (oc_ir_pass_inline(mod, stats)) {
+            for (size_t i = 0; i < mod->fn_count; i++) {
+                OcIrFn *fn = mod->fns[i];
+                if (fn->is_extern) continue;
+                oc_ir_pass_sroa(fn, stats);
+                oc_ir_pass_mem2reg(fn, stats);
+                run_tier1_cleanup(fn, mod->types, stats);
+                if (!run_tier2_passes(fn, mod->types, stats, verify_diag)) {
+                    ok = false;
+                }
+            }
         }
     }
     return ok;

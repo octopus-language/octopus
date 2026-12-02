@@ -10,9 +10,18 @@ typedef struct {
     size_t functions_emitted;
     size_t regs_assigned;
     size_t spills;
+    size_t copies_coalesced;
     size_t lea_folded;
     size_t cmp_branch_fused;
+    size_t div_strength_reduced;
+    size_t peephole_edits;
+    size_t simd_loops_emitted;
 } OcCodegenStats;
+
+typedef struct {
+    bool emit_debug_info;
+    bool disable_peephole;
+} OcCodegenOptions;
 
 /*
  * Emits Intel-syntax x86-64 GNU assembly (`.intel_syntax noprefix`) for `mod`
@@ -20,5 +29,9 @@ typedef struct {
  */
 bool oc_x64_emit_module(const OcIrModule *mod, OcTargetKind target_kind,
                         OcStrBuf *out_asm, OcCodegenStats *stats, OcDiagEngine *diag);
+
+bool oc_x64_emit_module_ex(const OcIrModule *mod, OcTargetKind target_kind,
+                           const OcCodegenOptions *opts, OcStrBuf *out_asm,
+                           OcCodegenStats *stats, OcDiagEngine *diag);
 
 #endif /* OC_BACKEND_X64_CODEGEN_H */

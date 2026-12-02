@@ -77,6 +77,7 @@ const OcSymbol *oc_sema_expr_symbol(const OcSemaResult *res, const OcExpr *expr)
 const OcType *oc_sema_item_type(const OcSemaResult *res, const OcItem *item);
 const OcType *oc_sema_stmt_type(const OcSemaResult *res, const OcStmt *stmt);
 bool oc_sema_expr_const_u64(const OcSemaResult *res, const OcExpr *expr, uint64_t *out_val);
+bool oc_sema_comptime_if_taken(const OcSemaResult *res, const OcStmt *stmt);
 
 void oc_sema_format_unsafe_audit(const OcSemaResult *res, OcStrBuf *out);
 void oc_sema_print_unsafe_audit(const OcSemaResult *res, FILE *stream);

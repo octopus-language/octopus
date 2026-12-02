@@ -37,6 +37,7 @@ typedef struct {
 
     size_t regs_assigned;
     size_t spills;
+    size_t copies_coalesced;
 } OcRegAllocResult;
 
 void oc_regalloc_run(const OcIrFn *fn, const OcTargetInfo *target, OcRegAllocResult *out);

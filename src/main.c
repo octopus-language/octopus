@@ -1,6 +1,7 @@
 #include "backend/driver.h"
 #include "backend/target.h"
 #include "backend/x64_codegen.h"
+#include "backend/x64_obj.h"
 #include "common/common.h"
 #include "common/diag.h"
 #include "common/fs.h"
@@ -13,6 +14,8 @@
 #include "ir/ir_lower.h"
 #include "ir/ir_opt.h"
 #include "sema/sema.h"
+#include "tools/fmt.h"
+#include "tools/test_runner.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -28,6 +31,8 @@ typedef struct {
     bool dump_ir;
     bool dump_asm;
     bool emit_asm;
+    bool emit_obj;
+    bool emit_debug_info;
     bool check_only;
     bool audit_unsafe;
     OcOptLevel opt_level;
@@ -39,14 +44,18 @@ typedef struct {
 static void print_usage(FILE *stream) {
     fprintf(stream,
             "Usage: oc [options] <source.oct>\n"
+            "       oc test [options] <source.oct>\n"
+            "       oc fmt [options] <source.oct>\n"
             "\n"
             "The Octopus Programming Language Compiler\n"
             "\n"
             "Options:\n"
-            "  -o <path>           Write output binary (or assembly with -S) to <path>\n"
+            "  -o <path>           Write output binary, object (-c), or assembly (-S) to <path>\n"
             "  -I <dir>            Add a module import search directory (repeatable)\n"
             "  -O0, -O1, -O2       Set optimization level (default: -O0)\n"
+            "  -c                  Emit native object file (.obj / .o) without linking\n"
             "  -S                  Emit x86-64 assembly (.s) instead of linking a binary\n"
+            "  -g                  Emit debug line information\n"
             "  --target <abi>      Target ABI: win64 or sysv (default: host)\n"
             "  --check             Type-check and verify IR without emitting a binary\n"
             "  --dump-tokens       Print the lexed token stream and exit\n"
@@ -90,6 +99,14 @@ static bool parse_args(int argc, char **argv, OcCliOptions *opts, OcDiagEngine *
         }
         if (strcmp(arg, "-S") == 0) {
             opts->emit_asm = true;
+            continue;
+        }
+        if (strcmp(arg, "-c") == 0) {
+            opts->emit_obj = true;
+            continue;
+        }
+        if (strcmp(arg, "-g") == 0) {
+            opts->emit_debug_info = true;
             continue;
         }
         if (strcmp(arg, "--check") == 0) {
@@ -174,6 +191,13 @@ static bool parse_args(int argc, char **argv, OcCliOptions *opts, OcDiagEngine *
 }
 
 int main(int argc, char **argv) {
+    if (argc >= 2 && strcmp(argv[1], "fmt") == 0) {
+        return oc_cmd_fmt(argc - 2, argv + 2);
+    }
+    if (argc >= 2 && strcmp(argv[1], "test") == 0) {
+        return oc_cmd_test(argc - 2, argv + 2);
+    }
+
     OcDiagEngine diag;
     oc_diag_init(&diag);
 
@@ -295,7 +319,11 @@ int main(int argc, char **argv) {
     } else if (ran_ir && !oc_diag_has_errors(&diag)) {
         OcStrBuf asm_buf;
         oc_strbuf_init(&asm_buf);
-        oc_x64_emit_module(&ir, opts.target, &asm_buf, NULL, &diag);
+        OcCodegenOptions cg_opts = {
+            .emit_debug_info = opts.emit_debug_info,
+            .disable_peephole = false
+        };
+        oc_x64_emit_module_ex(&ir, opts.target, &cg_opts, &asm_buf, NULL, &diag);
 
         if (opts.dump_asm) {
             oc_diag_print_all(&diag, stderr);
@@ -314,6 +342,22 @@ int main(int argc, char **argv) {
                 out_path = oc_strbuf_cstr(&out_path_buf);
             }
             oc_write_text_file(out_path, oc_strbuf_as_str(&asm_buf), &diag);
+            oc_diag_print_all(&diag, stderr);
+            oc_strbuf_free(&out_path_buf);
+        } else if (opts.emit_obj) {
+            OcStrBuf out_path_buf;
+            oc_strbuf_init(&out_path_buf);
+            const char *out_path = opts.output_path;
+            if (out_path == NULL) {
+                OcStr p = oc_str_from_cstr(opts.input_path);
+                if (oc_str_ends_with(p, OC_STR_LIT(".oct"))) {
+                    p = oc_str_slice(p, 0u, p.len - 4u);
+                }
+                oc_strbuf_push_str(&out_path_buf, p);
+                oc_strbuf_push_cstr(&out_path_buf, opts.target == OC_TARGET_WIN64 ? ".obj" : ".o");
+                out_path = oc_strbuf_cstr(&out_path_buf);
+            }
+            oc_x64_assemble_to_object(oc_strbuf_as_str(&asm_buf), opts.target, out_path, &diag);
             oc_diag_print_all(&diag, stderr);
             oc_strbuf_free(&out_path_buf);
         } else {

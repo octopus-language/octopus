@@ -18,7 +18,7 @@ Source files are UTF-8 encoded with the `.oct` extension.
 | --- | --- |
 | Declarations | `fn`, `let`, `var`, `const`, `struct`, `enum`, `error`, `type`, `import`, `pub`, `extern` |
 | Control Flow | `if`, `else`, `match`, `for`, `in`, `while`, `loop`, `break`, `continue`, `return`, `defer`, `errdefer`, `with` |
-| Values & Ops | `true`, `false`, `null`, `self`, `mut`, `as`, `try`, `catch`, `orelse`, `unsafe`, `sizeof`, `alignof` |
+| Values & Ops | `true`, `false`, `null`, `self`, `mut`, `as`, `try`, `catch`, `orelse`, `unsafe`, `comptime`, `sizeof`, `alignof` |
 | Logical Words | `and`, `or`, `not` |
 
 Primitive type names (`i8`..`i64`, `u8`..`u64`, `isize`, `usize`, `f32`, `f64`, `bool`, `str`, `void`, `noreturn`) are predeclared in root scope.
@@ -200,6 +200,20 @@ fn scratch_sum() -> i64 {
 }
 ```
 
+#### Compile-Time Evaluation (`comptime`)
+**`comptime expr`** | Evaluates pure Octopus functions and expressions at compile time.\
+**`comptime if`** | Evaluates a condition at compile time and compiles only the taken branch.\
+**`comptime assert`** | Fails compilation with an optional message if the condition is false.
+
+```octopus
+fn fact(n: i64) -> i64 {
+    if n <= 1 { return 1 }
+    return n * fact(n - 1)
+}
+
+const FACT6: i64 = comptime fact(6)
+```
+
 ### Safety Guarantees
 ---
 **Immutability by default** | Bindings, pointers, and slices are immutable unless marked `var` or `mut`.\
@@ -234,7 +248,8 @@ Type           = "?" Type | "!" Type | "*" [ "mut" ] Type | "[*]" [ "mut" ] Type
                | "fn" "(" [ TypeList ] ")" [ "->" Type ] | PathType [ "!" Type ] ;
 
 Block          = "{" { Stmt } "}" ;
-Stmt           = LetStmt | VarStmt | ConstDecl | WithStmt | ReturnStmt | DeferStmt
+Stmt           = LetStmt | VarStmt | ConstDecl | WithStmt | ComptimeIfStmt
+               | ComptimeAssertStmt | ReturnStmt | DeferStmt
                | IfStmt | WhileStmt | ForStmt | LoopStmt | MatchStmt
                | BreakStmt | ContinueStmt | UnsafeBlock | ExprStmt ;
 

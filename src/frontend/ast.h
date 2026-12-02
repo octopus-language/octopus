@@ -97,6 +97,7 @@ typedef enum {
     OC_EXPR_CATCH,
     OC_EXPR_SIZEOF,
     OC_EXPR_ALIGNOF,
+    OC_EXPR_COMPTIME,
     OC_EXPR_GROUP
 } OcExprKind;
 
@@ -207,6 +208,9 @@ struct OcExpr {
         struct {
             OcExpr *inner;
         } group;
+        struct {
+            OcExpr *expr;
+        } comptime_expr;
     } as;
 };
 
@@ -259,6 +263,8 @@ typedef enum {
     OC_STMT_MATCH,
     OC_STMT_UNSAFE,
     OC_STMT_WITH,
+    OC_STMT_COMPTIME_IF,
+    OC_STMT_COMPTIME_ASSERT,
     OC_STMT_ASSIGN,
     OC_STMT_EXPR
 } OcStmtKind;
@@ -328,6 +334,16 @@ struct OcStmt {
             OcExpr *init;
             OcStmt *body;
         } with_stmt;
+        struct {
+            OcExpr *cond;
+            OcStmt *then_block;
+            OcStmt *else_branch;
+        } comptime_if;
+        struct {
+            OcExpr *cond;
+            OcStr msg;
+            bool has_msg;
+        } comptime_assert;
         struct {
             OcAssignOp op;
             OcExpr *lhs;

@@ -715,6 +715,15 @@ static OcExpr *parse_prefix_expr(OcParser *p, bool allow_struct_lit) {
             return e;
         }
 
+        case OC_TOK_KW_COMPTIME: {
+            advance_tok(p);
+            OcExpr *inner = parse_expr_bp(p, BP_UNARY, allow_struct_lit);
+            OcSpan end_sp = inner != NULL ? inner->span : t.span;
+            OcExpr *e = alloc_expr(p, OC_EXPR_COMPTIME, oc_span_merge(t.span, end_sp));
+            e->as.comptime_expr.expr = inner;
+            return e;
+        }
+
         case OC_TOK_LPAREN: {
             advance_tok(p);
             OcExpr *inner = parse_expr(p);
@@ -1355,10 +1364,61 @@ static OcStmt *parse_stmt(OcParser *p) {
             return st;
         }
 
+        case OC_TOK_KW_COMPTIME: {
+            OcToken next = peek_at(p, 1u);
+            if (next.kind == OC_TOK_KW_IF) {
+                advance_tok(p); /* comptime */
+                advance_tok(p); /* if */
+                OcExpr *cond = parse_expr_no_struct(p);
+                OcStmt *then_blk = parse_block(p);
+                OcStmt *else_br = NULL;
+                if (match_tok(p, OC_TOK_KW_ELSE)) {
+                    skip_newlines(p);
+                    if (peek(p).kind == OC_TOK_KW_COMPTIME || peek(p).kind == OC_TOK_KW_IF) {
+                        else_br = parse_stmt(p);
+                    } else {
+                        else_br = parse_block(p);
+                    }
+                }
+                OcSpan end_sp = else_br != NULL ? else_br->span : (then_blk != NULL ? then_blk->span : prev_tok(p).span);
+                OcStmt *st = alloc_stmt(p, OC_STMT_COMPTIME_IF, oc_span_merge(t.span, end_sp));
+                st->as.comptime_if.cond = cond;
+                st->as.comptime_if.then_block = then_blk;
+                st->as.comptime_if.else_branch = else_br;
+                return st;
+            }
+            if (next.kind == OC_TOK_IDENT && oc_str_eq_cstr(tok_text(p, next), "assert")) {
+                advance_tok(p); /* comptime */
+                advance_tok(p); /* assert */
+                expect_tok(p, OC_TOK_LPAREN, "'('");
+                OcExpr *cond = parse_expr(p);
+                OcStr msg = { 0 };
+                bool has_msg = false;
+                if (match_tok(p, OC_TOK_COMMA)) {
+                    skip_newlines(p);
+                    if (peek(p).kind == OC_TOK_STRING_LIT) {
+                        msg = tok_text(p, advance_tok(p));
+                        has_msg = true;
+                    }
+                }
+                expect_tok(p, OC_TOK_RPAREN, "')'");
+                OcSpan end_sp = prev_tok(p).span;
+                expect_term(p);
+                OcStmt *st = alloc_stmt(p, OC_STMT_COMPTIME_ASSERT, oc_span_merge(t.span, end_sp));
+                st->as.comptime_assert.cond = cond;
+                st->as.comptime_assert.msg = msg;
+                st->as.comptime_assert.has_msg = has_msg;
+                return st;
+            }
+            /* Otherwise fall through to expression statement (`comptime expr`) */
+            goto parse_default_expr_stmt;
+        }
+
         case OC_TOK_LBRACE:
             return parse_block(p);
 
-        default: {
+        default:
+        parse_default_expr_stmt: {
             OcExpr *expr = parse_expr(p);
             if (expr == NULL) {
                 synchronize_stmt(p);

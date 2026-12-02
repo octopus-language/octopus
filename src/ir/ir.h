@@ -91,6 +91,9 @@ typedef enum {
     OC_IR_NULL_CHECK,
     OC_IR_DIV_ZERO_CHECK,
 
+    /* Vectorized SIMD Loop Kernel (args: dst_ptr, a_ptr, b_ptr, len; imm_u64: elem OcIrOp) */
+    OC_IR_SIMD_BINOP,
+
     /* Calls */
     OC_IR_CALL,
     OC_IR_CALL_INDIRECT,
@@ -133,6 +136,7 @@ typedef struct {
     OcIrBranch br_true;
     OcIrBranch br_false;
 
+    uint32_t debug_line;
     bool is_dead;
 } OcIrInst;
 
@@ -180,6 +184,8 @@ typedef struct {
     size_t param_count;
     bool is_extern;
     OcStr abi;
+    const OcSourceFile *source;
+    uint32_t debug_line;
 
     OcIrSlot *slots;
     size_t slot_count;

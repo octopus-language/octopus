@@ -11,6 +11,7 @@ int main(void) {
     oc_register_ir_tests(&ctx);
     oc_register_backend_tests(&ctx);
     oc_register_module_tests(&ctx);
+    oc_register_opt_tooling_tests(&ctx);
 
     printf("\nSummary: %d/%d passed\n", ctx.total - ctx.failed, ctx.total);
     return ctx.failed == 0 ? 0 : 1;

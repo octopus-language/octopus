@@ -1,4 +1,5 @@
 #include "sema/sema_internal.h"
+#include "sema/comptime.h"
 
 #include <inttypes.h>
 #include <limits.h>
@@ -1943,6 +1944,27 @@ static OcExprInfo check_expr_impl(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
             ctx->scope = prev_scope;
             info.type = ok_ty;
             info.origin = origin;
+            break;
+        }
+
+        case OC_EXPR_COMPTIME: {
+            OcExprInfo inner = oc_sema_check_expr_rvalue(ctx, expr->as.comptime_expr.expr, expected);
+            info.type = inner.type;
+            if (!oc_type_is_error(inner.type)) {
+                OcConstVal cv;
+                memset(&cv, 0, sizeof(cv));
+                if (oc_comptime_eval_expr(ctx, expr->as.comptime_expr.expr, &cv)) {
+                    uint64_t bits = (cv.kind == OC_CONST_BOOL)
+                        ? (cv.bool_val ? 1u : 0u)
+                        : (cv.is_negative ? (uint64_t)cv.i64_val : cv.u64_val);
+                    uint64_t *stored = OC_ARENA_NEW(&ctx->res->arena, uint64_t);
+                    OC_ASSERT(stored != NULL);
+                    *stored = bits;
+                    oc_ptrmap_put(&ctx->res->expr_consts, &ctx->res->arena, expr, stored);
+                    info.is_const = true;
+                    info.const_val = cv;
+                }
+            }
             break;
         }
 

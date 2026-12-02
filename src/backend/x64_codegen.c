@@ -1,4 +1,5 @@
 #include "backend/x64_codegen.h"
+#include "backend/peephole.h"
 #include "backend/regalloc.h"
 
 #include <inttypes.h>
@@ -23,6 +24,8 @@ typedef struct {
     OcStrBuf *out;
     OcCodegenStats *stats;
     OcDiagEngine *diag;
+    bool emit_debug_info;
+    uint32_t last_debug_line;
 
     OcStrPoolEntry *strings;
     size_t string_count;
@@ -788,6 +791,153 @@ static void emit_inst(OcX64Ctx *cg, OcBlockId bid, const OcIrInst *inst, OcBlock
             uint32_t w = oc_type_scalar_bytes(inst->type);
             if (w < 4u) w = 4u;
             bool is_signed = oc_type_is_signed_int(inst->type);
+            uint64_t div_imm = 0;
+
+            /* Strength reduction for division/modulo by compile-time constant d >= 2 */
+            if (get_const_int(cg->fn, inst->op1, &div_imm)) {
+                int64_t simm = (w == 4u) ? (int64_t)(int32_t)(div_imm & UINT64_C(0xFFFFFFFF))
+                                         : (int64_t)div_imm;
+                uint64_t uimm = (w == 4u) ? (div_imm & UINT64_C(0xFFFFFFFF)) : div_imm;
+
+                /* 1. Unsigned power of two: shr / and */
+                if (!is_signed && uimm >= 2u && (uimm & (uimm - 1u)) == 0u) {
+                    uint32_t sh = 0;
+                    while ((uimm >> sh) > 1u) sh++;
+                    emit_load_val_to_reg(cg, inst->op0, OC_REG_RAX);
+                    if (inst->op == OC_IR_DIV) {
+                        oc_strbuf_push_fmt(cg->out, "    shr %s, %" PRIu32 "\n",
+                                           oc_x64_reg_name(OC_REG_RAX, w), sh);
+                    } else if (uimm - 1u <= (uint64_t)INT32_MAX) {
+                        oc_strbuf_push_fmt(cg->out, "    and %s, %" PRIu64 "\n",
+                                           oc_x64_reg_name(OC_REG_RAX, w), uimm - 1u);
+                    } else {
+                        emit_load_imm64(cg, OC_REG_R10, uimm - 1u);
+                        oc_strbuf_push_cstr(cg->out, "    and rax, r10\n");
+                    }
+                    emit_store_reg_to_val(cg, OC_REG_RAX, inst->result);
+                    if (cg->stats != NULL) cg->stats->div_strength_reduced++;
+                    break;
+                }
+
+                /* 2. Signed positive power of two: branchless bias + sar */
+                if (is_signed && simm >= 2 && ((uint64_t)simm & ((uint64_t)simm - 1u)) == 0u) {
+                    uint32_t sh = 0;
+                    uint64_t d = (uint64_t)simm;
+                    while ((d >> sh) > 1u) sh++;
+                    uint32_t bits = w * 8u;
+                    emit_load_val_to_reg(cg, inst->op0, OC_REG_RAX);
+                    if (inst->op == OC_IR_MOD) {
+                        oc_strbuf_push_fmt(cg->out, "    mov %s, %s\n",
+                                           oc_x64_reg_name(OC_REG_R11, w),
+                                           oc_x64_reg_name(OC_REG_RAX, w));
+                    }
+                    oc_strbuf_push_fmt(cg->out, "    mov %s, %s\n",
+                                       oc_x64_reg_name(OC_REG_R10, w),
+                                       oc_x64_reg_name(OC_REG_RAX, w));
+                    oc_strbuf_push_fmt(cg->out, "    sar %s, %" PRIu32 "\n",
+                                       oc_x64_reg_name(OC_REG_R10, w), bits - 1u);
+                    oc_strbuf_push_fmt(cg->out, "    shr %s, %" PRIu32 "\n",
+                                       oc_x64_reg_name(OC_REG_R10, w), bits - sh);
+                    oc_strbuf_push_fmt(cg->out, "    add %s, %s\n",
+                                       oc_x64_reg_name(OC_REG_RAX, w),
+                                       oc_x64_reg_name(OC_REG_R10, w));
+                    oc_strbuf_push_fmt(cg->out, "    sar %s, %" PRIu32 "\n",
+                                       oc_x64_reg_name(OC_REG_RAX, w), sh);
+                    if (inst->op == OC_IR_MOD) {
+                        oc_strbuf_push_fmt(cg->out, "    shl %s, %" PRIu32 "\n",
+                                           oc_x64_reg_name(OC_REG_RAX, w), sh);
+                        oc_strbuf_push_fmt(cg->out, "    sub %s, %s\n",
+                                           oc_x64_reg_name(OC_REG_R11, w),
+                                           oc_x64_reg_name(OC_REG_RAX, w));
+                        oc_strbuf_push_fmt(cg->out, "    mov %s, %s\n",
+                                           oc_x64_reg_name(OC_REG_RAX, w),
+                                           oc_x64_reg_name(OC_REG_R11, w));
+                    }
+                    emit_store_reg_to_val(cg, OC_REG_RAX, inst->result);
+                    if (cg->stats != NULL) cg->stats->div_strength_reduced++;
+                    break;
+                }
+
+                /* 3. Unsigned 32-bit magic-multiply for general constant d >= 3 */
+                if (!is_signed && w == 4u && uimm >= 3u) {
+                    uint64_t magic = 0;
+                    uint32_t shift = 0;
+                    bool found_magic = false;
+                    for (uint32_t s = 0; s <= 31u; s++) {
+                        uint64_t pow_p = UINT64_C(1) << (32u + s);
+                        uint64_t m = (pow_p + uimm - 1u) / uimm;
+                        if (m > UINT32_MAX) continue;
+                        uint64_t rem = m * uimm - pow_p;
+                        uint64_t qmax = UINT32_MAX / uimm;
+                        if (qmax <= (pow_p - 1u) / (rem > 0 ? rem : 1u) &&
+                            qmax * rem + (uimm - 1u) * m < pow_p) {
+                            magic = m;
+                            shift = 32u + s;
+                            found_magic = true;
+                            break;
+                        }
+                    }
+                    if (found_magic) {
+                        emit_load_val_to_reg(cg, inst->op0, OC_REG_RAX);
+                        oc_strbuf_push_cstr(cg->out, "    mov eax, eax\n");
+                        if (inst->op == OC_IR_MOD) {
+                            oc_strbuf_push_cstr(cg->out, "    mov r11d, eax\n");
+                        }
+                        emit_load_imm64(cg, OC_REG_R10, magic);
+                        oc_strbuf_push_cstr(cg->out, "    imul rax, r10\n");
+                        oc_strbuf_push_fmt(cg->out, "    shr rax, %" PRIu32 "\n", shift);
+                        if (inst->op == OC_IR_MOD) {
+                            oc_strbuf_push_fmt(cg->out, "    imul r10d, eax, %" PRIu64 "\n", uimm);
+                            oc_strbuf_push_cstr(cg->out, "    sub r11d, r10d\n    mov eax, r11d\n");
+                        }
+                        emit_store_reg_to_val(cg, OC_REG_RAX, inst->result);
+                        if (cg->stats != NULL) cg->stats->div_strength_reduced++;
+                        break;
+                    }
+                }
+
+                /* 4. Signed 32-bit magic-multiply (Hacker's Delight) for general constant d >= 3 */
+                if (is_signed && w == 4u && simm >= 3 && simm <= INT32_MAX) {
+                    uint64_t d = (uint64_t)simm;
+                    uint64_t magic = 0;
+                    uint32_t shift = 0;
+                    bool found_magic = false;
+                    /* Find smallest s in 0..30 where m = ceil(2^(32+s)/d) < 2^31 and exact for [-2^31, 2^31-1] */
+                    for (uint32_t s = 0; s <= 30u; s++) {
+                        uint64_t pow_p = UINT64_C(1) << (32u + s);
+                        uint64_t m = (pow_p + d - 1u) / d;
+                        if (m >= (UINT64_C(1) << 31)) continue;
+                        uint64_t rem = m * d - pow_p;
+                        uint64_t max_mag = (uint64_t)INT32_MAX + 1u;
+                        uint64_t qmax = max_mag / d;
+                        if (qmax * rem + (d - 1u) * m < pow_p) {
+                            magic = m;
+                            shift = 32u + s;
+                            found_magic = true;
+                            break;
+                        }
+                    }
+                    if (found_magic) {
+                        emit_load_val_to_reg(cg, inst->op0, OC_REG_RAX);
+                        if (inst->op == OC_IR_MOD) {
+                            oc_strbuf_push_cstr(cg->out, "    mov r11d, eax\n");
+                        }
+                        oc_strbuf_push_cstr(cg->out, "    movsxd rax, eax\n");
+                        emit_load_imm64(cg, OC_REG_R10, magic);
+                        oc_strbuf_push_cstr(cg->out, "    imul rax, r10\n");
+                        oc_strbuf_push_fmt(cg->out, "    sar rax, %" PRIu32 "\n", shift);
+                        oc_strbuf_push_cstr(cg->out, "    mov r10d, eax\n    shr r10d, 31\n    add eax, r10d\n");
+                        if (inst->op == OC_IR_MOD) {
+                            oc_strbuf_push_fmt(cg->out, "    imul r10d, eax, %" PRId64 "\n", simm);
+                            oc_strbuf_push_cstr(cg->out, "    sub r11d, r10d\n    mov eax, r11d\n");
+                        }
+                        emit_store_reg_to_val(cg, OC_REG_RAX, inst->result);
+                        if (cg->stats != NULL) cg->stats->div_strength_reduced++;
+                        break;
+                    }
+                }
+            }
+
             emit_load_val_to_reg(cg, inst->op0, OC_REG_RAX);
             emit_load_val_to_reg(cg, inst->op1, OC_REG_R10);
             if (is_signed) {
@@ -1347,6 +1497,75 @@ static void emit_inst(OcX64Ctx *cg, OcBlockId bid, const OcIrInst *inst, OcBlock
             break;
         }
 
+        case OC_IR_SIMD_BINOP: {
+            /* args[0]=dst, args[1]=a, args[2]=b, args[3]=len; imm_u64=elem OcIrOp */
+            uint32_t lid = cg->edge_label_counter++;
+            OcIrOp eop = (OcIrOp)inst->imm_u64;
+            bool is_f32 = (inst->type != NULL && inst->type->kind == OC_TY_F32);
+            const char *vec_op = is_f32
+                ? ((eop == OC_IR_SUB) ? "subps" : (eop == OC_IR_MUL) ? "mulps" : "addps")
+                : ((eop == OC_IR_SUB || eop == OC_IR_WRAP_SUB) ? "psubd" : "paddd");
+            const char *scl_op = is_f32
+                ? ((eop == OC_IR_SUB) ? "subss" : (eop == OC_IR_MUL) ? "mulss" : "addss")
+                : ((eop == OC_IR_SUB || eop == OC_IR_WRAP_SUB) ? "sub" : "add");
+
+            /* Stage 4 arguments on stack, save 4 scratch regs (rcx, rdx, rsi, rdi) */
+            for (size_t a = 0; a < 4u; a++) {
+                emit_load_val_to_reg(cg, inst->args[a], OC_REG_RAX);
+                oc_strbuf_push_cstr(cg->out, "    push rax\n");
+            }
+            oc_strbuf_push_cstr(cg->out, "    push rcx\n    push rdx\n    push rsi\n    push rdi\n");
+            oc_strbuf_push_cstr(cg->out,
+                                "    mov rdx, qword ptr [rsp + 56]\n"
+                                "    mov rsi, qword ptr [rsp + 48]\n"
+                                "    mov rdi, qword ptr [rsp + 40]\n"
+                                "    mov rcx, qword ptr [rsp + 32]\n");
+            if (oc_type_scalar_bytes(cg->fn->values[inst->args[3]].type) == 4u) {
+                oc_strbuf_push_cstr(cg->out, "    movsxd rcx, ecx\n");
+            }
+            /* Vector loop: process 4 elements (16 bytes) per iteration */
+            oc_strbuf_push_fmt(cg->out,
+                               "    xor eax, eax\n"
+                               "    mov r10, rcx\n"
+                               "    and r10, -4\n"
+                               ".Lf%" PRIu32 "_vloop%" PRIu32 ":\n"
+                               "    cmp rax, r10\n"
+                               "    jge .Lf%" PRIu32 "_vtail%" PRIu32 "\n"
+                               "    movdqu xmm0, xmmword ptr [rsi + rax*4]\n"
+                               "    movdqu xmm1, xmmword ptr [rdi + rax*4]\n"
+                               "    %s xmm0, xmm1\n"
+                               "    movdqu xmmword ptr [rdx + rax*4], xmm0\n"
+                               "    add rax, 4\n"
+                               "    jmp .Lf%" PRIu32 "_vloop%" PRIu32 "\n"
+                               ".Lf%" PRIu32 "_vtail%" PRIu32 ":\n"
+                               "    cmp rax, rcx\n"
+                               "    jge .Lf%" PRIu32 "_vdone%" PRIu32 "\n",
+                               cg->fn_idx, lid, cg->fn_idx, lid, vec_op,
+                               cg->fn_idx, lid, cg->fn_idx, lid, cg->fn_idx, lid);
+            if (is_f32) {
+                oc_strbuf_push_fmt(cg->out,
+                                   "    movss xmm0, dword ptr [rsi + rax*4]\n"
+                                   "    %s xmm0, dword ptr [rdi + rax*4]\n"
+                                   "    movss dword ptr [rdx + rax*4], xmm0\n",
+                                   scl_op);
+            } else {
+                oc_strbuf_push_fmt(cg->out,
+                                   "    mov r11d, dword ptr [rsi + rax*4]\n"
+                                   "    %s r11d, dword ptr [rdi + rax*4]\n"
+                                   "    mov dword ptr [rdx + rax*4], r11d\n",
+                                   scl_op);
+            }
+            oc_strbuf_push_fmt(cg->out,
+                               "    add rax, 1\n"
+                               "    jmp .Lf%" PRIu32 "_vtail%" PRIu32 "\n"
+                               ".Lf%" PRIu32 "_vdone%" PRIu32 ":\n"
+                               "    pop rdi\n    pop rsi\n    pop rdx\n    pop rcx\n"
+                               "    add rsp, 32\n",
+                               cg->fn_idx, lid, cg->fn_idx, lid);
+            if (cg->stats != NULL) cg->stats->simd_loops_emitted++;
+            break;
+        }
+
         case OC_IR_CALL:
         case OC_IR_CALL_INDIRECT:
             emit_call(cg, inst);
@@ -1537,6 +1756,7 @@ static void emit_function(OcX64Ctx *cg, const OcIrFn *fn, uint32_t fn_idx) {
         cg->stats->functions_emitted++;
         cg->stats->regs_assigned += cg->ra.regs_assigned;
         cg->stats->spills += cg->ra.spills;
+        cg->stats->copies_coalesced += cg->ra.copies_coalesced;
     }
 
     oc_strbuf_push_cstr(cg->out, ".globl ");
@@ -1656,6 +1876,11 @@ static void emit_function(OcX64Ctx *cg, const OcIrFn *fn, uint32_t fn_idx) {
             oc_strbuf_push_cstr(cg->out, ":\n");
         }
         for (size_t i = 0; i < blk->inst_count; i++) {
+            if (cg->emit_debug_info && blk->insts[i].debug_line > 0 &&
+                blk->insts[i].debug_line != cg->last_debug_line) {
+                cg->last_debug_line = blk->insts[i].debug_line;
+                oc_strbuf_push_fmt(cg->out, "    .loc 1 %" PRIu32 " 0\n", cg->last_debug_line);
+            }
             emit_inst(cg, bid, &blk->insts[i], next_bid);
         }
     }
@@ -1671,8 +1896,9 @@ static void emit_function(OcX64Ctx *cg, const OcIrFn *fn, uint32_t fn_idx) {
     oc_regalloc_free(&cg->ra);
 }
 
-bool oc_x64_emit_module(const OcIrModule *mod, OcTargetKind target_kind,
-                        OcStrBuf *out_asm, OcCodegenStats *stats, OcDiagEngine *diag) {
+bool oc_x64_emit_module_ex(const OcIrModule *mod, OcTargetKind target_kind,
+                           const OcCodegenOptions *opts, OcStrBuf *out_asm,
+                           OcCodegenStats *stats, OcDiagEngine *diag) {
     OC_ASSERT(mod != NULL && out_asm != NULL);
 
     OcX64Ctx cg;
@@ -1682,8 +1908,18 @@ bool oc_x64_emit_module(const OcIrModule *mod, OcTargetKind target_kind,
     cg.out = out_asm;
     cg.stats = stats;
     cg.diag = diag;
+    cg.emit_debug_info = (opts != NULL && opts->emit_debug_info);
 
     oc_strbuf_push_cstr(out_asm, ".intel_syntax noprefix\n");
+    if (cg.emit_debug_info && mod->source != NULL && mod->source->path != NULL) {
+        oc_strbuf_push_cstr(out_asm, ".file 1 \"");
+        for (const char *p = mod->source->path; *p != '\0'; p++) {
+            if (*p == '\\') oc_strbuf_push_cstr(out_asm, "/");
+            else if (*p == '"') oc_strbuf_push_cstr(out_asm, "\\\"");
+            else oc_strbuf_push_char(out_asm, *p);
+        }
+        oc_strbuf_push_cstr(out_asm, "\"\n");
+    }
     oc_strbuf_push_cstr(out_asm, ".text\n\n");
 
     /* Emit extern symbol declarations */
@@ -1699,6 +1935,7 @@ bool oc_x64_emit_module(const OcIrModule *mod, OcTargetKind target_kind,
     }
 
     for (size_t i = 0; i < mod->fn_count; i++) {
+        cg.last_debug_line = 0;
         emit_function(&cg, mod->fns[i], (uint32_t)i);
     }
 
@@ -1731,10 +1968,20 @@ bool oc_x64_emit_module(const OcIrModule *mod, OcTargetKind target_kind,
         oc_strbuf_push_cstr(out_asm, "\n.section .note.GNU-stack,\"\",@progbits\n");
     }
 
+    if (opts == NULL || !opts->disable_peephole) {
+        size_t pedits = oc_x64_peephole_optimize(out_asm);
+        if (stats != NULL) stats->peephole_edits += pedits;
+    }
+
     for (size_t i = 0; i < cg.string_count; i++) {
         free(cg.strings[i].bytes);
     }
     free(cg.strings);
     free(cg.floats);
     return true;
+}
+
+bool oc_x64_emit_module(const OcIrModule *mod, OcTargetKind target_kind,
+                        OcStrBuf *out_asm, OcCodegenStats *stats, OcDiagEngine *diag) {
+    return oc_x64_emit_module_ex(mod, target_kind, NULL, out_asm, stats, diag);
 }

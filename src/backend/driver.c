@@ -1,4 +1,5 @@
 #include "backend/driver.h"
+#include "backend/x64_obj.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -61,7 +62,6 @@ bool oc_backend_assemble_and_link(OcStr asm_text, OcTargetKind target,
                                   const char *output_path, bool keep_temps,
                                   OcDiagEngine *diag) {
     OC_ASSERT(output_path != NULL);
-    OC_UNUSED(target);
 
     if (has_unsafe_shell_chars(output_path)) {
         if (diag != NULL) {
@@ -71,33 +71,21 @@ bool oc_backend_assemble_and_link(OcStr asm_text, OcTargetKind target,
         return false;
     }
 
-    OcStrBuf asm_path, obj_path, cmd;
-    oc_strbuf_init(&asm_path);
+    OcStrBuf obj_path, cmd;
     oc_strbuf_init(&obj_path);
     oc_strbuf_init(&cmd);
 
-    oc_strbuf_push_fmt(&asm_path, "%s.tmp.s", output_path);
-    oc_strbuf_push_fmt(&obj_path, "%s.tmp.o", output_path);
+    oc_strbuf_push_fmt(&obj_path, "%s.tmp.%s", output_path,
+                       target == OC_TARGET_WIN64 ? "obj" : "o");
 
     bool ok = false;
-    if (!oc_write_text_file(oc_strbuf_cstr(&asm_path), asm_text, diag)) {
+
+    /* Step 1: Assemble directly to native PE/COFF (.obj) or ELF64 (.o) in-process */
+    if (!oc_x64_assemble_to_object(asm_text, target, oc_strbuf_cstr(&obj_path), diag)) {
         goto cleanup;
     }
 
-    /* Step 1: Assemble with GNU `as` */
-    oc_strbuf_clear(&cmd);
-    oc_strbuf_push_fmt(&cmd, "as --64 \"%s\" -o \"%s\"",
-                       oc_strbuf_cstr(&asm_path), oc_strbuf_cstr(&obj_path));
-    if (run_tool_cmd(oc_strbuf_cstr(&cmd)) != 0) {
-        if (diag != NULL) {
-            oc_diag_report(diag, OC_DIAG_ERROR, NULL, oc_span_make(0, 0),
-                           "assembler 'as' failed while assembling '%s'",
-                           oc_strbuf_cstr(&asm_path));
-        }
-        goto cleanup;
-    }
-
-    /* Step 2: Link into native executable (try gcc, fallback to clang) */
+    /* Step 2: Link into native executable (try gcc, fallback to clang, then cc) */
     oc_strbuf_clear(&cmd);
     oc_strbuf_push_fmt(&cmd, "gcc \"%s\" -o \"%s\"",
                        oc_strbuf_cstr(&obj_path), output_path);
@@ -119,10 +107,8 @@ bool oc_backend_assemble_and_link(OcStr asm_text, OcTargetKind target,
 
 cleanup:
     if (!keep_temps) {
-        remove(oc_strbuf_cstr(&asm_path));
         remove(oc_strbuf_cstr(&obj_path));
     }
-    oc_strbuf_free(&asm_path);
     oc_strbuf_free(&obj_path);
     oc_strbuf_free(&cmd);
     return ok;

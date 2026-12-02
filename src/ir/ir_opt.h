@@ -23,15 +23,31 @@ typedef struct {
     size_t bounds_checks_elided;
     size_t null_checks_elided;
     size_t div_checks_elided;
+    size_t gvn_eliminated;
+    size_t sroa_structs_split;
+    size_t licm_hoisted;
+    size_t iv_simplified;
+    size_t calls_inlined;
+    size_t tail_calls_optimized;
+    size_t allocs_stack_promoted;
+    size_t loops_vectorized;
 } OcIrOptStats;
 
-/* Individual passes (return true if the function was modified) */
+/* Individual passes (return true if the function/module was modified) */
 bool oc_ir_pass_mem2reg(OcIrFn *fn, OcIrOptStats *stats);
 bool oc_ir_pass_const_fold_and_simplify(OcIrFn *fn, const OcTypeTable *types, OcIrOptStats *stats);
 bool oc_ir_pass_dce(OcIrFn *fn, OcIrOptStats *stats);
 bool oc_ir_pass_cfg_simplify(OcIrFn *fn, OcIrOptStats *stats);
 bool oc_ir_pass_sccp(OcIrFn *fn, const OcTypeTable *types, OcIrOptStats *stats);
 bool oc_ir_pass_value_range(OcIrFn *fn, OcIrOptStats *stats);
+bool oc_ir_pass_sroa(OcIrFn *fn, OcIrOptStats *stats);
+bool oc_ir_pass_gvn(OcIrFn *fn, OcIrOptStats *stats);
+bool oc_ir_pass_licm(OcIrFn *fn, OcIrOptStats *stats);
+bool oc_ir_pass_iv_simplify(OcIrFn *fn, OcIrOptStats *stats);
+bool oc_ir_pass_tco(OcIrFn *fn, OcIrOptStats *stats);
+bool oc_ir_pass_escape_stack_promote(OcIrFn *fn, const OcTypeTable *types, OcIrOptStats *stats);
+bool oc_ir_pass_auto_vectorize(OcIrFn *fn, OcIrOptStats *stats);
+bool oc_ir_pass_inline(OcIrModule *mod, OcIrOptStats *stats);
 
 /* Optimization pipeline drivers */
 bool oc_ir_optimize_fn(OcIrFn *fn, const OcTypeTable *types, OcOptLevel level,

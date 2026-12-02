@@ -317,6 +317,10 @@ static void dump_expr(const OcExpr *expr, FILE *out, int depth) {
             dump_type_inline(expr->as.type_query.type_arg, out);
             fputs(")\n", out);
             break;
+        case OC_EXPR_COMPTIME:
+            fputs("Comptime\n", out);
+            dump_expr(expr->as.comptime_expr.expr, out, depth + 1);
+            break;
         case OC_EXPR_GROUP:
             fputs("Group\n", out);
             dump_expr(expr->as.group.inner, out, depth + 1);
@@ -429,6 +433,20 @@ static void dump_stmt(const OcStmt *stmt, FILE *out, int depth) {
             fprintf(out, "With(" OC_STR_FMT ")\n", OC_STR_ARG(stmt->as.with_stmt.binding_name.name));
             dump_expr(stmt->as.with_stmt.init, out, depth + 1);
             dump_stmt(stmt->as.with_stmt.body, out, depth + 1);
+            break;
+        case OC_STMT_COMPTIME_IF:
+            fputs("ComptimeIf\n", out);
+            dump_expr(stmt->as.comptime_if.cond, out, depth + 1);
+            dump_stmt(stmt->as.comptime_if.then_block, out, depth + 1);
+            if (stmt->as.comptime_if.else_branch != NULL) {
+                print_indent(out, depth);
+                fputs("Else\n", out);
+                dump_stmt(stmt->as.comptime_if.else_branch, out, depth + 1);
+            }
+            break;
+        case OC_STMT_COMPTIME_ASSERT:
+            fputs("ComptimeAssert\n", out);
+            dump_expr(stmt->as.comptime_assert.cond, out, depth + 1);
             break;
         case OC_STMT_ASSIGN:
             fprintf(out, "Assign(%s)\n", oc_assign_op_str(stmt->as.assign.op));

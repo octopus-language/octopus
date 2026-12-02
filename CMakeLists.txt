@@ -55,15 +55,21 @@ add_library(oc_core STATIC
     src/sema/sema.c
     src/sema/sema_expr.c
     src/sema/sema_stmt.c
+    src/sema/comptime.c
     src/ir/ir.c
     src/ir/ir_verify.c
     src/ir/ir_lower.c
     src/ir/ir_opt.c
     src/ir/ir_opt_t2.c
+    src/ir/ir_opt_t3.c
     src/backend/target.c
     src/backend/regalloc.c
+    src/backend/peephole.c
     src/backend/x64_codegen.c
+    src/backend/x64_obj.c
     src/backend/driver.c
+    src/tools/fmt.c
+    src/tools/test_runner.c
 )
 
 target_include_directories(oc_core PUBLIC
@@ -98,6 +104,7 @@ if(BUILD_TESTING)
         tests/test_ir.c
         tests/test_backend.c
         tests/test_modules.c
+        tests/test_opt_tooling.c
     )
     target_link_libraries(oc_tests PRIVATE oc_core oc_warnings)
     target_include_directories(oc_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
