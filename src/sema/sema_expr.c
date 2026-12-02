@@ -1,0 +1,1829 @@
+#include "sema/sema_internal.h"
+
+#include <inttypes.h>
+#include <limits.h>
+#include <string.h>
+
+/* --- Literal Parsing Helpers --- */
+
+static int hex_digit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+bool oc_parse_int_literal(OcStr lex, uint64_t *out_val) {
+    if (lex.len == 0) return false;
+    uint64_t base = 10u;
+    size_t i = 0;
+
+    if (lex.len >= 2u && lex.data[0] == '0') {
+        char p = lex.data[1];
+        if (p == 'x' || p == 'X') {
+            base = 16u;
+            i = 2u;
+        } else if (p == 'b' || p == 'B') {
+            base = 2u;
+            i = 2u;
+        } else if (p == 'o' || p == 'O') {
+            base = 8u;
+            i = 2u;
+        }
+    }
+
+    uint64_t acc = 0;
+    bool saw_digit = false;
+    for (; i < lex.len; i++) {
+        char c = lex.data[i];
+        if (c == '_') continue;
+        int d = hex_digit(c);
+        if (d < 0 || (uint64_t)d >= base) {
+            return false;
+        }
+        saw_digit = true;
+        if (acc > (UINT64_MAX - (uint64_t)d) / base) {
+            return false;
+        }
+        acc = acc * base + (uint64_t)d;
+    }
+
+    if (!saw_digit) return false;
+    if (out_val != NULL) *out_val = acc;
+    return true;
+}
+
+bool oc_parse_char_literal(OcStr lex, uint32_t *out_codepoint) {
+    /* Strip surrounding single quotes */
+    if (lex.len < 3u || lex.data[0] != '\'' || lex.data[lex.len - 1u] != '\'') {
+        return false;
+    }
+    const char *s = lex.data + 1u;
+    size_t n = lex.len - 2u;
+    uint32_t cp = 0;
+
+    if (s[0] == '\\') {
+        if (n < 2u) return false;
+        switch (s[1]) {
+            case 'n':  cp = '\n'; break;
+            case 'r':  cp = '\r'; break;
+            case 't':  cp = '\t'; break;
+            case '\\': cp = '\\'; break;
+            case '\'': cp = '\''; break;
+            case '"':  cp = '"'; break;
+            case '0':  cp = 0; break;
+            case 'x': {
+                if (n < 4u) return false;
+                int h1 = hex_digit(s[2]);
+                int h2 = hex_digit(s[3]);
+                if (h1 < 0 || h2 < 0) return false;
+                cp = (uint32_t)((h1 << 4) | h2);
+                break;
+            }
+            case 'u': {
+                if (n < 4u || s[2] != '{' || s[n - 1u] != '}') return false;
+                uint32_t acc = 0;
+                for (size_t i = 3u; i < n - 1u; i++) {
+                    int h = hex_digit(s[i]);
+                    if (h < 0) return false;
+                    acc = (acc << 4u) | (uint32_t)h;
+                }
+                cp = acc;
+                break;
+            }
+            default:
+                return false;
+        }
+    } else {
+        unsigned char b0 = (unsigned char)s[0];
+        if (b0 < 0x80u) {
+            cp = b0;
+        } else if ((b0 & 0xE0u) == 0xC0u && n >= 2u) {
+            cp = ((uint32_t)(b0 & 0x1Fu) << 6u) | (uint32_t)((unsigned char)s[1] & 0x3Fu);
+        } else if ((b0 & 0xF0u) == 0xE0u && n >= 3u) {
+            cp = ((uint32_t)(b0 & 0x0Fu) << 12u) |
+                 ((uint32_t)((unsigned char)s[1] & 0x3Fu) << 6u) |
+                 (uint32_t)((unsigned char)s[2] & 0x3Fu);
+        } else if ((b0 & 0xF8u) == 0xF0u && n >= 4u) {
+            cp = ((uint32_t)(b0 & 0x07u) << 18u) |
+                 ((uint32_t)((unsigned char)s[1] & 0x3Fu) << 12u) |
+                 ((uint32_t)((unsigned char)s[2] & 0x3Fu) << 6u) |
+                 (uint32_t)((unsigned char)s[3] & 0x3Fu);
+        } else {
+            return false;
+        }
+    }
+
+    if (out_codepoint != NULL) *out_codepoint = cp;
+    return true;
+}
+
+OcType *oc_sema_default_type(OcSemaCtx *ctx, OcType *t) {
+    if (t == NULL) return ctx->res->types.ty_error;
+    if (t->kind == OC_TY_UNTYPED_INT) return ctx->res->types.ty_i32;
+    if (t->kind == OC_TY_UNTYPED_FLOAT) return ctx->res->types.ty_f64;
+    return t;
+}
+
+/* Unwraps ?T or T ! E to obtain an inner numeric expected type for literal adaptation. */
+static OcType *unwrap_expected_for_literal(OcType *expected) {
+    if (expected == NULL) return NULL;
+    if (expected->kind == OC_TY_OPTIONAL) {
+        return unwrap_expected_for_literal(expected->as.optional.inner);
+    }
+    if (expected->kind == OC_TY_ERROR_UNION) {
+        return unwrap_expected_for_literal(expected->as.error_union.ok_type);
+    }
+    return expected;
+}
+
+static OcExprInfo make_expr_info(OcType *type) {
+    OcExprInfo info;
+    memset(&info, 0, sizeof(info));
+    info.type = type;
+    return info;
+}
+
+static void record_expr_result(OcSemaCtx *ctx, const OcExpr *expr, const OcExprInfo *info) {
+    if (expr == NULL) return;
+    oc_ptrmap_put(&ctx->res->expr_types, &ctx->res->arena, expr, info->type);
+    if (info->sym != NULL) {
+        oc_ptrmap_put(&ctx->res->expr_symbols, &ctx->res->arena, expr, info->sym);
+    }
+}
+
+/* Checks that an untyped integer constant fits `target_type` and reports overflow if not. */
+static bool check_int_const_range(OcSemaCtx *ctx, OcSpan span, const OcConstVal *cv,
+                                  const OcType *target) {
+    if (cv == NULL || cv->kind != OC_CONST_INT || !oc_type_is_concrete_int(target)) {
+        return true;
+    }
+    if (oc_int_type_fits_u64(target, cv->u64_val, cv->is_negative)) {
+        return true;
+    }
+    const char *ts = oc_type_to_cstr(&ctx->res->arena, target);
+    if (cv->is_negative) {
+        oc_sema_error(ctx, span, "integer literal '-%" PRIu64 "' out of range for type '%s'",
+                      cv->u64_val, ts);
+    } else {
+        oc_sema_error(ctx, span, "integer literal '%" PRIu64 "' overflows type '%s'",
+                      cv->u64_val, ts);
+    }
+    return false;
+}
+
+/* --- Coercion Checking (assignability + mutability + literal range + array-slice origin) --- */
+
+bool oc_sema_check_coerce(OcSemaCtx *ctx, const OcExpr *expr, OcExprInfo *info,
+                          OcType *expected, const char *context) {
+    if (expected == NULL || oc_type_is_error(expected) || oc_type_is_error(info->type)) {
+        return true;
+    }
+    OcSpan span = expr != NULL ? expr->span : oc_span_make(0, 0);
+
+    if (!oc_sema_is_assignable(expected, info->type)) {
+        oc_sema_report_type_mismatch(ctx, span, context, expected, info->type);
+        return false;
+    }
+
+    /* Check untyped int range against target integer type */
+    OcType *lit_target = unwrap_expected_for_literal(expected);
+    if (info->type->kind == OC_TY_UNTYPED_INT && info->is_const &&
+        lit_target != NULL && oc_type_is_concrete_int(lit_target)) {
+        if (!check_int_const_range(ctx, span, &info->const_val, lit_target)) {
+            return false;
+        }
+        info->type = lit_target;
+        record_expr_result(ctx, expr, info);
+    } else if (info->type->kind == OC_TY_UNTYPED_FLOAT &&
+               lit_target != NULL && oc_type_is_float(lit_target)) {
+        info->type = lit_target;
+        record_expr_result(ctx, expr, info);
+    } else if (info->type->kind == OC_TY_NULL && expected->kind == OC_TY_OPTIONAL) {
+        info->type = expected;
+        record_expr_result(ctx, expr, info);
+    }
+
+    /* Array [N]T -> slice []T / []mut T mutability, borrowing & escape origin */
+    if (expected->kind == OC_TY_SLICE && info->type->kind == OC_TY_ARRAY) {
+        if (expected->as.ptr.is_mut) {
+            if (!info->is_lvalue || !info->is_mut_lvalue) {
+                oc_sema_error(ctx, span,
+                              "cannot pass immutable array as mutable slice '%s'",
+                              oc_type_to_cstr(&ctx->res->arena, expected));
+                if (info->lvalue_root != NULL && !info->lvalue_root->is_mut &&
+                    !info->lvalue_root->is_param) {
+                    oc_sema_note(ctx, info->lvalue_root->span,
+                                 "help: declare '" OC_STR_FMT "' as mutable with 'var " OC_STR_FMT " ...'",
+                                 OC_STR_ARG(info->lvalue_root->name),
+                                 OC_STR_ARG(info->lvalue_root->name));
+                }
+                return false;
+            }
+        }
+        if (info->lvalue_root != NULL && !info->lvalue_through_deref &&
+            info->lvalue_root->local_id != UINT32_MAX) {
+            oc_sema_check_borrow(ctx, info->lvalue_root, info->has_lvalue_field,
+                                 info->lvalue_field, expected->as.ptr.is_mut, span);
+            info->origin = (OcRefOrigin){
+                .is_local = true,
+                .scope_depth = info->lvalue_root->scope_depth,
+                .local = info->lvalue_root,
+                .field_name = info->lvalue_field,
+                .has_field = info->has_lvalue_field
+            };
+        }
+    }
+
+    return true;
+}
+
+/* --- Typo Suggestion Helpers --- */
+
+static void report_unknown_struct_field(OcSemaCtx *ctx, OcSpan span,
+                                        const OcStructInfo *si, OcStr field_name) {
+    OcStr *names = NULL;
+    if (si->field_count > 0) {
+        names = OC_ARENA_NEW_ARRAY(&ctx->res->arena, OcStr, si->field_count);
+        for (size_t i = 0; i < si->field_count; i++) {
+            names[i] = si->fields[i].name;
+        }
+    }
+    OcStr sug = oc_find_closest_name(field_name, names, si->field_count);
+    if (sug.len > 0) {
+        oc_sema_error(ctx, span,
+                      "struct '" OC_STR_FMT "' has no field '" OC_STR_FMT "'; did you mean '" OC_STR_FMT "'?",
+                      OC_STR_ARG(si->name), OC_STR_ARG(field_name), OC_STR_ARG(sug));
+    } else {
+        oc_sema_error(ctx, span,
+                      "struct '" OC_STR_FMT "' has no field '" OC_STR_FMT "'",
+                      OC_STR_ARG(si->name), OC_STR_ARG(field_name));
+    }
+}
+
+static void report_unknown_struct_method(OcSemaCtx *ctx, OcSpan span,
+                                         const OcStructInfo *si, OcStr method_name) {
+    OcStr *names = NULL;
+    if (si->method_count > 0) {
+        names = OC_ARENA_NEW_ARRAY(&ctx->res->arena, OcStr, si->method_count);
+        for (size_t i = 0; i < si->method_count; i++) {
+            names[i] = si->methods[i].name;
+        }
+    }
+    OcStr sug = oc_find_closest_name(method_name, names, si->method_count);
+    if (sug.len > 0) {
+        oc_sema_error(ctx, span,
+                      "type '" OC_STR_FMT "' has no method '" OC_STR_FMT "'; did you mean '" OC_STR_FMT "'?",
+                      OC_STR_ARG(si->name), OC_STR_ARG(method_name), OC_STR_ARG(sug));
+    } else {
+        oc_sema_error(ctx, span,
+                      "type '" OC_STR_FMT "' has no method '" OC_STR_FMT "'",
+                      OC_STR_ARG(si->name), OC_STR_ARG(method_name));
+    }
+}
+
+static void report_unknown_enum_variant(OcSemaCtx *ctx, OcSpan span,
+                                        const OcEnumInfo *ei, OcStr vname) {
+    OcStr *names = NULL;
+    if (ei->variant_count > 0) {
+        names = OC_ARENA_NEW_ARRAY(&ctx->res->arena, OcStr, ei->variant_count);
+        for (size_t i = 0; i < ei->variant_count; i++) {
+            names[i] = ei->variants[i].name;
+        }
+    }
+    OcStr sug = oc_find_closest_name(vname, names, ei->variant_count);
+    if (sug.len > 0) {
+        oc_sema_error(ctx, span,
+                      "enum '" OC_STR_FMT "' has no variant '" OC_STR_FMT "'; did you mean '" OC_STR_FMT "'?",
+                      OC_STR_ARG(ei->name), OC_STR_ARG(vname), OC_STR_ARG(sug));
+    } else {
+        oc_sema_error(ctx, span,
+                      "enum '" OC_STR_FMT "' has no variant '" OC_STR_FMT "'",
+                      OC_STR_ARG(ei->name), OC_STR_ARG(vname));
+    }
+}
+
+static void report_unknown_error_variant(OcSemaCtx *ctx, OcSpan span,
+                                         const OcErrorSetInfo *ei, OcStr vname) {
+    OcStr *names = NULL;
+    if (ei->variant_count > 0) {
+        names = OC_ARENA_NEW_ARRAY(&ctx->res->arena, OcStr, ei->variant_count);
+        for (size_t i = 0; i < ei->variant_count; i++) {
+            names[i] = ei->variants[i].name;
+        }
+    }
+    OcStr sug = oc_find_closest_name(vname, names, ei->variant_count);
+    if (sug.len > 0) {
+        oc_sema_error(ctx, span,
+                      "error set '" OC_STR_FMT "' has no variant '" OC_STR_FMT "'; did you mean '" OC_STR_FMT "'?",
+                      OC_STR_ARG(ei->name), OC_STR_ARG(vname), OC_STR_ARG(sug));
+    } else {
+        oc_sema_error(ctx, span,
+                      "error set '" OC_STR_FMT "' has no variant '" OC_STR_FMT "'",
+                      OC_STR_ARG(ei->name), OC_STR_ARG(vname));
+    }
+}
+
+/* --- Call-Site Argument Aliasing Tracker --- */
+
+typedef struct {
+    uint32_t root_id;
+    bool has_field;
+    OcStr field;
+    bool is_mut;
+    OcSpan span;
+    OcStr root_name;
+} OcCallArgBorrow;
+
+static bool call_borrows_overlap(const OcCallArgBorrow *a, const OcCallArgBorrow *b) {
+    if (a->root_id != b->root_id) return false;
+    if (!a->is_mut && !b->is_mut) return false;
+    if (a->has_field && b->has_field && !oc_str_eq(a->field, b->field)) {
+        return false;
+    }
+    return true;
+}
+
+static void check_call_arg_aliasing(OcSemaCtx *ctx, const OcCallArgBorrow *borrows, size_t count) {
+    if (ctx->unsafe_depth > 0u || count < 2u) return;
+    for (size_t i = 0; i < count; i++) {
+        for (size_t j = i + 1u; j < count; j++) {
+            if (call_borrows_overlap(&borrows[i], &borrows[j])) {
+                if (borrows[i].is_mut && borrows[j].is_mut) {
+                    oc_sema_error(ctx, borrows[j].span,
+                                  "overlapping mutable alias of '" OC_STR_FMT "' in call arguments",
+                                  OC_STR_ARG(borrows[j].root_name));
+                } else {
+                    oc_sema_error(ctx, borrows[j].span,
+                                  "'" OC_STR_FMT "' cannot be borrowed both mutably and immutably in the same call",
+                                  OC_STR_ARG(borrows[j].root_name));
+                }
+                oc_sema_note(ctx, borrows[i].span, "previous borrow of '" OC_STR_FMT "' occurs here",
+                             OC_STR_ARG(borrows[i].root_name));
+                return;
+            }
+        }
+    }
+}
+
+static void record_arg_borrow_if_any(const OcExprInfo *arg_info, const OcType *param_ty,
+                                     OcSpan arg_span,
+                                     OcCallArgBorrow *borrows, size_t *borrow_count, size_t max_b) {
+    if (*borrow_count >= max_b || param_ty == NULL) return;
+    bool param_is_mut_ref = (param_ty->kind == OC_TY_PTR && param_ty->as.ptr.is_mut) ||
+                            (param_ty->kind == OC_TY_SLICE && param_ty->as.ptr.is_mut);
+    bool param_is_ref = param_is_mut_ref ||
+                        param_ty->kind == OC_TY_PTR ||
+                        param_ty->kind == OC_TY_SLICE;
+    if (!param_is_ref) return;
+
+    if (arg_info->origin.is_local && arg_info->origin.local != NULL &&
+        arg_info->origin.local->local_id != UINT32_MAX) {
+        borrows[(*borrow_count)++] = (OcCallArgBorrow){
+            .root_id = arg_info->origin.local->local_id,
+            .has_field = arg_info->origin.has_field,
+            .field = arg_info->origin.field_name,
+            .is_mut = param_is_mut_ref,
+            .span = arg_span,
+            .root_name = arg_info->origin.local->name
+        };
+    } else if (arg_info->sym != NULL && arg_info->sym->local_id != UINT32_MAX &&
+               (arg_info->type->kind == OC_TY_PTR || arg_info->type->kind == OC_TY_SLICE)) {
+        /* Passing the same slice/pointer variable twice (e.g. copy_slice(buf, buf)) */
+        borrows[(*borrow_count)++] = (OcCallArgBorrow){
+            .root_id = arg_info->sym->local_id,
+            .has_field = false,
+            .field = OC_STR_LIT(""),
+            .is_mut = param_is_mut_ref,
+            .span = arg_span,
+            .root_name = arg_info->sym->name
+        };
+    }
+}
+
+/* --- Core Expression Checking --- */
+
+static OcExprInfo check_expr_impl(OcSemaCtx *ctx, const OcExpr *expr, OcType *expected,
+                                  bool check_init);
+
+static OcExprInfo check_call_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *expected) {
+    OC_UNUSED(expected);
+    OcTypeTable *tt = &ctx->res->types;
+    const OcExpr *callee = expr->as.call.callee;
+    size_t argc = expr->as.call.arg_count;
+
+    OcCallArgBorrow call_borrows[64];
+    size_t call_borrow_count = 0;
+
+    /* Special handling for `target.member(args...)` (methods, static methods, enum constructors) */
+    if (callee != NULL && callee->kind == OC_EXPR_FIELD) {
+        const OcExpr *target = callee->as.field.target;
+        OcIdent member = callee->as.field.field;
+        OcExprInfo tinfo = check_expr_impl(ctx, target, NULL, true);
+        if (oc_type_is_error(tinfo.type)) {
+            return make_expr_info(tt->ty_error);
+        }
+
+        /* Type-qualified call: Enum.Variant(payload...) or Struct.static_method(...) */
+        if (tinfo.sym != NULL && tinfo.sym->kind == OC_SYM_TYPE) {
+            if (tinfo.type->kind == OC_TY_ENUM) {
+                const OcEnumInfo *ei = tinfo.type->as.enum_info;
+                const OcEnumVariantInfo *v = oc_enum_find_variant(ei, member.name);
+                if (v == NULL) {
+                    report_unknown_enum_variant(ctx, member.span, ei, member.name);
+                    return make_expr_info(tt->ty_error);
+                }
+                if (argc != v->payload_count) {
+                    oc_sema_error(ctx, expr->span,
+                                  "enum variant '" OC_STR_FMT "." OC_STR_FMT "' expects %zu payload argument%s, got %zu",
+                                  OC_STR_ARG(ei->name), OC_STR_ARG(v->name),
+                                  v->payload_count, v->payload_count == 1u ? "" : "s", argc);
+                }
+                OcRefOrigin merged_origin = oc_origin_none();
+                size_t n = oc_min_size(argc, v->payload_count);
+                for (size_t i = 0; i < argc; i++) {
+                    OcType *pt = i < n ? v->payload_types[i] : NULL;
+                    OcExprInfo ai = oc_sema_check_expr_rvalue(ctx, expr->as.call.args[i], pt);
+                    if (pt != NULL) {
+                        oc_sema_check_coerce(ctx, expr->as.call.args[i], &ai, pt, "enum variant payload");
+                    }
+                    merged_origin = oc_origin_merge(merged_origin, ai.origin);
+                }
+                OcExprInfo res = make_expr_info(tinfo.type);
+                res.origin = merged_origin;
+                return res;
+            }
+
+            if (tinfo.type->kind == OC_TY_STRUCT) {
+                const OcStructInfo *si = tinfo.type->as.struct_info;
+                const OcMethodInfo *m = oc_struct_find_method(si, member.name);
+                if (m == NULL) {
+                    report_unknown_struct_method(ctx, member.span, si, member.name);
+                    return make_expr_info(tt->ty_error);
+                }
+                if (m->has_self) {
+                    oc_sema_error(ctx, expr->span,
+                                  "method '" OC_STR_FMT "." OC_STR_FMT "' requires a receiver instance",
+                                  OC_STR_ARG(si->name), OC_STR_ARG(m->name));
+                    return make_expr_info(tt->ty_error);
+                }
+                const OcType *fty = m->fn_type;
+                size_t pc = fty->as.fn_type.param_count;
+                if (argc != pc) {
+                    oc_sema_error(ctx, expr->span,
+                                  "function '" OC_STR_FMT "." OC_STR_FMT "' expects %zu argument%s, got %zu",
+                                  OC_STR_ARG(si->name), OC_STR_ARG(m->name),
+                                  pc, pc == 1u ? "" : "s", argc);
+                }
+                for (size_t i = 0; i < argc; i++) {
+                    OcType *pt = i < pc ? fty->as.fn_type.params[i] : NULL;
+                    OcExprInfo ai = oc_sema_check_expr_rvalue(ctx, expr->as.call.args[i], pt);
+                    if (pt != NULL) {
+                        oc_sema_check_coerce(ctx, expr->as.call.args[i], &ai, pt, "function argument");
+                        record_arg_borrow_if_any(&ai, pt, expr->as.call.args[i]->span,
+                                                 call_borrows, &call_borrow_count, OC_ARRAY_LEN(call_borrows));
+                    }
+                }
+                check_call_arg_aliasing(ctx, call_borrows, call_borrow_count);
+                OcType *ret = fty->as.fn_type.ret_type;
+                if (ret->kind == OC_TY_NORETURN) ctx->flow.terminated = true;
+                return make_expr_info(ret);
+            }
+
+            oc_sema_error(ctx, callee->span, "cannot call member '" OC_STR_FMT "' on type",
+                          OC_STR_ARG(member.name));
+            return make_expr_info(tt->ty_error);
+        }
+
+        /* Instance method call on Struct, *Struct, or *mut Struct */
+        OcType *recv_ty = tinfo.type;
+        bool recv_mut = tinfo.is_lvalue && tinfo.is_mut_lvalue;
+        bool auto_deref = false;
+        if (recv_ty->kind == OC_TY_OPTIONAL) {
+            oc_sema_error(ctx, callee->span,
+                          "cannot call method '" OC_STR_FMT "' on optional type '%s'; "
+                          "unwrap with 'if let', 'orelse', or a null check first",
+                          OC_STR_ARG(member.name), oc_type_to_cstr(&ctx->res->arena, recv_ty));
+            return make_expr_info(tt->ty_error);
+        }
+        if (recv_ty->kind == OC_TY_PTR) {
+            auto_deref = true;
+            recv_mut = recv_ty->as.ptr.is_mut;
+            recv_ty = recv_ty->as.ptr.elem;
+        }
+        if (recv_ty->kind == OC_TY_STRUCT) {
+            const OcStructInfo *si = recv_ty->as.struct_info;
+            const OcMethodInfo *m = oc_struct_find_method(si, member.name);
+            if (m != NULL) {
+                if (!m->has_self) {
+                    oc_sema_error(ctx, expr->span,
+                                  "'" OC_STR_FMT "." OC_STR_FMT "' is a static function; call it as '" OC_STR_FMT "." OC_STR_FMT "(...)'",
+                                  OC_STR_ARG(si->name), OC_STR_ARG(m->name),
+                                  OC_STR_ARG(si->name), OC_STR_ARG(m->name));
+                } else if (m->self_is_mut && !recv_mut) {
+                    if (auto_deref) {
+                        oc_sema_error(ctx, expr->span,
+                                      "cannot call mutable method '" OC_STR_FMT "' through immutable pointer '*%s'; "
+                                      "use '*mut %s'",
+                                      OC_STR_ARG(m->name),
+                                      oc_type_to_cstr(&ctx->res->arena, recv_ty),
+                                      oc_type_to_cstr(&ctx->res->arena, recv_ty));
+                    } else if (tinfo.lvalue_root != NULL && tinfo.lvalue_root->is_self) {
+                        oc_sema_error(ctx, expr->span,
+                                      "cannot call mutable method '" OC_STR_FMT "' on immutable 'self'; "
+                                      "use 'mut self' in method signature",
+                                      OC_STR_ARG(m->name));
+                    } else if (tinfo.lvalue_root != NULL) {
+                        oc_sema_error(ctx, expr->span,
+                                      "cannot call mutable method '" OC_STR_FMT "' on immutable variable '" OC_STR_FMT "'",
+                                      OC_STR_ARG(m->name), OC_STR_ARG(tinfo.lvalue_root->name));
+                        if (!tinfo.lvalue_root->is_param) {
+                            oc_sema_note(ctx, tinfo.lvalue_root->span,
+                                         "help: declare '" OC_STR_FMT "' as mutable with 'var " OC_STR_FMT " ...'",
+                                         OC_STR_ARG(tinfo.lvalue_root->name),
+                                         OC_STR_ARG(tinfo.lvalue_root->name));
+                        }
+                    } else {
+                        oc_sema_error(ctx, expr->span,
+                                      "cannot call mutable method '" OC_STR_FMT "' on an immutable value",
+                                      OC_STR_ARG(m->name));
+                    }
+                } else if (m->self_is_mut && !auto_deref &&
+                           tinfo.lvalue_root != NULL && tinfo.lvalue_root->local_id != UINT32_MAX) {
+                    oc_sema_check_borrow(ctx, tinfo.lvalue_root, tinfo.has_lvalue_field,
+                                         tinfo.lvalue_field, true, target->span);
+                    call_borrows[call_borrow_count++] = (OcCallArgBorrow){
+                        .root_id = tinfo.lvalue_root->local_id,
+                        .has_field = tinfo.has_lvalue_field,
+                        .field = tinfo.lvalue_field,
+                        .is_mut = true,
+                        .span = target->span,
+                        .root_name = tinfo.lvalue_root->name
+                    };
+                }
+
+                const OcType *fty = m->fn_type;
+                size_t pc = fty->as.fn_type.param_count;
+                if (argc != pc) {
+                    oc_sema_error(ctx, expr->span,
+                                  "method '" OC_STR_FMT "' expects %zu argument%s, got %zu",
+                                  OC_STR_ARG(m->name), pc, pc == 1u ? "" : "s", argc);
+                }
+                for (size_t i = 0; i < argc; i++) {
+                    OcType *pt = i < pc ? fty->as.fn_type.params[i] : NULL;
+                    OcExprInfo ai = oc_sema_check_expr_rvalue(ctx, expr->as.call.args[i], pt);
+                    if (pt != NULL) {
+                        oc_sema_check_coerce(ctx, expr->as.call.args[i], &ai, pt, "method argument");
+                        record_arg_borrow_if_any(&ai, pt, expr->as.call.args[i]->span,
+                                                 call_borrows, &call_borrow_count, OC_ARRAY_LEN(call_borrows));
+                    }
+                }
+                check_call_arg_aliasing(ctx, call_borrows, call_borrow_count);
+                OcType *ret = fty->as.fn_type.ret_type;
+                if (ret->kind == OC_TY_NORETURN) ctx->flow.terminated = true;
+                return make_expr_info(ret);
+            }
+
+            /* Maybe it's a function-pointer field on the struct (fall through if field exists) */
+            if (oc_struct_find_field(si, member.name) == NULL) {
+                report_unknown_struct_method(ctx, member.span, si, member.name);
+                return make_expr_info(tt->ty_error);
+            }
+        }
+    }
+
+    /* Regular function or function-pointer call */
+    OcExprInfo cinfo = check_expr_impl(ctx, callee, NULL, true);
+    if (oc_type_is_error(cinfo.type)) {
+        for (size_t i = 0; i < argc; i++) {
+            oc_sema_check_expr_rvalue(ctx, expr->as.call.args[i], NULL);
+        }
+        return make_expr_info(tt->ty_error);
+    }
+
+    if (cinfo.sym != NULL && cinfo.sym->is_extern) {
+        OcStrBuf desc;
+        oc_strbuf_init(&desc);
+        oc_strbuf_push_fmt(&desc, "calling extern function '" OC_STR_FMT "'",
+                           OC_STR_ARG(cinfo.sym->name));
+        oc_sema_record_unsafe_op(ctx, OC_UNSAFE_OP_EXTERN_CALL, expr->span, oc_strbuf_cstr(&desc));
+        oc_strbuf_free(&desc);
+    }
+
+    if (cinfo.type->kind != OC_TY_FN) {
+        oc_sema_error(ctx, callee->span, "cannot call non-function type '%s'",
+                      oc_type_to_cstr(&ctx->res->arena, cinfo.type));
+        return make_expr_info(tt->ty_error);
+    }
+
+    size_t pc = cinfo.type->as.fn_type.param_count;
+    if (argc != pc) {
+        if (cinfo.sym != NULL) {
+            oc_sema_error(ctx, expr->span,
+                          "function '" OC_STR_FMT "' expects %zu argument%s, got %zu",
+                          OC_STR_ARG(cinfo.sym->name), pc, pc == 1u ? "" : "s", argc);
+        } else {
+            oc_sema_error(ctx, expr->span,
+                          "expected %zu argument%s, got %zu",
+                          pc, pc == 1u ? "" : "s", argc);
+        }
+    }
+
+    for (size_t i = 0; i < argc; i++) {
+        OcType *pt = i < pc ? cinfo.type->as.fn_type.params[i] : NULL;
+        OcExprInfo ai = oc_sema_check_expr_rvalue(ctx, expr->as.call.args[i], pt);
+        if (pt != NULL) {
+            oc_sema_check_coerce(ctx, expr->as.call.args[i], &ai, pt, "function argument");
+            record_arg_borrow_if_any(&ai, pt, expr->as.call.args[i]->span,
+                                     call_borrows, &call_borrow_count, OC_ARRAY_LEN(call_borrows));
+        }
+    }
+
+    check_call_arg_aliasing(ctx, call_borrows, call_borrow_count);
+
+    OcType *ret = cinfo.type->as.fn_type.ret_type;
+    if (ret->kind == OC_TY_NORETURN) {
+        ctx->flow.terminated = true;
+    }
+    return make_expr_info(ret);
+}
+
+static OcExprInfo check_field_expr(OcSemaCtx *ctx, const OcExpr *expr) {
+    OcTypeTable *tt = &ctx->res->types;
+    OcExprInfo tinfo = check_expr_impl(ctx, expr->as.field.target, NULL, true);
+    OcIdent field = expr->as.field.field;
+    if (oc_type_is_error(tinfo.type)) {
+        return make_expr_info(tt->ty_error);
+    }
+
+    /* Type-level member access: Enum.Variant or ErrorSet.Variant */
+    if (tinfo.sym != NULL && tinfo.sym->kind == OC_SYM_TYPE) {
+        if (tinfo.type->kind == OC_TY_ENUM) {
+            const OcEnumInfo *ei = tinfo.type->as.enum_info;
+            const OcEnumVariantInfo *v = oc_enum_find_variant(ei, field.name);
+            if (v == NULL) {
+                report_unknown_enum_variant(ctx, field.span, ei, field.name);
+                return make_expr_info(tt->ty_error);
+            }
+            if (v->payload_count > 0) {
+                oc_sema_error(ctx, expr->span,
+                              "enum variant '" OC_STR_FMT "." OC_STR_FMT "' requires %zu payload argument%s",
+                              OC_STR_ARG(ei->name), OC_STR_ARG(v->name),
+                              v->payload_count, v->payload_count == 1u ? "" : "s");
+                return make_expr_info(tt->ty_error);
+            }
+            return make_expr_info(tinfo.type);
+        }
+
+        if (tinfo.type->kind == OC_TY_ERROR_SET) {
+            const OcErrorSetInfo *ei = tinfo.type->as.error_set_info;
+            if (!oc_error_set_has_variant(ei, field.name)) {
+                report_unknown_error_variant(ctx, field.span, ei, field.name);
+                return make_expr_info(tt->ty_error);
+            }
+            return make_expr_info(tinfo.type);
+        }
+
+        oc_sema_error(ctx, field.span, "type '%s' has no member '" OC_STR_FMT "'",
+                      oc_type_to_cstr(&ctx->res->arena, tinfo.type), OC_STR_ARG(field.name));
+        return make_expr_info(tt->ty_error);
+    }
+
+    /* Optional value guard: give helpful unwrap hint */
+    if (tinfo.type->kind == OC_TY_OPTIONAL) {
+        oc_sema_error(ctx, expr->span,
+                      "cannot access field '" OC_STR_FMT "' on optional type '%s'; "
+                      "unwrap with 'if let', 'orelse', or a null check first",
+                      OC_STR_ARG(field.name), oc_type_to_cstr(&ctx->res->arena, tinfo.type));
+        return make_expr_info(tt->ty_error);
+    }
+
+    /* Built-in properties on slices, str, and fixed arrays */
+    if (tinfo.type->kind == OC_TY_SLICE) {
+        if (oc_str_eq_cstr(field.name, "len")) {
+            return make_expr_info(tt->ty_usize);
+        }
+        if (oc_str_eq_cstr(field.name, "ptr")) {
+            OcExprInfo res = make_expr_info(
+                oc_type_many_ptr(tt, tinfo.type->as.ptr.elem, tinfo.type->as.ptr.is_mut));
+            res.origin = tinfo.origin;
+            return res;
+        }
+        oc_sema_error(ctx, field.span, "slice type '%s' has no field '" OC_STR_FMT "' (available: 'len', 'ptr')",
+                      oc_type_to_cstr(&ctx->res->arena, tinfo.type), OC_STR_ARG(field.name));
+        return make_expr_info(tt->ty_error);
+    }
+
+    if (tinfo.type->kind == OC_TY_STR) {
+        if (oc_str_eq_cstr(field.name, "len")) {
+            return make_expr_info(tt->ty_usize);
+        }
+        if (oc_str_eq_cstr(field.name, "ptr")) {
+            return make_expr_info(oc_type_many_ptr(tt, tt->ty_u8, false));
+        }
+        oc_sema_error(ctx, field.span, "'str' has no field '" OC_STR_FMT "' (available: 'len', 'ptr')",
+                      OC_STR_ARG(field.name));
+        return make_expr_info(tt->ty_error);
+    }
+
+    if (tinfo.type->kind == OC_TY_ARRAY) {
+        if (oc_str_eq_cstr(field.name, "len")) {
+            OcExprInfo res = make_expr_info(tt->ty_usize);
+            res.is_const = true;
+            res.const_val = (OcConstVal){
+                .kind = OC_CONST_INT,
+                .u64_val = tinfo.type->as.array.len,
+                .i64_val = (int64_t)tinfo.type->as.array.len,
+                .is_negative = false
+            };
+            return res;
+        }
+        oc_sema_error(ctx, field.span, "array type '%s' has no field '" OC_STR_FMT "' (available: 'len')",
+                      oc_type_to_cstr(&ctx->res->arena, tinfo.type), OC_STR_ARG(field.name));
+        return make_expr_info(tt->ty_error);
+    }
+
+    /* Auto-deref single-item non-null pointer *T / *mut T */
+    OcType *base_ty = tinfo.type;
+    bool is_lvalue = tinfo.is_lvalue;
+    bool is_mut_lvalue = tinfo.is_mut_lvalue;
+    bool through_deref = tinfo.lvalue_through_deref;
+    if (base_ty->kind == OC_TY_PTR) {
+        is_lvalue = true;
+        is_mut_lvalue = base_ty->as.ptr.is_mut;
+        through_deref = true;
+        base_ty = base_ty->as.ptr.elem;
+    }
+
+    if (base_ty->kind != OC_TY_STRUCT) {
+        oc_sema_error(ctx, field.span, "cannot access field '" OC_STR_FMT "' on type '%s'",
+                      OC_STR_ARG(field.name), oc_type_to_cstr(&ctx->res->arena, tinfo.type));
+        return make_expr_info(tt->ty_error);
+    }
+
+    const OcStructInfo *si = base_ty->as.struct_info;
+    const OcStructFieldInfo *finfo = oc_struct_find_field(si, field.name);
+    if (finfo == NULL) {
+        report_unknown_struct_field(ctx, field.span, si, field.name);
+        return make_expr_info(tt->ty_error);
+    }
+
+    OcExprInfo res = make_expr_info(finfo->type);
+    res.is_lvalue = is_lvalue;
+    res.is_mut_lvalue = is_mut_lvalue;
+    res.lvalue_root = tinfo.lvalue_root;
+    res.lvalue_through_deref = through_deref;
+    if (!through_deref && !tinfo.has_lvalue_field) {
+        res.has_lvalue_field = true;
+        res.lvalue_field = field.name;
+    } else {
+        res.has_lvalue_field = tinfo.has_lvalue_field;
+        res.lvalue_field = tinfo.lvalue_field;
+    }
+    res.origin = oc_type_can_hold_ref(finfo->type) ? tinfo.origin : oc_origin_none();
+    return res;
+}
+
+static OcExprInfo check_binary_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *expected) {
+    OcTypeTable *tt = &ctx->res->types;
+    OcBinaryOp op = expr->as.binary.op;
+
+    /* Logical AND / OR with short-circuit flow-sensitive narrowing */
+    if (op == OC_BIN_LOG_AND || op == OC_BIN_LOG_OR) {
+        OcNarrowList lhs_t = { 0 }, lhs_f = { 0 };
+        OcExprInfo li = oc_sema_check_cond_with_narrowing(ctx, expr->as.binary.lhs, &lhs_t, &lhs_f);
+        if (!oc_type_is_error(li.type) && li.type->kind != OC_TY_BOOL) {
+            oc_sema_report_type_mismatch(ctx, expr->as.binary.lhs->span, "logical operator",
+                                         tt->ty_bool, li.type);
+        }
+
+        OcFlowState saved;
+        oc_flow_init(&saved);
+        oc_flow_copy(&saved, &ctx->flow);
+        oc_sema_apply_narrowing(ctx, op == OC_BIN_LOG_AND ? &lhs_t : &lhs_f);
+
+        OcExprInfo ri = oc_sema_check_expr_rvalue(ctx, expr->as.binary.rhs, tt->ty_bool);
+        if (!oc_type_is_error(ri.type) && ri.type->kind != OC_TY_BOOL) {
+            oc_sema_report_type_mismatch(ctx, expr->as.binary.rhs->span, "logical operator",
+                                         tt->ty_bool, ri.type);
+        }
+
+        oc_flow_copy(&ctx->flow, &saved);
+        oc_flow_free(&saved);
+        oc_narrow_list_free(&lhs_t);
+        oc_narrow_list_free(&lhs_f);
+
+        OcExprInfo res = make_expr_info(tt->ty_bool);
+        if (li.is_const && ri.is_const &&
+            li.const_val.kind == OC_CONST_BOOL && ri.const_val.kind == OC_CONST_BOOL) {
+            res.is_const = true;
+            res.const_val.kind = OC_CONST_BOOL;
+            res.const_val.bool_val = (op == OC_BIN_LOG_AND)
+                ? (li.const_val.bool_val && ri.const_val.bool_val)
+                : (li.const_val.bool_val || ri.const_val.bool_val);
+        }
+        return res;
+    }
+
+    /* Check LHS & RHS; propagate concrete type to untyped literal peer */
+    OcType *hint = (op == OC_BIN_EQ || op == OC_BIN_NEQ || op == OC_BIN_LT ||
+                    op == OC_BIN_LE || op == OC_BIN_GT || op == OC_BIN_GE)
+        ? NULL
+        : unwrap_expected_for_literal(expected);
+
+    OcExprInfo li = oc_sema_check_expr_rvalue(ctx, expr->as.binary.lhs, hint);
+    OcType *rhs_hint = hint;
+    if (rhs_hint == NULL && !oc_type_is_error(li.type)) {
+        if (oc_type_is_concrete_int(li.type) || li.type->kind == OC_TY_F32 || li.type->kind == OC_TY_F64) {
+            rhs_hint = li.type;
+        } else if ((op == OC_BIN_EQ || op == OC_BIN_NEQ) && li.type->kind == OC_TY_OPTIONAL) {
+            rhs_hint = li.type;
+        }
+    }
+    OcExprInfo ri = oc_sema_check_expr_rvalue(ctx, expr->as.binary.rhs, rhs_hint);
+
+    if (oc_type_is_error(li.type) || oc_type_is_error(ri.type)) {
+        bool is_cmp = (op >= OC_BIN_EQ && op <= OC_BIN_GE);
+        return make_expr_info(is_cmp ? tt->ty_bool : tt->ty_error);
+    }
+
+    /* Pointer arithmetic: [*]T + int / [*]T - int (requires unsafe) */
+    if ((op == OC_BIN_ADD || op == OC_BIN_SUB) && li.type->kind == OC_TY_MANY_PTR) {
+        oc_sema_record_unsafe_op(ctx, OC_UNSAFE_OP_PTR_ARITH, expr->span, "pointer arithmetic");
+        if (!oc_type_is_int(ri.type)) {
+            oc_sema_error(ctx, expr->as.binary.rhs->span,
+                          "pointer arithmetic offset must be an integer, found '%s'",
+                          oc_type_to_cstr(&ctx->res->arena, ri.type));
+            return make_expr_info(tt->ty_error);
+        }
+        OcExprInfo res = make_expr_info(li.type);
+        res.origin = li.origin;
+        return res;
+    }
+
+    /* Disallow pointer arithmetic on single-item pointer *T */
+    if ((op == OC_BIN_ADD || op == OC_BIN_SUB) && li.type->kind == OC_TY_PTR) {
+        oc_sema_error(ctx, expr->span,
+                      "pointer arithmetic is not allowed on single-item pointer '%s'; use '[*]%s' inside 'unsafe'",
+                      oc_type_to_cstr(&ctx->res->arena, li.type),
+                      oc_type_to_cstr(&ctx->res->arena, li.type->as.ptr.elem));
+        return make_expr_info(tt->ty_error);
+    }
+
+    /* Unify untyped numeric literals with concrete numeric peers */
+    OcType *lt = li.type;
+    OcType *rt = ri.type;
+    if (lt->kind == OC_TY_UNTYPED_INT && oc_type_is_concrete_int(rt)) {
+        if (li.is_const) check_int_const_range(ctx, expr->as.binary.lhs->span, &li.const_val, rt);
+        lt = rt;
+    } else if (rt->kind == OC_TY_UNTYPED_INT && oc_type_is_concrete_int(lt)) {
+        if (ri.is_const) check_int_const_range(ctx, expr->as.binary.rhs->span, &ri.const_val, lt);
+        rt = lt;
+    } else if (lt->kind == OC_TY_UNTYPED_FLOAT && (rt->kind == OC_TY_F32 || rt->kind == OC_TY_F64)) {
+        lt = rt;
+    } else if (rt->kind == OC_TY_UNTYPED_FLOAT && (lt->kind == OC_TY_F32 || lt->kind == OC_TY_F64)) {
+        rt = lt;
+    }
+
+    /* Equality / Inequality */
+    if (op == OC_BIN_EQ || op == OC_BIN_NEQ) {
+        bool ok = false;
+        if (oc_type_eq(lt, rt)) {
+            ok = oc_type_is_numeric(lt) || lt->kind == OC_TY_BOOL || lt->kind == OC_TY_STR ||
+                 oc_type_is_pointer_like(lt) || lt->kind == OC_TY_OPTIONAL ||
+                 lt->kind == OC_TY_ERROR_SET || lt->kind == OC_TY_ANY_ERROR ||
+                 (lt->kind == OC_TY_ENUM && !lt->as.enum_info->has_payloads) ||
+                 lt->kind == OC_TY_FN;
+        } else if ((lt->kind == OC_TY_OPTIONAL && rt->kind == OC_TY_NULL) ||
+                   (rt->kind == OC_TY_OPTIONAL && lt->kind == OC_TY_NULL)) {
+            ok = true;
+        } else if (lt->kind == OC_TY_OPTIONAL && oc_sema_is_assignable(lt->as.optional.inner, rt)) {
+            ok = true;
+        } else if (rt->kind == OC_TY_OPTIONAL && oc_sema_is_assignable(rt->as.optional.inner, lt)) {
+            ok = true;
+        } else if (lt->kind == OC_TY_PTR && rt->kind == OC_TY_PTR &&
+                   oc_type_eq(lt->as.ptr.elem, rt->as.ptr.elem)) {
+            ok = true;
+        }
+
+        if (!ok) {
+            oc_sema_report_type_mismatch(ctx, expr->span, "comparison", lt, rt);
+        }
+        OcExprInfo res = make_expr_info(tt->ty_bool);
+        if (ok && li.is_const && ri.is_const &&
+            li.const_val.kind == OC_CONST_INT && ri.const_val.kind == OC_CONST_INT) {
+            bool eq = (li.const_val.is_negative == ri.const_val.is_negative) &&
+                      (li.const_val.u64_val == ri.const_val.u64_val);
+            res.is_const = true;
+            res.const_val.kind = OC_CONST_BOOL;
+            res.const_val.bool_val = (op == OC_BIN_EQ) ? eq : !eq;
+        }
+        return res;
+    }
+
+    /* Ordering comparisons */
+    if (op == OC_BIN_LT || op == OC_BIN_LE || op == OC_BIN_GT || op == OC_BIN_GE) {
+        if (!oc_type_eq(lt, rt) || (!oc_type_is_numeric(lt) && lt->kind != OC_TY_STR)) {
+            oc_sema_report_type_mismatch(ctx, expr->span, "comparison", lt, rt);
+        }
+        return make_expr_info(tt->ty_bool);
+    }
+
+    /* Shifts */
+    if (op == OC_BIN_SHL || op == OC_BIN_SHR) {
+        if (!oc_type_is_int(lt)) {
+            oc_sema_error(ctx, expr->as.binary.lhs->span,
+                          "shift operator requires integer left operand, found '%s'",
+                          oc_type_to_cstr(&ctx->res->arena, lt));
+            return make_expr_info(tt->ty_error);
+        }
+        if (!oc_type_is_int(rt)) {
+            oc_sema_error(ctx, expr->as.binary.rhs->span,
+                          "shift amount must be an integer, found '%s'",
+                          oc_type_to_cstr(&ctx->res->arena, rt));
+            return make_expr_info(tt->ty_error);
+        }
+        if (ri.is_const && ri.const_val.kind == OC_CONST_INT && ri.const_val.is_negative) {
+            oc_sema_error(ctx, expr->as.binary.rhs->span, "shift amount cannot be negative");
+        }
+        OcExprInfo res = make_expr_info(lt);
+        if (li.is_const && ri.is_const &&
+            li.const_val.kind == OC_CONST_INT && ri.const_val.kind == OC_CONST_INT &&
+            !li.const_val.is_negative && !ri.const_val.is_negative && ri.const_val.u64_val < 64u) {
+            uint64_t v = (op == OC_BIN_SHL)
+                ? (li.const_val.u64_val << ri.const_val.u64_val)
+                : (li.const_val.u64_val >> ri.const_val.u64_val);
+            res.is_const = true;
+            res.const_val = (OcConstVal){
+                .kind = OC_CONST_INT, .u64_val = v, .i64_val = (int64_t)v, .is_negative = false
+            };
+        }
+        return res;
+    }
+
+    /* Bitwise AND / XOR / OR and integer-only ops */
+    bool int_only = (op == OC_BIN_MOD || op == OC_BIN_WRAP_ADD || op == OC_BIN_WRAP_SUB ||
+                     op == OC_BIN_WRAP_MUL || op == OC_BIN_BIT_AND || op == OC_BIN_BIT_XOR ||
+                     op == OC_BIN_BIT_OR);
+
+    if (int_only) {
+        if (!oc_type_is_int(lt)) {
+            oc_sema_error(ctx, expr->as.binary.lhs->span,
+                          "operator '%s' requires integer operands, found '%s'",
+                          oc_binary_op_str(op), oc_type_to_cstr(&ctx->res->arena, lt));
+            return make_expr_info(tt->ty_error);
+        }
+    } else {
+        if (!oc_type_is_numeric(lt)) {
+            oc_sema_error(ctx, expr->as.binary.lhs->span,
+                          "operator '%s' requires numeric operands, found '%s'",
+                          oc_binary_op_str(op), oc_type_to_cstr(&ctx->res->arena, lt));
+            return make_expr_info(tt->ty_error);
+        }
+    }
+
+    if (!oc_type_eq(lt, rt)) {
+        oc_sema_report_type_mismatch(ctx, expr->span, "binary expression", lt, rt);
+        return make_expr_info(tt->ty_error);
+    }
+
+    /* Static division/modulo by zero check */
+    if ((op == OC_BIN_DIV || op == OC_BIN_MOD) &&
+        ri.is_const && ri.const_val.kind == OC_CONST_INT && ri.const_val.u64_val == 0u) {
+        oc_sema_error(ctx, expr->as.binary.rhs->span, "division by zero");
+        return make_expr_info(lt);
+    }
+
+    OcExprInfo res = make_expr_info(lt);
+
+    /* Compile-time constant folding for integer arithmetic */
+    if (li.is_const && ri.is_const &&
+        li.const_val.kind == OC_CONST_INT && ri.const_val.kind == OC_CONST_INT &&
+        !li.const_val.is_negative && !ri.const_val.is_negative) {
+        uint64_t a = li.const_val.u64_val;
+        uint64_t b = ri.const_val.u64_val;
+        uint64_t out_u = 0;
+        bool folded = true;
+        bool out_neg = false;
+        switch (op) {
+            case OC_BIN_ADD:
+            case OC_BIN_WRAP_ADD: out_u = a + b; break;
+            case OC_BIN_SUB:
+            case OC_BIN_WRAP_SUB:
+                if (a >= b) {
+                    out_u = a - b;
+                } else {
+                    out_u = b - a;
+                    out_neg = true;
+                }
+                break;
+            case OC_BIN_MUL:
+            case OC_BIN_WRAP_MUL: out_u = a * b; break;
+            case OC_BIN_DIV:      out_u = a / b; break;
+            case OC_BIN_MOD:      out_u = a % b; break;
+            case OC_BIN_BIT_AND:  out_u = a & b; break;
+            case OC_BIN_BIT_XOR:  out_u = a ^ b; break;
+            case OC_BIN_BIT_OR:   out_u = a | b; break;
+            default: folded = false; break;
+        }
+        if (folded) {
+            res.is_const = true;
+            res.const_val = (OcConstVal){
+                .kind = OC_CONST_INT,
+                .u64_val = out_u,
+                .i64_val = out_neg ? -(int64_t)out_u : (int64_t)out_u,
+                .is_negative = out_neg
+            };
+        }
+    }
+
+    return res;
+}
+
+static OcExprInfo check_cast_expr(OcSemaCtx *ctx, const OcExpr *expr) {
+    OcTypeTable *tt = &ctx->res->types;
+    OcType *dst = oc_sema_resolve_type(ctx, expr->as.cast_expr.target_type);
+    OcExprInfo src_info = oc_sema_check_expr_rvalue(ctx, expr->as.cast_expr.expr, NULL);
+    OcType *src = src_info.type;
+
+    if (oc_type_is_error(dst) || oc_type_is_error(src)) {
+        return make_expr_info(dst);
+    }
+
+    bool valid = false;
+    bool requires_unsafe = false;
+
+    if (oc_type_eq(src, dst)) {
+        valid = true;
+    } else if (oc_type_is_numeric(src) && oc_type_is_numeric(dst)) {
+        valid = true;
+    } else if (src->kind == OC_TY_BOOL && oc_type_is_int(dst)) {
+        valid = true;
+    } else if (src->kind == OC_TY_ENUM && !src->as.enum_info->has_payloads && oc_type_is_int(dst)) {
+        valid = true;
+    } else if (oc_type_is_pointer_like(src) && oc_type_is_pointer_like(dst)) {
+        /* Safe pointer casts: *mut T -> *T, [*]mut T -> [*]T, *T -> [*]T, *mut T -> [*]mut T */
+        bool same_elem = oc_type_eq(src->as.ptr.elem, dst->as.ptr.elem);
+        bool mut_ok = !dst->as.ptr.is_mut || src->as.ptr.is_mut;
+        bool kind_ok = (src->kind == dst->kind) ||
+                       (src->kind == OC_TY_PTR && dst->kind == OC_TY_MANY_PTR);
+        valid = true;
+        if (!(same_elem && mut_ok && kind_ok)) {
+            requires_unsafe = true;
+        }
+    } else if ((oc_type_is_pointer_like(src) && (dst->kind == OC_TY_USIZE || dst->kind == OC_TY_ISIZE)) ||
+               ((src->kind == OC_TY_USIZE || src->kind == OC_TY_ISIZE) && oc_type_is_pointer_like(dst))) {
+        valid = true;
+        requires_unsafe = true;
+    } else if (src->kind == OC_TY_OPTIONAL && dst->kind == OC_TY_PTR &&
+               src->as.optional.inner->kind == OC_TY_PTR) {
+        oc_sema_error(ctx, expr->span,
+                      "cannot cast optional pointer '%s' directly to '%s'; "
+                      "unwrap with 'if let', 'orelse', or a null check",
+                      oc_type_to_cstr(&ctx->res->arena, src),
+                      oc_type_to_cstr(&ctx->res->arena, dst));
+        return make_expr_info(dst);
+    }
+
+    if (!valid) {
+        oc_sema_error(ctx, expr->span, "invalid cast from '%s' to '%s'",
+                      oc_type_to_cstr(&ctx->res->arena, src),
+                      oc_type_to_cstr(&ctx->res->arena, dst));
+        return make_expr_info(tt->ty_error);
+    }
+
+    if (requires_unsafe) {
+        oc_sema_record_unsafe_op(ctx, OC_UNSAFE_OP_PTR_CAST, expr->span, "unchecked pointer cast");
+    }
+
+    OcExprInfo res = make_expr_info(dst);
+    if (oc_type_can_hold_ref(dst)) {
+        res.origin = src_info.origin;
+    }
+    if (src_info.is_const && src_info.const_val.kind == OC_CONST_INT && oc_type_is_concrete_int(dst)) {
+        res.is_const = true;
+        res.const_val = src_info.const_val;
+    }
+    return res;
+}
+
+static OcExprInfo check_expr_impl(OcSemaCtx *ctx, const OcExpr *expr, OcType *expected,
+                                  bool check_init) {
+    OcTypeTable *tt = &ctx->res->types;
+    if (expr == NULL) {
+        return make_expr_info(tt->ty_error);
+    }
+
+    OcExprInfo info = make_expr_info(tt->ty_error);
+    OcType *lit_exp = unwrap_expected_for_literal(expected);
+
+    switch (expr->kind) {
+        case OC_EXPR_INT_LIT: {
+            uint64_t val = 0;
+            if (!oc_parse_int_literal(expr->as.lit_text, &val)) {
+                oc_sema_error(ctx, expr->span, "integer literal '" OC_STR_FMT "' is out of 64-bit range",
+                              OC_STR_ARG(expr->as.lit_text));
+                info.type = tt->ty_error;
+                break;
+            }
+            info.is_const = true;
+            info.const_val = (OcConstVal){
+                .kind = OC_CONST_INT,
+                .u64_val = val,
+                .i64_val = val <= (uint64_t)INT64_MAX ? (int64_t)val : 0,
+                .is_negative = false
+            };
+            if (lit_exp != NULL && oc_type_is_concrete_int(lit_exp)) {
+                check_int_const_range(ctx, expr->span, &info.const_val, lit_exp);
+                info.type = lit_exp;
+            } else {
+                info.type = tt->ty_untyped_int;
+            }
+            break;
+        }
+
+        case OC_EXPR_FLOAT_LIT: {
+            if (lit_exp != NULL && (lit_exp->kind == OC_TY_F32 || lit_exp->kind == OC_TY_F64)) {
+                info.type = lit_exp;
+            } else {
+                info.type = tt->ty_untyped_float;
+            }
+            break;
+        }
+
+        case OC_EXPR_CHAR_LIT: {
+            uint32_t cp = 0;
+            if (!oc_parse_char_literal(expr->as.lit_text, &cp)) {
+                oc_sema_error(ctx, expr->span, "invalid character literal " OC_STR_FMT,
+                              OC_STR_ARG(expr->as.lit_text));
+                info.type = tt->ty_error;
+                break;
+            }
+            info.is_const = true;
+            info.const_val = (OcConstVal){
+                .kind = OC_CONST_INT,
+                .u64_val = cp,
+                .i64_val = (int64_t)cp,
+                .is_negative = false
+            };
+            if (lit_exp != NULL && lit_exp->kind == OC_TY_U8) {
+                if (cp > 0xFFu) {
+                    oc_sema_error(ctx, expr->span,
+                                  "non-ASCII character literal " OC_STR_FMT " does not fit in 'u8'",
+                                  OC_STR_ARG(expr->as.lit_text));
+                }
+                info.type = tt->ty_u8;
+            } else {
+                info.type = tt->ty_u32;
+            }
+            break;
+        }
+
+        case OC_EXPR_STRING_LIT:
+            info.type = tt->ty_str;
+            break;
+
+        case OC_EXPR_BOOL_LIT:
+            info.type = tt->ty_bool;
+            info.is_const = true;
+            info.const_val = (OcConstVal){
+                .kind = OC_CONST_BOOL,
+                .bool_val = expr->as.bool_val
+            };
+            break;
+
+        case OC_EXPR_NULL_LIT:
+            if (expected != NULL && expected->kind == OC_TY_OPTIONAL) {
+                info.type = expected;
+            } else if (expected != NULL && expected->kind == OC_TY_ERROR_UNION &&
+                       expected->as.error_union.ok_type->kind == OC_TY_OPTIONAL) {
+                info.type = expected->as.error_union.ok_type;
+            } else {
+                info.type = tt->ty_null;
+            }
+            break;
+
+        case OC_EXPR_SELF: {
+            if (ctx->current_self_sym == NULL) {
+                oc_sema_error(ctx, expr->span, "'self' can only be used inside struct methods");
+                info.type = tt->ty_error;
+                break;
+            }
+            info.type = ctx->current_self_sym->type;
+            info.sym = ctx->current_self_sym;
+            info.is_lvalue = true;
+            info.is_mut_lvalue = ctx->current_self_sym->is_mut;
+            info.lvalue_root = ctx->current_self_sym;
+            info.lvalue_through_deref = ctx->current_self_sym->is_mut;
+            break;
+        }
+
+        case OC_EXPR_IDENT: {
+            OcSymbol *sym = oc_scope_lookup(ctx->scope, expr->as.ident.name);
+            if (sym == NULL) {
+                OcStr sug = oc_scope_find_closest(ctx->scope, expr->as.ident.name, false);
+                if (sug.len > 0) {
+                    oc_sema_error(ctx, expr->span,
+                                  "use of undeclared identifier '" OC_STR_FMT "'; did you mean '" OC_STR_FMT "'?",
+                                  OC_STR_ARG(expr->as.ident.name), OC_STR_ARG(sug));
+                } else {
+                    oc_sema_error(ctx, expr->span, "use of undeclared identifier '" OC_STR_FMT "'",
+                                  OC_STR_ARG(expr->as.ident.name));
+                }
+                info.type = tt->ty_error;
+                break;
+            }
+
+            info.sym = sym;
+            info.type = sym->type != NULL ? sym->type : tt->ty_error;
+
+            if (sym->kind == OC_SYM_VAR) {
+                info.is_lvalue = true;
+                info.is_mut_lvalue = sym->is_mut;
+                info.lvalue_root = sym;
+
+                if (sym->local_id != UINT32_MAX && sym->local_id < ctx->flow.count) {
+                    const OcLocalFlow *lf = &ctx->flow.vars[sym->local_id];
+                    if (check_init) {
+                        if (lf->init == OC_INIT_UNINIT) {
+                            oc_sema_error(ctx, expr->span,
+                                          "use of uninitialized variable '" OC_STR_FMT "'",
+                                          OC_STR_ARG(sym->name));
+                            oc_sema_note(ctx, sym->span, "'" OC_STR_FMT "' was declared without an initializer here",
+                                         OC_STR_ARG(sym->name));
+                        } else if (lf->init == OC_INIT_MAYBE) {
+                            oc_sema_error(ctx, expr->span,
+                                          "use of possibly uninitialized variable '" OC_STR_FMT "'",
+                                          OC_STR_ARG(sym->name));
+                            oc_sema_note(ctx, sym->span, "'" OC_STR_FMT "' is not initialized on all control-flow paths",
+                                         OC_STR_ARG(sym->name));
+                        }
+                    }
+                    if (lf->narrowed_type != NULL) {
+                        info.type = lf->narrowed_type;
+                    }
+                    info.origin = lf->origin;
+                }
+            } else if (sym->kind == OC_SYM_CONST) {
+                info.is_const = (sym->const_val.kind != OC_CONST_NONE);
+                info.const_val = sym->const_val;
+            }
+            break;
+        }
+
+        case OC_EXPR_GROUP:
+            info = check_expr_impl(ctx, expr->as.group.inner, expected, check_init);
+            break;
+
+        case OC_EXPR_UNARY: {
+            OcUnaryOp op = expr->as.unary.op;
+            const OcExpr *operand = expr->as.unary.operand;
+
+            /* Special case: unary minus on integer literal preserves exact negative bounds (e.g. -128: i8) */
+            if (op == OC_UNARY_NEG && operand != NULL && operand->kind == OC_EXPR_INT_LIT) {
+                uint64_t mag = 0;
+                if (!oc_parse_int_literal(operand->as.lit_text, &mag)) {
+                    oc_sema_error(ctx, expr->span, "integer literal out of 64-bit range");
+                    info.type = tt->ty_error;
+                    break;
+                }
+                info.is_const = true;
+                info.const_val = (OcConstVal){
+                    .kind = OC_CONST_INT,
+                    .u64_val = mag,
+                    .i64_val = (mag == (uint64_t)INT64_MAX + 1u) ? INT64_MIN : -(int64_t)mag,
+                    .is_negative = (mag != 0u)
+                };
+                if (lit_exp != NULL && oc_type_is_concrete_int(lit_exp)) {
+                    check_int_const_range(ctx, expr->span, &info.const_val, lit_exp);
+                    info.type = lit_exp;
+                } else {
+                    info.type = tt->ty_untyped_int;
+                }
+                record_expr_result(ctx, operand, &info);
+                break;
+            }
+
+            if (op == OC_UNARY_ADDR || op == OC_UNARY_ADDR_MUT) {
+                bool is_mut = (op == OC_UNARY_ADDR_MUT);
+                OcExprInfo oi = check_expr_impl(ctx, operand, NULL, true);
+                if (oc_type_is_error(oi.type)) {
+                    info.type = tt->ty_error;
+                    break;
+                }
+                if (!oi.is_lvalue) {
+                    oc_sema_error(ctx, expr->span, "cannot take address of a temporary value");
+                    info.type = tt->ty_error;
+                    break;
+                }
+                if (is_mut && !oi.is_mut_lvalue) {
+                    if (oi.lvalue_root != NULL && !oi.lvalue_through_deref) {
+                        oc_sema_error(ctx, expr->span,
+                                      "cannot take mutable reference '&mut' to immutable variable '" OC_STR_FMT "'",
+                                      OC_STR_ARG(oi.lvalue_root->name));
+                        if (!oi.lvalue_root->is_param && !oi.lvalue_root->is_self) {
+                            oc_sema_note(ctx, oi.lvalue_root->span,
+                                         "help: declare '" OC_STR_FMT "' as mutable with 'var " OC_STR_FMT " ...'",
+                                         OC_STR_ARG(oi.lvalue_root->name),
+                                         OC_STR_ARG(oi.lvalue_root->name));
+                        }
+                    } else {
+                        oc_sema_error(ctx, expr->span,
+                                      "cannot take mutable reference '&mut' to an immutable location");
+                    }
+                    info.type = tt->ty_error;
+                    break;
+                }
+
+                if (oi.lvalue_root != NULL && !oi.lvalue_through_deref &&
+                    oi.lvalue_root->local_id != UINT32_MAX) {
+                    oc_sema_check_borrow(ctx, oi.lvalue_root, oi.has_lvalue_field,
+                                         oi.lvalue_field, is_mut, expr->span);
+                    info.origin = (OcRefOrigin){
+                        .is_local = true,
+                        .scope_depth = oi.lvalue_root->scope_depth,
+                        .local = oi.lvalue_root,
+                        .field_name = oi.lvalue_field,
+                        .has_field = oi.has_lvalue_field
+                    };
+                } else {
+                    info.origin = oi.origin;
+                }
+                info.type = oc_type_ptr(tt, oi.type, is_mut);
+                break;
+            }
+
+            if (op == OC_UNARY_TRY) {
+                OcExprInfo oi = oc_sema_check_expr_rvalue(ctx, operand, NULL);
+                if (oc_type_is_error(oi.type)) {
+                    info.type = tt->ty_error;
+                    break;
+                }
+                if (oi.type->kind != OC_TY_ERROR_UNION) {
+                    oc_sema_error(ctx, expr->span,
+                                  "'try' expects an error union, found '%s'",
+                                  oc_type_to_cstr(&ctx->res->arena, oi.type));
+                    info.type = tt->ty_error;
+                    break;
+                }
+                if (!ctx->in_fn || ctx->current_ret_type == NULL ||
+                    ctx->current_ret_type->kind != OC_TY_ERROR_UNION) {
+                    oc_sema_error(ctx, expr->span,
+                                  "'try' can only be used inside a function returning an error union");
+                } else {
+                    OcType *fn_err = ctx->current_ret_type->as.error_union.err_type;
+                    OcType *op_err = oi.type->as.error_union.err_type;
+                    if (fn_err != NULL && (op_err == NULL || !oc_type_eq(fn_err, op_err))) {
+                        oc_sema_error(ctx, expr->span,
+                                      "'try' cannot propagate error type '%s' into function returning '%s'",
+                                      op_err != NULL ? oc_type_to_cstr(&ctx->res->arena, op_err) : "anyerror",
+                                      oc_type_to_cstr(&ctx->res->arena, ctx->current_ret_type));
+                    }
+                }
+                info.type = oi.type->as.error_union.ok_type;
+                info.origin = oi.origin;
+                break;
+            }
+
+            OcExprInfo oi = oc_sema_check_expr_rvalue(ctx, operand,
+                (op == OC_UNARY_LOG_NOT) ? tt->ty_bool : lit_exp);
+            if (oc_type_is_error(oi.type)) {
+                info.type = tt->ty_error;
+                break;
+            }
+
+            if (op == OC_UNARY_LOG_NOT) {
+                if (oi.type->kind != OC_TY_BOOL) {
+                    oc_sema_report_type_mismatch(ctx, operand->span, "logical 'not'", tt->ty_bool, oi.type);
+                }
+                info.type = tt->ty_bool;
+                if (oi.is_const && oi.const_val.kind == OC_CONST_BOOL) {
+                    info.is_const = true;
+                    info.const_val.kind = OC_CONST_BOOL;
+                    info.const_val.bool_val = !oi.const_val.bool_val;
+                }
+            } else if (op == OC_UNARY_BIT_NOT) {
+                if (!oc_type_is_int(oi.type)) {
+                    oc_sema_error(ctx, expr->span, "bitwise '~' requires an integer operand, found '%s'",
+                                  oc_type_to_cstr(&ctx->res->arena, oi.type));
+                    info.type = tt->ty_error;
+                } else {
+                    info.type = oi.type;
+                }
+            } else if (op == OC_UNARY_NEG) {
+                if (oc_type_is_unsigned_int(oi.type)) {
+                    oc_sema_error(ctx, expr->span, "cannot apply unary '-' to unsigned type '%s'",
+                                  oc_type_to_cstr(&ctx->res->arena, oi.type));
+                    info.type = tt->ty_error;
+                } else if (!oc_type_is_numeric(oi.type)) {
+                    oc_sema_error(ctx, expr->span, "unary '-' requires a numeric operand, found '%s'",
+                                  oc_type_to_cstr(&ctx->res->arena, oi.type));
+                    info.type = tt->ty_error;
+                } else {
+                    info.type = oi.type;
+                    if (oi.is_const && oi.const_val.kind == OC_CONST_INT) {
+                        info.is_const = true;
+                        info.const_val = oi.const_val;
+                        info.const_val.is_negative = !oi.const_val.is_negative && oi.const_val.u64_val != 0u;
+                        info.const_val.i64_val = -oi.const_val.i64_val;
+                    }
+                }
+            } else if (op == OC_UNARY_POS) {
+                if (!oc_type_is_numeric(oi.type)) {
+                    oc_sema_error(ctx, expr->span, "unary '+' requires a numeric operand, found '%s'",
+                                  oc_type_to_cstr(&ctx->res->arena, oi.type));
+                    info.type = tt->ty_error;
+                } else {
+                    info.type = oi.type;
+                    info.is_const = oi.is_const;
+                    info.const_val = oi.const_val;
+                }
+            }
+            break;
+        }
+
+        case OC_EXPR_BINARY:
+            info = check_binary_expr(ctx, expr, expected);
+            break;
+
+        case OC_EXPR_CAST:
+            info = check_cast_expr(ctx, expr);
+            break;
+
+        case OC_EXPR_CALL:
+            info = check_call_expr(ctx, expr, expected);
+            break;
+
+        case OC_EXPR_FIELD:
+            info = check_field_expr(ctx, expr);
+            break;
+
+        case OC_EXPR_INDEX: {
+            OcExprInfo ti = check_expr_impl(ctx, expr->as.index.target, NULL, true);
+            OcExprInfo ii = oc_sema_check_expr_rvalue(ctx, expr->as.index.index, tt->ty_usize);
+
+            if (!oc_type_is_error(ii.type)) {
+                if (!oc_type_is_int(ii.type)) {
+                    oc_sema_error(ctx, expr->as.index.index->span,
+                                  "index must be an integer, found '%s'",
+                                  oc_type_to_cstr(&ctx->res->arena, ii.type));
+                } else if (ii.is_const && ii.const_val.kind == OC_CONST_INT &&
+                           ii.const_val.is_negative) {
+                    oc_sema_error(ctx, expr->as.index.index->span, "index cannot be negative");
+                }
+            }
+
+            if (oc_type_is_error(ti.type)) {
+                info.type = tt->ty_error;
+                break;
+            }
+
+            if (ti.type->kind == OC_TY_ARRAY) {
+                if (ii.is_const && ii.const_val.kind == OC_CONST_INT &&
+                    !ii.const_val.is_negative && ii.const_val.u64_val >= ti.type->as.array.len) {
+                    oc_sema_error(ctx, expr->as.index.index->span,
+                                  "index %" PRIu64 " out of bounds for array of length %" PRIu64,
+                                  ii.const_val.u64_val, ti.type->as.array.len);
+                }
+                info.type = ti.type->as.array.elem;
+                info.is_lvalue = ti.is_lvalue;
+                info.is_mut_lvalue = ti.is_mut_lvalue;
+                info.lvalue_root = ti.lvalue_root;
+                info.lvalue_through_deref = ti.lvalue_through_deref;
+                info.origin = oc_type_can_hold_ref(info.type) ? ti.origin : oc_origin_none();
+            } else if (ti.type->kind == OC_TY_SLICE) {
+                info.type = ti.type->as.ptr.elem;
+                info.is_lvalue = true;
+                info.is_mut_lvalue = ti.type->as.ptr.is_mut;
+                info.lvalue_root = ti.lvalue_root;
+                info.lvalue_through_deref = true;
+                info.origin = ti.origin;
+            } else if (ti.type->kind == OC_TY_STR) {
+                info.type = tt->ty_u8;
+                info.is_lvalue = false;
+            } else if (ti.type->kind == OC_TY_MANY_PTR) {
+                oc_sema_record_unsafe_op(ctx, OC_UNSAFE_OP_RAW_INDEX, expr->span,
+                                         "indexing raw multi-item pointer");
+                info.type = ti.type->as.ptr.elem;
+                info.is_lvalue = true;
+                info.is_mut_lvalue = ti.type->as.ptr.is_mut;
+                info.lvalue_through_deref = true;
+                info.origin = ti.origin;
+            } else if (ti.type->kind == OC_TY_OPTIONAL) {
+                oc_sema_error(ctx, expr->span,
+                              "cannot index optional type '%s'; unwrap with 'if let', 'orelse', or a null check first",
+                              oc_type_to_cstr(&ctx->res->arena, ti.type));
+                info.type = tt->ty_error;
+            } else {
+                oc_sema_error(ctx, expr->span, "cannot index value of type '%s'",
+                              oc_type_to_cstr(&ctx->res->arena, ti.type));
+                info.type = tt->ty_error;
+            }
+            break;
+        }
+
+        case OC_EXPR_DEREF: {
+            OcExprInfo ti = oc_sema_check_expr_rvalue(ctx, expr->as.deref.target, NULL);
+            if (oc_type_is_error(ti.type)) {
+                info.type = tt->ty_error;
+                break;
+            }
+            if (ti.type->kind == OC_TY_PTR) {
+                info.type = ti.type->as.ptr.elem;
+                info.is_lvalue = true;
+                info.is_mut_lvalue = ti.type->as.ptr.is_mut;
+                info.lvalue_root = ti.lvalue_root;
+                info.lvalue_through_deref = true;
+                info.origin = oc_type_can_hold_ref(info.type) ? ti.origin : oc_origin_none();
+            } else if (ti.type->kind == OC_TY_MANY_PTR) {
+                oc_sema_record_unsafe_op(ctx, OC_UNSAFE_OP_RAW_DEREF, expr->span,
+                                         "dereferencing raw multi-item pointer");
+                info.type = ti.type->as.ptr.elem;
+                info.is_lvalue = true;
+                info.is_mut_lvalue = ti.type->as.ptr.is_mut;
+                info.lvalue_through_deref = true;
+                info.origin = oc_type_can_hold_ref(info.type) ? ti.origin : oc_origin_none();
+            } else if (ti.type->kind == OC_TY_OPTIONAL) {
+                oc_sema_error(ctx, expr->span,
+                              "cannot dereference optional type '%s'; unwrap with 'if let', 'orelse', or a null check first",
+                              oc_type_to_cstr(&ctx->res->arena, ti.type));
+                info.type = tt->ty_error;
+            } else {
+                oc_sema_error(ctx, expr->span, "cannot dereference non-pointer type '%s'",
+                              oc_type_to_cstr(&ctx->res->arena, ti.type));
+                info.type = tt->ty_error;
+            }
+            break;
+        }
+
+        case OC_EXPR_RANGE: {
+            OcExprInfo si = oc_sema_check_expr_rvalue(ctx, expr->as.range.start, NULL);
+            OcType *end_hint = oc_type_is_concrete_int(si.type) ? si.type : NULL;
+            OcExprInfo ei = oc_sema_check_expr_rvalue(ctx, expr->as.range.end, end_hint);
+
+            if (oc_type_is_error(si.type) || oc_type_is_error(ei.type)) {
+                info.type = tt->ty_error;
+                break;
+            }
+            if (!oc_type_is_int(si.type) || !oc_type_is_int(ei.type)) {
+                oc_sema_error(ctx, expr->span,
+                              "range bounds must be integers, found '%s' and '%s'",
+                              oc_type_to_cstr(&ctx->res->arena, si.type),
+                              oc_type_to_cstr(&ctx->res->arena, ei.type));
+                info.type = tt->ty_error;
+                break;
+            }
+            OcType *elem = si.type;
+            if (si.type->kind == OC_TY_UNTYPED_INT && oc_type_is_concrete_int(ei.type)) {
+                if (si.is_const) check_int_const_range(ctx, expr->as.range.start->span, &si.const_val, ei.type);
+                elem = ei.type;
+            } else if (ei.type->kind == OC_TY_UNTYPED_INT && oc_type_is_concrete_int(si.type)) {
+                if (ei.is_const) check_int_const_range(ctx, expr->as.range.end->span, &ei.const_val, si.type);
+                elem = si.type;
+            } else if (si.type->kind == OC_TY_UNTYPED_INT && ei.type->kind == OC_TY_UNTYPED_INT) {
+                elem = tt->ty_i32;
+            } else if (!oc_type_eq(si.type, ei.type)) {
+                oc_sema_report_type_mismatch(ctx, expr->span, "range bounds", si.type, ei.type);
+                info.type = tt->ty_error;
+                break;
+            }
+            info.type = oc_type_range(tt, elem, expr->as.range.inclusive);
+            break;
+        }
+
+        case OC_EXPR_ARRAY_LIT: {
+            size_t count = expr->as.array_lit.elem_count;
+            OcType *elem_exp = NULL;
+            if (expected != NULL) {
+                if (expected->kind == OC_TY_ARRAY) elem_exp = expected->as.array.elem;
+                else if (expected->kind == OC_TY_SLICE) elem_exp = expected->as.ptr.elem;
+            }
+            if (count == 0) {
+                if (elem_exp == NULL) {
+                    oc_sema_error(ctx, expr->span, "cannot infer element type of empty array literal");
+                    info.type = tt->ty_error;
+                } else {
+                    info.type = oc_type_array(tt, elem_exp, 0u);
+                }
+                break;
+            }
+
+            OcType *inferred = elem_exp;
+            OcRefOrigin merged = oc_origin_none();
+            for (size_t i = 0; i < count; i++) {
+                OcExpr *el = expr->as.array_lit.elems[i];
+                OcExprInfo ei = oc_sema_check_expr_rvalue(ctx, el, inferred);
+                if (oc_type_is_error(ei.type)) {
+                    inferred = tt->ty_error;
+                    continue;
+                }
+                if (inferred == NULL || inferred->kind == OC_TY_UNTYPED_INT ||
+                    inferred->kind == OC_TY_UNTYPED_FLOAT) {
+                    if (inferred == NULL) {
+                        inferred = ei.type;
+                    } else if (inferred->kind == OC_TY_UNTYPED_INT && oc_type_is_concrete_int(ei.type)) {
+                        inferred = ei.type;
+                    } else if (inferred->kind == OC_TY_UNTYPED_FLOAT && oc_type_is_float(ei.type)) {
+                        inferred = ei.type;
+                    }
+                } else {
+                    oc_sema_check_coerce(ctx, el, &ei, inferred, "array literal element");
+                }
+                merged = oc_origin_merge(merged, ei.origin);
+            }
+            if (oc_type_is_error(inferred)) {
+                info.type = tt->ty_error;
+            } else {
+                inferred = oc_sema_default_type(ctx, inferred);
+                info.type = oc_type_array(tt, inferred, (uint64_t)count);
+                info.origin = merged;
+            }
+            break;
+        }
+
+        case OC_EXPR_STRUCT_LIT: {
+            OcType *sty = oc_sema_resolve_type(ctx, expr->as.struct_lit.type_path);
+            if (oc_type_is_error(sty)) {
+                info.type = tt->ty_error;
+                break;
+            }
+            if (sty->kind != OC_TY_STRUCT) {
+                oc_sema_error(ctx, expr->as.struct_lit.type_path->span,
+                              "'%s' is not a struct type",
+                              oc_type_to_cstr(&ctx->res->arena, sty));
+                info.type = tt->ty_error;
+                break;
+            }
+            const OcStructInfo *si = sty->as.struct_info;
+            bool *seen = NULL;
+            if (si->field_count > 0) {
+                seen = (bool *)calloc(si->field_count, sizeof(bool));
+                OC_ASSERT(seen != NULL);
+            }
+
+            OcRefOrigin merged = oc_origin_none();
+            for (size_t i = 0; i < expr->as.struct_lit.field_count; i++) {
+                const OcFieldInit *fi = &expr->as.struct_lit.fields[i];
+                size_t found_idx = SIZE_MAX;
+                for (size_t f = 0; f < si->field_count; f++) {
+                    if (oc_str_eq(si->fields[f].name, fi->name.name)) {
+                        found_idx = f;
+                        break;
+                    }
+                }
+                if (found_idx == SIZE_MAX) {
+                    report_unknown_struct_field(ctx, fi->name.span, si, fi->name.name);
+                    oc_sema_check_expr_rvalue(ctx, fi->value, NULL);
+                    continue;
+                }
+                if (seen[found_idx]) {
+                    oc_sema_error(ctx, fi->name.span,
+                                  "duplicate field '" OC_STR_FMT "' in struct literal",
+                                  OC_STR_ARG(fi->name.name));
+                }
+                seen[found_idx] = true;
+                OcType *ftype = si->fields[found_idx].type;
+                OcExprInfo vi = oc_sema_check_expr_rvalue(ctx, fi->value, ftype);
+                oc_sema_check_coerce(ctx, fi->value, &vi, ftype, "struct field initializer");
+                merged = oc_origin_merge(merged, vi.origin);
+            }
+
+            for (size_t f = 0; f < si->field_count; f++) {
+                if (!seen[f]) {
+                    oc_sema_error(ctx, expr->span,
+                                  "missing field '" OC_STR_FMT "' in initializer for struct '" OC_STR_FMT "'",
+                                  OC_STR_ARG(si->fields[f].name), OC_STR_ARG(si->name));
+                }
+            }
+            free(seen);
+
+            info.type = sty;
+            info.origin = merged;
+            break;
+        }
+
+        case OC_EXPR_ORELSE: {
+            OcExprInfo li = oc_sema_check_expr_rvalue(ctx, expr->as.orelse_expr.lhs, NULL);
+            if (oc_type_is_error(li.type)) {
+                info.type = tt->ty_error;
+                break;
+            }
+            if (li.type->kind != OC_TY_OPTIONAL) {
+                oc_sema_error(ctx, expr->as.orelse_expr.lhs->span,
+                              "'orelse' expects an optional left operand, found '%s'",
+                              oc_type_to_cstr(&ctx->res->arena, li.type));
+                info.type = tt->ty_error;
+                break;
+            }
+            OcType *inner = li.type->as.optional.inner;
+            OcExprInfo ri = oc_sema_check_expr_rvalue(ctx, expr->as.orelse_expr.fallback, inner);
+            oc_sema_check_coerce(ctx, expr->as.orelse_expr.fallback, &ri, inner, "'orelse' fallback");
+            info.type = inner;
+            info.origin = oc_origin_merge(li.origin, ri.origin);
+            break;
+        }
+
+        case OC_EXPR_CATCH: {
+            OcExprInfo li = oc_sema_check_expr_rvalue(ctx, expr->as.catch_expr.lhs, NULL);
+            if (oc_type_is_error(li.type)) {
+                info.type = tt->ty_error;
+                break;
+            }
+            if (li.type->kind != OC_TY_ERROR_UNION) {
+                oc_sema_error(ctx, expr->as.catch_expr.lhs->span,
+                              "'catch' expects an error union, found '%s'",
+                              oc_type_to_cstr(&ctx->res->arena, li.type));
+                info.type = tt->ty_error;
+                break;
+            }
+            OcType *ok_ty = li.type->as.error_union.ok_type;
+            OcType *err_ty = li.type->as.error_union.err_type != NULL
+                ? li.type->as.error_union.err_type
+                : tt->ty_any_error;
+
+            OcScope *prev_scope = ctx->scope;
+            ctx->scope = oc_scope_new(&ctx->res->arena, prev_scope, OC_SCOPE_BLOCK);
+            if (expr->as.catch_expr.has_binding &&
+                !oc_str_eq_cstr(expr->as.catch_expr.err_binding.name, "_")) {
+                OcSymbol *eb = oc_sema_alloc_symbol(ctx, OC_SYM_VAR,
+                                                    expr->as.catch_expr.err_binding.name,
+                                                    expr->as.catch_expr.err_binding.span);
+                eb->type = err_ty;
+                eb->is_mut = false;
+                oc_scope_insert(ctx->scope, eb);
+                oc_sema_register_local(ctx, eb, OC_INIT_INIT);
+            }
+
+            OcRefOrigin origin = li.origin;
+            if (expr->as.catch_expr.handler_block != NULL) {
+                OcFlowState saved;
+                oc_flow_init(&saved);
+                oc_flow_copy(&saved, &ctx->flow);
+
+                oc_sema_check_block(ctx, expr->as.catch_expr.handler_block, OC_SCOPE_BLOCK);
+                if (!ctx->flow.terminated && ok_ty->kind != OC_TY_VOID) {
+                    oc_sema_error(ctx, expr->as.catch_expr.handler_block->span,
+                                  "'catch' block for non-void value must diverge (e.g. 'return' or 'break')");
+                }
+
+                oc_flow_copy(&ctx->flow, &saved);
+                oc_flow_free(&saved);
+            } else if (expr->as.catch_expr.handler_expr != NULL) {
+                OcExprInfo hi = oc_sema_check_expr_rvalue(ctx, expr->as.catch_expr.handler_expr, ok_ty);
+                oc_sema_check_coerce(ctx, expr->as.catch_expr.handler_expr, &hi, ok_ty, "'catch' fallback");
+                origin = oc_origin_merge(origin, hi.origin);
+            }
+
+            ctx->scope = prev_scope;
+            info.type = ok_ty;
+            info.origin = origin;
+            break;
+        }
+
+        case OC_EXPR_SIZEOF:
+        case OC_EXPR_ALIGNOF: {
+            OcType *ty = oc_sema_resolve_type(ctx, expr->as.type_query.type_arg);
+            uint64_t sz = 0, al = 1;
+            if (!oc_type_is_error(ty) && !oc_type_layout(ty, &sz, &al)) {
+                oc_sema_error(ctx, expr->span, "cannot compute %s of unsized or cyclic type '%s'",
+                              expr->kind == OC_EXPR_SIZEOF ? "sizeof" : "alignof",
+                              oc_type_to_cstr(&ctx->res->arena, ty));
+                info.type = tt->ty_error;
+                break;
+            }
+            uint64_t val = (expr->kind == OC_EXPR_SIZEOF) ? sz : al;
+            info.type = tt->ty_usize;
+            info.is_const = true;
+            info.const_val = (OcConstVal){
+                .kind = OC_CONST_INT,
+                .u64_val = val,
+                .i64_val = (int64_t)val,
+                .is_negative = false
+            };
+            break;
+        }
+    }
+
+    record_expr_result(ctx, expr, &info);
+    return info;
+}
+
+OcExprInfo oc_sema_check_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *expected) {
+    return check_expr_impl(ctx, expr, expected, false);
+}
+
+OcExprInfo oc_sema_check_expr_rvalue(OcSemaCtx *ctx, const OcExpr *expr, OcType *expected) {
+    return check_expr_impl(ctx, expr, expected, true);
+}
+
+bool oc_sema_eval_const_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *expected,
+                             OcConstVal *out_val, OcType **out_type) {
+    if (expr == NULL) return false;
+    OcExprInfo info = oc_sema_check_expr_rvalue(ctx, expr, expected);
+    if (out_type != NULL) *out_type = info.type;
+    if (!info.is_const || info.const_val.kind == OC_CONST_NONE) {
+        return false;
+    }
+    if (out_val != NULL) *out_val = info.const_val;
+    return true;
+}

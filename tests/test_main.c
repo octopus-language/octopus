@@ -7,6 +7,7 @@ int main(void) {
     oc_register_common_tests(&ctx);
     oc_register_lexer_tests(&ctx);
     oc_register_parser_tests(&ctx);
+    oc_register_sema_tests(&ctx);
 
     printf("\nSummary: %d/%d passed\n", ctx.total - ctx.failed, ctx.total);
     return ctx.failed == 0 ? 0 : 1;

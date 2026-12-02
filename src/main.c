@@ -5,6 +5,7 @@
 #include "frontend/ast.h"
 #include "frontend/lexer.h"
 #include "frontend/parser.h"
+#include "sema/sema.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -15,6 +16,7 @@ typedef struct {
     const char *output_path;
     bool dump_tokens;
     bool dump_ast;
+    bool audit_unsafe;
     bool show_help;
     bool show_version;
 } OcCliOptions;
@@ -29,6 +31,7 @@ static void print_usage(FILE *stream) {
             "  -o <path>       Write output binary to <path>\n"
             "  --dump-tokens   Print the lexed token stream and exit\n"
             "  --dump-ast      Print the parsed AST and exit\n"
+            "  --audit-unsafe  Report every unsafe block and extern FFI boundary\n"
             "  -h, --help      Show this help message\n"
             "  -V, --version   Print compiler version\n");
 }
@@ -52,6 +55,10 @@ static bool parse_args(int argc, char **argv, OcCliOptions *opts, OcDiagEngine *
         }
         if (strcmp(arg, "--dump-ast") == 0) {
             opts->dump_ast = true;
+            continue;
+        }
+        if (strcmp(arg, "--audit-unsafe") == 0) {
+            opts->audit_unsafe = true;
             continue;
         }
         if (strcmp(arg, "-o") == 0) {
@@ -151,17 +158,38 @@ int main(int argc, char **argv) {
     OcModule mod;
     oc_parse_module(&src, &tokens, &diag, &mod);
 
+    if (opts.dump_ast) {
+        oc_diag_print_all(&diag, stderr);
+        oc_ast_dump_module(&mod, stdout);
+        int exit_code = oc_diag_has_errors(&diag) ? 1 : 0;
+        oc_module_destroy(&mod);
+        oc_token_list_free(&tokens);
+        oc_source_free(&src);
+        oc_diag_destroy(&diag);
+        return exit_code;
+    }
+
+    OcSemaResult sema;
+    bool ran_sema = false;
+    if (!oc_diag_has_errors(&diag)) {
+        oc_sema_analyze(&mod, &diag, &sema);
+        ran_sema = true;
+    }
+
     oc_diag_print_all(&diag, stderr);
 
-    if (opts.dump_ast) {
-        oc_ast_dump_module(&mod, stdout);
+    if (opts.audit_unsafe && ran_sema) {
+        oc_sema_print_unsafe_audit(&sema, stdout);
     } else if (!oc_diag_has_errors(&diag)) {
-        printf("oc: parsed '%s' (%zu items, %zu tokens, %" PRIu32 " bytes)\n",
+        printf("oc: checked '%s' (%zu items, %zu tokens, %" PRIu32 " bytes)\n",
                src.path, mod.item_count, tokens.count, src.len);
     }
 
     int exit_code = oc_diag_has_errors(&diag) ? 1 : 0;
 
+    if (ran_sema) {
+        oc_sema_result_destroy(&sema);
+    }
     oc_module_destroy(&mod);
     oc_token_list_free(&tokens);
     oc_source_free(&src);

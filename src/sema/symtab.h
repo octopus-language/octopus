@@ -1,0 +1,91 @@
+#ifndef OC_SEMA_SYMTAB_H
+#define OC_SEMA_SYMTAB_H
+
+#include "common/arena.h"
+#include "common/common.h"
+#include "common/diag.h"
+#include "common/str.h"
+#include "frontend/ast.h"
+#include "sema/type.h"
+
+typedef enum {
+    OC_SYM_VAR = 0,
+    OC_SYM_CONST,
+    OC_SYM_FN,
+    OC_SYM_TYPE,
+    OC_SYM_IMPORT
+} OcSymbolKind;
+
+typedef enum {
+    OC_CONST_NONE = 0,
+    OC_CONST_INT,
+    OC_CONST_BOOL
+} OcConstKind;
+
+typedef struct {
+    OcConstKind kind;
+    int64_t i64_val;
+    uint64_t u64_val;
+    bool is_negative;
+    bool bool_val;
+} OcConstVal;
+
+typedef struct OcSymbol {
+    OcSymbolKind kind;
+    OcStr name;
+    OcSpan span;
+    OcType *type;
+
+    uint32_t local_id;      /* Dense index within enclosing function (UINT32_MAX if non-local) */
+    uint32_t scope_depth;   /* Lexical nesting depth (0 = root, 1 = module, 2+ = fn/block) */
+
+    bool is_mut;            /* true for `var` or `mut self` */
+    bool is_param;
+    bool is_self;
+    bool is_extern;
+    bool is_pub;
+    bool is_resolving;      /* Cycle guard for type aliases and consts */
+    bool is_resolved;
+
+    OcConstVal const_val;
+    const OcItem *item_decl;
+    const OcStmt *stmt_decl;
+
+    struct OcSymbol *next_in_scope;
+    struct OcSymbol *next_in_bucket;
+} OcSymbol;
+
+typedef enum {
+    OC_SCOPE_ROOT = 0,
+    OC_SCOPE_MODULE,
+    OC_SCOPE_FN,
+    OC_SCOPE_BLOCK,
+    OC_SCOPE_LOOP
+} OcScopeKind;
+
+typedef struct OcScope {
+    OcScopeKind kind;
+    uint32_t depth;
+    struct OcScope *parent;
+    OcSymbol *head;
+    OcSymbol **buckets;
+    size_t bucket_count;
+} OcScope;
+
+OcScope *oc_scope_new(OcArena *arena, OcScope *parent, OcScopeKind kind);
+
+/* Inserts a symbol into `scope`. Returns false if a symbol with the same name already exists in `scope`. */
+bool oc_scope_insert(OcScope *scope, OcSymbol *sym);
+
+OcSymbol *oc_scope_lookup_local(const OcScope *scope, OcStr name);
+OcSymbol *oc_scope_lookup(const OcScope *scope, OcStr name);
+
+/* Edit-distance typo suggestions (Damerau-Levenshtein). Returns empty OcStr if no good match. */
+size_t oc_edit_distance(OcStr a, OcStr b);
+OcStr oc_find_closest_name(OcStr query, const OcStr *candidates, size_t count);
+
+/* Finds the closest visible symbol name in the lexical scope chain.
+ * If `require_type` is true, only considers OC_SYM_TYPE; if false, considers value symbols. */
+OcStr oc_scope_find_closest(const OcScope *scope, OcStr query, bool require_type);
+
+#endif /* OC_SEMA_SYMTAB_H */

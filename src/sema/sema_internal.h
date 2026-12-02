@@ -1,0 +1,170 @@
+#ifndef OC_SEMA_INTERNAL_H
+#define OC_SEMA_INTERNAL_H
+
+#include "sema/sema.h"
+
+typedef enum {
+    OC_INIT_UNINIT = 0,
+    OC_INIT_MAYBE,
+    OC_INIT_INIT
+} OcInitState;
+
+typedef struct {
+    bool is_local;
+    uint32_t scope_depth;
+    const OcSymbol *local;
+    OcStr field_name;
+    bool has_field;
+} OcRefOrigin;
+
+typedef struct {
+    OcInitState init;
+    OcType *narrowed_type;
+    OcRefOrigin origin;
+
+    bool holds_borrow;
+    bool borrow_is_mut;
+    uint32_t borrow_target_id;
+    OcStr borrow_field;
+    bool borrow_has_field;
+    OcSpan borrow_span;
+} OcLocalFlow;
+
+typedef struct {
+    OcLocalFlow *vars;
+    size_t count;
+    size_t cap;
+    bool terminated;
+    bool warned_unreachable;
+} OcFlowState;
+
+typedef struct {
+    OcType *type;
+    bool is_lvalue;
+    bool is_mut_lvalue;
+    const OcSymbol *sym;
+    const OcSymbol *lvalue_root;
+    OcStr lvalue_field;
+    bool has_lvalue_field;
+    bool lvalue_through_deref;
+    OcRefOrigin origin;
+    OcConstVal const_val;
+    bool is_const;
+} OcExprInfo;
+
+typedef struct {
+    uint32_t local_id;
+    OcType *narrowed_type;
+} OcNarrowFact;
+
+typedef struct {
+    OcNarrowFact *items;
+    size_t count;
+    size_t cap;
+} OcNarrowList;
+
+typedef struct {
+    bool has_break;
+    OcFlowState break_flow;
+} OcLoopTrack;
+
+typedef struct {
+    const OcModule *mod;
+    const OcSourceFile *source;
+    OcDiagEngine *diag;
+    OcSemaResult *res;
+    OcScope *scope;
+
+    /* Current function / method context */
+    OcStr current_fn_name;
+    OcType *current_ret_type;
+    OcStructInfo *current_struct;
+    OcSymbol *current_self_sym;
+    bool in_fn;
+    uint32_t fn_scope_depth;
+
+    /* Per-function local symbol table (indexed by local_id) */
+    OcSymbol **locals;
+    size_t local_count;
+    size_t local_cap;
+
+    OcFlowState flow;
+    uint32_t loop_depth;
+    uint32_t defer_depth;
+    uint32_t unsafe_depth;
+    size_t active_unsafe_entry_idx;
+    bool has_active_unsafe_entry;
+
+    OcLoopTrack *loop_stack;
+    size_t loop_stack_count;
+    size_t loop_stack_cap;
+
+    bool had_error;
+} OcSemaCtx;
+
+/* Side-table helpers (sema.c) */
+void oc_ptrmap_init(OcPtrMap *map, OcArena *arena, size_t bucket_count);
+void oc_ptrmap_put(OcPtrMap *map, OcArena *arena, const void *key, const void *val);
+const void *oc_ptrmap_get(const OcPtrMap *map, const void *key);
+
+/* Diagnostic & audit helpers (sema.c) */
+void oc_sema_error(OcSemaCtx *ctx, OcSpan span, const char *fmt, ...);
+void oc_sema_warning(OcSemaCtx *ctx, OcSpan span, const char *fmt, ...);
+void oc_sema_note(OcSemaCtx *ctx, OcSpan span, const char *fmt, ...);
+
+size_t oc_sema_add_unsafe_entry(OcSemaCtx *ctx, OcUnsafeKind kind, OcSpan span,
+                                OcStr enclosing_fn, OcStr detail);
+void oc_sema_record_unsafe_op(OcSemaCtx *ctx, uint32_t op_flag, OcSpan span, const char *desc);
+
+/* Type resolution & compatibility (sema.c) */
+OcType *oc_sema_resolve_type(OcSemaCtx *ctx, const OcTypeNode *node);
+OcSymbol *oc_sema_alloc_symbol(OcSemaCtx *ctx, OcSymbolKind kind, OcStr name, OcSpan span);
+uint32_t oc_sema_register_local(OcSemaCtx *ctx, OcSymbol *sym, OcInitState init);
+
+/* Coercion / assignability check. Returns true if `src` can be used where `dst` is expected. */
+bool oc_sema_is_assignable(const OcType *dst, const OcType *src);
+/* Reports a smart type-mismatch diagnostic with cast / unwrap / mutability hints. */
+void oc_sema_report_type_mismatch(OcSemaCtx *ctx, OcSpan span, const char *context,
+                                  const OcType *expected, const OcType *actual);
+
+/* Literal & constant helpers (sema_expr.c) */
+bool oc_parse_int_literal(OcStr lex, uint64_t *out_val);
+bool oc_parse_char_literal(OcStr lex, uint32_t *out_codepoint);
+OcType *oc_sema_default_type(OcSemaCtx *ctx, OcType *t);
+bool oc_sema_eval_const_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *expected,
+                             OcConstVal *out_val, OcType **out_type);
+
+/* Expression checking (sema_expr.c) */
+OcExprInfo oc_sema_check_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *expected);
+OcExprInfo oc_sema_check_expr_rvalue(OcSemaCtx *ctx, const OcExpr *expr, OcType *expected);
+bool oc_sema_check_coerce(OcSemaCtx *ctx, const OcExpr *expr, OcExprInfo *info,
+                          OcType *expected, const char *context);
+
+/* Flow, narrowing, aliasing & escape helpers (sema_stmt.c) */
+void oc_flow_init(OcFlowState *f);
+void oc_flow_free(OcFlowState *f);
+void oc_flow_ensure(OcFlowState *f, size_t count);
+void oc_flow_copy(OcFlowState *dst, const OcFlowState *src);
+void oc_flow_merge(OcFlowState *dst, const OcFlowState *a, const OcFlowState *b);
+void oc_flow_release_scope_borrows(OcSemaCtx *ctx, uint32_t min_depth);
+
+OcRefOrigin oc_origin_none(void);
+OcRefOrigin oc_origin_merge(OcRefOrigin a, OcRefOrigin b);
+bool oc_sema_check_borrow(OcSemaCtx *ctx, const OcSymbol *root, bool has_field, OcStr field,
+                          bool is_mut, OcSpan span);
+void oc_sema_check_escape_return(OcSemaCtx *ctx, OcRefOrigin origin, OcSpan span);
+void oc_sema_check_escape_assign(OcSemaCtx *ctx, uint32_t target_depth, const OcSymbol *target_sym,
+                                 bool target_through_deref, OcRefOrigin rhs_origin, OcSpan span);
+
+void oc_narrow_list_free(OcNarrowList *list);
+void oc_sema_apply_narrowing(OcSemaCtx *ctx, const OcNarrowList *facts);
+OcExprInfo oc_sema_check_cond_with_narrowing(OcSemaCtx *ctx, const OcExpr *cond,
+                                             OcNarrowList *out_true, OcNarrowList *out_false);
+
+/* Statement & function body checking (sema_stmt.c) */
+void oc_sema_check_stmt(OcSemaCtx *ctx, const OcStmt *stmt);
+void oc_sema_check_block(OcSemaCtx *ctx, const OcStmt *block, OcScopeKind scope_kind);
+void oc_sema_check_fn_body(OcSemaCtx *ctx, const OcItem *fn_item, OcType *fn_type,
+                           OcStructInfo *owner_struct);
+
+#endif /* OC_SEMA_INTERNAL_H */
