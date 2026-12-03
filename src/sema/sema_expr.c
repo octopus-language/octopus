@@ -455,6 +455,294 @@ static OcExprInfo call_result_info(OcType *ret, const OcLoan *arg_loans) {
 static OcExprInfo check_expr_impl(OcSemaCtx *ctx, const OcExpr *expr, OcType *expected,
                                   bool check_init);
 
+static bool is_untyped_literal_type(const OcType *t) {
+    return t != NULL && (t->kind == OC_TY_UNTYPED_INT ||
+                         t->kind == OC_TY_UNTYPED_FLOAT ||
+                         t->kind == OC_TY_NULL);
+}
+
+static void check_inferred_call_args(OcSemaCtx *ctx, const OcExpr *expr, const OcType *fty,
+                                     const char *arg_ctx, OcExprInfo *arg_infos,
+                                     const bool *arg_checked,
+                                     OcCallBorrowList *call_borrows, const OcLoan **arg_loans) {
+    size_t argc = expr->as.call.arg_count;
+    size_t pc = fty->as.fn_type.param_count;
+    for (size_t i = 0; i < argc; i++) {
+        OcType *pt = i < pc ? fty->as.fn_type.params[i] : NULL;
+        OcExprInfo ai;
+        if (arg_checked != NULL && arg_checked[i] &&
+            !(pt != NULL && is_untyped_literal_type(arg_infos[i].type))) {
+            ai = arg_infos[i];
+        } else {
+            ai = oc_sema_check_expr_rvalue(ctx, expr->as.call.args[i], pt);
+        }
+        if (pt != NULL) {
+            oc_sema_check_coerce(ctx, expr->as.call.args[i], &ai, pt, arg_ctx);
+            record_arg_borrow_if_any(ctx, &ai, pt, expr->as.call.args[i]->span, call_borrows, arg_loans);
+        }
+    }
+}
+
+/* Shared helper for both `target.method(...)` and `target.method[T](...)` calls. */
+static bool try_check_struct_method_call(OcSemaCtx *ctx, const OcExpr *expr,
+                                         const OcExpr *callee,
+                                         const OcExpr *target, OcIdent member,
+                                         const OcGenericArg *explicit_gargs, size_t explicit_garg_count,
+                                         OcCallBorrowList *call_borrows, const OcLoan **arg_loans,
+                                         OcExprInfo *out_res) {
+    OcTypeTable *tt = &ctx->res->types;
+    size_t argc = expr->as.call.arg_count;
+    bool has_explicit_gargs = (explicit_gargs != NULL && explicit_garg_count > 0);
+
+    OcExprInfo tinfo = check_expr_impl(ctx, target, NULL, true);
+    if (oc_type_is_error(tinfo.type)) {
+        if (!has_explicit_gargs) {
+            *out_res = make_expr_info(tt->ty_error);
+            return true;
+        }
+        return false;
+    }
+
+    /* Static method on a struct type: `S.make[T](...)` or `S.new(...)` */
+    if (tinfo.sym != NULL && tinfo.sym->kind == OC_SYM_TYPE && tinfo.type->kind == OC_TY_STRUCT) {
+        const OcStructInfo *si = tinfo.type->as.struct_info;
+        const OcMethodInfo *m = oc_struct_find_method(si, member.name);
+        if (m == NULL) {
+            if (has_explicit_gargs) return false;
+            report_unknown_struct_method(ctx, member.span, si, member.name);
+            *out_res = make_expr_info(tt->ty_error);
+            return true;
+        }
+        if (!struct_member_visible(ctx, si, m->is_pub)) {
+            oc_sema_error(ctx, member.span,
+                          "method '" OC_STR_FMT "' of struct '" OC_STR_FMT "' is private to its module",
+                          OC_STR_ARG(member.name), OC_STR_ARG(si->name));
+        }
+        if (m->has_self) {
+            oc_sema_error(ctx, expr->span,
+                          "method '" OC_STR_FMT "." OC_STR_FMT "' requires a receiver instance",
+                          OC_STR_ARG(si->name), OC_STR_ARG(m->name));
+            *out_res = make_expr_info(tt->ty_error);
+            return true;
+        }
+
+        const OcType *fty = NULL;
+        OcExprInfo *arg_infos = NULL;
+        bool *arg_checked = NULL;
+        if (m->is_generic) {
+            OcSymbol *inst_sym = NULL;
+            if (has_explicit_gargs) {
+                inst_sym = oc_sema_instantiate_method_explicit(ctx, si, m,
+                                                               explicit_gargs, explicit_garg_count,
+                                                               callee->span);
+            } else {
+                if (argc > 0) {
+                    arg_infos = (OcExprInfo *)calloc(argc, sizeof(OcExprInfo));
+                    arg_checked = (bool *)calloc(argc, sizeof(bool));
+                    OC_ASSERT(arg_infos != NULL && arg_checked != NULL);
+                }
+                inst_sym = oc_sema_instantiate_method_inferred(ctx, si, m, expr, arg_infos, arg_checked);
+            }
+            if (inst_sym == NULL || inst_sym->type == NULL || inst_sym->type->kind != OC_TY_FN) {
+                free(arg_infos);
+                free(arg_checked);
+                *out_res = make_expr_info(tt->ty_error);
+                return true;
+            }
+            oc_ptrmap_put(&ctx->res->expr_symbols, &ctx->res->arena, callee, inst_sym);
+            oc_ptrmap_put(&ctx->res->expr_types, &ctx->res->arena, callee, inst_sym->type);
+            fty = inst_sym->type;
+        } else {
+            if (has_explicit_gargs) {
+                oc_sema_error(ctx, callee->span,
+                              "method '" OC_STR_FMT "." OC_STR_FMT "' is not generic and does not accept type arguments",
+                              OC_STR_ARG(si->name), OC_STR_ARG(m->name));
+                *out_res = make_expr_info(tt->ty_error);
+                return true;
+            }
+            oc_sema_ensure_inst_method_checked(ctx, si, m, expr->span);
+            fty = m->fn_type;
+        }
+
+        size_t pc = fty->as.fn_type.param_count;
+        if (argc != pc) {
+            oc_sema_error(ctx, expr->span,
+                          "function '" OC_STR_FMT "." OC_STR_FMT "' expects %zu argument%s, got %zu",
+                          OC_STR_ARG(si->name), OC_STR_ARG(m->name),
+                          pc, pc == 1u ? "" : "s", argc);
+        }
+        check_inferred_call_args(ctx, expr, fty, "function argument", arg_infos, arg_checked,
+                                 call_borrows, arg_loans);
+        free(arg_infos);
+        free(arg_checked);
+
+        check_call_arg_aliasing(ctx, call_borrows->items, call_borrows->count);
+        OcType *ret = fty->as.fn_type.ret_type;
+        if (ret->kind == OC_TY_NORETURN) ctx->flow.terminated = true;
+        *out_res = call_result_info(ret, *arg_loans);
+        return true;
+    }
+
+    /* Instance method call on Struct, *Struct, or *mut Struct */
+    OcType *recv_ty = tinfo.type;
+    bool recv_mut = tinfo.is_lvalue && tinfo.is_mut_lvalue;
+    bool auto_deref = false;
+    if (recv_ty->kind == OC_TY_PTR) {
+        auto_deref = true;
+        recv_mut = recv_ty->as.ptr.is_mut;
+        recv_ty = recv_ty->as.ptr.elem;
+    }
+    if (recv_ty->kind != OC_TY_STRUCT) {
+        return false;
+    }
+
+    const OcStructInfo *si = recv_ty->as.struct_info;
+    const OcMethodInfo *m = oc_struct_find_method(si, member.name);
+    if (m == NULL) {
+        /* Might be a field (e.g. `s.arr[0](x)` or fn-ptr field `s.cb(x)`): let caller fall through */
+        return false;
+    }
+    if (has_explicit_gargs && !m->is_generic) {
+        oc_sema_error(ctx, callee->span,
+                      "method '" OC_STR_FMT "." OC_STR_FMT "' is not generic and does not accept type arguments",
+                      OC_STR_ARG(si->name), OC_STR_ARG(m->name));
+        *out_res = make_expr_info(tt->ty_error);
+        return true;
+    }
+
+    if (!struct_member_visible(ctx, si, m->is_pub)) {
+        oc_sema_error(ctx, member.span,
+                      "method '" OC_STR_FMT "' of struct '" OC_STR_FMT "' is private to its module",
+                      OC_STR_ARG(member.name), OC_STR_ARG(si->name));
+    }
+    if (!m->has_self) {
+        oc_sema_error(ctx, expr->span,
+                      "'" OC_STR_FMT "." OC_STR_FMT "' is a static function; call it as '" OC_STR_FMT "." OC_STR_FMT "(...)'",
+                      OC_STR_ARG(si->name), OC_STR_ARG(m->name),
+                      OC_STR_ARG(si->name), OC_STR_ARG(m->name));
+    } else if (m->self_is_mut && !recv_mut) {
+        if (auto_deref) {
+            oc_sema_error(ctx, expr->span,
+                          "cannot call mutable method '" OC_STR_FMT "' through immutable pointer '*%s'; "
+                          "use '*mut %s'",
+                          OC_STR_ARG(m->name),
+                          oc_type_to_cstr(&ctx->res->arena, recv_ty),
+                          oc_type_to_cstr(&ctx->res->arena, recv_ty));
+        } else if (tinfo.lvalue_root != NULL && tinfo.lvalue_root->is_self) {
+            oc_sema_error(ctx, expr->span,
+                          "cannot call mutable method '" OC_STR_FMT "' on immutable 'self'; "
+                          "use 'mut self' in method signature",
+                          OC_STR_ARG(m->name));
+        } else if (tinfo.lvalue_root != NULL) {
+            oc_sema_error(ctx, expr->span,
+                          "cannot call mutable method '" OC_STR_FMT "' on immutable variable '" OC_STR_FMT "'",
+                          OC_STR_ARG(m->name), OC_STR_ARG(tinfo.lvalue_root->name));
+            if (!tinfo.lvalue_root->is_param) {
+                oc_sema_note(ctx, tinfo.lvalue_root->span,
+                             "help: declare '" OC_STR_FMT "' as mutable with 'var " OC_STR_FMT " ...'",
+                             OC_STR_ARG(tinfo.lvalue_root->name),
+                             OC_STR_ARG(tinfo.lvalue_root->name));
+            }
+        } else {
+            oc_sema_error(ctx, expr->span,
+                          "cannot call mutable method '" OC_STR_FMT "' on an immutable value",
+                          OC_STR_ARG(m->name));
+        }
+    } else if (m->self_is_mut && !auto_deref &&
+               tinfo.lvalue_root != NULL && tinfo.lvalue_root->local_id != UINT32_MAX) {
+        oc_sema_check_borrow(ctx, tinfo.lvalue_root, tinfo.has_lvalue_field,
+                             tinfo.lvalue_field, true, target->span);
+        call_borrow_push(ctx, call_borrows, (OcCallArgBorrow){
+            .root_id = tinfo.lvalue_root->local_id,
+            .has_field = tinfo.has_lvalue_field,
+            .field = tinfo.lvalue_field,
+            .is_mut = true,
+            .span = target->span,
+            .root_name = tinfo.lvalue_root->name
+        });
+    } else if (!m->self_is_mut && !auto_deref &&
+               tinfo.lvalue_root != NULL && tinfo.lvalue_root->local_id != UINT32_MAX) {
+        oc_sema_check_borrow(ctx, tinfo.lvalue_root, tinfo.has_lvalue_field,
+                             tinfo.lvalue_field, false, target->span);
+        call_borrow_push(ctx, call_borrows, (OcCallArgBorrow){
+            .root_id = tinfo.lvalue_root->local_id,
+            .has_field = tinfo.has_lvalue_field,
+            .field = tinfo.lvalue_field,
+            .is_mut = false,
+            .span = target->span,
+            .root_name = tinfo.lvalue_root->name
+        });
+    }
+
+    const OcType *fty = NULL;
+    OcExprInfo *arg_infos = NULL;
+    bool *arg_checked = NULL;
+    if (m->is_generic) {
+        OcSymbol *inst_sym = NULL;
+        if (has_explicit_gargs) {
+            inst_sym = oc_sema_instantiate_method_explicit(ctx, si, m,
+                                                           explicit_gargs, explicit_garg_count,
+                                                           callee->span);
+        } else {
+            if (argc > 0) {
+                arg_infos = (OcExprInfo *)calloc(argc, sizeof(OcExprInfo));
+                arg_checked = (bool *)calloc(argc, sizeof(bool));
+                OC_ASSERT(arg_infos != NULL && arg_checked != NULL);
+            }
+            inst_sym = oc_sema_instantiate_method_inferred(ctx, si, m, expr, arg_infos, arg_checked);
+        }
+        if (inst_sym == NULL || inst_sym->type == NULL || inst_sym->type->kind != OC_TY_FN) {
+            free(arg_infos);
+            free(arg_checked);
+            *out_res = make_expr_info(tt->ty_error);
+            return true;
+        }
+        oc_ptrmap_put(&ctx->res->expr_symbols, &ctx->res->arena, callee, inst_sym);
+        oc_ptrmap_put(&ctx->res->expr_types, &ctx->res->arena, callee, inst_sym->type);
+        fty = inst_sym->type;
+    } else {
+        oc_sema_ensure_inst_method_checked(ctx, si, m, expr->span);
+        fty = m->fn_type;
+    }
+
+    size_t pc = fty->as.fn_type.param_count;
+    if (argc != pc) {
+        oc_sema_error(ctx, expr->span,
+                      "method '" OC_STR_FMT "' expects %zu argument%s, got %zu",
+                      OC_STR_ARG(m->name), pc, pc == 1u ? "" : "s", argc);
+    }
+    check_inferred_call_args(ctx, expr, fty, "method argument", arg_infos, arg_checked,
+                             call_borrows, arg_loans);
+    free(arg_infos);
+    free(arg_checked);
+
+    check_call_arg_aliasing(ctx, call_borrows->items, call_borrows->count);
+    OcType *ret = fty->as.fn_type.ret_type;
+    if (ret->kind == OC_TY_NORETURN) ctx->flow.terminated = true;
+    OcExprInfo mres = call_result_info(ret, *arg_loans);
+    if (oc_type_can_hold_ref(ret)) {
+        const OcLoan *rl = oc_value_loans(ctx, tinfo.origin, tinfo.type, target->span);
+        if (tinfo.lvalue_root != NULL && tinfo.lvalue_root->local_id != UINT32_MAX) {
+            rl = oc_loans_add(ctx, rl, tinfo.lvalue_root, m->self_is_mut, m->self_is_mut,
+                              tinfo.has_lvalue_field, tinfo.lvalue_field, target->span);
+        }
+        mres.origin.loans = oc_loans_merge(ctx, mres.origin.loans, rl);
+    }
+    if (tinfo.lvalue_root != NULL && tinfo.lvalue_root->is_scoped_resource &&
+        oc_type_can_hold_ref(ret)) {
+        mres.origin = (OcRefOrigin){
+            .is_local = true,
+            .scope_depth = tinfo.lvalue_root->scope_depth,
+            .local = tinfo.lvalue_root,
+            .field_name = OC_STR_LIT(""),
+            .has_field = false,
+            .loans = mres.origin.loans
+        };
+    }
+    *out_res = mres;
+    return true;
+}
+
 static OcExprInfo check_call_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *expected) {
     OC_UNUSED(expected);
     OcTypeTable *tt = &ctx->res->types;
@@ -463,6 +751,40 @@ static OcExprInfo check_call_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
 
     OcCallBorrowList call_borrows = { 0 };
     const OcLoan *arg_loans = NULL; /* what the call's result may borrow from */
+
+    /* Explicit generic method call: `recv.method[T](args...)` or `S.make[T](args...)` */
+    if (callee != NULL &&
+        (callee->kind == OC_EXPR_INDEX || callee->kind == OC_EXPR_GENERIC_INST)) {
+        const OcExpr *inst_target = callee->kind == OC_EXPR_INDEX
+            ? callee->as.index.target
+            : callee->as.generic_inst.target;
+        if (inst_target != NULL && inst_target->kind == OC_EXPR_FIELD) {
+            OcGenericArg single_arg;
+            const OcGenericArg *gargs = NULL;
+            size_t garg_count = 0;
+            if (callee->kind == OC_EXPR_INDEX) {
+                single_arg = (OcGenericArg){
+                    .is_type = false,
+                    .type_node = NULL,
+                    .expr_node = callee->as.index.index,
+                    .span = callee->as.index.index != NULL ? callee->as.index.index->span : callee->span
+                };
+                gargs = &single_arg;
+                garg_count = 1u;
+            } else {
+                gargs = callee->as.generic_inst.args;
+                garg_count = callee->as.generic_inst.arg_count;
+            }
+            OcExprInfo mres;
+            if (try_check_struct_method_call(ctx, expr, callee,
+                                             inst_target->as.field.target,
+                                             inst_target->as.field.field,
+                                             gargs, garg_count,
+                                             &call_borrows, &arg_loans, &mres)) {
+                return mres;
+            }
+        }
+    }
 
     /* Special handling for `target.member(args...)` (methods, static methods, enum constructors) */
     if (callee != NULL && callee->kind == OC_EXPR_FIELD) {
@@ -494,6 +816,21 @@ static OcExprInfo check_call_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
                               "symbol '" OC_STR_FMT "' in module '" OC_STR_FMT "' is private; mark it 'pub' to export",
                               OC_STR_ARG(member.name), OC_STR_ARG(tinfo.sym->name));
             }
+            OcExprInfo *arg_infos = NULL;
+            bool *arg_checked = NULL;
+            if (msym->kind == OC_SYM_FN && msym->is_generic) {
+                if (argc > 0) {
+                    arg_infos = (OcExprInfo *)calloc(argc, sizeof(OcExprInfo));
+                    arg_checked = (bool *)calloc(argc, sizeof(bool));
+                    OC_ASSERT(arg_infos != NULL && arg_checked != NULL);
+                }
+                msym = oc_sema_instantiate_fn_inferred(ctx, msym, expr, arg_infos, arg_checked);
+                if (msym == NULL) {
+                    free(arg_infos);
+                    free(arg_checked);
+                    return make_expr_info(tt->ty_error);
+                }
+            }
             /* Record resolved symbol on the field callee so IR lowering gets exact module_prefix */
             oc_ptrmap_put(&ctx->res->expr_symbols, &ctx->res->arena, callee, msym);
             oc_ptrmap_put(&ctx->res->expr_types, &ctx->res->arena, callee, msym->type);
@@ -506,6 +843,8 @@ static OcExprInfo check_call_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
                 oc_strbuf_free(&desc);
             }
             if (msym->type == NULL || msym->type->kind != OC_TY_FN) {
+                free(arg_infos);
+                free(arg_checked);
                 oc_sema_error(ctx, callee->span, "cannot call non-function '" OC_STR_FMT "." OC_STR_FMT "'",
                               OC_STR_ARG(tinfo.sym->name), OC_STR_ARG(member.name));
                 return make_expr_info(tt->ty_error);
@@ -517,14 +856,10 @@ static OcExprInfo check_call_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
                               OC_STR_ARG(tinfo.sym->name), OC_STR_ARG(member.name),
                               pc, pc == 1u ? "" : "s", argc);
             }
-            for (size_t i = 0; i < argc; i++) {
-                OcType *pt = i < pc ? msym->type->as.fn_type.params[i] : NULL;
-                OcExprInfo ai = oc_sema_check_expr_rvalue(ctx, expr->as.call.args[i], pt);
-                if (pt != NULL) {
-                    oc_sema_check_coerce(ctx, expr->as.call.args[i], &ai, pt, "function argument");
-                    record_arg_borrow_if_any(ctx, &ai, pt, expr->as.call.args[i]->span, &call_borrows, &arg_loans);
-                }
-            }
+            check_inferred_call_args(ctx, expr, msym->type, "function argument", arg_infos, arg_checked,
+                                     &call_borrows, &arg_loans);
+            free(arg_infos);
+            free(arg_checked);
             check_call_arg_aliasing(ctx, call_borrows.items, call_borrows.count);
             OcType *ret = msym->type->as.fn_type.ret_type;
             if (ret->kind == OC_TY_NORETURN) ctx->flow.terminated = true;
@@ -533,6 +868,12 @@ static OcExprInfo check_call_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
 
         /* Type-qualified call: Enum.Variant(payload...) or Struct.static_method(...) */
         if (tinfo.sym != NULL && tinfo.sym->kind == OC_SYM_TYPE) {
+            if (tinfo.sym->is_generic) {
+                oc_sema_error(ctx, target->span,
+                              "generic type '" OC_STR_FMT "' requires explicit type arguments before '." OC_STR_FMT "'",
+                              OC_STR_ARG(tinfo.sym->name), OC_STR_ARG(member.name));
+                return make_expr_info(tt->ty_error);
+            }
             if (tinfo.type->kind == OC_TY_ENUM) {
                 const OcEnumInfo *ei = tinfo.type->as.enum_info;
                 const OcEnumVariantInfo *v = oc_enum_find_variant(ei, member.name);
@@ -562,56 +903,11 @@ static OcExprInfo check_call_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
             }
 
             if (tinfo.type->kind == OC_TY_STRUCT) {
-                const OcStructInfo *si = tinfo.type->as.struct_info;
-                const OcMethodInfo *m = oc_struct_find_method(si, member.name);
-                if (m != NULL && !struct_member_visible(ctx, si, m->is_pub)) {
-                    oc_sema_error(ctx, member.span,
-                                  "method '" OC_STR_FMT "' of struct '" OC_STR_FMT "' is private to its module",
-                                  OC_STR_ARG(member.name), OC_STR_ARG(si->name));
+                OcExprInfo mres;
+                if (try_check_struct_method_call(ctx, expr, callee, target, member, NULL, 0,
+                                                 &call_borrows, &arg_loans, &mres)) {
+                    return mres;
                 }
-                if (m == NULL) {
-                    report_unknown_struct_method(ctx, member.span, si, member.name);
-                    return make_expr_info(tt->ty_error);
-                }
-                if (m->has_self) {
-                    oc_sema_error(ctx, expr->span,
-                                  "method '" OC_STR_FMT "." OC_STR_FMT "' requires a receiver instance",
-                                  OC_STR_ARG(si->name), OC_STR_ARG(m->name));
-                    return make_expr_info(tt->ty_error);
-                }
-                const OcType *fty = m->fn_type;
-                size_t pc = fty->as.fn_type.param_count;
-                if (argc != pc) {
-                    oc_sema_error(ctx, expr->span,
-                                  "function '" OC_STR_FMT "." OC_STR_FMT "' expects %zu argument%s, got %zu",
-                                  OC_STR_ARG(si->name), OC_STR_ARG(m->name),
-                                  pc, pc == 1u ? "" : "s", argc);
-                }
-                for (size_t i = 0; i < argc; i++) {
-                    OcType *pt = i < pc ? fty->as.fn_type.params[i] : NULL;
-                    OcExprInfo ai = oc_sema_check_expr_rvalue(ctx, expr->as.call.args[i], pt);
-                    if (pt != NULL) {
-                        oc_sema_check_coerce(ctx, expr->as.call.args[i], &ai, pt, "function argument");
-                        record_arg_borrow_if_any(ctx, &ai, pt, expr->as.call.args[i]->span, &call_borrows, &arg_loans);
-                    }
-                }
-                check_call_arg_aliasing(ctx, call_borrows.items, call_borrows.count);
-                OcType *ret = fty->as.fn_type.ret_type;
-                if (ret->kind == OC_TY_NORETURN) ctx->flow.terminated = true;
-                OcExprInfo mres = call_result_info(ret, arg_loans);
-                /* If receiver is a `with`-scoped arena/resource and return holds refs, bind origin to that scope! */
-                if (tinfo.lvalue_root != NULL && tinfo.lvalue_root->is_scoped_resource &&
-                    oc_type_can_hold_ref(ret)) {
-                    mres.origin = (OcRefOrigin){
-                        .is_local = true,
-                        .scope_depth = tinfo.lvalue_root->scope_depth,
-                        .local = tinfo.lvalue_root,
-                        .field_name = OC_STR_LIT(""),
-                        .has_field = false,
-                        .loans = mres.origin.loans
-                    };
-                }
-                return mres;
             }
 
             oc_sema_error(ctx, callee->span, "cannot call member '" OC_STR_FMT "' on type",
@@ -620,150 +916,56 @@ static OcExprInfo check_call_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
         }
 
         /* Instance method call on Struct, *Struct, or *mut Struct */
-        OcType *recv_ty = tinfo.type;
-        bool recv_mut = tinfo.is_lvalue && tinfo.is_mut_lvalue;
-        bool auto_deref = false;
-        if (recv_ty->kind == OC_TY_OPTIONAL) {
+        if (tinfo.type->kind == OC_TY_OPTIONAL) {
             oc_sema_error(ctx, callee->span,
                           "cannot call method '" OC_STR_FMT "' on optional type '%s'; "
                           "unwrap with 'if let', 'orelse', or a null check first",
-                          OC_STR_ARG(member.name), oc_type_to_cstr(&ctx->res->arena, recv_ty));
+                          OC_STR_ARG(member.name), oc_type_to_cstr(&ctx->res->arena, tinfo.type));
             return make_expr_info(tt->ty_error);
         }
-        if (recv_ty->kind == OC_TY_PTR) {
-            auto_deref = true;
-            recv_mut = recv_ty->as.ptr.is_mut;
-            recv_ty = recv_ty->as.ptr.elem;
-        }
-        if (recv_ty->kind == OC_TY_STRUCT) {
-            const OcStructInfo *si = recv_ty->as.struct_info;
-            const OcMethodInfo *m = oc_struct_find_method(si, member.name);
-            if (m != NULL && !struct_member_visible(ctx, si, m->is_pub)) {
-                oc_sema_error(ctx, member.span,
-                              "method '" OC_STR_FMT "' of struct '" OC_STR_FMT "' is private to its module",
-                              OC_STR_ARG(member.name), OC_STR_ARG(si->name));
-            }
-            if (m != NULL) {
-                if (!m->has_self) {
-                    oc_sema_error(ctx, expr->span,
-                                  "'" OC_STR_FMT "." OC_STR_FMT "' is a static function; call it as '" OC_STR_FMT "." OC_STR_FMT "(...)'",
-                                  OC_STR_ARG(si->name), OC_STR_ARG(m->name),
-                                  OC_STR_ARG(si->name), OC_STR_ARG(m->name));
-                } else if (m->self_is_mut && !recv_mut) {
-                    if (auto_deref) {
-                        oc_sema_error(ctx, expr->span,
-                                      "cannot call mutable method '" OC_STR_FMT "' through immutable pointer '*%s'; "
-                                      "use '*mut %s'",
-                                      OC_STR_ARG(m->name),
-                                      oc_type_to_cstr(&ctx->res->arena, recv_ty),
-                                      oc_type_to_cstr(&ctx->res->arena, recv_ty));
-                    } else if (tinfo.lvalue_root != NULL && tinfo.lvalue_root->is_self) {
-                        oc_sema_error(ctx, expr->span,
-                                      "cannot call mutable method '" OC_STR_FMT "' on immutable 'self'; "
-                                      "use 'mut self' in method signature",
-                                      OC_STR_ARG(m->name));
-                    } else if (tinfo.lvalue_root != NULL) {
-                        oc_sema_error(ctx, expr->span,
-                                      "cannot call mutable method '" OC_STR_FMT "' on immutable variable '" OC_STR_FMT "'",
-                                      OC_STR_ARG(m->name), OC_STR_ARG(tinfo.lvalue_root->name));
-                        if (!tinfo.lvalue_root->is_param) {
-                            oc_sema_note(ctx, tinfo.lvalue_root->span,
-                                         "help: declare '" OC_STR_FMT "' as mutable with 'var " OC_STR_FMT " ...'",
-                                         OC_STR_ARG(tinfo.lvalue_root->name),
-                                         OC_STR_ARG(tinfo.lvalue_root->name));
-                        }
-                    } else {
-                        oc_sema_error(ctx, expr->span,
-                                      "cannot call mutable method '" OC_STR_FMT "' on an immutable value",
-                                      OC_STR_ARG(m->name));
-                    }
-                } else if (m->self_is_mut && !auto_deref &&
-                           tinfo.lvalue_root != NULL && tinfo.lvalue_root->local_id != UINT32_MAX) {
-                    oc_sema_check_borrow(ctx, tinfo.lvalue_root, tinfo.has_lvalue_field,
-                                         tinfo.lvalue_field, true, target->span);
-                    call_borrow_push(ctx, &call_borrows, (OcCallArgBorrow){
-                        .root_id = tinfo.lvalue_root->local_id,
-                        .has_field = tinfo.has_lvalue_field,
-                        .field = tinfo.lvalue_field,
-                        .is_mut = true,
-                        .span = target->span,
-                        .root_name = tinfo.lvalue_root->name
-                    });
-                } else if (!m->self_is_mut && !auto_deref &&
-                           tinfo.lvalue_root != NULL && tinfo.lvalue_root->local_id != UINT32_MAX) {
-                    /* A `self` call reads the receiver: it conflicts with a live mutable borrow */
-                    oc_sema_check_borrow(ctx, tinfo.lvalue_root, tinfo.has_lvalue_field,
-                                         tinfo.lvalue_field, false, target->span);
-                    call_borrow_push(ctx, &call_borrows, (OcCallArgBorrow){
-                        .root_id = tinfo.lvalue_root->local_id,
-                        .has_field = tinfo.has_lvalue_field,
-                        .field = tinfo.lvalue_field,
-                        .is_mut = false,
-                        .span = target->span,
-                        .root_name = tinfo.lvalue_root->name
-                    });
-                }
-
-                const OcType *fty = m->fn_type;
-                size_t pc = fty->as.fn_type.param_count;
-                if (argc != pc) {
-                    oc_sema_error(ctx, expr->span,
-                                  "method '" OC_STR_FMT "' expects %zu argument%s, got %zu",
-                                  OC_STR_ARG(m->name), pc, pc == 1u ? "" : "s", argc);
-                }
-                for (size_t i = 0; i < argc; i++) {
-                    OcType *pt = i < pc ? fty->as.fn_type.params[i] : NULL;
-                    OcExprInfo ai = oc_sema_check_expr_rvalue(ctx, expr->as.call.args[i], pt);
-                    if (pt != NULL) {
-                        oc_sema_check_coerce(ctx, expr->as.call.args[i], &ai, pt, "method argument");
-                        record_arg_borrow_if_any(ctx, &ai, pt, expr->as.call.args[i]->span, &call_borrows, &arg_loans);
-                    }
-                }
-                check_call_arg_aliasing(ctx, call_borrows.items, call_borrows.count);
-                OcType *ret = fty->as.fn_type.ret_type;
-                if (ret->kind == OC_TY_NORETURN) ctx->flow.terminated = true;
-                OcExprInfo mres = call_result_info(ret, arg_loans);
-                /* The result may borrow from the receiver (and from whatever it borrows) */
-                if (oc_type_can_hold_ref(ret)) {
-                    const OcLoan *rl = oc_value_loans(ctx, tinfo.origin, tinfo.type, target->span);
-                    if (tinfo.lvalue_root != NULL && tinfo.lvalue_root->local_id != UINT32_MAX) {
-                        /* A by-value `self` callee only sees a copy, so (by its own escape check)
-                         * its result can't point into the receiver's storage */
-                        rl = oc_loans_add(ctx, rl, tinfo.lvalue_root, m->self_is_mut, m->self_is_mut,
-                                          tinfo.has_lvalue_field, tinfo.lvalue_field, target->span);
-                    }
-                    mres.origin.loans = oc_loans_merge(ctx, mres.origin.loans, rl);
-                }
-                /* If receiver is a `with`-scoped arena/resource and return holds refs, bind origin to that scope! */
-                if (tinfo.lvalue_root != NULL && tinfo.lvalue_root->is_scoped_resource &&
-                    oc_type_can_hold_ref(ret)) {
-                    mres.origin = (OcRefOrigin){
-                        .is_local = true,
-                        .scope_depth = tinfo.lvalue_root->scope_depth,
-                        .local = tinfo.lvalue_root,
-                        .field_name = OC_STR_LIT(""),
-                        .has_field = false,
-                        .loans = mres.origin.loans
-                    };
-                }
+        {
+            OcExprInfo mres;
+            if (try_check_struct_method_call(ctx, expr, callee, target, member, NULL, 0,
+                                             &call_borrows, &arg_loans, &mres)) {
                 return mres;
             }
-
-            /* Maybe it's a function-pointer field on the struct (fall through if field exists) */
-            if (oc_struct_find_field(si, member.name) == NULL) {
-                report_unknown_struct_method(ctx, member.span, si, member.name);
-                return make_expr_info(tt->ty_error);
-            }
+        }
+        OcType *recv_ty = tinfo.type->kind == OC_TY_PTR ? tinfo.type->as.ptr.elem : tinfo.type;
+        if (recv_ty->kind == OC_TY_STRUCT &&
+            oc_struct_find_field(recv_ty->as.struct_info, member.name) == NULL) {
+            report_unknown_struct_method(ctx, member.span, recv_ty->as.struct_info, member.name);
+            return make_expr_info(tt->ty_error);
         }
     }
 
-    /* Regular function or function-pointer call */
+    /* Regular function, generic function (inferred), or function-pointer call */
     OcExprInfo cinfo = check_expr_impl(ctx, callee, NULL, true);
     if (oc_type_is_error(cinfo.type)) {
         for (size_t i = 0; i < argc; i++) {
             oc_sema_check_expr_rvalue(ctx, expr->as.call.args[i], NULL);
         }
         return make_expr_info(tt->ty_error);
+    }
+
+    OcExprInfo *arg_infos = NULL;
+    bool *arg_checked = NULL;
+    if (cinfo.sym != NULL && cinfo.sym->kind == OC_SYM_FN && cinfo.sym->is_generic) {
+        if (argc > 0) {
+            arg_infos = (OcExprInfo *)calloc(argc, sizeof(OcExprInfo));
+            arg_checked = (bool *)calloc(argc, sizeof(bool));
+            OC_ASSERT(arg_infos != NULL && arg_checked != NULL);
+        }
+        OcSymbol *inst_sym = oc_sema_instantiate_fn_inferred(ctx, (OcSymbol *)cinfo.sym,
+                                                             expr, arg_infos, arg_checked);
+        if (inst_sym == NULL || inst_sym->type == NULL) {
+            free(arg_infos);
+            free(arg_checked);
+            return make_expr_info(tt->ty_error);
+        }
+        cinfo.sym = inst_sym;
+        cinfo.type = inst_sym->type;
+        oc_ptrmap_put(&ctx->res->expr_symbols, &ctx->res->arena, callee, inst_sym);
+        oc_ptrmap_put(&ctx->res->expr_types, &ctx->res->arena, callee, inst_sym->type);
     }
 
     if (cinfo.sym != NULL && cinfo.sym->is_extern) {
@@ -776,6 +978,8 @@ static OcExprInfo check_call_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
     }
 
     if (cinfo.type->kind != OC_TY_FN) {
+        free(arg_infos);
+        free(arg_checked);
         oc_sema_error(ctx, callee->span, "cannot call non-function type '%s'",
                       oc_type_to_cstr(&ctx->res->arena, cinfo.type));
         return make_expr_info(tt->ty_error);
@@ -794,14 +998,10 @@ static OcExprInfo check_call_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
         }
     }
 
-    for (size_t i = 0; i < argc; i++) {
-        OcType *pt = i < pc ? cinfo.type->as.fn_type.params[i] : NULL;
-        OcExprInfo ai = oc_sema_check_expr_rvalue(ctx, expr->as.call.args[i], pt);
-        if (pt != NULL) {
-            oc_sema_check_coerce(ctx, expr->as.call.args[i], &ai, pt, "function argument");
-            record_arg_borrow_if_any(ctx, &ai, pt, expr->as.call.args[i]->span, &call_borrows, &arg_loans);
-        }
-    }
+    check_inferred_call_args(ctx, expr, cinfo.type, "function argument", arg_infos, arg_checked,
+                             &call_borrows, &arg_loans);
+    free(arg_infos);
+    free(arg_checked);
 
     check_call_arg_aliasing(ctx, call_borrows.items, call_borrows.count);
 
@@ -842,7 +1042,8 @@ static OcExprInfo check_field_expr(OcSemaCtx *ctx, const OcExpr *expr) {
                           "symbol '" OC_STR_FMT "' in module '" OC_STR_FMT "' is private; mark it 'pub' to export",
                           OC_STR_ARG(field.name), OC_STR_ARG(tinfo.sym->name));
         }
-        OcExprInfo res = make_expr_info(msym->type != NULL ? msym->type : tt->ty_error);
+        OcExprInfo res = make_expr_info(msym->is_generic ? tt->ty_void
+                                        : (msym->type != NULL ? msym->type : tt->ty_error));
         res.sym = msym;
         if (msym->kind == OC_SYM_CONST && msym->const_val.kind != OC_CONST_NONE) {
             res.is_const = true;
@@ -853,6 +1054,12 @@ static OcExprInfo check_field_expr(OcSemaCtx *ctx, const OcExpr *expr) {
 
     /* Type-level member access: Enum.Variant or ErrorSet.Variant */
     if (tinfo.sym != NULL && tinfo.sym->kind == OC_SYM_TYPE) {
+        if (tinfo.sym->is_generic) {
+            oc_sema_error(ctx, expr->as.field.target->span,
+                          "generic type '" OC_STR_FMT "' requires explicit type arguments before '." OC_STR_FMT "'",
+                          OC_STR_ARG(tinfo.sym->name), OC_STR_ARG(field.name));
+            return make_expr_info(tt->ty_error);
+        }
         if (tinfo.type->kind == OC_TY_ENUM) {
             const OcEnumInfo *ei = tinfo.type->as.enum_info;
             const OcEnumVariantInfo *v = oc_enum_find_variant(ei, field.name);
@@ -1562,7 +1769,7 @@ static OcExprInfo check_expr_impl(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
             }
 
             info.sym = sym;
-            info.type = sym->type != NULL ? sym->type : tt->ty_error;
+            info.type = sym->is_generic ? tt->ty_void : (sym->type != NULL ? sym->type : tt->ty_error);
 
             if (sym->kind == OC_SYM_VAR) {
                 info.is_lvalue = true;
@@ -1790,8 +1997,71 @@ static OcExprInfo check_expr_impl(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
             info = check_field_expr(ctx, expr);
             break;
 
+        case OC_EXPR_GENERIC_INST: {
+            OcExprInfo ti = check_expr_impl(ctx, expr->as.generic_inst.target, NULL, true);
+            if (oc_type_is_error(ti.type)) {
+                info.type = tt->ty_error;
+                break;
+            }
+            if (ti.sym != NULL && ti.sym->is_generic) {
+                if (ti.sym->kind == OC_SYM_TYPE) {
+                    OcType *ity = oc_sema_instantiate_type(ctx, (OcSymbol *)ti.sym,
+                                                           expr->as.generic_inst.args,
+                                                           expr->as.generic_inst.arg_count,
+                                                           expr->span);
+                    OcSymbol *isym = oc_sema_alloc_symbol(ctx, OC_SYM_TYPE, ti.sym->name, expr->span);
+                    isym->type = ity;
+                    isym->is_resolved = true;
+                    info.type = ity;
+                    info.sym = isym;
+                } else if (ti.sym->kind == OC_SYM_FN) {
+                    OcSymbol *isym = oc_sema_instantiate_fn_explicit(ctx, (OcSymbol *)ti.sym,
+                                                                     expr->as.generic_inst.args,
+                                                                     expr->as.generic_inst.arg_count,
+                                                                     expr->span);
+                    info.type = (isym != NULL && isym->type != NULL) ? isym->type : tt->ty_error;
+                    info.sym = isym;
+                } else {
+                    oc_sema_error(ctx, expr->span, "cannot apply generic arguments here");
+                    info.type = tt->ty_error;
+                }
+            } else {
+                oc_sema_error(ctx, expr->span, "cannot apply generic arguments to non-generic expression");
+                info.type = tt->ty_error;
+            }
+            break;
+        }
+
         case OC_EXPR_INDEX: {
             OcExprInfo ti = check_expr_impl(ctx, expr->as.index.target, NULL, true);
+
+            /* Disambiguate `GenericName[Arg]` (instantiation) vs `arr[idx]` (indexing) */
+            if (ti.sym != NULL && ti.sym->is_generic) {
+                OcGenericArg single_arg = {
+                    .is_type = false,
+                    .type_node = NULL,
+                    .expr_node = expr->as.index.index,
+                    .span = expr->as.index.index != NULL ? expr->as.index.index->span : expr->span
+                };
+                if (ti.sym->kind == OC_SYM_TYPE) {
+                    OcType *ity = oc_sema_instantiate_type(ctx, (OcSymbol *)ti.sym,
+                                                           &single_arg, 1u, expr->span);
+                    OcSymbol *isym = oc_sema_alloc_symbol(ctx, OC_SYM_TYPE, ti.sym->name, expr->span);
+                    isym->type = ity;
+                    isym->is_resolved = true;
+                    info.type = ity;
+                    info.sym = isym;
+                } else if (ti.sym->kind == OC_SYM_FN) {
+                    OcSymbol *isym = oc_sema_instantiate_fn_explicit(ctx, (OcSymbol *)ti.sym,
+                                                                     &single_arg, 1u, expr->span);
+                    info.type = (isym != NULL && isym->type != NULL) ? isym->type : tt->ty_error;
+                    info.sym = isym;
+                } else {
+                    oc_sema_error(ctx, expr->span, "cannot apply generic argument here");
+                    info.type = tt->ty_error;
+                }
+                break;
+            }
 
             /* Range slicing: `target[start..end]` */
             if (expr->as.index.index != NULL && expr->as.index.index->kind == OC_EXPR_RANGE) {
@@ -2260,7 +2530,15 @@ OcExprInfo oc_sema_check_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *expect
 }
 
 OcExprInfo oc_sema_check_expr_rvalue(OcSemaCtx *ctx, const OcExpr *expr, OcType *expected) {
-    return check_expr_impl(ctx, expr, expected, true);
+    OcExprInfo info = check_expr_impl(ctx, expr, expected, true);
+    if (info.sym != NULL && info.sym->is_generic) {
+        oc_sema_error(ctx, expr->span,
+                      "generic %s '" OC_STR_FMT "' requires explicit type arguments",
+                      info.sym->kind == OC_SYM_FN ? "function" : "type",
+                      OC_STR_ARG(info.sym->name));
+        info.type = ctx->res->types.ty_error;
+    }
+    return info;
 }
 
 bool oc_sema_eval_const_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *expected,

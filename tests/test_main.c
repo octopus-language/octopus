@@ -24,6 +24,7 @@ int main(int argc, char **argv) {
     oc_register_backend_tests(&ctx);
     oc_register_module_tests(&ctx);
     oc_register_opt_tooling_tests(&ctx);
+    oc_register_generics_tests(&ctx);
 
     if (ctx.list_only) return 0;
     if (ctx.only != NULL && ctx.total == 0) {

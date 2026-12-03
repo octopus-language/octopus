@@ -42,6 +42,14 @@ typedef struct {
 } OcPtrMap;
 
 typedef struct {
+    const OcItem *item;
+    const OcStructInfo *owner_struct; /* NULL for free functions */
+    const OcSourceFile *source;
+    OcScope *mod_scope;
+    OcStr mod_prefix;
+} OcInstFnEntry;
+
+typedef struct {
     OcArena arena;
     const OcModule *module;
     OcTypeTable types;
@@ -56,6 +64,10 @@ typedef struct {
     OcPtrMap expr_const_strs;
     OcPtrMap item_types;
     OcPtrMap stmt_types;
+
+    OcInstFnEntry *inst_fns;
+    size_t inst_fn_count;
+    size_t inst_fn_cap;
 
     OcUnsafeEntry *unsafe_entries;
     size_t unsafe_count;

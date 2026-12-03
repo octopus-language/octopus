@@ -86,6 +86,35 @@ typedef struct {
     OcFlowState break_flow;
 } OcLoopTrack;
 
+#define OC_MAX_GENERIC_DEPTH 64u
+
+typedef struct {
+    const OcSourceFile *source;
+    OcSpan span;
+    const char *desc;
+} OcInstStackFrame;
+
+typedef struct {
+    OcInstStackFrame frames[OC_MAX_GENERIC_DEPTH];
+    size_t count;
+} OcInstStack;
+
+typedef struct {
+    const OcItem *template_item;
+    const OcStructInfo *owner_struct; /* Non-NULL for generic methods */
+    OcGenericArgVal *args;
+    size_t arg_count;
+    OcItem *cloned_item;
+    OcType *type;
+    OcSymbol *sym;
+} OcGenericInstEntry;
+
+typedef struct {
+    OcGenericInstEntry *entries;
+    size_t count;
+    size_t cap;
+} OcGenericCache;
+
 typedef struct {
     const OcModule *mod;
     const OcSourceFile *source;
@@ -125,6 +154,10 @@ typedef struct {
      * needs a callee's expression types, so it may check a body ahead of pass 3 */
     OcPtrMap *body_state;
 
+    /* Shared generic instantiation cache & active instantiation call stack */
+    OcGenericCache *generic_cache;
+    OcInstStack *inst_stack;
+
     bool had_error;
 } OcSemaCtx;
 
@@ -139,6 +172,40 @@ void oc_sema_error(OcSemaCtx *ctx, OcSpan span, const char *fmt, ...);
  * body is still being checked further up the stack (a cyclic comptime dependency). */
 bool oc_sema_ensure_fn_body_checked(OcSemaCtx *ctx, const OcItem *fn_item, OcType *fn_type,
                                     OcStructInfo *owner_struct);
+bool oc_sema_ensure_fn_body_checked_in_scope(OcSemaCtx *ctx, const OcItem *fn_item, OcType *fn_type,
+                                             OcStructInfo *owner_struct, OcScope *fn_parent_scope);
+void oc_sema_check_struct_attrs(OcSemaCtx *ctx, const OcItem *item, OcStructInfo *info);
+OcType *oc_sema_resolve_fn_signature(OcSemaCtx *ctx, const OcItem *fn_item,
+                                     OcStructInfo *owner_struct,
+                                     bool *out_has_self, bool *out_self_mut);
+void oc_sema_populate_struct_members(OcSemaCtx *ctx, const OcItem *item, OcStructInfo *info);
+void oc_sema_populate_enum_variants(OcSemaCtx *ctx, const OcItem *item, OcEnumInfo *info);
+
+/* Generics instantiation, inference & mangling (generics.c) */
+void oc_generic_cache_free(OcGenericCache *cache);
+void oc_sema_validate_generic_params(OcSemaCtx *ctx, const OcItem *item,
+                                     const OcGenericParam *params, size_t count);
+OcType *oc_sema_resolve_expr_as_type(OcSemaCtx *ctx, const OcExpr *expr);
+OcType *oc_sema_instantiate_type(OcSemaCtx *ctx, OcSymbol *tmpl_sym,
+                                 const OcGenericArg *args, size_t arg_count, OcSpan use_span);
+OcSymbol *oc_sema_instantiate_fn_explicit(OcSemaCtx *ctx, OcSymbol *tmpl_sym,
+                                          const OcGenericArg *args, size_t arg_count,
+                                          OcSpan use_span);
+OcSymbol *oc_sema_instantiate_fn_inferred(OcSemaCtx *ctx, OcSymbol *tmpl_sym,
+                                          const OcExpr *call_expr, OcExprInfo *out_arg_infos,
+                                          bool *out_arg_checked);
+OcSymbol *oc_sema_instantiate_method_explicit(OcSemaCtx *ctx, const OcStructInfo *si,
+                                              const OcMethodInfo *m,
+                                              const OcGenericArg *args, size_t arg_count,
+                                              OcSpan use_span);
+OcSymbol *oc_sema_instantiate_method_inferred(OcSemaCtx *ctx, const OcStructInfo *si,
+                                              const OcMethodInfo *m,
+                                              const OcExpr *call_expr, OcExprInfo *out_arg_infos,
+                                              bool *out_arg_checked);
+void oc_sema_ensure_inst_method_checked(OcSemaCtx *ctx, const OcStructInfo *si,
+                                        const OcMethodInfo *m, OcSpan use_span);
+void oc_sema_record_inst_fn(OcSemaCtx *ctx, const OcItem *item, const OcStructInfo *owner_struct,
+                            const OcSourceFile *source, OcScope *mod_scope, OcStr mod_prefix);
 void oc_sema_warning(OcSemaCtx *ctx, OcSpan span, const char *fmt, ...);
 void oc_sema_note(OcSemaCtx *ctx, OcSpan span, const char *fmt, ...);
 

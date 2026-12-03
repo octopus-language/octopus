@@ -256,9 +256,12 @@ static bool ct_eval_call(CtEnv *env, const OcExpr *expr, OcConstVal *out) {
 
     const OcSymbol *fn_sym = NULL;
     const OcExpr *callee = expr->as.call.callee;
-    if (callee != NULL && callee->kind == OC_EXPR_IDENT) {
+    if (callee != NULL) {
+        fn_sym = oc_sema_expr_symbol(env->sema->res, callee);
+    }
+    if (fn_sym == NULL && callee != NULL && callee->kind == OC_EXPR_IDENT) {
         fn_sym = oc_scope_lookup(env->sema->cur_module_scope, callee->as.ident.name);
-    } else if (callee != NULL && callee->kind == OC_EXPR_FIELD) {
+    } else if (fn_sym == NULL && callee != NULL && callee->kind == OC_EXPR_FIELD) {
         const OcExpr *tgt = callee->as.field.target;
         if (tgt != NULL && tgt->kind == OC_EXPR_IDENT) {
             const OcSymbol *msym = oc_scope_lookup(env->sema->cur_module_scope, tgt->as.ident.name);
@@ -325,11 +328,15 @@ static bool ct_eval_call(CtEnv *env, const OcExpr *expr, OcConstVal *out) {
     }
     free(arg_vals);
 
-    /* Switch diagnostic source and module scope when evaluating an imported callee */
+    /* Switch diagnostic source and module scope when evaluating an imported or instantiated callee */
     const OcSourceFile *saved_source = env->sema->source;
     OcScope *saved_mod_scope = env->sema->cur_module_scope;
     OcScope *saved_scope = env->sema->scope;
-    if (env->sema->prog != NULL) {
+    if (fn_sym->def_source != NULL && fn_sym->def_module_scope != NULL) {
+        env->sema->source = fn_sym->def_source;
+        env->sema->cur_module_scope = fn_sym->def_module_scope;
+        env->sema->scope = fn_sym->def_module_scope;
+    } else if (env->sema->prog != NULL) {
         for (size_t m = 0; m < env->sema->prog->module_count; m++) {
             const OcLoadedModule *lm = &env->sema->prog->modules[m];
             bool found = false;
@@ -415,6 +422,26 @@ static bool ct_eval_expr(CtEnv *env, const OcExpr *expr, OcConstVal *out) {
             return true;
 
         case OC_EXPR_BUILTIN: {
+            OcStr cached_s;
+            if (oc_sema_expr_const_str(env->sema->res, expr, &cached_s)) {
+                *out = ct_make_str(cached_s);
+                return true;
+            }
+            uint64_t cached_u = 0;
+            if (oc_sema_expr_const_u64(env->sema->res, expr, &cached_u)) {
+                const OcType *bt = oc_sema_expr_type(env->sema->res, expr);
+                if (bt != NULL && bt->kind == OC_TY_BOOL) {
+                    *out = ct_make_bool(cached_u != 0u);
+                } else {
+                    *out = (OcConstVal){
+                        .kind = OC_CONST_INT,
+                        .u64_val = cached_u,
+                        .i64_val = (int64_t)cached_u,
+                        .is_negative = false
+                    };
+                }
+                return true;
+            }
             OcType *bty = NULL;
             return oc_comptime_eval_builtin(env->sema, expr, &bty, out);
         }
@@ -438,6 +465,16 @@ static bool ct_eval_expr(CtEnv *env, const OcExpr *expr, OcConstVal *out) {
 
         case OC_EXPR_SIZEOF:
         case OC_EXPR_ALIGNOF: {
+            uint64_t cached_sz = 0;
+            if (oc_sema_expr_const_u64(env->sema->res, expr, &cached_sz)) {
+                *out = (OcConstVal){
+                    .kind = OC_CONST_INT,
+                    .u64_val = cached_sz,
+                    .i64_val = (int64_t)cached_sz,
+                    .is_negative = false
+                };
+                return true;
+            }
             OcType *t = oc_sema_resolve_type(env->sema, expr->as.type_query.type_arg);
             uint64_t sz = 0, al = 1;
             if (oc_type_is_error(t) || !oc_type_layout(t, &sz, &al)) {
@@ -458,6 +495,11 @@ static bool ct_eval_expr(CtEnv *env, const OcExpr *expr, OcConstVal *out) {
             CtBinding *b = ct_lookup_var(env, expr->as.ident.name);
             if (b != NULL) {
                 *out = b->val;
+                return true;
+            }
+            const OcSymbol *rsym = oc_sema_expr_symbol(env->sema->res, expr);
+            if (rsym != NULL && rsym->kind == OC_SYM_CONST && rsym->const_val.kind != OC_CONST_NONE) {
+                *out = rsym->const_val;
                 return true;
             }
             OcSymbol *sym = oc_scope_lookup(env->sema->scope, expr->as.ident.name);
@@ -601,7 +643,10 @@ static bool ct_eval_expr(CtEnv *env, const OcExpr *expr, OcConstVal *out) {
         case OC_EXPR_CAST: {
             OcConstVal sv;
             if (!ct_eval_expr(env, expr->as.cast_expr.expr, &sv)) return false;
-            OcType *dst = oc_sema_resolve_type(env->sema, expr->as.cast_expr.target_type);
+            const OcType *dst = oc_sema_expr_type(env->sema->res, expr);
+            if (dst == NULL) {
+                dst = oc_sema_resolve_type(env->sema, expr->as.cast_expr.target_type);
+            }
             if (dst != NULL && dst->kind == OC_TY_BOOL) {
                 *out = ct_make_bool(ct_as_i64(&sv) != 0);
                 return true;

@@ -1275,12 +1275,40 @@ static void check_match_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
                     if (!oc_type_is_error(sty) && sty->kind == OC_TY_ENUM) {
                         const OcEnumInfo *ei = sty->as.enum_info;
                         OcIdent vname = pat->as.path.segments[sc - 1u];
-                        if (sc == 2u && !oc_str_eq(pat->as.path.segments[0].name, ei->name)) {
-                            oc_sema_error(ctx, pat->as.path.segments[0].span,
-                                          "pattern enum '" OC_STR_FMT "' does not match subject type '" OC_STR_FMT "'",
-                                          OC_STR_ARG(pat->as.path.segments[0].name),
-                                          OC_STR_ARG(ei->name));
-                        } else if (sc > 2u) {
+                        if (pat->as.path.generic_arg_count > 0 && sc >= 2u) {
+                            OcTypeNode pty_node;
+                            memset(&pty_node, 0, sizeof(pty_node));
+                            pty_node.kind = OC_TYPE_INSTANCE;
+                            pty_node.span = pat->span;
+                            pty_node.as.instance.segments = pat->as.path.segments;
+                            pty_node.as.instance.segment_count = sc - 1u;
+                            pty_node.as.instance.args = pat->as.path.generic_args;
+                            pty_node.as.instance.arg_count = pat->as.path.generic_arg_count;
+                            OcType *pat_ty = oc_sema_resolve_type(ctx, &pty_node);
+                            if (!oc_type_is_error(pat_ty) && !oc_type_eq(pat_ty, sty)) {
+                                oc_sema_error(ctx, pat->span,
+                                              "pattern enum '%s' does not match subject type '" OC_STR_FMT "'",
+                                              oc_type_to_cstr(&ctx->res->arena, pat_ty),
+                                              OC_STR_ARG(ei->name));
+                            }
+                        } else if (sc == 2u) {
+                            OcStr expected_base = ei->base_name.len > 0 ? ei->base_name : ei->name;
+                            if (!oc_str_eq(pat->as.path.segments[0].name, expected_base) &&
+                                !oc_str_eq(pat->as.path.segments[0].name, ei->name)) {
+                                oc_sema_error(ctx, pat->as.path.segments[0].span,
+                                              "pattern enum '" OC_STR_FMT "' does not match subject type '" OC_STR_FMT "'",
+                                              OC_STR_ARG(pat->as.path.segments[0].name),
+                                              OC_STR_ARG(ei->name));
+                            }
+                        } else if (sc == 3u) {
+                            OcStr expected_base = ei->base_name.len > 0 ? ei->base_name : ei->name;
+                            if (!oc_str_eq(pat->as.path.segments[1].name, expected_base)) {
+                                oc_sema_error(ctx, pat->as.path.segments[1].span,
+                                              "pattern enum '" OC_STR_FMT "' does not match subject type '" OC_STR_FMT "'",
+                                              OC_STR_ARG(pat->as.path.segments[1].name),
+                                              OC_STR_ARG(ei->name));
+                            }
+                        } else if (sc > 3u) {
                             oc_sema_error(ctx, pat->span, "invalid enum pattern path");
                         }
 
@@ -1587,6 +1615,17 @@ void oc_sema_check_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
             OcType *res_ty = oc_sema_default_type(ctx, init_info.type);
             oc_ptrmap_put(&ctx->res->stmt_types, &ctx->res->arena, stmt, res_ty);
 
+            /* If the scoped resource is a generic struct with `deinit(mut self)`, ensure
+             * `deinit` is type-checked and lowered for automatic cleanup on scope exit. */
+            if (res_ty != NULL && res_ty->kind == OC_TY_STRUCT) {
+                const OcStructInfo *si = res_ty->as.struct_info;
+                const OcMethodInfo *dm = oc_struct_find_method(si, OC_STR_LIT("deinit"));
+                if (dm != NULL && !dm->is_generic && dm->has_self && dm->self_is_mut &&
+                    dm->fn_type != NULL && dm->fn_type->as.fn_type.param_count == 0u) {
+                    oc_sema_ensure_inst_method_checked(ctx, si, dm, stmt->span);
+                }
+            }
+
             OcScope *prev_scope = ctx->scope;
             ctx->scope = oc_scope_new(&ctx->res->arena, prev_scope, OC_SCOPE_BLOCK);
             uint32_t with_depth = ctx->scope->depth;
@@ -1722,8 +1761,11 @@ void oc_sema_check_fn_body(OcSemaCtx *ctx, const OcItem *fn_item, OcType *fn_typ
         const OcParam *p = &fn_item->as.fn_decl.params[i];
         if (p->is_self) {
             if (owner_struct != NULL) {
-                OcSymbol *struct_sym = oc_scope_lookup(ctx->cur_module_scope, owner_struct->name);
-                OcType *self_ty = struct_sym != NULL ? struct_sym->type : ctx->res->types.ty_error;
+                OcType *self_ty = owner_struct->self_type;
+                if (self_ty == NULL) {
+                    OcSymbol *struct_sym = oc_scope_lookup(ctx->cur_module_scope, owner_struct->name);
+                    self_ty = struct_sym != NULL ? struct_sym->type : ctx->res->types.ty_error;
+                }
                 OcSymbol *ss = oc_sema_alloc_symbol(ctx, OC_SYM_VAR, OC_STR_LIT("self"), p->span);
                 ss->type = self_ty;
                 ss->is_mut = p->is_mut;

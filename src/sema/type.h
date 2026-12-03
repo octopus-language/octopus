@@ -8,6 +8,8 @@
 #include "frontend/ast.h"
 
 typedef struct OcType OcType;
+struct OcScope;
+struct OcGenericArgVal;
 
 typedef enum {
     OC_TY_ERROR = 0,
@@ -76,13 +78,23 @@ typedef struct {
     bool has_self;
     bool self_is_mut;
     bool is_pub;
+    bool is_generic;
 } OcMethodInfo;
 
 typedef struct {
-    OcStr name;
+    OcStr name;             /* Display name, e.g. "Vec[i64]" */
+    OcStr base_name;        /* Uninstantiated name, e.g. "Vec" */
+    OcStr mangled_name;     /* Assembly-safe name, e.g. "Vec__i64" */
     OcStr module_prefix;
     OcSpan span;
     const OcItem *item;
+    OcType *self_type;
+    const OcSourceFile *def_source;
+    struct OcScope *def_module_scope;
+    struct OcScope *type_scope;
+    const OcItem *generic_template;
+    const struct OcGenericArgVal *generic_args;
+    size_t generic_arg_count;
     bool is_extern;
     bool is_packed;
     uint64_t explicit_align;
@@ -105,10 +117,16 @@ typedef struct {
 } OcEnumVariantInfo;
 
 typedef struct {
-    OcStr name;
+    OcStr name;             /* Display name, e.g. "Option[i64]" */
+    OcStr base_name;        /* Uninstantiated name, e.g. "Option" */
+    OcStr mangled_name;     /* Assembly-safe name, e.g. "Option__i64" */
     OcStr module_prefix;
     OcSpan span;
     const OcItem *item;
+    OcType *self_type;
+    const OcItem *generic_template;
+    const struct OcGenericArgVal *generic_args;
+    size_t generic_arg_count;
     OcEnumVariantInfo *variants;
     size_t variant_count;
     bool has_payloads;

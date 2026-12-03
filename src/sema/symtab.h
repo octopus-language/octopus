@@ -32,6 +32,12 @@ typedef struct {
     OcStr str_val; /* Unquoted raw bytes (for OC_CONST_STR) */
 } OcConstVal;
 
+typedef struct OcGenericArgVal {
+    bool is_const;
+    OcType *type;
+    OcConstVal const_val;
+} OcGenericArgVal;
+
 typedef struct OcSymbol {
     OcSymbolKind kind;
     OcStr name;
@@ -47,12 +53,15 @@ typedef struct OcSymbol {
     bool is_self;
     bool is_extern;
     bool is_pub;
+    bool is_generic;        /* true for uninstantiated generic fn / struct / enum templates */
     bool is_resolving;      /* Cycle guard for type aliases and consts */
     bool is_resolved;
 
     OcConstVal const_val;
-    struct OcScope *module_scope; /* For OC_SYM_IMPORT: exported scope of imported module */
-    OcStr module_prefix;          /* Mangling prefix for imported module symbols */
+    struct OcScope *module_scope;     /* For OC_SYM_IMPORT: exported scope of imported module */
+    const OcSourceFile *def_source;   /* Defining source file (for cross-module generic instantiation) */
+    struct OcScope *def_module_scope; /* Defining module scope */
+    OcStr module_prefix;              /* Mangling prefix for defining module symbols */
     const OcItem *item_decl;
     const OcStmt *stmt_decl;
 

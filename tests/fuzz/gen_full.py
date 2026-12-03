@@ -401,8 +401,11 @@ class G:
               f"struct FPt {{ a: {F}, b: {F} }}",
               "error E { Zero }",
               f"enum Sh {{\n    Nothing\n    One({T})\n    Two({T}, {T})\n}}",
-              f"fn if_sel(c: bool, a: {T}, b: {T}) -> {T} {{ if c {{ return a }} return b }}",
-              f"fn fif_sel(c: bool, a: {F}, b: {F}) -> {F} {{ if c {{ return a }} return b }}",
+              f"fn g_sel[X](c: bool, a: X, b: X) -> X {{ if c {{ return a }} return b }}",
+              f"fn g_add_k[X, K: usize](x: X) -> X {{ return x +% (K as X) }}",
+              f"struct GPair[X] {{\n    a: X,\n    b: X,\n    pub fn make(a: X, b: X) -> GPair[X] {{ return GPair[X] {{ a: a, b: b }} }}\n    pub fn mix[Y](self, k: Y) -> X {{ return g_sel(k > (0 as Y), self.a, self.b) }}\n}}",
+              f"fn if_sel(c: bool, a: {T}, b: {T}) -> {T} {{ return g_sel(c, a, b) }}",
+              f"fn fif_sel(c: bool, a: {F}, b: {F}) -> {F} {{ return g_sel[{F}](c, a, b) }}",
               f"fn opt(c: bool, x: {T}) -> ?{T} {{ if c {{ return x }} return null }}",
               f"fn fopt(c: bool, x: {F}) -> ?{F} {{ if c {{ return x }} return null }}",
               f"fn ediv(a: {T}, b: {T}) -> {T} ! E {{\n    if b == (0 as {T}) {{ return E.Zero }}\n    return a / b\n}}",
@@ -460,6 +463,19 @@ class G:
             args = [self.lit() for _ in range(n)]
             mo.append(f"    show({name}({', '.join(a[0] for a in args)}))")
             mc.append(f"    show({name}({', '.join(a[1] for a in args)}));")
+        # Exercise generic structs, generic methods, and const-generic fns at multiple widths
+        ga, gb = self.lit(), self.lit()
+        gk = self.r.randrange(1, 17)
+        gsel = self.r.choice([-3, 0, 5])
+        mo.append(f"    let gp = GPair[{T}].make({ga[0]}, {gb[0]})")
+        mo.append(f"    show(g_add_k[{T}, {gk}](gp.mix[i32]({gsel})))")
+        mc.append(f"    show(({ct})((uint64_t)({ga[1] if gsel > 0 else gb[1]}) + {gk}u));")
+        gw_a = self.r.randrange(0, 200)
+        gw_b = self.r.randrange(0, 200)
+        mo.append(f"    let gp8 = GPair[u8].make({gw_a} as u8, {gw_b} as u8)")
+        mo.append(f"    io.println_u64(g_add_k[u8, {gk}](gp8.mix[i64]({gsel})) as u64)")
+        exp_u8 = ((gw_a if gsel > 0 else gw_b) + gk) & 0xFF
+        mc.append(f"    printf(\"%llu\\n\", (unsigned long long){exp_u8}u);")
         mo.append("    return 0\n}")
         mc.append("    return 0;\n}")
         po.append("\n".join(mo))

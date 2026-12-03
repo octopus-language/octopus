@@ -564,7 +564,7 @@ static void test_borrows_through_values_and_privacy(OcTestCtx *ctx) {
         "    v.len = 100000\n"
         "    return 0\n"
         "}\n",
-        "field 'len' of struct 'VecI64' is private"));
+        "field 'len' of struct 'Vec[i64]' is private"));
     OC_EXPECT(ctx, expect_sema_error_contains(
         "import std.mem\n"
         "fn main() -> i32 {\n"

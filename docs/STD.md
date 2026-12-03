@@ -67,17 +67,17 @@ UTF-8 string slice inspection and integer parsing ([std/str.oct](../std/str.oct)
 ---
 Growable heap containers implementing `deinit(mut self)` for `with` ([std/vec.oct](../std/vec.oct)).
 
-#### `VecI64`
+#### `Vec[T]` (and alias `VecI64 = Vec[i64]`)
 | Method | Signature |
 | --- | --- |
-| `new` / `with_capacity` | `fn new() -> VecI64` / `fn with_capacity(cap: usize) -> VecI64` |
+| `new` / `with_capacity` | `fn new() -> Vec[T]` / `fn with_capacity(cap: usize) -> Vec[T]` |
 | `reserve` | `fn reserve(mut self, needed: usize) -> bool` |
-| `push` / `pop` | `fn push(mut self, value: i64) -> bool` / `fn pop(mut self) -> ?i64` |
-| `get` / `set` | `fn get(self, idx: usize) -> ?i64` / `fn set(mut self, idx: usize, value: i64) -> bool` |
-| `len` / `as_slice` | `fn len(self) -> usize` / `fn as_slice(self) -> []i64` |
+| `push` / `pop` | `fn push(mut self, value: T) -> bool` / `fn pop(mut self) -> ?T` |
+| `get` / `set` | `fn get(self, idx: usize) -> ?T` / `fn set(mut self, idx: usize, value: T) -> bool` |
+| `len` / `as_slice` | `fn len(self) -> usize` / `fn as_slice(self) -> []T` |
 | `clear` / `deinit` | `fn clear(mut self)` / `fn deinit(mut self)` |
 
-#### `ByteBuf`
+#### `ByteBuf` (thin wrapper over `Vec[u8]`)
 | Method | Signature |
 | --- | --- |
 | `new` / `with_capacity` | `fn new() -> ByteBuf` / `fn with_capacity(cap: usize) -> ByteBuf` |

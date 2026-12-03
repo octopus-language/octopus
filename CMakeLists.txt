@@ -75,6 +75,7 @@ add_library(oc_core STATIC
     src/sema/sema_expr.c
     src/sema/sema_stmt.c
     src/sema/comptime.c
+    src/sema/generics.c
     src/ir/ir.c
     src/ir/ir_verify.c
     src/ir/ir_lower.c
@@ -121,6 +122,7 @@ if(BUILD_TESTING)
         tests/test_backend.c
         tests/test_modules.c
         tests/test_opt_tooling.c
+        tests/test_generics.c
     )
     target_link_libraries(oc_tests PRIVATE oc_core oc_warnings)
     target_include_directories(oc_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)

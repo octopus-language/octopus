@@ -28,10 +28,34 @@ typedef struct {
     OcSpan span;
 } OcAttr;
 
+/* --- Generics --- */
+
+typedef enum {
+    OC_GPARAM_TYPE = 0,  /* T  or  T: Constraint */
+    OC_GPARAM_CONST      /* N: usize  or  const N: usize */
+} OcGenericParamKind;
+
+typedef struct {
+    OcGenericParamKind kind;
+    OcIdent name;
+    OcTypeNode *value_type;  /* Non-NULL for OC_GPARAM_CONST */
+    OcIdent constraint;      /* Optional constraint name for OC_GPARAM_TYPE */
+    bool has_constraint;
+    OcSpan span;
+} OcGenericParam;
+
+typedef struct {
+    bool is_type;            /* true: `type_node` is set; false: `expr_node` is set */
+    OcTypeNode *type_node;
+    OcExpr *expr_node;
+    OcSpan span;
+} OcGenericArg;
+
 /* --- Types --- */
 
 typedef enum {
     OC_TYPE_NAMED = 0,
+    OC_TYPE_INSTANCE,    /* Name[T, N] or mod.Name[T, N] */
     OC_TYPE_PTR,         /* *T or *mut T */
     OC_TYPE_MANY_PTR,    /* [*]T or [*]mut T */
     OC_TYPE_SLICE,       /* []T or []mut T */
@@ -49,6 +73,12 @@ struct OcTypeNode {
             OcIdent *segments;
             size_t segment_count;
         } named;
+        struct {
+            OcIdent *segments;
+            size_t segment_count;
+            OcGenericArg *args;
+            size_t arg_count;
+        } instance;
         struct {
             OcTypeNode *elem;
             bool is_mut;
@@ -88,6 +118,7 @@ typedef enum {
     OC_EXPR_CAST,
     OC_EXPR_CALL,
     OC_EXPR_INDEX,
+    OC_EXPR_GENERIC_INST,
     OC_EXPR_FIELD,
     OC_EXPR_DEREF,
     OC_EXPR_RANGE,
@@ -173,6 +204,11 @@ struct OcExpr {
         } index;
         struct {
             OcExpr *target;
+            OcGenericArg *args;
+            size_t arg_count;
+        } generic_inst;
+        struct {
+            OcExpr *target;
             OcIdent field;
         } field;
         struct {
@@ -237,6 +273,8 @@ struct OcPattern {
         struct {
             OcIdent *segments;
             size_t segment_count;
+            OcGenericArg *generic_args;
+            size_t generic_arg_count;
             OcIdent *bindings;
             size_t binding_count;
         } path;
@@ -414,6 +452,8 @@ struct OcItem {
         } import_decl;
         struct {
             OcIdent name;
+            OcGenericParam *generic_params;
+            size_t generic_param_count;
             OcParam *params;
             size_t param_count;
             OcTypeNode *ret_type; /* NULL means void */
@@ -423,6 +463,8 @@ struct OcItem {
         struct {
             bool is_extern;
             OcIdent name;
+            OcGenericParam *generic_params;
+            size_t generic_param_count;
             OcStructField *fields;
             size_t field_count;
             OcItem **methods;
@@ -430,6 +472,8 @@ struct OcItem {
         } struct_decl;
         struct {
             OcIdent name;
+            OcGenericParam *generic_params;
+            size_t generic_param_count;
             OcEnumVariant *variants;
             size_t variant_count;
         } enum_decl;
@@ -465,5 +509,6 @@ const char *oc_binary_op_str(OcBinaryOp op);
 const char *oc_assign_op_str(OcAssignOp op);
 
 void oc_ast_dump_module(const OcModule *mod, FILE *stream);
+OcItem *oc_ast_clone_item(OcArena *arena, const OcItem *item);
 
 #endif /* OC_FRONTEND_AST_H */

@@ -284,6 +284,198 @@ static OcStmt *parse_block(OcParser *p);
 static OcStmt *parse_stmt(OcParser *p);
 static OcItem *parse_fn_item(OcParser *p, bool is_pub, bool is_extern, OcStr abi, OcSpan start_span);
 
+static bool is_primitive_value_type_name(OcStr s) {
+    return oc_str_eq_cstr(s, "i8") || oc_str_eq_cstr(s, "i16") ||
+           oc_str_eq_cstr(s, "i32") || oc_str_eq_cstr(s, "i64") ||
+           oc_str_eq_cstr(s, "isize") || oc_str_eq_cstr(s, "u8") ||
+           oc_str_eq_cstr(s, "u16") || oc_str_eq_cstr(s, "u32") ||
+           oc_str_eq_cstr(s, "u64") || oc_str_eq_cstr(s, "usize") ||
+           oc_str_eq_cstr(s, "bool");
+}
+
+static bool is_primitive_type_name(OcStr s) {
+    return is_primitive_value_type_name(s) ||
+           oc_str_eq_cstr(s, "f32") || oc_str_eq_cstr(s, "f64") ||
+           oc_str_eq_cstr(s, "str") || oc_str_eq_cstr(s, "void") ||
+           oc_str_eq_cstr(s, "noreturn");
+}
+
+/* Looks ahead without consuming tokens to decide if the next generic argument must be
+ * parsed as a type node (rather than an expression that sema can interpret as type or const). */
+static bool looks_like_type_arg(const OcParser *p, bool in_type_pos) {
+    OcToken t = peek(p);
+    if (t.kind == OC_TOK_STAR || t.kind == OC_TOK_QUESTION || t.kind == OC_TOK_KW_FN) {
+        return true;
+    }
+    if (t.kind == OC_TOK_LBRACKET) {
+        OcTokenKind k1 = peek_at(p, 1u).kind;
+        if (k1 == OC_TOK_RBRACKET || k1 == OC_TOK_STAR) {
+            return true; /* []T, []mut T, [*]T, [*]mut T */
+        }
+        /* Scan past balanced `[ ... ]` to distinguish `[N]T` (array type) from `[a, b]` (array lit) */
+        size_t depth = 1u;
+        size_t off = 1u;
+        while (depth > 0u) {
+            OcTokenKind tk = peek_at(p, off).kind;
+            if (tk == OC_TOK_EOF) return false;
+            if (tk == OC_TOK_LBRACKET) depth++;
+            else if (tk == OC_TOK_RBRACKET) depth--;
+            off++;
+        }
+        OcTokenKind after = peek_at(p, off).kind;
+        return after != OC_TOK_COMMA && after != OC_TOK_RBRACKET &&
+               after != OC_TOK_RPAREN && after != OC_TOK_EOF;
+    }
+    if (t.kind == OC_TOK_BANG) {
+        OcToken next = peek_at(p, 1u);
+        if (next.kind == OC_TOK_KW_TRUE || next.kind == OC_TOK_KW_FALSE) {
+            return false;
+        }
+        if (in_type_pos || next.kind == OC_TOK_STAR || next.kind == OC_TOK_QUESTION ||
+            next.kind == OC_TOK_LBRACKET || next.kind == OC_TOK_KW_FN) {
+            return true;
+        }
+        if (next.kind == OC_TOK_IDENT && is_primitive_type_name(tok_text(p, next))) {
+            return true;
+        }
+        return false;
+    }
+    if (t.kind == OC_TOK_IDENT) {
+        /* Detect `T ! E` error union types: `IDENT ('.' IDENT)* ('[' ... ']')? '!'` */
+        size_t off = 1u;
+        while (peek_at(p, off).kind == OC_TOK_DOT && peek_at(p, off + 1u).kind == OC_TOK_IDENT) {
+            off += 2u;
+        }
+        if (peek_at(p, off).kind == OC_TOK_LBRACKET) {
+            size_t depth = 1u;
+            off++;
+            while (depth > 0u) {
+                OcTokenKind tk = peek_at(p, off).kind;
+                if (tk == OC_TOK_EOF) return false;
+                if (tk == OC_TOK_LBRACKET) depth++;
+                else if (tk == OC_TOK_RBRACKET) depth--;
+                off++;
+            }
+        }
+        if (peek_at(p, off).kind == OC_TOK_BANG) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static OcGenericArg parse_generic_arg(OcParser *p, bool in_type_pos) {
+    OcSpan start_sp = peek(p).span;
+    if (looks_like_type_arg(p, in_type_pos)) {
+        OcTypeNode *tn = parse_type(p);
+        return (OcGenericArg){
+            .is_type = true,
+            .type_node = tn,
+            .expr_node = NULL,
+            .span = tn != NULL ? tn->span : start_sp
+        };
+    }
+    OcExpr *ex = parse_expr_bp(p, 1u, true);
+    return (OcGenericArg){
+        .is_type = false,
+        .type_node = NULL,
+        .expr_node = ex,
+        .span = ex != NULL ? ex->span : start_sp
+    };
+}
+
+static bool parse_generic_arg_list(OcParser *p, bool in_type_pos,
+                                   OcGenericArg **out_args, size_t *out_count,
+                                   OcSpan *out_end) {
+    OcTempBuf args;
+    temp_init(&args, sizeof(OcGenericArg));
+    skip_newlines(p);
+    if (peek(p).kind == OC_TOK_RBRACKET) {
+        error_at(p, peek(p).span, "generic argument list cannot be empty");
+        advance_tok(p);
+        temp_free(&args);
+        *out_args = NULL;
+        *out_count = 0;
+        if (out_end != NULL) *out_end = prev_tok(p).span;
+        return false;
+    }
+    while (!is_eof(p) && peek(p).kind != OC_TOK_RBRACKET) {
+        size_t before = p->pos;
+        OcGenericArg ga = parse_generic_arg(p, in_type_pos);
+        temp_push(&args, &ga);
+        skip_newlines(p);
+        if (!match_tok(p, OC_TOK_COMMA)) {
+            break;
+        }
+        skip_newlines(p);
+        if (p->pos == before) {
+            break;
+        }
+    }
+    expect_tok(p, OC_TOK_RBRACKET, "']'");
+    if (out_end != NULL) *out_end = prev_tok(p).span;
+    *out_args = (OcGenericArg *)temp_commit(
+        &args, &p->mod->arena, _Alignof(OcGenericArg), out_count);
+    return true;
+}
+
+static void parse_generic_params(OcParser *p, OcGenericParam **out_params, size_t *out_count) {
+    *out_params = NULL;
+    *out_count = 0;
+    if (!match_tok(p, OC_TOK_LBRACKET)) {
+        return;
+    }
+    OcTempBuf params;
+    temp_init(&params, sizeof(OcGenericParam));
+    skip_newlines(p);
+    if (peek(p).kind == OC_TOK_RBRACKET) {
+        error_at(p, peek(p).span, "generic parameter list cannot be empty");
+        advance_tok(p);
+        temp_free(&params);
+        return;
+    }
+    while (!is_eof(p) && peek(p).kind != OC_TOK_RBRACKET) {
+        OcToken first = peek(p);
+        OcGenericParam gp = { 0 };
+        if (match_tok(p, OC_TOK_KW_CONST)) {
+            gp.kind = OC_GPARAM_CONST;
+            if (!expect_ident(p, &gp.name)) break;
+            expect_tok(p, OC_TOK_COLON, "':'");
+            gp.value_type = parse_type(p);
+            gp.span = oc_span_merge(first.span, gp.value_type != NULL ? gp.value_type->span : gp.name.span);
+        } else {
+            if (!expect_ident(p, &gp.name)) break;
+            OcSpan end_sp = gp.name.span;
+            if (match_tok(p, OC_TOK_COLON)) {
+                OcToken nt = peek(p);
+                if (nt.kind == OC_TOK_IDENT && is_primitive_value_type_name(tok_text(p, nt)) &&
+                    peek_at(p, 1u).kind != OC_TOK_DOT && peek_at(p, 1u).kind != OC_TOK_LBRACKET) {
+                    gp.kind = OC_GPARAM_CONST;
+                    gp.value_type = parse_type(p);
+                    if (gp.value_type != NULL) end_sp = gp.value_type->span;
+                } else {
+                    gp.kind = OC_GPARAM_TYPE;
+                    gp.has_constraint = true;
+                    expect_ident(p, &gp.constraint);
+                    end_sp = gp.constraint.span;
+                }
+            } else {
+                gp.kind = OC_GPARAM_TYPE;
+            }
+            gp.span = oc_span_merge(first.span, end_sp);
+        }
+        temp_push(&params, &gp);
+        skip_newlines(p);
+        if (!match_tok(p, OC_TOK_COMMA)) {
+            break;
+        }
+        skip_newlines(p);
+    }
+    expect_tok(p, OC_TOK_RBRACKET, "']'");
+    *out_params = (OcGenericParam *)temp_commit(
+        &params, &p->mod->arena, _Alignof(OcGenericParam), out_count);
+}
+
 static OcExpr *parse_expr(OcParser *p) {
     return parse_expr_bp(p, 1u, true);
 }
@@ -430,6 +622,18 @@ static OcTypeNode *parse_primary_type(OcParser *p) {
             }
             temp_push(&segs, &seg);
             end_span = seg.span;
+        }
+        if (match_tok(p, OC_TOK_LBRACKET)) {
+            OcGenericArg *gargs = NULL;
+            size_t garg_count = 0;
+            parse_generic_arg_list(p, true, &gargs, &garg_count, &end_span);
+            res = alloc_type(p, OC_TYPE_INSTANCE, oc_span_merge(first.span, end_span));
+            res->as.instance.segments = (OcIdent *)temp_commit(
+                &segs, &p->mod->arena, _Alignof(OcIdent), &res->as.instance.segment_count);
+            res->as.instance.args = gargs;
+            res->as.instance.arg_count = garg_count;
+            leave_depth(p);
+            return res;
         }
         res = alloc_type(p, OC_TYPE_NAMED, oc_span_merge(first.span, end_span));
         res->as.named.segments = (OcIdent *)temp_commit(
@@ -602,15 +806,43 @@ static bool collect_path_segments(const OcExpr *expr, OcTempBuf *out_segs) {
 static OcExpr *parse_struct_lit(OcParser *p, OcExpr *path_expr) {
     OcTempBuf segs;
     temp_init(&segs, sizeof(OcIdent));
-    bool valid_path = collect_path_segments(path_expr, &segs);
-    if (!valid_path) {
-        temp_free(&segs);
-        return path_expr;
-    }
+    OcTypeNode *type_path = NULL;
 
-    OcTypeNode *type_path = alloc_type(p, OC_TYPE_NAMED, path_expr->span);
-    type_path->as.named.segments = (OcIdent *)temp_commit(
-        &segs, &p->mod->arena, _Alignof(OcIdent), &type_path->as.named.segment_count);
+    if (path_expr->kind == OC_EXPR_INDEX || path_expr->kind == OC_EXPR_GENERIC_INST) {
+        const OcExpr *base = path_expr->kind == OC_EXPR_INDEX
+            ? path_expr->as.index.target
+            : path_expr->as.generic_inst.target;
+        if (!collect_path_segments(base, &segs)) {
+            temp_free(&segs);
+            return path_expr;
+        }
+        type_path = alloc_type(p, OC_TYPE_INSTANCE, path_expr->span);
+        type_path->as.instance.segments = (OcIdent *)temp_commit(
+            &segs, &p->mod->arena, _Alignof(OcIdent), &type_path->as.instance.segment_count);
+        if (path_expr->kind == OC_EXPR_INDEX) {
+            OcGenericArg *ga = OC_ARENA_NEW(&p->mod->arena, OcGenericArg);
+            OC_ASSERT(ga != NULL);
+            *ga = (OcGenericArg){
+                .is_type = false,
+                .type_node = NULL,
+                .expr_node = path_expr->as.index.index,
+                .span = path_expr->as.index.index != NULL ? path_expr->as.index.index->span : path_expr->span
+            };
+            type_path->as.instance.args = ga;
+            type_path->as.instance.arg_count = 1u;
+        } else {
+            type_path->as.instance.args = path_expr->as.generic_inst.args;
+            type_path->as.instance.arg_count = path_expr->as.generic_inst.arg_count;
+        }
+    } else {
+        if (!collect_path_segments(path_expr, &segs)) {
+            temp_free(&segs);
+            return path_expr;
+        }
+        type_path = alloc_type(p, OC_TYPE_NAMED, path_expr->span);
+        type_path->as.named.segments = (OcIdent *)temp_commit(
+            &segs, &p->mod->arena, _Alignof(OcIdent), &type_path->as.named.segment_count);
+    }
 
     expect_tok(p, OC_TOK_LBRACE, "'{'");
     skip_newlines(p);
@@ -873,11 +1105,32 @@ static OcExpr *parse_postfix(OcParser *p, OcExpr *lhs, bool allow_struct_lit) {
 
         if (t.kind == OC_TOK_LBRACKET) {
             advance_tok(p);
-            OcExpr *idx = parse_expr(p);
+            skip_newlines(p);
+            OcGenericArg first_arg = parse_generic_arg(p, false);
+            skip_newlines(p);
+            if (!first_arg.is_type && peek(p).kind == OC_TOK_RBRACKET) {
+                advance_tok(p);
+                OcExpr *node = alloc_expr(p, OC_EXPR_INDEX, oc_span_merge(lhs->span, prev_tok(p).span));
+                node->as.index.target = lhs;
+                node->as.index.index = first_arg.expr_node;
+                lhs = node;
+                continue;
+            }
+            OcTempBuf gargs;
+            temp_init(&gargs, sizeof(OcGenericArg));
+            temp_push(&gargs, &first_arg);
+            while (match_tok(p, OC_TOK_COMMA)) {
+                skip_newlines(p);
+                if (peek(p).kind == OC_TOK_RBRACKET) break;
+                OcGenericArg next_arg = parse_generic_arg(p, false);
+                temp_push(&gargs, &next_arg);
+                skip_newlines(p);
+            }
             expect_tok(p, OC_TOK_RBRACKET, "']'");
-            OcExpr *node = alloc_expr(p, OC_EXPR_INDEX, oc_span_merge(lhs->span, prev_tok(p).span));
-            node->as.index.target = lhs;
-            node->as.index.index = idx;
+            OcExpr *node = alloc_expr(p, OC_EXPR_GENERIC_INST, oc_span_merge(lhs->span, prev_tok(p).span));
+            node->as.generic_inst.target = lhs;
+            node->as.generic_inst.args = (OcGenericArg *)temp_commit(
+                &gargs, &p->mod->arena, _Alignof(OcGenericArg), &node->as.generic_inst.arg_count);
             lhs = node;
             continue;
         }
@@ -902,7 +1155,8 @@ static OcExpr *parse_postfix(OcParser *p, OcExpr *lhs, bool allow_struct_lit) {
         }
 
         if (allow_struct_lit &&
-            (lhs->kind == OC_EXPR_IDENT || lhs->kind == OC_EXPR_FIELD) &&
+            (lhs->kind == OC_EXPR_IDENT || lhs->kind == OC_EXPR_FIELD ||
+             lhs->kind == OC_EXPR_INDEX || lhs->kind == OC_EXPR_GENERIC_INST) &&
             looks_like_struct_lit_body(p)) {
             lhs = parse_struct_lit(p, lhs);
             continue;
@@ -1055,6 +1309,12 @@ static OcPattern *parse_pattern(OcParser *p) {
         expect_ident(p, &first);
         temp_push(&segs, &first);
         OcSpan end_span = first.span;
+        OcGenericArg *pat_gargs = NULL;
+        size_t pat_garg_count = 0;
+
+        if (match_tok(p, OC_TOK_LBRACKET)) {
+            parse_generic_arg_list(p, true, &pat_gargs, &pat_garg_count, &end_span);
+        }
 
         while (match_tok(p, OC_TOK_DOT)) {
             OcIdent seg;
@@ -1063,6 +1323,9 @@ static OcPattern *parse_pattern(OcParser *p) {
             }
             temp_push(&segs, &seg);
             end_span = seg.span;
+            if (pat_gargs == NULL && match_tok(p, OC_TOK_LBRACKET)) {
+                parse_generic_arg_list(p, true, &pat_gargs, &pat_garg_count, &end_span);
+            }
         }
 
         OcTempBuf bindings;
@@ -1086,6 +1349,8 @@ static OcPattern *parse_pattern(OcParser *p) {
         pat->span = oc_span_merge(first.span, end_span);
         pat->as.path.segments = (OcIdent *)temp_commit(
             &segs, &p->mod->arena, _Alignof(OcIdent), &pat->as.path.segment_count);
+        pat->as.path.generic_args = pat_gargs;
+        pat->as.path.generic_arg_count = pat_garg_count;
         pat->as.path.bindings = (OcIdent *)temp_commit(
             &bindings, &p->mod->arena, _Alignof(OcIdent), &pat->as.path.binding_count);
         return pat;
@@ -1546,6 +1811,10 @@ static OcItem *parse_fn_item(OcParser *p, bool is_pub, bool is_extern, OcStr abi
     OcIdent name;
     expect_ident(p, &name);
 
+    OcGenericParam *gparams = NULL;
+    size_t gparam_count = 0;
+    parse_generic_params(p, &gparams, &gparam_count);
+
     expect_tok(p, OC_TOK_LPAREN, "'('");
     OcTempBuf params;
     temp_init(&params, sizeof(OcParam));
@@ -1607,6 +1876,8 @@ static OcItem *parse_fn_item(OcParser *p, bool is_pub, bool is_extern, OcStr abi
     OcItem *item = alloc_item(p, is_extern ? OC_ITEM_EXTERN_FN : OC_ITEM_FN,
                               is_pub, oc_span_merge(start_span, end_sp));
     item->as.fn_decl.name = name;
+    item->as.fn_decl.generic_params = gparams;
+    item->as.fn_decl.generic_param_count = gparam_count;
     item->as.fn_decl.params = (OcParam *)temp_commit(
         &params, &p->mod->arena, _Alignof(OcParam), &item->as.fn_decl.param_count);
     item->as.fn_decl.ret_type = ret_type;
@@ -1619,6 +1890,9 @@ static OcItem *parse_struct_item(OcParser *p, bool is_pub, bool is_extern, OcSpa
     expect_tok(p, OC_TOK_KW_STRUCT, "'struct'");
     OcIdent name;
     expect_ident(p, &name);
+    OcGenericParam *gparams = NULL;
+    size_t gparam_count = 0;
+    parse_generic_params(p, &gparams, &gparam_count);
     expect_tok(p, OC_TOK_LBRACE, "'{'");
 
     OcTempBuf fields;
@@ -1680,6 +1954,8 @@ static OcItem *parse_struct_item(OcParser *p, bool is_pub, bool is_extern, OcSpa
     OcItem *item = alloc_item(p, OC_ITEM_STRUCT, is_pub, oc_span_merge(start_span, prev_tok(p).span));
     item->as.struct_decl.is_extern = is_extern;
     item->as.struct_decl.name = name;
+    item->as.struct_decl.generic_params = gparams;
+    item->as.struct_decl.generic_param_count = gparam_count;
     item->as.struct_decl.fields = (OcStructField *)temp_commit(
         &fields, &p->mod->arena, _Alignof(OcStructField), &item->as.struct_decl.field_count);
     item->as.struct_decl.methods = (OcItem **)temp_commit(
@@ -1691,6 +1967,9 @@ static OcItem *parse_enum_item(OcParser *p, bool is_pub, OcSpan start_span) {
     expect_tok(p, OC_TOK_KW_ENUM, "'enum'");
     OcIdent name;
     expect_ident(p, &name);
+    OcGenericParam *gparams = NULL;
+    size_t gparam_count = 0;
+    parse_generic_params(p, &gparams, &gparam_count);
     expect_tok(p, OC_TOK_LBRACE, "'{'");
 
     OcTempBuf variants;
@@ -1741,6 +2020,8 @@ static OcItem *parse_enum_item(OcParser *p, bool is_pub, OcSpan start_span) {
     expect_tok(p, OC_TOK_RBRACE, "'}'");
     OcItem *item = alloc_item(p, OC_ITEM_ENUM, is_pub, oc_span_merge(start_span, prev_tok(p).span));
     item->as.enum_decl.name = name;
+    item->as.enum_decl.generic_params = gparams;
+    item->as.enum_decl.generic_param_count = gparam_count;
     item->as.enum_decl.variants = (OcEnumVariant *)temp_commit(
         &variants, &p->mod->arena, _Alignof(OcEnumVariant), &item->as.enum_decl.variant_count);
     return item;

@@ -260,7 +260,28 @@ fn check_layout() {
 **Auditable `unsafe`** | Raw pointer deref/index/arithmetic, unchecked casts, and `extern` calls require `unsafe { ... }` and are listed by `oc --audit-unsafe`.
 
 #### Panics
-A failed runtime check prints `<file>:<line>: panic: <reason>` to standard error, flushes C stdio buffers, and exits with status **101**. The reason is one of `index out of bounds`, `unwrapped a null optional`, `division by zero`, `integer overflow`, `integer overflow in division`, `shift amount out of range`, or `reached unreachable code`. Panics can't be caught. Under `oc test`, a panicking test ends the whole test run with that message.
+A failed runtime check prints `<file>:<line>: panic: <reason>` to standard error, flushes C stdio buffers, and exits with status **101**. The reason is one of `index out of bounds`, `unwrapped a null optional`, `division by zero`, `integer overflow`, `integer overflow in division`, `shift amount out of range`, or `reached unreachable code`. Panics can't be caught. Under `oc test`, each test runs in its own process, so a panicking test is reported as `FAIL (panicked)` without stopping subsequent tests.
+
+### Generics
+---
+Functions, structs, enums, and struct methods accept compile-time generic parameter lists in square brackets (`[T]`, `[T, U]`, `[T, N: usize]`, or `[const N: usize]`):
+
+```octopus
+pub struct FixedBuf[T, N: usize] {
+    data: [N]T,
+    pub fn capacity(self) -> usize { return N }
+}
+
+fn max[T](a: T, b: T) -> T {
+    if a > b { return a }
+    return b
+}
+```
+
+- **Monomorphization**: each distinct `(template, arguments)` pair is instantiated and checked once on concrete types in the defining module's scope, with zero runtime overhead.
+- **Inference**: generic arguments on function and method calls are inferred left-to-right from call arguments when omitted (e.g. `max(3, 4)`), or passed explicitly (`max[u8](3, 4)`, `v.map[i64](x)`).
+- **Identity & Reflection**: instantiations with identical canonical arguments are the same type across modules, and `@type_name(Vec[i64])` evaluates to `"Vec[i64]"`.
+- **Safety**: borrow checking, escape analysis, privacy, checked integer arithmetic, and bounds checks run unchanged on every concrete instantiation. Errors inside generic bodies attach `in instantiation of '...' requested here` notes.
 
 ### Grammar (EBNF)
 ---
@@ -270,21 +291,24 @@ Item           = [ Attrs ] [ "pub" ] ( ImportDecl | FnDecl | ExternFnDecl
                  | StructDecl | EnumDecl | ErrorDecl | ConstDecl | TypeAlias ) ;
 
 ImportDecl     = "import" Ident { "." Ident } [ "as" Ident ] Term ;
-FnDecl         = "fn" Ident "(" [ ParamList ] ")" [ "->" Type ] Block ;
+FnDecl         = "fn" Ident [ GenericParams ] "(" [ ParamList ] ")" [ "->" Type ] Block ;
 ExternFnDecl   = "extern" [ StringLit ] "fn" Ident "(" [ ParamList ] ")" [ "->" Type ] Term ;
+GenericParams  = "[" GenericParam { "," GenericParam } [ "," ] "]" ;
+GenericParam   = [ "const" ] Ident ":" Type | Ident [ ":" Ident ] ;
 ParamList      = Param { "," Param } [ "," ] ;
 Param          = [ "mut" ] "self" | Ident ":" Type ;
 
-StructDecl     = [ "extern" ] "struct" Ident "{" { FieldDecl | FnDecl } "}" ;
+StructDecl     = [ "extern" ] "struct" Ident [ GenericParams ] "{" { FieldDecl | FnDecl } "}" ;
 FieldDecl      = [ "pub" ] Ident ":" Type [ "," | Term ] ;
-EnumDecl       = "enum" Ident "{" { Ident [ "(" TypeList ")" ] [ "," | Term ] } "}" ;
+EnumDecl       = "enum" Ident [ GenericParams ] "{" { Ident [ "(" TypeList ")" ] [ "," | Term ] } "}" ;
 ErrorDecl      = "error" Ident "{" { Ident [ "," | Term ] } "}" ;
 ConstDecl      = "const" Ident [ ":" Type ] "=" Expr Term ;
 TypeAlias      = "type" Ident "=" Type Term ;
 
 Type           = "?" Type | "!" Type | "*" [ "mut" ] Type | "[*]" [ "mut" ] Type
                | "[]" [ "mut" ] Type | "[" Expr "]" Type
-               | "fn" "(" [ TypeList ] ")" [ "->" Type ] | PathType [ "!" Type ] ;
+               | "fn" "(" [ TypeList ] ")" [ "->" Type ]
+               | PathType [ "[" GenericArgs "]" ] [ "!" Type ] ;
 
 Block          = "{" { Stmt } "}" ;
 Stmt           = LetStmt | VarStmt | ConstDecl | WithStmt | ComptimeIfStmt
