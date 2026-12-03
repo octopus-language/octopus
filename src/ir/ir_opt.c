@@ -148,7 +148,10 @@ OcValId oc_ir_opt_insert_entry_const_bool(OcIrFn *fn, const OcType *bool_ty, boo
 }
 
 static OcValId insert_entry_default_val(OcIrFn *fn, const OcType *type) {
-    if (oc_type_is_int(type)) {
+    if (oc_type_is_int(type) || oc_type_is_pointer_like(type) ||
+        type->kind == OC_TY_FN || type->kind == OC_TY_ERROR_SET ||
+        type->kind == OC_TY_ANY_ERROR ||
+        (type->kind == OC_TY_ENUM && !type->as.enum_info->has_payloads)) {
         return oc_ir_opt_insert_entry_const_int(fn, type, 0u);
     }
     if (type->kind == OC_TY_BOOL) {

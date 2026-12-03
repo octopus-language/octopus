@@ -9,6 +9,12 @@ typedef enum {
     OC_INIT_INIT
 } OcInitState;
 
+typedef enum {
+    OC_MOVE_NONE = 0,
+    OC_MOVE_MAYBE,
+    OC_MOVE_MOVED
+} OcMoveState;
+
 /* A loan: a value may hold a reference into (or derived from) local `root_id`. Loan lists
  * are immutable and arena-allocated, so flow states can be copied by value. */
 typedef struct OcLoan {
@@ -42,6 +48,17 @@ typedef struct {
 
 typedef struct {
     OcInitState init;
+    OcMoveState moved;
+    OcSpan move_span;
+    bool known_null;
+    bool may_hold_resource;
+    bool defer_consumed;
+    uint32_t defer_scope_depth;
+    OcSpan defer_span;
+    bool errdefer_consumed;
+    uint32_t errdefer_scope_depth;
+    OcSpan errdefer_span;
+
     OcType *narrowed_type;
     OcRefOrigin origin;
 
@@ -54,9 +71,22 @@ typedef struct {
 } OcLocalFlow;
 
 typedef struct {
+    OcMoveState moved;
+    OcSpan move_span;
+    bool defer_consumed;
+    uint32_t defer_scope_depth;
+    OcSpan defer_span;
+    bool errdefer_consumed;
+    uint32_t errdefer_scope_depth;
+    OcSpan errdefer_span;
+} OcSelfFieldFlow;
+
+typedef struct {
     OcLocalFlow *vars;
     size_t count;
     size_t cap;
+    OcSelfFieldFlow *self_fields;
+    size_t self_field_count;
     bool terminated;
     bool warned_unreachable;
 } OcFlowState;
@@ -78,6 +108,7 @@ typedef struct {
 typedef struct {
     uint32_t local_id;
     OcType *narrowed_type;
+    bool known_null;
 } OcNarrowFact;
 
 typedef struct {
@@ -102,6 +133,9 @@ typedef struct OcYield {
 typedef struct {
     bool has_break;
     OcFlowState break_flow;
+    bool has_continue;
+    OcFlowState continue_flow;
+    uint32_t scope_depth; /* Loop body scope depth (locals >= this belong to the loop) */
     OcStr label;          /* Loop label, empty if none */
     bool is_loop;         /* A `loop` (the only kind that can produce a value) */
     OcYield *yield;       /* The `loop`'s values when it is used as a value, else NULL */
@@ -152,6 +186,7 @@ typedef struct {
     OcType *current_ret_type;
     OcStructInfo *current_struct;
     OcSymbol *current_self_sym;
+    bool current_fn_is_deinit;
     bool in_fn;
     uint32_t fn_scope_depth;
 
@@ -199,7 +234,7 @@ bool oc_sema_ensure_fn_body_checked_in_scope(OcSemaCtx *ctx, const OcItem *fn_it
 void oc_sema_check_struct_attrs(OcSemaCtx *ctx, const OcItem *item, OcStructInfo *info);
 OcType *oc_sema_resolve_fn_signature(OcSemaCtx *ctx, const OcItem *fn_item,
                                      OcStructInfo *owner_struct,
-                                     bool *out_has_self, bool *out_self_mut);
+                                     OcSelfKind *out_self_kind);
 void oc_sema_populate_struct_members(OcSemaCtx *ctx, const OcItem *item, OcStructInfo *info);
 void oc_sema_populate_enum_variants(OcSemaCtx *ctx, const OcItem *item, OcEnumInfo *info);
 
@@ -261,9 +296,19 @@ bool oc_sema_eval_const_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *expecte
 
 /* Expression checking (sema_expr.c) */
 OcExprInfo oc_sema_check_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *expected);
+OcExprInfo oc_sema_check_expr_place(OcSemaCtx *ctx, const OcExpr *expr);
 OcExprInfo oc_sema_check_expr_rvalue(OcSemaCtx *ctx, const OcExpr *expr, OcType *expected);
 bool oc_sema_check_coerce(OcSemaCtx *ctx, const OcExpr *expr, OcExprInfo *info,
                           OcType *expected, const char *context);
+
+/* Ownership & move helpers (sema_stmt.c) */
+bool oc_sema_check_move_while_borrowed(OcSemaCtx *ctx, const OcSymbol *root,
+                                       bool has_field, OcStr field, OcSpan span);
+bool oc_sema_check_self_no_moved_fields(OcSemaCtx *ctx, OcSpan span);
+void oc_sema_consume_value(OcSemaCtx *ctx, const OcExpr *expr, const OcExprInfo *info);
+void oc_sema_check_try_exit_ownership(OcSemaCtx *ctx, OcSpan span);
+void oc_sema_check_scope_exit(OcSemaCtx *ctx, uint32_t min_depth, OcSpan span);
+void oc_flow_merge_moves_into(OcFlowState *dst, const OcFlowState *a, const OcFlowState *b);
 
 /* Flow, narrowing, aliasing & escape helpers (sema_stmt.c) */
 void oc_flow_init(OcFlowState *f);

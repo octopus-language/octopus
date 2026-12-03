@@ -1452,12 +1452,16 @@ static void emit_inst(OcX64Ctx *cg, OcBlockId bid, const OcIrInst *inst, OcBlock
                 } else {
                     emit_single_loc_copy(cg, cg->ra.val_locs[inst->result], cg->ra.val_locs[inst->op0]);
                 }
-            } else if (svc == OC_VCLASS_INT && dvc == OC_VCLASS_PAIR && dst_ty->kind == OC_TY_ERROR_UNION) {
+            } else if (svc == OC_VCLASS_INT &&
+                       (dvc == OC_VCLASS_PAIR || dvc == OC_VCLASS_AGGREGATE) &&
+                       dst_ty->kind == OC_TY_ERROR_UNION) {
                 /* Error set tag -> error union { tag, is_err=1 } */
                 const OcValLoc *dloc = &cg->ra.val_locs[inst->result];
+                uint32_t payload_sz = dloc->size >= 16u ? (dloc->size - 8u) : 8u;
                 emit_load_val_to_reg(cg, inst->op0, OC_REG_RAX);
                 oc_strbuf_push_fmt(cg->out, "    mov qword ptr [rbp - %" PRIu32 "], rax\n", dloc->stack_off);
-                oc_strbuf_push_fmt(cg->out, "    mov qword ptr [rbp - %" PRIu32 "], 1\n", dloc->stack_off - 8u);
+                oc_strbuf_push_fmt(cg->out, "    mov qword ptr [rbp - %" PRIu32 "], 1\n",
+                                   dloc->stack_off - payload_sz);
             } else {
                 emit_single_loc_copy(cg, cg->ra.val_locs[inst->result], cg->ra.val_locs[inst->op0]);
             }
@@ -1750,10 +1754,14 @@ static void emit_inst(OcX64Ctx *cg, OcBlockId bid, const OcIrInst *inst, OcBlock
                 const OcValLoc *dloc = &cg->ra.val_locs[inst->result];
                 oc_strbuf_push_fmt(cg->out, "    mov dword ptr [rbp - %" PRIu32 "], %" PRIu32 "\n",
                                    dloc->stack_off, inst->field_idx);
+                uint32_t byte_off = 8u;
                 for (size_t a = 0; a < inst->arg_count; a++) {
-                    emit_load_val_to_reg(cg, inst->args[a], OC_REG_RAX);
-                    oc_strbuf_push_fmt(cg->out, "    mov qword ptr [rbp - %" PRIu32 "], rax\n",
-                                       dloc->stack_off - (uint32_t)((a + 1u) * 8u));
+                    const OcType *at = cg->fn->values[inst->args[a]].type;
+                    uint64_t asz64 = oc_type_storage_size(at);
+                    uint32_t asz = (uint32_t)(asz64 < 8u ? 8u : asz64);
+                    OcValLoc dst = { .kind = OC_LOC_STACK, .stack_off = dloc->stack_off - byte_off, .size = asz };
+                    emit_single_loc_copy(cg, dst, cg->ra.val_locs[inst->args[a]]);
+                    byte_off += asz;
                 }
             }
             break;
@@ -1773,8 +1781,21 @@ static void emit_inst(OcX64Ctx *cg, OcBlockId bid, const OcIrInst *inst, OcBlock
 
         case OC_IR_ENUM_PAYLOAD: {
             const OcValLoc *eloc = &cg->ra.val_locs[inst->op0];
-            uint32_t poff = eloc->stack_off - (inst->field_idx + 1u) * 8u;
-            OcValLoc src = { .kind = OC_LOC_STACK, .stack_off = poff, .size = 8u };
+            const OcType *et = cg->fn->values[inst->op0].type;
+            uint32_t byte_off = 8u;
+            if (et != NULL && et->kind == OC_TY_ENUM &&
+                inst->imm_u64 < et->as.enum_info->variant_count) {
+                const OcEnumVariantInfo *vi = &et->as.enum_info->variants[inst->imm_u64];
+                for (uint32_t k = 0; k < inst->field_idx && k < vi->payload_count; k++) {
+                    uint64_t ps = oc_type_storage_size(vi->payload_types[k]);
+                    byte_off += (uint32_t)(ps < 8u ? 8u : ps);
+                }
+            } else {
+                byte_off = (inst->field_idx + 1u) * 8u;
+            }
+            uint64_t rsz64 = oc_type_storage_size(inst->type);
+            uint32_t rsz = (uint32_t)(rsz64 < 8u ? 8u : rsz64);
+            OcValLoc src = { .kind = OC_LOC_STACK, .stack_off = eloc->stack_off - byte_off, .size = rsz };
             emit_single_loc_copy(cg, cg->ra.val_locs[inst->result], src);
             break;
         }

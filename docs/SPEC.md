@@ -101,8 +101,8 @@ error IoError {
 ```
 
 **Layout attributes** | `@packed` removes inter-field padding; `@align(N)` enforces power-of-two alignment.\
-**Methods** | Declared inside `struct`. `self` receives by value; `mut self` receives `*mut Self`.\
-**Field defaults** | A field may declare a default (`retries: u32 = 3`); a struct literal can then leave that field out (`Vec2 { y: 1.0 }`). A default must be a compile-time constant.\
+**Methods** | Declared inside `struct`. `self` borrows immutably (`*Self`); `mut self` borrows mutably (`*mut Self`); `take self` consumes the receiver by value (`Self`).\
+**Field defaults** | A field may declare a default (`retries: u32 = 3`); a struct literal can then leave that field out (`Vec2 { y: 1.0 }`). A default must be a compile-time constant and cannot have an owning type.\
 **Member privacy** | Fields and methods are private to the struct's module unless marked `pub` (`pub x: i64`, `pub fn new(...)`). Outside the module, a struct with private fields can't be built with a literal; it must come from a `pub` constructor. Fields of `extern struct` are always public.
 
 ### Declarations, Modules & FFI
@@ -281,7 +281,7 @@ A named error set is closed: a `match` that lists all of its errors is exhaustiv
 #### Errors, `defer` & Scoped `with`
 **`try` / `catch`** | Propagates or handles `T ! E` error unions.\
 **`defer` / `errdefer`** | Runs cleanup in LIFO order on scope exit (`errdefer` only on error return).\
-**`with`** | Binds a mutable scoped resource, automatically runs `deinit(mut self)` on every exit path (`return`, `break`, `continue`, error, or fallthrough), and statically rejects any reference allocated from it that escapes the block.
+**`with`** | Binds a mutable scoped resource, automatically runs `deinit(take self)` on every exit path (`return`, `break`, `continue`, error, or fallthrough), and statically rejects moving the binding or escaping any reference allocated from it.
 
 ```octopus
 import std.mem
@@ -313,6 +313,7 @@ Compile-time introspection builtins:
 | `@field_size(T, "name")` | `usize` | Byte size of field `"name"` in struct `T` |
 | `@has_method(T, "name")` | `bool` | Whether struct `T` defines method `"name"` |
 | `@is_int(T)` / `@is_float(T)` / `@is_struct(T)` / `@is_enum(T)` / `@is_ptr(T)` / `@is_slice(T)` | `bool` | Type kind predicates |
+| `@needs_deinit(T)` | `bool` | Whether `T` is a move-only owning type (declares or contains `deinit`) |
 | `@target_os()` | `str` | Target operating system (`"windows"`, `"linux"`, `"macos"`) |
 | `@compile_error("msg")` | `noreturn` | Emits a compile-time error when reached |
 
@@ -339,7 +340,8 @@ fn check_layout() {
 **Non-null & narrowing** | `*T` is non-null; `?T` must be unwrapped or narrowed before use.\
 **Bounds-checked slices** | Indexing checks `index < len`; out-of-range access panics.\
 **Checked integers** | Overflow, division by zero and out-of-range shifts panic (see Integer Arithmetic); wrapping is explicit (`+%`, `-%`, `*%`).\
-**Borrows** | A value that may hold a reference into a local borrows that local. This covers slices and pointers, struct values containing them, and the results of calls given borrowed arguments or a borrowed receiver. While the borrow is alive (until the holder's block ends or it is reassigned), the local can't be modified, passed to a `mut self` method, or borrowed mutably. Mutable borrows also exclude shared ones, including within a single call (`buf.push_str(buf.as_str())`).\
+**Borrows** | A value that may hold a reference into a local borrows that local. This covers slices and pointers, struct values containing them, and the results of calls given borrowed arguments or a borrowed receiver. While the borrow is alive (until the holder's block ends or it is reassigned), the local can't be modified, moved, passed to a `mut self` or `take self` method, or borrowed mutably. Mutable borrows also exclude shared ones, including within a single call (`buf.push_str(buf.as_str())`).\
+**Ownership & must-consume** | Any `struct` that declares `fn deinit(take self)` — and transitively any `struct`, `enum`, `[N]T`, `?T`, or `T ! E` containing one — is move-only. Bindings (`let b = a`), by-value calls, `take self` methods, returns, container stores, `match`, `if let`, `orelse`, `try`, and `catch` move owning values. Reading, borrowing, mutating, or moving a moved binding is a compile-time error; reassigning a moved `var` revives it. Partial moves out of fields or arrays are rejected (use `std.mem.replace`, `std.mem.take`, or `std.mem.swap`), while a struct's own `take self` methods (such as `deinit`) track field-by-field consumption of `self`. Every live owning binding must be consumed (moved, `deinit`ed, guarded by `defer`/`errdefer`, or bound with `with`) on every exit path (`return`, `break`, `continue`, `try`, or scope fallthrough); the compiler never inserts hidden destructor calls. Raw-pointer bitwise moves of owning values require `unsafe`.\
 **Escape** | Values borrowing a local can't be returned from its function or stored somewhere that outlives it. This includes references allocated from a `with`-scoped resource, and slices of temporary arrays: an array literal, an array returned by a call, or an aggregate constant (`fn f() -> []u32 { return PRIMES }` is an error; copy the array into storage that outlives the function).\
 **Auditable `unsafe`** | Raw pointer deref/index/arithmetic, unchecked casts, and `extern` calls require `unsafe { ... }` and are listed by `oc --audit-unsafe`.
 
@@ -390,7 +392,7 @@ ExternFnDecl   = "extern" [ StringLit ] "fn" Ident "(" [ ParamList ] ")" [ "->" 
 GenericParams  = "[" GenericParam { "," GenericParam } [ "," ] "]" ;
 GenericParam   = [ "const" ] Ident ":" Type | Ident [ ":" Ident ] ;
 ParamList      = Param { "," Param } [ "," ] ;
-Param          = [ "mut" ] "self" | Ident ":" Type ;
+Param          = [ "mut" | "take" ] "self" | Ident ":" Type ;
 
 StructDecl     = [ "extern" ] "struct" Ident [ GenericParams ] "{" { FieldDecl | FnDecl } "}" ;
 FieldDecl      = [ "pub" ] Ident ":" Type [ "=" Expr ] [ "," | Term ] ;

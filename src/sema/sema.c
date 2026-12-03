@@ -163,6 +163,11 @@ uint32_t oc_sema_register_local(OcSemaCtx *ctx, OcSymbol *sym, OcInitState init)
     oc_flow_ensure(&ctx->flow, ctx->local_count);
     memset(&ctx->flow.vars[id], 0, sizeof(OcLocalFlow));
     ctx->flow.vars[id].init = init;
+    bool owns = (init != OC_INIT_UNINIT) && sym->type != NULL && oc_type_is_owning(sym->type);
+    if (sym->is_self && sym->self_kind != OC_SELF_TAKE) {
+        owns = false;
+    }
+    ctx->flow.vars[id].may_hold_resource = owns;
     return id;
 }
 
@@ -841,13 +846,12 @@ void oc_sema_check_struct_attrs(OcSemaCtx *ctx, const OcItem *item, OcStructInfo
 
 OcType *oc_sema_resolve_fn_signature(OcSemaCtx *ctx, const OcItem *fn_item,
                                      OcStructInfo *owner_struct,
-                                     bool *out_has_self, bool *out_self_mut) {
+                                     OcSelfKind *out_self_kind) {
     OcArena *arena = &ctx->res->arena;
     OcTypeTable *tt = &ctx->res->types;
     size_t pc = fn_item->as.fn_decl.param_count;
 
-    if (out_has_self != NULL) *out_has_self = false;
-    if (out_self_mut != NULL) *out_self_mut = false;
+    if (out_self_kind != NULL) *out_self_kind = OC_SELF_NONE;
 
     /* Count non-self params for OcType fn_type (methods store non-self params in fn_type) */
     size_t sig_param_count = 0;
@@ -859,8 +863,7 @@ OcType *oc_sema_resolve_fn_signature(OcSemaCtx *ctx, const OcItem *fn_item,
             } else if (i != 0) {
                 oc_sema_error(ctx, p->span, "'self' must be the first parameter of a method");
             } else {
-                if (out_has_self != NULL) *out_has_self = true;
-                if (out_self_mut != NULL) *out_self_mut = p->is_mut;
+                if (out_self_kind != NULL) *out_self_kind = p->self_kind;
             }
         } else {
             sig_param_count++;
@@ -905,6 +908,13 @@ void oc_sema_check_field_defaults(OcSemaCtx *ctx, const OcItem *item, OcStructIn
         const OcExpr *dv = item->as.struct_decl.fields[f].default_value;
         if (dv == NULL) continue;
         OcType *fty = info->fields[f].type;
+        if (!oc_type_is_error(fty) && oc_type_is_owning(fty)) {
+            oc_sema_error(ctx, dv->span,
+                          "field '" OC_STR_FMT "' of owning type '%s' cannot have a default value",
+                          OC_STR_ARG(info->fields[f].name),
+                          oc_type_to_cstr(&ctx->res->arena, fty));
+            continue;
+        }
         OcExprInfo di = oc_sema_check_expr_rvalue(ctx, dv, fty);
         if (oc_sema_check_coerce(ctx, dv, &di, fty, "field default")) {
             (void)oc_sema_check_field_default_const(ctx, dv, info->fields[f].name);
@@ -959,35 +969,52 @@ void oc_sema_populate_struct_members(OcSemaCtx *ctx, const OcItem *item, OcStruc
                 }
             }
             if (mi->as.fn_decl.generic_param_count > 0) {
+                if (oc_str_eq_cstr(mname, "deinit")) {
+                    oc_sema_error(ctx, mi->as.fn_decl.name.span,
+                                  "method 'deinit' cannot be generic");
+                }
                 oc_sema_validate_generic_params(ctx, mi,
                                                 mi->as.fn_decl.generic_params,
                                                 mi->as.fn_decl.generic_param_count);
-                bool has_self = false, self_mut = false;
+                OcSelfKind sk = OC_SELF_NONE;
                 if (mi->as.fn_decl.param_count > 0 && mi->as.fn_decl.params[0].is_self) {
-                    has_self = true;
-                    self_mut = mi->as.fn_decl.params[0].is_mut;
+                    sk = mi->as.fn_decl.params[0].self_kind;
                 }
                 info->methods[m] = (OcMethodInfo){
                     .name = mname,
                     .span = mi->span,
                     .item = mi,
                     .fn_type = NULL,
-                    .has_self = has_self,
-                    .self_is_mut = self_mut,
+                    .self_kind = sk,
                     .is_pub = mi->is_pub,
                     .is_generic = true
                 };
                 continue;
             }
-            bool has_self = false, self_mut = false;
-            OcType *mty = oc_sema_resolve_fn_signature(ctx, mi, info, &has_self, &self_mut);
+            OcSelfKind sk = OC_SELF_NONE;
+            OcType *mty = oc_sema_resolve_fn_signature(ctx, mi, info, &sk);
+            if (oc_str_eq_cstr(mname, "deinit")) {
+                if (sk != OC_SELF_TAKE) {
+                    oc_sema_error(ctx, mi->as.fn_decl.name.span,
+                                  "method 'deinit' must take 'take self' as its receiver");
+                }
+                if (mty != NULL && mty->kind == OC_TY_FN && mty->as.fn_type.param_count != 0u) {
+                    oc_sema_error(ctx, mi->as.fn_decl.name.span,
+                                  "method 'deinit' cannot take extra parameters");
+                }
+                if (mty != NULL && mty->kind == OC_TY_FN &&
+                    !oc_type_is_error(mty->as.fn_type.ret_type) &&
+                    mty->as.fn_type.ret_type->kind != OC_TY_VOID) {
+                    oc_sema_error(ctx, mi->as.fn_decl.name.span,
+                                  "method 'deinit' must return 'void'");
+                }
+            }
             info->methods[m] = (OcMethodInfo){
                 .name = mname,
                 .span = mi->span,
                 .item = mi,
                 .fn_type = mty,
-                .has_self = has_self,
-                .self_is_mut = self_mut,
+                .self_kind = sk,
                 .is_pub = mi->is_pub,
                 .is_generic = false
             };
@@ -1059,7 +1086,12 @@ static void resolve_const_item(OcSemaCtx *ctx, OcSymbol *sym) {
         }
     }
 
-    if (init_info.is_const) {
+    if (!oc_type_is_error(final_ty) && oc_type_is_owning(final_ty)) {
+        oc_sema_error(ctx, item->as.const_decl.name.span,
+                      "constant '" OC_STR_FMT "' cannot have owning type '%s'",
+                      OC_STR_ARG(sym->name),
+                      oc_type_to_cstr(&ctx->res->arena, final_ty));
+    } else if (init_info.is_const) {
         sym->const_val = init_info.const_val;
     } else if (!oc_type_is_error(final_ty)) {
         oc_sema_check_const_initializer(ctx, value, sym->name);
@@ -1165,7 +1197,7 @@ static void pass2_resolve_signatures(OcSemaCtx *ctx) {
                 if (item->as.fn_decl.generic_param_count > 0) break;
                 OcSymbol *sym = oc_scope_lookup_local(ctx->cur_module_scope, item->as.fn_decl.name.name);
                 if (sym == NULL || sym->item_decl != item) break;
-                sym->type = oc_sema_resolve_fn_signature(ctx, item, NULL, NULL, NULL);
+                sym->type = oc_sema_resolve_fn_signature(ctx, item, NULL, NULL);
                 sym->is_resolved = true;
                 oc_ptrmap_put(&ctx->res->item_types, arena, item, sym->type);
                 break;
@@ -1259,6 +1291,7 @@ bool oc_sema_ensure_fn_body_checked_in_scope(OcSemaCtx *ctx, const OcItem *fn_it
     free(ctx->locals);
     for (size_t i = 0; i < ctx->loop_stack_count; i++) {
         oc_flow_free(&ctx->loop_stack[i].break_flow);
+        oc_flow_free(&ctx->loop_stack[i].continue_flow);
     }
     free(ctx->loop_stack);
     *ctx = saved;
@@ -1352,6 +1385,7 @@ bool oc_sema_analyze(const OcModule *mod, OcDiagEngine *diag, OcSemaResult *out_
     free(ctx.locals);
     for (size_t i = 0; i < ctx.loop_stack_count; i++) {
         oc_flow_free(&ctx.loop_stack[i].break_flow);
+        oc_flow_free(&ctx.loop_stack[i].continue_flow);
     }
     free(ctx.loop_stack);
 
@@ -1407,6 +1441,7 @@ bool oc_sema_analyze_program(const OcProgram *prog, OcDiagEngine *diag, OcSemaRe
     free(ctx.locals);
     for (size_t i = 0; i < ctx.loop_stack_count; i++) {
         oc_flow_free(&ctx.loop_stack[i].break_flow);
+        oc_flow_free(&ctx.loop_stack[i].continue_flow);
     }
     free(ctx.loop_stack);
 

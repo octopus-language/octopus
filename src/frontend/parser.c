@@ -1030,7 +1030,8 @@ static OcExpr *parse_prefix_expr(OcParser *p, bool allow_struct_lit) {
                 oc_str_eq_cstr(bname.name, "is_struct") ||
                 oc_str_eq_cstr(bname.name, "is_enum") ||
                 oc_str_eq_cstr(bname.name, "is_ptr") ||
-                oc_str_eq_cstr(bname.name, "is_slice");
+                oc_str_eq_cstr(bname.name, "is_slice") ||
+                oc_str_eq_cstr(bname.name, "needs_deinit");
             OcTypeNode *type_arg = NULL;
             OcTempBuf args;
             temp_init(&args, sizeof(OcExpr *));
@@ -2043,6 +2044,7 @@ static OcItem *parse_fn_item(OcParser *p, bool is_pub, bool is_extern, OcStr abi
             advance_tok(p);
             param.is_self = true;
             param.is_mut = false;
+            param.self_kind = OC_SELF_REF;
             param.name = (OcIdent){ .name = OC_STR_LIT("self"), .span = pt.span };
             param.span = pt.span;
         } else if (pt.kind == OC_TOK_KW_MUT && peek_at(p, 1u).kind == OC_TOK_KW_SELF) {
@@ -2050,6 +2052,17 @@ static OcItem *parse_fn_item(OcParser *p, bool is_pub, bool is_extern, OcStr abi
             OcToken st = advance_tok(p);
             param.is_self = true;
             param.is_mut = true;
+            param.self_kind = OC_SELF_MUT_REF;
+            param.name = (OcIdent){ .name = OC_STR_LIT("self"), .span = st.span };
+            param.span = oc_span_merge(pt.span, st.span);
+        } else if (pt.kind == OC_TOK_IDENT &&
+                   oc_str_eq_cstr(oc_token_lexeme(pt, p->source), "take") &&
+                   peek_at(p, 1u).kind == OC_TOK_KW_SELF) {
+            advance_tok(p);
+            OcToken st = advance_tok(p);
+            param.is_self = true;
+            param.is_mut = false;
+            param.self_kind = OC_SELF_TAKE;
             param.name = (OcIdent){ .name = OC_STR_LIT("self"), .span = st.span };
             param.span = oc_span_merge(pt.span, st.span);
         } else {

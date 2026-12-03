@@ -66,6 +66,9 @@ pub struct Vec[T] {
 
     pub fn push(mut self, value: T) -> bool {
         if not self.reserve(self.len + 1) {
+            comptime if @needs_deinit(T) {
+                value.deinit()
+            }
             return false
         }
         if let ptr = self.data {
@@ -74,6 +77,9 @@ pub struct Vec[T] {
             }
             self.len += 1
             return true
+        }
+        comptime if @needs_deinit(T) {
+            value.deinit()
         }
         return false
     }
@@ -91,13 +97,25 @@ pub struct Vec[T] {
         return null
     }
 
-    pub fn get(self, idx: usize) -> ?T {
+    pub fn get(self, idx: usize) -> ?*T {
         if idx >= self.len {
             return null
         }
         if let ptr = self.data {
             unsafe {
-                return ptr[idx]
+                return &ptr[idx]
+            }
+        }
+        return null
+    }
+
+    pub fn get_mut(mut self, idx: usize) -> ?*mut T {
+        if idx >= self.len {
+            return null
+        }
+        if let ptr = self.data {
+            unsafe {
+                return &mut ptr[idx]
             }
         }
         return null
@@ -105,13 +123,25 @@ pub struct Vec[T] {
 
     pub fn set(mut self, idx: usize, value: T) -> bool {
         if idx >= self.len {
+            comptime if @needs_deinit(T) {
+                value.deinit()
+            }
             return false
         }
         if let ptr = self.data {
+            comptime if @needs_deinit(T) {
+                unsafe {
+                    let old: T = ptr[idx]
+                    old.deinit()
+                }
+            }
             unsafe {
                 ptr[idx] = value
             }
             return true
+        }
+        comptime if @needs_deinit(T) {
+            value.deinit()
         }
         return false
     }
@@ -129,20 +159,44 @@ pub struct Vec[T] {
         return []
     }
 
+    pub fn as_mut_slice(mut self) -> []mut T {
+        if let ptr = self.data {
+            unsafe {
+                return ptr[0..self.len]
+            }
+        }
+        return []
+    }
+
     pub fn clear(mut self) {
+        comptime if @needs_deinit(T) {
+            if let ptr = self.data {
+                for i in 0..self.len {
+                    unsafe {
+                        let elem: T = ptr[i]
+                        elem.deinit()
+                    }
+                }
+            }
+        }
         self.len = 0
     }
 
-    pub fn deinit(mut self) {
+    pub fn deinit(take self) {
         if let ptr = self.data {
+            comptime if @needs_deinit(T) {
+                for i in 0..self.len {
+                    unsafe {
+                        let elem: T = ptr[i]
+                        elem.deinit()
+                    }
+                }
+            }
             unsafe {
                 let raw: [*]mut u8 = ptr as [*]mut u8
                 free(raw)
             }
-            self.data = null
         }
-        self.len = 0
-        self.cap = 0
     }
 }
 
@@ -208,7 +262,7 @@ pub struct ByteBuf {
         self.buf.clear()
     }
 
-    pub fn deinit(mut self) {
+    pub fn deinit(take self) {
         self.buf.deinit()
     }
 }

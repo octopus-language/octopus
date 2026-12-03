@@ -17,7 +17,7 @@ typedef struct {
     bool is_resource_deinit;
     OcSlotId resource_slot;
     OcStr deinit_fn_name;
-    const OcType *resource_ptr_type;
+    const OcType *resource_type;
     uint32_t scope_depth;
 } OcDeferEntry;
 
@@ -120,13 +120,13 @@ static void lower_push_defer(OcLowerCtx *c, const OcStmt *stmt, bool is_errdefer
         .is_resource_deinit = false,
         .resource_slot = OC_SLOT_INVALID,
         .deinit_fn_name = OC_STR_LIT(""),
-        .resource_ptr_type = NULL,
+        .resource_type = NULL,
         .scope_depth = c->scope_depth
     };
 }
 
 static void lower_push_resource_deinit(OcLowerCtx *c, OcSlotId slot, OcStr deinit_fn,
-                                       const OcType *ptr_ty) {
+                                       const OcType *res_ty) {
     if (c->defer_count >= c->defer_cap) {
         size_t nc = c->defer_cap == 0 ? 16u : c->defer_cap * 2u;
         OcDeferEntry *next = (OcDeferEntry *)realloc(c->defers, nc * sizeof(OcDeferEntry));
@@ -140,7 +140,7 @@ static void lower_push_resource_deinit(OcLowerCtx *c, OcSlotId slot, OcStr deini
         .is_resource_deinit = true,
         .resource_slot = slot,
         .deinit_fn_name = deinit_fn,
-        .resource_ptr_type = ptr_ty,
+        .resource_type = res_ty,
         .scope_depth = c->scope_depth
     };
 }
@@ -196,8 +196,8 @@ static void emit_defers_down_to(OcLowerCtx *c, uint32_t min_depth, bool include_
         if (d.is_errdefer && !include_errdefer) continue;
         if (!oc_ir_block_is_terminated(c->fn, c->cur_bb)) {
             if (d.is_resource_deinit) {
-                OcValId addr = oc_ir_emit_slot_addr(c->fn, c->cur_bb, d.resource_ptr_type, d.resource_slot);
-                emit_call_inst(c, d.deinit_fn_name, c->types->ty_void, &addr, 1u);
+                OcValId val = oc_ir_emit_slot_load(c->fn, c->cur_bb, d.resource_type, d.resource_slot);
+                emit_call_inst(c, d.deinit_fn_name, c->types->ty_void, &val, 1u);
             } else {
                 lower_stmt(c, d.stmt);
             }
@@ -271,7 +271,8 @@ static OcValId emit_cast_if_needed(OcLowerCtx *c, OcValId val, const OcType *dst
     }
     /* T / E -> T ! E */
     if (dst->kind == OC_TY_ERROR_UNION) {
-        if (src->kind == OC_TY_ERROR_SET || src->kind == OC_TY_ANY_ERROR) {
+        if (src->kind == OC_TY_ERROR_SET || src->kind == OC_TY_ANY_ERROR ||
+            src->kind == OC_TY_ERROR_UNION) {
             return oc_ir_emit_unary(c->fn, c->cur_bb, OC_IR_CAST, dst, val);
         }
         if (dst->as.error_union.ok_type->kind == OC_TY_VOID) {
@@ -475,8 +476,17 @@ static OcValId lower_lvalue_addr(OcLowerCtx *c, const OcExpr *expr, const OcType
     if (expr->kind == OC_EXPR_IDENT) {
         const OcLowerVar *v = lower_find_var(c, expr->as.ident.name);
         if (v != NULL) {
-            const OcType *pty = oc_type_ptr((OcTypeTable *)c->types, (OcType *)v->type, true);
-            if (out_elem_ty != NULL) *out_elem_ty = v->type;
+            const OcType *ety = expr_type(c, expr);
+            const OcType *target_ty = v->type;
+            if (v->type->kind == OC_TY_OPTIONAL && ety != NULL &&
+                !oc_type_eq(v->type, ety) && oc_type_eq(v->type->as.optional.inner, ety)) {
+                /* Narrowed `?T -> T`: payload lives at byte offset 0 of the optional slot */
+                OcValId loaded = oc_ir_emit_slot_load(c->fn, c->cur_bb, v->type, v->slot);
+                oc_ir_emit_null_check(c->fn, c->cur_bb, loaded);
+                target_ty = ety;
+            }
+            const OcType *pty = oc_type_ptr((OcTypeTable *)c->types, (OcType *)target_ty, true);
+            if (out_elem_ty != NULL) *out_elem_ty = target_ty;
             return oc_ir_emit_slot_addr(c->fn, c->cur_bb, pty, v->slot);
         }
     }
@@ -732,7 +742,7 @@ static OcValId lower_call_expr(OcLowerCtx *c, const OcExpr *expr) {
                 OcValId *args = (OcValId *)malloc(total * sizeof(OcValId));
                 OC_ASSERT(args != NULL);
 
-                if (inst_msym->is_mut) {
+                if (inst_msym->self_kind == OC_SELF_REF || inst_msym->self_kind == OC_SELF_MUT_REF) {
                     if (tty->kind == OC_TY_PTR) {
                         args[0] = lower_expr(c, recv);
                     } else {
@@ -857,7 +867,7 @@ static OcValId lower_call_expr(OcLowerCtx *c, const OcExpr *expr) {
                 OcValId *args = (OcValId *)malloc(total * sizeof(OcValId));
                 OC_ASSERT(args != NULL);
 
-                if (m->self_is_mut) {
+                if (m->self_kind == OC_SELF_REF || m->self_kind == OC_SELF_MUT_REF) {
                     if (tty->kind == OC_TY_PTR) {
                         args[0] = lower_expr(c, callee->as.field.target);
                     } else {
@@ -1127,8 +1137,19 @@ static OcValId lower_expr(OcLowerCtx *c, const OcExpr *expr) {
                 c->cur_bb = err_bb;
                 emit_defers_down_to(c, 1u, true);
                 if (!oc_ir_block_is_terminated(c->fn, c->cur_bb)) {
-                    OcValId ret_eu = emit_cast_if_needed(c, eu, c->fn->ret_type);
-                    oc_ir_emit_ret(c->fn, c->cur_bb, ret_eu);
+                    const OcType *eu_ty = c->fn->values[eu].type;
+                    if (oc_type_eq(eu_ty, c->fn->ret_type)) {
+                        oc_ir_emit_ret(c->fn, c->cur_bb, eu);
+                    } else {
+                        const OcType *err_ty = (eu_ty->kind == OC_TY_ERROR_UNION &&
+                                                eu_ty->as.error_union.err_type != NULL)
+                            ? eu_ty->as.error_union.err_type
+                            : c->types->ty_any_error;
+                        OcValId err_val = oc_ir_emit_unary(c->fn, c->cur_bb, OC_IR_ERR_UNWRAP_ERR,
+                                                           err_ty, eu);
+                        OcValId ret_eu = emit_cast_if_needed(c, err_val, c->fn->ret_type);
+                        oc_ir_emit_ret(c->fn, c->cur_bb, ret_eu);
+                    }
                 }
 
                 c->cur_bb = ok_bb;
@@ -1907,6 +1928,7 @@ static void lower_match_stmt(OcLowerCtx *c, const OcStmt *stmt, const OcLowerYie
                 pi.op1 = OC_VAL_INVALID;
                 pi.slot = OC_SLOT_INVALID;
                 pi.field_idx = (uint32_t)b;
+                pi.imm_u64 = matched_variant->tag_value;
                 pi.br_true.target = OC_BLOCK_INVALID;
                 pi.br_false.target = OC_BLOCK_INVALID;
                 oc_ir_block_append(c->fn, c->cur_bb, pi);
@@ -2295,16 +2317,15 @@ static void lower_stmt_y(OcLowerCtx *c, const OcStmt *stmt, const OcLowerYield *
                 lower_push_var(c, stmt->as.with_stmt.binding_name.name, slot, res_ty);
             }
 
-            /* Register automatic `deinit(mut self)` cleanup on scope exit if present */
+            /* Register automatic `deinit(take self)` cleanup on scope exit if present */
             if (res_ty != NULL && res_ty->kind == OC_TY_STRUCT) {
                 const OcStructInfo *si = res_ty->as.struct_info;
                 const OcMethodInfo *dm = oc_struct_find_method(si, OC_STR_LIT("deinit"));
-                if (dm != NULL && !dm->is_generic && dm->has_self && dm->self_is_mut &&
+                if (dm != NULL && !dm->is_generic && dm->self_kind == OC_SELF_TAKE &&
                     dm->fn_type != NULL && dm->fn_type->as.fn_type.param_count == 0u) {
                     OcStr qname = make_method_symbol_name(&c->ir->arena, si->module_prefix,
                                                           struct_mangled_name(si), dm->name);
-                    const OcType *pty = oc_type_ptr((OcTypeTable *)c->types, (OcType *)res_ty, true);
-                    lower_push_resource_deinit(c, slot, qname, pty);
+                    lower_push_resource_deinit(c, slot, qname, res_ty);
                 }
             }
 
@@ -2385,13 +2406,13 @@ static void lower_fn_item(OcLowerCtx *c, const OcItem *item, const OcStructInfo 
         }
     }
 
-    bool has_self = false;
-    bool self_is_mut = false;
+    OcSelfKind self_kind = OC_SELF_NONE;
     if (owner_struct != NULL && item->as.fn_decl.param_count > 0 &&
         item->as.fn_decl.params[0].is_self) {
-        has_self = true;
-        self_is_mut = item->as.fn_decl.params[0].is_mut;
+        self_kind = item->as.fn_decl.params[0].self_kind;
     }
+    bool has_self = (self_kind != OC_SELF_NONE);
+    bool self_is_ptr = (self_kind == OC_SELF_REF || self_kind == OC_SELF_MUT_REF);
 
     size_t sig_pc = fty->as.fn_type.param_count;
     size_t total_pc = sig_pc + (has_self ? 1u : 0u);
@@ -2408,9 +2429,13 @@ static void lower_fn_item(OcLowerCtx *c, const OcItem *item, const OcStructInfo 
                 OcSymbol *ssym = oc_scope_lookup(c->cur_module_scope, owner_struct->name);
                 st = ssym != NULL ? ssym->type : c->types->ty_i32;
             }
-            self_param_ty = self_is_mut
-                ? oc_type_ptr((OcTypeTable *)c->types, (OcType *)st, true)
-                : st;
+            if (self_kind == OC_SELF_MUT_REF) {
+                self_param_ty = oc_type_ptr((OcTypeTable *)c->types, (OcType *)st, true);
+            } else if (self_kind == OC_SELF_REF) {
+                self_param_ty = oc_type_ptr((OcTypeTable *)c->types, (OcType *)st, false);
+            } else {
+                self_param_ty = st;
+            }
             ptypes[dst++] = self_param_ty;
         }
         for (size_t i = 0; i < sig_pc; i++) {
@@ -2458,7 +2483,7 @@ static void lower_fn_item(OcLowerCtx *c, const OcItem *item, const OcStructInfo 
             oc_ir_emit_slot_store(fn, entry, slot, pval);
             c->cur_self_slot = slot;
             c->cur_self_type = pt;
-            c->cur_self_is_ptr = self_is_mut;
+            c->cur_self_is_ptr = self_is_ptr;
             lower_push_var(c, OC_STR_LIT("self"), slot, pt);
         } else if (!oc_str_eq_cstr(p->name.name, "_")) {
             OcSlotId slot = oc_ir_slot_new(fn, p->name.name, pt);

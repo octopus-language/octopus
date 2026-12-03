@@ -767,6 +767,52 @@ bool oc_type_can_hold_ref(const OcType *t) {
     return can_hold_ref_depth(t, 0u);
 }
 
+bool oc_struct_has_deinit(const OcStructInfo *info) {
+    if (info == NULL) return false;
+    return oc_struct_find_method(info, OC_STR_LIT("deinit")) != NULL;
+}
+
+static bool is_owning_depth(const OcType *t, uint32_t depth) {
+    if (t == NULL || depth > 32u) return false;
+    switch (t->kind) {
+        case OC_TY_ARRAY:
+            return is_owning_depth(t->as.array.elem, depth + 1u);
+        case OC_TY_OPTIONAL:
+            return is_owning_depth(t->as.optional.inner, depth + 1u);
+        case OC_TY_ERROR_UNION:
+            return is_owning_depth(t->as.error_union.ok_type, depth + 1u);
+        case OC_TY_STRUCT: {
+            const OcStructInfo *si = t->as.struct_info;
+            if (si == NULL) return false;
+            if (oc_struct_has_deinit(si)) return true;
+            for (size_t i = 0; i < si->field_count; i++) {
+                if (is_owning_depth(si->fields[i].type, depth + 1u)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        case OC_TY_ENUM: {
+            const OcEnumInfo *ei = t->as.enum_info;
+            if (ei == NULL) return false;
+            for (size_t i = 0; i < ei->variant_count; i++) {
+                for (size_t j = 0; j < ei->variants[i].payload_count; j++) {
+                    if (is_owning_depth(ei->variants[i].payload_types[j], depth + 1u)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        default:
+            return false;
+    }
+}
+
+bool oc_type_is_owning(const OcType *t) {
+    return is_owning_depth(t, 0u);
+}
+
 void oc_type_format(const OcType *t, OcStrBuf *out) {
     if (t == NULL) {
         oc_strbuf_push_cstr(out, "<unknown>");

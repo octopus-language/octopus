@@ -602,7 +602,9 @@ static void dump_item(const OcItem *item, FILE *out, int depth) {
                 const OcParam *p = &item->as.fn_decl.params[i];
                 if (i > 0) fputs(", ", out);
                 if (p->is_self) {
-                    fputs(p->is_mut ? "mut self" : "self", out);
+                    if (p->self_kind == OC_SELF_TAKE) fputs("take self", out);
+                    else if (p->self_kind == OC_SELF_MUT_REF) fputs("mut self", out);
+                    else fputs("self", out);
                 } else {
                     fprintf(out, OC_STR_FMT ": ", OC_STR_ARG(p->name.name));
                     dump_type_inline(p->type, out);

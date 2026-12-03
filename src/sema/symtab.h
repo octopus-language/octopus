@@ -47,10 +47,11 @@ typedef struct OcSymbol {
     uint32_t local_id;      /* Dense index within enclosing function (UINT32_MAX if non-local) */
     uint32_t scope_depth;   /* Lexical nesting depth (0 = root, 1 = module, 2+ = fn/block) */
 
-    bool is_mut;            /* true for `var`, `mut self`, or `with` resource */
+    bool is_mut;            /* true for `var`, `mut self`, `take self`, or `with` resource */
     bool is_scoped_resource;/* true for `with arena = ... { ... }` bindings */
     bool is_param;
     bool is_self;
+    OcSelfKind self_kind;   /* Receiver kind for `self` symbols and generic method symbols */
     bool is_extern;
     bool is_pub;
     bool is_generic;        /* true for uninstantiated generic fn / struct / enum templates */

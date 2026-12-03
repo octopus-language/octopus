@@ -76,8 +76,7 @@ typedef struct {
     OcSpan span;
     const OcItem *item;
     OcType *fn_type;
-    bool has_self;
-    bool self_is_mut;
+    OcSelfKind self_kind;
     bool is_pub;
     bool is_generic;
 } OcMethodInfo;
@@ -285,6 +284,10 @@ OcType *oc_type_pending_member_layout(OcType *t);
 
 /* Returns true if type is or transitively contains pointers/slices that could hold stack addresses. */
 bool oc_type_can_hold_ref(const OcType *t);
+
+/* Returns true if type is a move-only owning type (declares `deinit` or transitively contains one). */
+bool oc_struct_has_deinit(const OcStructInfo *info);
+bool oc_type_is_owning(const OcType *t);
 
 void oc_type_format(const OcType *t, OcStrBuf *out);
 const char *oc_type_to_cstr(OcArena *arena, const OcType *t);

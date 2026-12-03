@@ -426,11 +426,19 @@ struct OcStmt {
 
 /* --- Top-Level & Struct Items --- */
 
+typedef enum {
+    OC_SELF_NONE = 0,
+    OC_SELF_REF,      /* `self`: read-only borrow (*Self) */
+    OC_SELF_MUT_REF,  /* `mut self`: mutable borrow (*mut Self) */
+    OC_SELF_TAKE      /* `take self`: consuming by-value move (Self) */
+} OcSelfKind;
+
 typedef struct {
     bool is_self;
     bool is_mut;
+    OcSelfKind self_kind;
     OcIdent name;
-    OcTypeNode *type; /* NULL for bare `self` / `mut self` */
+    OcTypeNode *type; /* NULL for bare `self` / `mut self` / `take self` */
     OcSpan span;
 } OcParam;
 

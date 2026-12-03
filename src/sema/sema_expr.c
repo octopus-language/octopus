@@ -488,6 +488,13 @@ static OcExprInfo call_result_info(OcType *ret, const OcLoan *arg_loans) {
 static OcExprInfo check_expr_impl(OcSemaCtx *ctx, const OcExpr *expr, OcType *expected,
                                   bool check_init);
 
+static const OcExpr *unwrap_group(const OcExpr *e) {
+    while (e != NULL && e->kind == OC_EXPR_GROUP) {
+        e = e->as.group.inner;
+    }
+    return e;
+}
+
 static bool is_untyped_literal_type(const OcType *t) {
     return t != NULL && (t->kind == OC_TY_UNTYPED_INT ||
                          t->kind == OC_TY_UNTYPED_FLOAT ||
@@ -551,7 +558,7 @@ static bool try_check_struct_method_call(OcSemaCtx *ctx, const OcExpr *expr,
                           "method '" OC_STR_FMT "' of struct '" OC_STR_FMT "' is private to its module",
                           OC_STR_ARG(member.name), OC_STR_ARG(si->name));
         }
-        if (m->has_self) {
+        if (m->self_kind != OC_SELF_NONE) {
             oc_sema_error(ctx, expr->span,
                           "method '" OC_STR_FMT "." OC_STR_FMT "' requires a receiver instance",
                           OC_STR_ARG(si->name), OC_STR_ARG(m->name));
@@ -648,12 +655,25 @@ static bool try_check_struct_method_call(OcSemaCtx *ctx, const OcExpr *expr,
                       "method '" OC_STR_FMT "' of struct '" OC_STR_FMT "' is private to its module",
                       OC_STR_ARG(member.name), OC_STR_ARG(si->name));
     }
-    if (!m->has_self) {
+    const OcExpr *target_u = unwrap_group(target);
+    if (m->self_kind == OC_SELF_NONE) {
         oc_sema_error(ctx, expr->span,
                       "'" OC_STR_FMT "." OC_STR_FMT "' is a static function; call it as '" OC_STR_FMT "." OC_STR_FMT "(...)'",
                       OC_STR_ARG(si->name), OC_STR_ARG(m->name),
                       OC_STR_ARG(si->name), OC_STR_ARG(m->name));
-    } else if (m->self_is_mut && !recv_mut) {
+    } else if (m->self_kind == OC_SELF_TAKE) {
+        if (auto_deref) {
+            oc_sema_error(ctx, expr->span,
+                          "cannot call consuming method '" OC_STR_FMT "' through pointer '%s'",
+                          OC_STR_ARG(m->name),
+                          oc_type_to_cstr(&ctx->res->arena, tinfo.type));
+        } else {
+            if (target_u != NULL && target_u->kind == OC_EXPR_SELF) {
+                (void)oc_sema_check_self_no_moved_fields(ctx, target->span);
+            }
+            oc_sema_consume_value(ctx, target, &tinfo);
+        }
+    } else if (m->self_kind == OC_SELF_MUT_REF && !recv_mut) {
         if (auto_deref) {
             oc_sema_error(ctx, expr->span,
                           "cannot call mutable method '" OC_STR_FMT "' through immutable pointer '*%s'; "
@@ -681,30 +701,43 @@ static bool try_check_struct_method_call(OcSemaCtx *ctx, const OcExpr *expr,
                           "cannot call mutable method '" OC_STR_FMT "' on an immutable value",
                           OC_STR_ARG(m->name));
         }
-    } else if (m->self_is_mut && !auto_deref &&
-               tinfo.lvalue_root != NULL && tinfo.lvalue_root->local_id != UINT32_MAX) {
-        oc_sema_check_borrow(ctx, tinfo.lvalue_root, tinfo.has_lvalue_field,
-                             tinfo.lvalue_field, true, target->span);
-        call_borrow_push(ctx, call_borrows, (OcCallArgBorrow){
-            .root_id = tinfo.lvalue_root->local_id,
-            .has_field = tinfo.has_lvalue_field,
-            .field = tinfo.lvalue_field,
-            .is_mut = true,
-            .span = target->span,
-            .root_name = tinfo.lvalue_root->name
-        });
-    } else if (!m->self_is_mut && !auto_deref &&
-               tinfo.lvalue_root != NULL && tinfo.lvalue_root->local_id != UINT32_MAX) {
-        oc_sema_check_borrow(ctx, tinfo.lvalue_root, tinfo.has_lvalue_field,
-                             tinfo.lvalue_field, false, target->span);
-        call_borrow_push(ctx, call_borrows, (OcCallArgBorrow){
-            .root_id = tinfo.lvalue_root->local_id,
-            .has_field = tinfo.has_lvalue_field,
-            .field = tinfo.lvalue_field,
-            .is_mut = false,
-            .span = target->span,
-            .root_name = tinfo.lvalue_root->name
-        });
+    } else if (m->self_kind == OC_SELF_MUT_REF) {
+        if (target_u != NULL && target_u->kind == OC_EXPR_SELF) {
+            (void)oc_sema_check_self_no_moved_fields(ctx, target->span);
+        }
+        if (!auto_deref && tinfo.lvalue_root != NULL && tinfo.lvalue_root->local_id != UINT32_MAX) {
+            oc_sema_check_borrow(ctx, tinfo.lvalue_root, tinfo.has_lvalue_field,
+                                 tinfo.lvalue_field, true, target->span);
+            call_borrow_push(ctx, call_borrows, (OcCallArgBorrow){
+                .root_id = tinfo.lvalue_root->local_id,
+                .has_field = tinfo.has_lvalue_field,
+                .field = tinfo.lvalue_field,
+                .is_mut = true,
+                .span = target->span,
+                .root_name = tinfo.lvalue_root->name
+            });
+        }
+    } else if (m->self_kind == OC_SELF_REF) {
+        if (!auto_deref && !tinfo.is_lvalue && oc_type_is_owning(recv_ty)) {
+            oc_sema_error(ctx, target->span,
+                          "cannot borrow temporary owning value of type '%s' without binding it; the temporary would be leaked",
+                          oc_type_to_cstr(&ctx->res->arena, recv_ty));
+        }
+        if (target_u != NULL && target_u->kind == OC_EXPR_SELF) {
+            (void)oc_sema_check_self_no_moved_fields(ctx, target->span);
+        }
+        if (!auto_deref && tinfo.lvalue_root != NULL && tinfo.lvalue_root->local_id != UINT32_MAX) {
+            oc_sema_check_borrow(ctx, tinfo.lvalue_root, tinfo.has_lvalue_field,
+                                 tinfo.lvalue_field, false, target->span);
+            call_borrow_push(ctx, call_borrows, (OcCallArgBorrow){
+                .root_id = tinfo.lvalue_root->local_id,
+                .has_field = tinfo.has_lvalue_field,
+                .field = tinfo.lvalue_field,
+                .is_mut = false,
+                .span = target->span,
+                .root_name = tinfo.lvalue_root->name
+            });
+        }
     }
 
     const OcType *fty = NULL;
@@ -755,8 +788,10 @@ static bool try_check_struct_method_call(OcSemaCtx *ctx, const OcExpr *expr,
     OcExprInfo mres = call_result_info(ret, *arg_loans);
     if (oc_type_can_hold_ref(ret)) {
         const OcLoan *rl = oc_value_loans(ctx, tinfo.origin, tinfo.type, target->span);
-        if (tinfo.lvalue_root != NULL && tinfo.lvalue_root->local_id != UINT32_MAX) {
-            rl = oc_loans_add(ctx, rl, tinfo.lvalue_root, m->self_is_mut, m->self_is_mut,
+        if (m->self_kind != OC_SELF_TAKE &&
+            tinfo.lvalue_root != NULL && tinfo.lvalue_root->local_id != UINT32_MAX) {
+            bool mut_loan = (m->self_kind == OC_SELF_MUT_REF);
+            rl = oc_loans_add(ctx, rl, tinfo.lvalue_root, mut_loan, true,
                               tinfo.has_lvalue_field, tinfo.lvalue_field, target->span);
         }
         mres.origin.loans = oc_loans_merge(ctx, mres.origin.loans, rl);
@@ -1208,6 +1243,31 @@ static OcExprInfo check_field_expr(OcSemaCtx *ctx, const OcExpr *expr) {
                       OC_STR_ARG(field.name), OC_STR_ARG(si->name));
         oc_sema_note(ctx, finfo->span, "declared here without 'pub'");
     }
+    if (!tinfo.is_lvalue && tinfo.type->kind != OC_TY_PTR && oc_type_is_owning(base_ty)) {
+        oc_sema_error(ctx, expr->span,
+                      "accessing field '" OC_STR_FMT "' of temporary owning value of type '%s' would leak it; bind it to a variable first",
+                      OC_STR_ARG(field.name), oc_type_to_cstr(&ctx->res->arena, base_ty));
+    }
+    /* In a `take self` method, catch reads/borrows of an already-moved owning field */
+    const OcExpr *ft_u = unwrap_group(expr->as.field.target);
+    if (ft_u != NULL && ft_u->kind == OC_EXPR_SELF && ctx->current_self_sym != NULL &&
+        ctx->current_self_sym->self_kind == OC_SELF_TAKE && ctx->current_struct == si) {
+        size_t fidx = (size_t)(finfo - si->fields);
+        if (fidx < ctx->flow.self_field_count) {
+            const OcSelfFieldFlow *sf = &ctx->flow.self_fields[fidx];
+            if (sf->moved == OC_MOVE_MOVED) {
+                oc_sema_error(ctx, expr->span,
+                              "use of moved field 'self." OC_STR_FMT "'",
+                              OC_STR_ARG(field.name));
+                oc_sema_note(ctx, sf->move_span, "field moved here");
+            } else if (sf->moved == OC_MOVE_MAYBE) {
+                oc_sema_error(ctx, expr->span,
+                              "use of possibly moved field 'self." OC_STR_FMT "'",
+                              OC_STR_ARG(field.name));
+                oc_sema_note(ctx, sf->move_span, "field may have been moved here");
+            }
+        }
+    }
 
     OcExprInfo res = make_expr_info(finfo->type);
     res.is_lvalue = is_lvalue;
@@ -1302,7 +1362,11 @@ static OcExprInfo check_binary_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *
                                          tt->ty_bool, ri.type);
         }
 
-        oc_flow_copy(&ctx->flow, &saved);
+        OcFlowState after_rhs;
+        oc_flow_init(&after_rhs);
+        oc_flow_copy(&after_rhs, &ctx->flow);
+        oc_flow_merge_moves_into(&ctx->flow, &saved, &after_rhs);
+        oc_flow_free(&after_rhs);
         oc_flow_free(&saved);
         oc_narrow_list_free(&lhs_t);
         oc_narrow_list_free(&lhs_f);
@@ -1325,7 +1389,23 @@ static OcExprInfo check_binary_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *
         ? NULL
         : unwrap_expected_for_literal(expected);
 
-    OcExprInfo li = oc_sema_check_expr_rvalue(ctx, expr->as.binary.lhs, hint);
+    /* Comparing an optional against `null` only inspects its tag; do not move an owning `?T` */
+    const OcExpr *lhs_u = unwrap_group(expr->as.binary.lhs);
+    const OcExpr *rhs_u = unwrap_group(expr->as.binary.rhs);
+    bool is_null_cmp = (op == OC_BIN_EQ || op == OC_BIN_NEQ) && lhs_u != NULL && rhs_u != NULL &&
+                       ((lhs_u->kind == OC_EXPR_NULL_LIT) != (rhs_u->kind == OC_EXPR_NULL_LIT));
+
+    OcExprInfo li;
+    if (is_null_cmp && lhs_u->kind != OC_EXPR_NULL_LIT) {
+        li = oc_sema_check_expr_place(ctx, expr->as.binary.lhs);
+        if (!li.is_lvalue && !oc_type_is_error(li.type) && oc_type_is_owning(li.type)) {
+            oc_sema_error(ctx, expr->as.binary.lhs->span,
+                          "comparing temporary owning optional of type '%s' against 'null' would leak it; bind it or use 'if let'",
+                          oc_type_to_cstr(&ctx->res->arena, li.type));
+        }
+    } else {
+        li = oc_sema_check_expr_rvalue(ctx, expr->as.binary.lhs, hint);
+    }
     OcType *rhs_hint = hint;
     if (rhs_hint == NULL && !oc_type_is_error(li.type)) {
         if (oc_type_is_concrete_int(li.type) || li.type->kind == OC_TY_F32 || li.type->kind == OC_TY_F64) {
@@ -1334,7 +1414,17 @@ static OcExprInfo check_binary_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *
             rhs_hint = li.type;
         }
     }
-    OcExprInfo ri = oc_sema_check_expr_rvalue(ctx, expr->as.binary.rhs, rhs_hint);
+    OcExprInfo ri;
+    if (is_null_cmp && rhs_u->kind != OC_EXPR_NULL_LIT) {
+        ri = oc_sema_check_expr_place(ctx, expr->as.binary.rhs);
+        if (!ri.is_lvalue && !oc_type_is_error(ri.type) && oc_type_is_owning(ri.type)) {
+            oc_sema_error(ctx, expr->as.binary.rhs->span,
+                          "comparing temporary owning optional of type '%s' against 'null' would leak it; bind it or use 'if let'",
+                          oc_type_to_cstr(&ctx->res->arena, ri.type));
+        }
+    } else {
+        ri = oc_sema_check_expr_rvalue(ctx, expr->as.binary.rhs, rhs_hint);
+    }
 
     if (oc_type_is_error(li.type) || oc_type_is_error(ri.type)) {
         bool is_cmp = (op >= OC_BIN_EQ && op <= OC_BIN_GE);
@@ -1398,9 +1488,11 @@ static OcExprInfo check_binary_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *
     /* Equality / Inequality */
     if (op == OC_BIN_EQ || op == OC_BIN_NEQ) {
         bool ok = false;
-        if (oc_type_eq(lt, rt)) {
+        if (is_null_cmp && (lt->kind == OC_TY_OPTIONAL || rt->kind == OC_TY_OPTIONAL)) {
+            ok = true;
+        } else if (oc_type_eq(lt, rt)) {
             ok = oc_type_is_numeric(lt) || lt->kind == OC_TY_BOOL || lt->kind == OC_TY_STR ||
-                 oc_type_is_pointer_like(lt) || lt->kind == OC_TY_OPTIONAL ||
+                 oc_type_is_pointer_like(lt) || (lt->kind == OC_TY_OPTIONAL && !oc_type_is_owning(lt)) ||
                  lt->kind == OC_TY_ERROR_SET || lt->kind == OC_TY_ANY_ERROR ||
                  (lt->kind == OC_TY_ENUM && !lt->as.enum_info->has_payloads) ||
                  lt->kind == OC_TY_FN;
@@ -1781,12 +1873,24 @@ static OcExprInfo check_expr_impl(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
                 info.type = tt->ty_error;
                 break;
             }
+            if (check_init && ctx->current_self_sym->local_id != UINT32_MAX &&
+                ctx->current_self_sym->local_id < ctx->flow.count) {
+                const OcLocalFlow *lf = &ctx->flow.vars[ctx->current_self_sym->local_id];
+                if (lf->moved == OC_MOVE_MOVED) {
+                    oc_sema_error(ctx, expr->span, "use of moved value 'self'");
+                    oc_sema_note(ctx, lf->move_span, "value moved here");
+                } else if (lf->moved == OC_MOVE_MAYBE) {
+                    oc_sema_error(ctx, expr->span, "use of possibly moved value 'self'");
+                    oc_sema_note(ctx, lf->move_span, "value may have been moved here");
+                }
+            }
             info.type = ctx->current_self_sym->type;
             info.sym = ctx->current_self_sym;
             info.is_lvalue = true;
             info.is_mut_lvalue = ctx->current_self_sym->is_mut;
             info.lvalue_root = ctx->current_self_sym;
-            info.lvalue_through_deref = ctx->current_self_sym->is_mut;
+            info.lvalue_through_deref = (ctx->current_self_sym->self_kind == OC_SELF_REF ||
+                                         ctx->current_self_sym->self_kind == OC_SELF_MUT_REF);
             break;
         }
 
@@ -1820,7 +1924,17 @@ static OcExprInfo check_expr_impl(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
                 if (sym->local_id != UINT32_MAX && sym->local_id < ctx->flow.count) {
                     const OcLocalFlow *lf = &ctx->flow.vars[sym->local_id];
                     if (check_init) {
-                        if (lf->init == OC_INIT_UNINIT) {
+                        if (lf->moved == OC_MOVE_MOVED) {
+                            oc_sema_error(ctx, expr->span,
+                                          "use of moved value '" OC_STR_FMT "'",
+                                          OC_STR_ARG(sym->name));
+                            oc_sema_note(ctx, lf->move_span, "value moved here");
+                        } else if (lf->moved == OC_MOVE_MAYBE) {
+                            oc_sema_error(ctx, expr->span,
+                                          "use of possibly moved value '" OC_STR_FMT "'",
+                                          OC_STR_ARG(sym->name));
+                            oc_sema_note(ctx, lf->move_span, "value may have been moved here");
+                        } else if (lf->init == OC_INIT_UNINIT) {
                             oc_sema_error(ctx, expr->span,
                                           "use of uninitialized variable '" OC_STR_FMT "'",
                                           OC_STR_ARG(sym->name));
@@ -1891,6 +2005,10 @@ static OcExprInfo check_expr_impl(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
                     info.type = tt->ty_error;
                     break;
                 }
+                const OcExpr *op_u = unwrap_group(operand);
+                if (op_u != NULL && op_u->kind == OC_EXPR_SELF) {
+                    (void)oc_sema_check_self_no_moved_fields(ctx, operand->span);
+                }
                 if (is_mut && !oi.is_mut_lvalue) {
                     if (oi.lvalue_root != NULL && !oi.lvalue_through_deref) {
                         oc_sema_error(ctx, expr->span,
@@ -1955,6 +2073,7 @@ static OcExprInfo check_expr_impl(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
                                       oc_type_to_cstr(&ctx->res->arena, ctx->current_ret_type));
                     }
                 }
+                oc_sema_check_try_exit_ownership(ctx, expr->span);
                 info.type = oi.type->as.error_union.ok_type;
                 info.origin = oi.origin;
                 break;
@@ -2146,6 +2265,11 @@ static OcExprInfo check_expr_impl(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
                     info.type = ti.type;
                     info.origin = ti.origin;
                 } else if (ti.type->kind == OC_TY_ARRAY) {
+                    if (!ti.is_lvalue && oc_type_is_owning(ti.type)) {
+                        oc_sema_error(ctx, expr->as.index.target->span,
+                                      "slicing a temporary owning array of type '%s' would leak its elements; bind it to a variable first",
+                                      oc_type_to_cstr(&ctx->res->arena, ti.type));
+                    }
                     bool is_mut = ti.is_lvalue && ti.is_mut_lvalue;
                     info.type = oc_type_slice(tt, ti.type->as.array.elem, is_mut);
                     if (ti.lvalue_root != NULL && !ti.lvalue_through_deref &&
@@ -2194,6 +2318,11 @@ static OcExprInfo check_expr_impl(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
             }
 
             if (ti.type->kind == OC_TY_ARRAY) {
+                if (!ti.is_lvalue && oc_type_is_owning(ti.type)) {
+                    oc_sema_error(ctx, expr->as.index.target->span,
+                                  "indexing a temporary owning array of type '%s' would leak its elements; bind it to a variable first",
+                                  oc_type_to_cstr(&ctx->res->arena, ti.type));
+                }
                 if (ii.is_const && ii.const_val.kind == OC_CONST_INT &&
                     !ii.const_val.is_negative && ii.const_val.u64_val >= ti.type->as.array.len) {
                     oc_sema_error(ctx, expr->as.index.index->span,
@@ -2446,8 +2575,19 @@ static OcExprInfo check_expr_impl(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
                 break;
             }
             OcType *inner = li.type->as.optional.inner;
+            OcFlowState ok_flow, merged;
+            oc_flow_init(&ok_flow);
+            oc_flow_init(&merged);
+            oc_flow_copy(&ok_flow, &ctx->flow);
+
             OcExprInfo ri = oc_sema_check_expr_rvalue(ctx, expr->as.orelse_expr.fallback, inner);
             oc_sema_check_coerce(ctx, expr->as.orelse_expr.fallback, &ri, inner, "'orelse' fallback");
+
+            oc_flow_merge(ctx, &merged, &ok_flow, &ctx->flow);
+            oc_flow_copy(&ctx->flow, &merged);
+            oc_flow_free(&ok_flow);
+            oc_flow_free(&merged);
+
             info.type = inner;
             info.origin = oc_origin_merge(ctx, li.origin, ri.origin);
             break;
@@ -2505,6 +2645,7 @@ static OcExprInfo check_expr_impl(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
                     oc_yield_free(&y);
                     origin = oc_origin_merge(ctx, origin, hi.origin);
                 }
+                oc_sema_check_scope_exit(ctx, ctx->scope->depth, expr->as.catch_expr.handler_block->span);
                 oc_flow_release_scope_borrows(ctx, ctx->scope->depth);
 
                 oc_flow_merge(ctx, &merged, &ok_flow, &ctx->flow);
@@ -2512,9 +2653,21 @@ static OcExprInfo check_expr_impl(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
                 oc_flow_free(&ok_flow);
                 oc_flow_free(&merged);
             } else if (expr->as.catch_expr.handler_expr != NULL) {
+                OcFlowState ok_flow, merged;
+                oc_flow_init(&ok_flow);
+                oc_flow_init(&merged);
+                oc_flow_copy(&ok_flow, &ctx->flow);
+
                 OcExprInfo hi = oc_sema_check_expr_rvalue(ctx, expr->as.catch_expr.handler_expr, ok_ty);
                 oc_sema_check_coerce(ctx, expr->as.catch_expr.handler_expr, &hi, ok_ty, "'catch' fallback");
                 origin = oc_origin_merge(ctx, origin, hi.origin);
+
+                oc_sema_check_scope_exit(ctx, ctx->scope->depth, expr->as.catch_expr.handler_expr->span);
+                oc_flow_release_scope_borrows(ctx, ctx->scope->depth);
+                oc_flow_merge(ctx, &merged, &ok_flow, &ctx->flow);
+                oc_flow_copy(&ctx->flow, &merged);
+                oc_flow_free(&ok_flow);
+                oc_flow_free(&merged);
             }
 
             ctx->scope = prev_scope;
@@ -2675,6 +2828,13 @@ static OcExprInfo check_expr_impl(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
                 info.type = tt->ty_error;
                 break;
             }
+            if (!oc_type_is_error(et) && oc_type_is_owning(et)) {
+                oc_sema_error(ctx, expr->as.array_repeat.value->span,
+                              "cannot repeat owning type '%s' in array literal '[value; N]'",
+                              oc_type_to_cstr(&ctx->res->arena, et));
+                info.type = tt->ty_error;
+                break;
+            }
             oc_sema_check_coerce(ctx, expr->as.array_repeat.value, &vi, et, "array literal element");
             info.type = oc_type_array(tt, et, count);
             info.origin = vi.origin;
@@ -2705,6 +2865,10 @@ OcExprInfo oc_sema_check_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *expect
     return check_expr_impl(ctx, expr, expected, false);
 }
 
+OcExprInfo oc_sema_check_expr_place(OcSemaCtx *ctx, const OcExpr *expr) {
+    return check_expr_impl(ctx, expr, NULL, true);
+}
+
 OcExprInfo oc_sema_check_expr_rvalue(OcSemaCtx *ctx, const OcExpr *expr, OcType *expected) {
     OcExprInfo info = check_expr_impl(ctx, expr, expected, true);
     if (info.sym != NULL && info.sym->is_generic) {
@@ -2713,6 +2877,8 @@ OcExprInfo oc_sema_check_expr_rvalue(OcSemaCtx *ctx, const OcExpr *expr, OcType 
                       info.sym->kind == OC_SYM_FN ? "function" : "type",
                       OC_STR_ARG(info.sym->name));
         info.type = ctx->res->types.ty_error;
+    } else if (!oc_type_is_error(info.type) && oc_type_is_owning(info.type)) {
+        oc_sema_consume_value(ctx, expr, &info);
     }
     return info;
 }

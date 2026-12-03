@@ -11,6 +11,8 @@ Generates paired Octopus (`.oct`) and C (`.c`) programs exercising:
   before their types, derived constants, slices of constant arrays, and local constant arrays.
 - `if` / `match` / blocks used as values (only the taken branch runs, like C's `?:`), `loop` with
   `break value`, labeled `break` / `continue`, and `for i, x in xs`.
+- Move-only owning resources (`OwnTok`, `OwnPair`, `OwnBox`) moved through branches, loops,
+  early returns, `defer`, `errdefer` + `try`, `with`, `if let`, `orelse`, `match`, and `mem.replace`/`swap`.
 
 The C reference mirrors Octopus runtime semantics: checked helpers flush stdout and exit 101
 on overflow, division by zero, MIN / -1, out-of-range shift, or out-of-bounds index.
@@ -526,6 +528,198 @@ class G:
         self.all_ffns.append((f"ff{idx}", n))
         return "\n".join(out), "\n".join(co)
 
+    def own_decls(self):
+        """Paired Octopus and C helpers exercising move-only owning resources."""
+        r = self.r
+        k_branch = r.randrange(0, 4)
+        k_fail = r.choice([0, 1])
+        k_opt = r.choice([0, 1])
+        k_enum = r.choice([0, 1])
+        k_iters = r.randrange(2, 6)
+        k_break_at = r.randrange(0, k_iters)
+        k_cont_at = r.randrange(0, k_iters)
+        k_a = r.randrange(1, 50)
+        k_b = r.randrange(1, 50)
+        k_c = r.randrange(1, 50)
+
+        po = [
+            "import std.mem",
+            "error OwnErr { Fail }",
+            "struct OwnTok {\n"
+            "    st: [*]mut i64,\n"
+            "    id: i64,\n"
+            "    pub fn new(st: [*]mut i64, id: i64) -> OwnTok {\n"
+            "        unsafe { st[0] = st[0] +% 1 }\n"
+            "        return OwnTok { st: st, id: id }\n"
+            "    }\n"
+            "    pub fn get(self) -> i64 { return self.id }\n"
+            "    pub fn add(mut self, d: i64) { self.id = self.id +% d }\n"
+            "    pub fn deinit(take self) {\n"
+            "        unsafe {\n"
+            "            self.st[0] = self.st[0] -% 1\n"
+            "            self.st[1] = (self.st[1] *% 31) +% self.id\n"
+            "        }\n"
+            "    }\n"
+            "}",
+            "struct OwnPair {\n"
+            "    pub a: OwnTok,\n"
+            "    pub b: OwnTok,\n"
+            "    pub fn into_first(take self) -> OwnTok {\n"
+            "        self.b.deinit()\n"
+            "        return self.a\n"
+            "    }\n"
+            "    pub fn deinit(take self) {\n"
+            "        self.a.deinit()\n"
+            "        self.b.deinit()\n"
+            "    }\n"
+            "}",
+            "enum OwnBox {\n"
+            "    Empty\n"
+            "    Full(OwnTok)\n"
+            "}",
+            "fn own_step(fail: bool) -> i64 ! OwnErr {\n"
+            "    if fail { return OwnErr.Fail }\n"
+            "    return 1\n"
+            "}",
+            "fn own_make_fallible(st: [*]mut i64, fail: bool, id: i64) -> OwnTok ! OwnErr {\n"
+            "    var t = OwnTok.new(st, id)\n"
+            "    errdefer t.deinit()\n"
+            "    let _ = try own_step(fail)\n"
+            "    t.add(7)\n"
+            "    return t\n"
+            "}",
+            "fn own_maybe(st: [*]mut i64, make: bool, id: i64) -> ?OwnTok {\n"
+            "    if make { return OwnTok.new(st, id) }\n"
+            "    return null\n"
+            "}",
+            "fn own_early(st: [*]mut i64, c: i64) -> i64 {\n"
+            "    var t = OwnTok.new(st, c +% 10)\n"
+            "    defer t.deinit()\n"
+            "    if c == 0 { return t.get() +% 1 }\n"
+            "    t.add(5)\n"
+            "    if c == 1 { return t.get() +% 2 }\n"
+            "    return t.get() +% 3\n"
+            "}",
+            f"fn own_run() -> i64 {{\n"
+            f"    var st: [2]i64 = [0, 0]\n"
+            f"    let sp: [*]mut i64 = unsafe {{ (&mut st[0]) as [*]mut i64 }}\n"
+            f"    var acc: i64 = own_early(sp, {k_branch})\n"
+            f"    // Move through value-yielding if expression\n"
+            f"    let chosen = if ({k_branch} & 1) == 0 {{\n"
+            f"        var x = OwnTok.new(sp, {k_a})\n"
+            f"        x.add(3)\n"
+            f"        x\n"
+            f"    }} else {{\n"
+            f"        OwnTok.new(sp, {k_b})\n"
+            f"    }}\n"
+            f"    acc = acc +% chosen.get()\n"
+            f"    chosen.deinit()\n"
+            f"    // errdefer + try + catch\n"
+            f"    let ftok = own_make_fallible(sp, {str(bool(k_fail)).lower()}, {k_c}) catch |_| {{ OwnTok.new(sp, {k_a} +% {k_b}) }}\n"
+            f"    acc = acc +% ftok.get()\n"
+            f"    ftok.deinit()\n"
+            f"    // Optional if let + orelse\n"
+            f"    let opt_t = own_maybe(sp, {str(bool(k_opt)).lower()}, {k_b} +% 4)\n"
+            f"    let u_t = opt_t orelse OwnTok.new(sp, {k_c} +% 9)\n"
+            f"    acc = acc +% u_t.get()\n"
+            f"    u_t.deinit()\n"
+            f"    // Enum match with owning payload\n"
+            f"    let bx = if {k_enum} == 1 {{ OwnBox.Full(OwnTok.new(sp, {k_a} +% 2)) }} else {{ OwnBox.Empty }}\n"
+            f"    let bval: i64 = match bx {{\n"
+            f"        OwnBox.Empty => 13\n"
+            f"        OwnBox.Full(t) => {{\n"
+            f"            let v = t.get()\n"
+            f"            t.deinit()\n"
+            f"            v\n"
+            f"        }}\n"
+            f"    }}\n"
+            f"    acc = acc +% bval\n"
+            f"    // Loop with `with`, `continue`, `break`, and outer owner consumed on break\n"
+            f"    for i in 0..{k_iters} {{\n"
+            f"        with wt = OwnTok.new(sp, (i as i64) +% {k_a}) {{\n"
+            f"            acc = acc +% wt.get()\n"
+            f"            if (i as i64) == {k_cont_at} {{ continue }}\n"
+            f"            if (i as i64) == {k_break_at} {{ break }}\n"
+            f"        }}\n"
+            f"    }}\n"
+            f"    var outer_t = OwnTok.new(sp, {k_c})\n"
+            f"    var step: i64 = 0\n"
+            f"    let lval: i64 = loop {{\n"
+            f"        outer_t.add(2)\n"
+            f"        if step == {k_break_at} {{\n"
+            f"            let res = outer_t.get()\n"
+            f"            outer_t.deinit()\n"
+            f"            break res\n"
+            f"        }}\n"
+            f"        step += 1\n"
+            f"    }}\n"
+            f"    acc = acc +% lval\n"
+            f"    // Composite pair + mem.replace + mem.swap\n"
+            f"    var pair = OwnPair {{ a: OwnTok.new(sp, {k_a}), b: OwnTok.new(sp, {k_b}) }}\n"
+            f"    let rep = mem.replace(&mut pair.a, OwnTok.new(sp, {k_c}))\n"
+            f"    acc = acc +% rep.get()\n"
+            f"    rep.deinit()\n"
+            f"    mem.swap(&mut pair.a, &mut pair.b)\n"
+            f"    let first = pair.into_first()\n"
+            f"    acc = acc +% first.get()\n"
+            f"    first.deinit()\n"
+            f"    return (st[0] *% 1000000) +% st[1] +% acc\n"
+            f"}}",
+        ]
+
+        pc = [
+            "typedef struct { int64_t *st; int64_t id; } OwnTok;\n"
+            "static OwnTok own_tok_new(int64_t *st, int64_t id) { st[0] += 1; OwnTok t = { st, id }; return t; }\n"
+            "static void own_tok_deinit(OwnTok t) { t.st[0] -= 1; t.st[1] = (int64_t)((uint64_t)t.st[1] * 31ULL + (uint64_t)t.id); }\n"
+            "static int64_t own_early(int64_t *st, int64_t c) {\n"
+            "    OwnTok t = own_tok_new(st, c + 10);\n"
+            "    int64_t r;\n"
+            "    if (c == 0) { r = t.id + 1; own_tok_deinit(t); return r; }\n"
+            "    t.id += 5;\n"
+            "    if (c == 1) { r = t.id + 2; own_tok_deinit(t); return r; }\n"
+            "    r = t.id + 3; own_tok_deinit(t); return r;\n"
+            "}\n"
+            f"static int64_t own_run(void) {{\n"
+            f"    int64_t st[2] = {{0, 0}};\n"
+            f"    int64_t acc = own_early(st, {k_branch});\n"
+            f"    OwnTok chosen;\n"
+            f"    if (({k_branch} & 1) == 0) {{ chosen = own_tok_new(st, {k_a}); chosen.id += 3; }}\n"
+            f"    else {{ chosen = own_tok_new(st, {k_b}); }}\n"
+            f"    acc += chosen.id; own_tok_deinit(chosen);\n"
+            f"    OwnTok ftok = own_tok_new(st, {k_c});\n"
+            f"    if ({k_fail}) {{ own_tok_deinit(ftok); ftok = own_tok_new(st, {k_a} + {k_b}); }}\n"
+            f"    else {{ ftok.id += 7; }}\n"
+            f"    acc += ftok.id; own_tok_deinit(ftok);\n"
+            f"    OwnTok u_t = {k_opt} ? own_tok_new(st, {k_b} + 4) : own_tok_new(st, {k_c} + 9);\n"
+            f"    acc += u_t.id; own_tok_deinit(u_t);\n"
+            f"    if ({k_enum} == 1) {{ OwnTok bt = own_tok_new(st, {k_a} + 2); acc += bt.id; own_tok_deinit(bt); }}\n"
+            f"    else {{ acc += 13; }}\n"
+            f"    for (int64_t i = 0; i < {k_iters}; i++) {{\n"
+            f"        OwnTok wt = own_tok_new(st, i + {k_a});\n"
+            f"        acc += wt.id;\n"
+            f"        if (i == {k_cont_at}) {{ own_tok_deinit(wt); continue; }}\n"
+            f"        if (i == {k_break_at}) {{ own_tok_deinit(wt); break; }}\n"
+            f"        own_tok_deinit(wt);\n"
+            f"    }}\n"
+            f"    OwnTok outer_t = own_tok_new(st, {k_c});\n"
+            f"    int64_t step = 0, lval = 0;\n"
+            f"    for (;;) {{\n"
+            f"        outer_t.id += 2;\n"
+            f"        if (step == {k_break_at}) {{ lval = outer_t.id; own_tok_deinit(outer_t); break; }}\n"
+            f"        step += 1;\n"
+            f"    }}\n"
+            f"    acc += lval;\n"
+            f"    OwnTok pa = own_tok_new(st, {k_a}), pb = own_tok_new(st, {k_b});\n"
+            f"    OwnTok rep = pa; pa = own_tok_new(st, {k_c});\n"
+            f"    acc += rep.id; own_tok_deinit(rep);\n"
+            f"    OwnTok tmp = pa; pa = pb; pb = tmp;\n"
+            f"    own_tok_deinit(pb);\n"
+            f"    acc += pa.id; own_tok_deinit(pa);\n"
+            f"    return (int64_t)((uint64_t)st[0] * 1000000ULL + (uint64_t)st[1] + (uint64_t)acc);\n"
+            f"}}",
+        ]
+        return po, pc
+
     def program(self):
         T, ct, bits = self.T, self.ct, self.bits
         F, fct = self.F, self.fct
@@ -534,7 +728,8 @@ class G:
         pr_c = 'printf("%llu\\n", (unsigned long long)x);' if T == "u64" else 'printf("%lld\\n", (long long)x);'
         mn = "INT64_MIN" if bits == 64 else f"INT{bits}_MIN"
         kpo, kpc = self.consts()
-        po = ["import std.io"] + kpo + [
+        opo, opc = self.own_decls()
+        po = ["import std.io", opo[0]] + kpo + opo[1:] + [
               f"struct Pt {{ x: {T}, y: {T} }}",
               f"struct FPt {{ a: {F}, b: {F} }}",
               "error E { Zero }",
@@ -580,7 +775,7 @@ class G:
               f"static uint64_t fbits({fct} x) {{ if (x != x) return {self.fnan}ULL; {self.fbit_c} b = 0; memcpy(&b, &x, sizeof(b)); return (uint64_t)b; }}",
               f"static void fshow({fct} x) {{ printf(\"%llu\\n\", (unsigned long long)fbits(x)); }}",
               f"static {ct} sumk(const {ct} *xs, size_t n) {{ {ct} t = 0; for (size_t i = 0; i < n; i++) t = ({ct})((uint64_t)t + (uint64_t)xs[i]); return t; }}"]
-        pc[3:3] = kpc
+        pc[3:3] = kpc + opc
         if not self.sgn:
             pc = [l.replace("(uint64_t)(int64_t)b", "(uint64_t)b") for l in pc]
         for i in range(self.r.randrange(2, 4)):
@@ -618,6 +813,8 @@ class G:
         mo.append(f"    io.println_u64(g_add_k[u8, {gk}](gp8.mix[i64]({gsel})) as u64)")
         exp_u8 = ((gw_a if gsel > 0 else gw_b) + gk) & 0xFF
         mc.append(f"    printf(\"%llu\\n\", (unsigned long long){exp_u8}u);")
+        mo.append("    io.println_i64(own_run())")
+        mc.append("    printf(\"%lld\\n\", (long long)own_run());")
         mo.append("    return 0\n}")
         mc.append("    return 0;\n}")
         po.append("\n".join(mo))

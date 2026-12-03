@@ -1052,7 +1052,8 @@ bool oc_comptime_eval_builtin(OcSemaCtx *ctx, const OcExpr *expr, OcType **out_t
 
     if (oc_str_eq_cstr(bname, "is_int") || oc_str_eq_cstr(bname, "is_float") ||
         oc_str_eq_cstr(bname, "is_struct") || oc_str_eq_cstr(bname, "is_enum") ||
-        oc_str_eq_cstr(bname, "is_ptr") || oc_str_eq_cstr(bname, "is_slice")) {
+        oc_str_eq_cstr(bname, "is_ptr") || oc_str_eq_cstr(bname, "is_slice") ||
+        oc_str_eq_cstr(bname, "needs_deinit")) {
         if (expr->as.builtin.arg_count != 0u) {
             oc_sema_error(ctx, expr->span, "'@" OC_STR_FMT "' takes 1 type argument", OC_STR_ARG(bname));
             if (out_type != NULL) *out_type = tt->ty_error;
@@ -1065,6 +1066,7 @@ bool oc_comptime_eval_builtin(OcSemaCtx *ctx, const OcExpr *expr, OcType **out_t
         else if (oc_str_eq_cstr(bname, "is_enum")) ans = (ty->kind == OC_TY_ENUM);
         else if (oc_str_eq_cstr(bname, "is_ptr")) ans = oc_type_is_pointer_like(ty);
         else if (oc_str_eq_cstr(bname, "is_slice")) ans = (ty->kind == OC_TY_SLICE);
+        else if (oc_str_eq_cstr(bname, "needs_deinit")) ans = oc_type_is_owning(ty);
         if (out_type != NULL) *out_type = tt->ty_bool;
         if (out_val != NULL) *out_val = ct_make_bool(ans);
         return true;

@@ -315,7 +315,7 @@ static void test_scoped_with_deinit_e2e(OcTestCtx *ctx) {
         "    fn new(c: *mut i64, d: i64) -> Guard {\n"
         "        return Guard { counter: c, delta: d }\n"
         "    }\n"
-        "    fn deinit(mut self) {\n"
+        "    fn deinit(take self) {\n"
         "        self.counter.* = self.counter.* + self.delta\n"
         "    }\n"
         "}\n"
@@ -505,8 +505,21 @@ static void test_borrows_through_values_and_privacy(OcTestCtx *ctx) {
         "}\n"
         "fn main() -> i32 { return make().s[0] as i32 }\n",
         "does not outlive function"));
-    /* Plain `self` is a by-value copy: a reference into its inline storage can't be returned */
+    /* `take self` is by-value: a reference into its inline storage can't be returned */
     OC_EXPECT(ctx, expect_sema_error_contains(
+        "struct View { s: []i64 }\n"
+        "fn wrap(s: []i64) -> View { return View { s: s } }\n"
+        "struct Buf {\n"
+        "    arr: [4]i64,\n"
+        "    pub fn view(take self) -> View { return wrap(self.arr[0..4]) }\n"
+        "}\n"
+        "fn main() -> i32 {\n"
+        "    let b = Buf { arr: [1, 2, 3, 4] }\n"
+        "    return b.view().s[0] as i32\n"
+        "}\n",
+        "does not outlive function"));
+    /* Plain `self` borrows the caller: returning a view is valid, and keeps `b` borrowed */
+    OC_EXPECT(ctx, expect_sema_ok(
         "struct View { s: []i64 }\n"
         "fn wrap(s: []i64) -> View { return View { s: s } }\n"
         "struct Buf {\n"
@@ -516,8 +529,7 @@ static void test_borrows_through_values_and_privacy(OcTestCtx *ctx) {
         "fn main() -> i32 {\n"
         "    let b = Buf { arr: [1, 2, 3, 4] }\n"
         "    return b.view().s[0] as i32\n"
-        "}\n",
-        "does not outlive function"));
+        "}\n"));
     /* Arena: reset while an allocation is in use */
     OC_EXPECT(ctx, expect_sema_error_contains(
         "import std.mem\n"

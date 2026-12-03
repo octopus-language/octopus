@@ -123,6 +123,7 @@ if(BUILD_TESTING)
         tests/test_modules.c
         tests/test_opt_tooling.c
         tests/test_generics.c
+        tests/test_ownership.c
     )
     target_link_libraries(oc_tests PRIVATE oc_core oc_warnings)
     target_include_directories(oc_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)

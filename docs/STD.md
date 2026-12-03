@@ -37,9 +37,12 @@ Byte slice helpers and bump-allocated scoped `Arena` ([std/mem.oct](../std/mem.o
 | `copy_bytes` | `fn copy_bytes(dst: []mut u8, src: []u8) -> usize` |
 | `zero_bytes` | `fn zero_bytes(dst: []mut u8)` |
 | `eq_bytes` | `fn eq_bytes(a: []u8, b: []u8) -> bool` |
+| `replace` | `fn replace[T](dst: *mut T, value: T) -> T` |
+| `take` | `fn take[T](dst: *mut ?T) -> ?T` |
+| `swap` | `fn swap[T](a: *mut T, b: *mut T)` |
 
 #### `Arena`
-Use with `with arena = mem.Arena.new(bytes) { ... }` for automatic `deinit()` and compile-time escape checking. Allocation borrows the arena immutably, so several allocations can be live at once; `reset` and `deinit` take `mut self` and are rejected at compile time while any allocation is still in use.
+Use with `with arena = mem.Arena.new(bytes) { ... }` for automatic `deinit()` and compile-time escape checking. Allocation borrows the arena immutably, so several allocations can be live at once; `reset` takes `mut self` and `deinit` takes `take self`, so both are rejected at compile time while any allocation is still in use.
 
 | Method | Signature |
 | --- | --- |
@@ -50,7 +53,7 @@ Use with `with arena = mem.Arena.new(bytes) { ... }` for automatic `deinit()` an
 | `alloc_str_copy` | `fn alloc_str_copy(self, s: str) -> ?str` |
 | `reset` | `fn reset(mut self)` |
 | `used` / `remaining` | `fn used(self) -> usize` / `fn remaining(self) -> usize` |
-| `deinit` | `fn deinit(mut self)` |
+| `deinit` | `fn deinit(take self)` |
 
 ### `std.str`
 ---
@@ -65,7 +68,7 @@ UTF-8 string slice inspection and integer parsing ([std/str.oct](../std/str.oct)
 
 ### `std.vec`
 ---
-Growable heap containers implementing `deinit(mut self)` for `with` ([std/vec.oct](../std/vec.oct)).
+Move-only growable heap containers implementing `deinit(take self)` for `with` ([std/vec.oct](../std/vec.oct)). When `@needs_deinit(T)` is true, `Vec[T]` deinits its elements on `deinit`, `clear`, and overwriting `set` (and on allocation failure in `push`).
 
 #### `Vec[T]` (and alias `VecI64 = Vec[i64]`)
 | Method | Signature |
@@ -73,9 +76,11 @@ Growable heap containers implementing `deinit(mut self)` for `with` ([std/vec.oc
 | `new` / `with_capacity` | `fn new() -> Vec[T]` / `fn with_capacity(cap: usize) -> Vec[T]` |
 | `reserve` | `fn reserve(mut self, needed: usize) -> bool` |
 | `push` / `pop` | `fn push(mut self, value: T) -> bool` / `fn pop(mut self) -> ?T` |
-| `get` / `set` | `fn get(self, idx: usize) -> ?T` / `fn set(mut self, idx: usize, value: T) -> bool` |
-| `len` / `as_slice` | `fn len(self) -> usize` / `fn as_slice(self) -> []T` |
-| `clear` / `deinit` | `fn clear(mut self)` / `fn deinit(mut self)` |
+| `get` / `get_mut` | `fn get(self, idx: usize) -> ?*T` / `fn get_mut(mut self, idx: usize) -> ?*mut T` |
+| `set` | `fn set(mut self, idx: usize, value: T) -> bool` |
+| `len` | `fn len(self) -> usize` |
+| `as_slice` / `as_mut_slice` | `fn as_slice(self) -> []T` / `fn as_mut_slice(mut self) -> []mut T` |
+| `clear` / `deinit` | `fn clear(mut self)` / `fn deinit(take self)` |
 
 #### `ByteBuf` (thin wrapper over `Vec[u8]`)
 | Method | Signature |
@@ -85,7 +90,7 @@ Growable heap containers implementing `deinit(mut self)` for `with` ([std/vec.oc
 | `push` / `push_str` | `fn push(mut self, b: u8) -> bool` / `fn push_str(mut self, s: str) -> bool` |
 | `len` | `fn len(self) -> usize` |
 | `as_slice` / `as_str` | `fn as_slice(self) -> []u8` / `fn as_str(self) -> str` |
-| `clear` / `deinit` | `fn clear(mut self)` / `fn deinit(mut self)` |
+| `clear` / `deinit` | `fn clear(mut self)` / `fn deinit(take self)` |
 
 ### `std.fmt`
 ---

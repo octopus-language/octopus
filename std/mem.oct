@@ -29,10 +29,33 @@ pub fn eq_bytes(a: []u8, b: []u8) -> bool {
     return true
 }
 
+// Replaces `*dst` with `value` and returns the previous value without copying or leaking.
+pub fn replace[T](dst: *mut T, value: T) -> T {
+    unsafe {
+        let old: T = dst.*
+        dst.* = value
+        return old
+    }
+}
+
+// Takes the value out of an optional location, leaving `null` behind.
+pub fn take[T](dst: *mut ?T) -> ?T {
+    return replace[?T](dst, null)
+}
+
+// Swaps the values stored at `a` and `b` (works for owning types without copying).
+pub fn swap[T](a: *mut T, b: *mut T) {
+    unsafe {
+        let tmp: T = a.*
+        a.* = b.*
+        b.* = tmp
+    }
+}
+
 // A bump allocator. Allocation borrows the arena immutably (`self`), so any number of
-// allocations can be live at once; `reset` and `deinit` take `mut self`, so the compiler
-// rejects them while any allocation is still in use. The bump offset lives in an 8-byte
-// header at the start of the malloc'd block, which is what lets `self` allocate.
+// allocations can be live at once; `reset` takes `mut self` and `deinit` takes `take self`,
+// so the compiler rejects them while any allocation is still in use. The bump offset lives
+// in an 8-byte header at the start of the malloc'd block, which is what lets `self` allocate.
 pub struct Arena {
     block: ?[*]mut u8,
     capacity: usize,
@@ -149,13 +172,11 @@ pub struct Arena {
         return self.capacity - self.used()
     }
 
-    pub fn deinit(mut self) {
-        if self.block != null {
+    pub fn deinit(take self) {
+        if let b = self.block {
             unsafe {
-                free(self.block)
+                free(b)
             }
-            self.block = null
         }
-        self.capacity = 0
     }
 }

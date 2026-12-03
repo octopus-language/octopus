@@ -9,6 +9,8 @@ void oc_flow_init(OcFlowState *f) {
     f->vars = NULL;
     f->count = 0;
     f->cap = 0;
+    f->self_fields = NULL;
+    f->self_field_count = 0;
     f->terminated = false;
     f->warned_unreachable = false;
 }
@@ -18,8 +20,23 @@ void oc_flow_free(OcFlowState *f) {
     f->vars = NULL;
     f->count = 0;
     f->cap = 0;
+    free(f->self_fields);
+    f->self_fields = NULL;
+    f->self_field_count = 0;
     f->terminated = false;
     f->warned_unreachable = false;
+}
+
+static void oc_flow_ensure_self_fields(OcFlowState *f, size_t count) {
+    if (count == f->self_field_count) return;
+    free(f->self_fields);
+    f->self_fields = NULL;
+    f->self_field_count = 0;
+    if (count > 0) {
+        f->self_fields = (OcSelfFieldFlow *)calloc(count, sizeof(OcSelfFieldFlow));
+        OC_ASSERT(f->self_fields != NULL);
+        f->self_field_count = count;
+    }
 }
 
 void oc_flow_ensure(OcFlowState *f, size_t count) {
@@ -46,6 +63,10 @@ void oc_flow_copy(OcFlowState *dst, const OcFlowState *src) {
     dst->count = src->count;
     if (src->count > 0) {
         memcpy(dst->vars, src->vars, src->count * sizeof(OcLocalFlow));
+    }
+    oc_flow_ensure_self_fields(dst, src->self_field_count);
+    if (src->self_field_count > 0) {
+        memcpy(dst->self_fields, src->self_fields, src->self_field_count * sizeof(OcSelfFieldFlow));
     }
     dst->terminated = src->terminated;
     dst->warned_unreachable = src->warned_unreachable;
@@ -203,6 +224,28 @@ void oc_flow_merge(OcSemaCtx *ctx, OcFlowState *dst, const OcFlowState *a, const
             m.init = OC_INIT_MAYBE;
         }
 
+        if (fa.moved == OC_MOVE_NONE && fb.moved == OC_MOVE_NONE) {
+            m.moved = OC_MOVE_NONE;
+        } else if (fa.moved == OC_MOVE_MOVED && fb.moved == OC_MOVE_MOVED) {
+            m.moved = OC_MOVE_MOVED;
+            m.move_span = fa.move_span;
+        } else {
+            m.moved = OC_MOVE_MAYBE;
+            m.move_span = (fa.moved != OC_MOVE_NONE) ? fa.move_span : fb.move_span;
+        }
+        m.known_null = fa.known_null && fb.known_null;
+        m.may_hold_resource = fa.may_hold_resource || fb.may_hold_resource;
+        if (fa.defer_consumed && fb.defer_consumed) {
+            m.defer_consumed = true;
+            m.defer_scope_depth = fa.defer_scope_depth;
+            m.defer_span = fa.defer_span;
+        }
+        if (fa.errdefer_consumed && fb.errdefer_consumed) {
+            m.errdefer_consumed = true;
+            m.errdefer_scope_depth = fa.errdefer_scope_depth;
+            m.errdefer_span = fa.errdefer_span;
+        }
+
         if (fa.narrowed_type != NULL && fb.narrowed_type != NULL &&
             oc_type_eq(fa.narrowed_type, fb.narrowed_type)) {
             m.narrowed_type = fa.narrowed_type;
@@ -237,6 +280,72 @@ void oc_flow_merge(OcSemaCtx *ctx, OcFlowState *dst, const OcFlowState *a, const
         tmp.vars[i] = m;
     }
 
+    size_t max_sf = oc_max_size(a->self_field_count, b->self_field_count);
+    oc_flow_ensure_self_fields(&tmp, max_sf);
+    for (size_t i = 0; i < max_sf; i++) {
+        OcSelfFieldFlow sa = i < a->self_field_count ? a->self_fields[i] : (OcSelfFieldFlow){ 0 };
+        OcSelfFieldFlow sb = i < b->self_field_count ? b->self_fields[i] : (OcSelfFieldFlow){ 0 };
+        OcSelfFieldFlow sm = { 0 };
+        if (sa.moved == OC_MOVE_NONE && sb.moved == OC_MOVE_NONE) {
+            sm.moved = OC_MOVE_NONE;
+        } else if (sa.moved == OC_MOVE_MOVED && sb.moved == OC_MOVE_MOVED) {
+            sm.moved = OC_MOVE_MOVED;
+            sm.move_span = sa.move_span;
+        } else {
+            sm.moved = OC_MOVE_MAYBE;
+            sm.move_span = (sa.moved != OC_MOVE_NONE) ? sa.move_span : sb.move_span;
+        }
+        if (sa.defer_consumed && sb.defer_consumed) {
+            sm.defer_consumed = true;
+            sm.defer_scope_depth = sa.defer_scope_depth;
+            sm.defer_span = sa.defer_span;
+        }
+        if (sa.errdefer_consumed && sb.errdefer_consumed) {
+            sm.errdefer_consumed = true;
+            sm.errdefer_scope_depth = sa.errdefer_scope_depth;
+            sm.errdefer_span = sa.errdefer_span;
+        }
+        tmp.self_fields[i] = sm;
+    }
+
+    oc_flow_copy(dst, &tmp);
+    oc_flow_free(&tmp);
+}
+
+void oc_flow_merge_moves_into(OcFlowState *dst, const OcFlowState *a, const OcFlowState *b) {
+    OcFlowState tmp;
+    oc_flow_init(&tmp);
+    oc_flow_copy(&tmp, a);
+    if (!b->terminated) {
+        size_t n = oc_min_size(tmp.count, b->count);
+        for (size_t i = 0; i < n; i++) {
+            const OcLocalFlow *fb = &b->vars[i];
+            OcLocalFlow *m = &tmp.vars[i];
+            if (m->moved == OC_MOVE_NONE && fb->moved == OC_MOVE_NONE) {
+                m->moved = OC_MOVE_NONE;
+            } else if (m->moved == OC_MOVE_MOVED && fb->moved == OC_MOVE_MOVED) {
+                m->moved = OC_MOVE_MOVED;
+            } else {
+                m->moved = OC_MOVE_MAYBE;
+                if (fb->moved != OC_MOVE_NONE) m->move_span = fb->move_span;
+            }
+            m->may_hold_resource = m->may_hold_resource || fb->may_hold_resource;
+            m->known_null = m->known_null && fb->known_null;
+        }
+        size_t nsf = oc_min_size(tmp.self_field_count, b->self_field_count);
+        for (size_t i = 0; i < nsf; i++) {
+            const OcSelfFieldFlow *sb = &b->self_fields[i];
+            OcSelfFieldFlow *sm = &tmp.self_fields[i];
+            if (sm->moved == OC_MOVE_NONE && sb->moved == OC_MOVE_NONE) {
+                sm->moved = OC_MOVE_NONE;
+            } else if (sm->moved == OC_MOVE_MOVED && sb->moved == OC_MOVE_MOVED) {
+                sm->moved = OC_MOVE_MOVED;
+            } else {
+                sm->moved = OC_MOVE_MAYBE;
+                if (sb->moved != OC_MOVE_NONE) sm->move_span = sb->move_span;
+            }
+        }
+    }
     oc_flow_copy(dst, &tmp);
     oc_flow_free(&tmp);
 }
@@ -361,6 +470,468 @@ static bool check_direct_mutation_while_borrowed(OcSemaCtx *ctx, const OcSymbol 
     return true;
 }
 
+static const OcExpr *unwrap_group_expr(const OcExpr *e);
+
+bool oc_sema_check_move_while_borrowed(OcSemaCtx *ctx, const OcSymbol *root,
+                                       bool has_field, OcStr field, OcSpan span) {
+    if (ctx->unsafe_depth > 0u || root == NULL || root->local_id == UINT32_MAX) {
+        return true;
+    }
+    size_t n = oc_min_size(ctx->flow.count, ctx->local_count);
+    for (size_t i = 0; i < n; i++) {
+        const OcLocalFlow *lf = &ctx->flow.vars[i];
+        if (!lf->holds_borrow || lf->borrow_target_id != root->local_id) {
+            continue;
+        }
+        if (!fields_overlap(has_field, field, lf->borrow_has_field, lf->borrow_field)) {
+            continue;
+        }
+        const OcSymbol *holder = ctx->locals[i];
+        oc_sema_error(ctx, span,
+                      "cannot move '" OC_STR_FMT "' while borrowed by '" OC_STR_FMT "'",
+                      OC_STR_ARG(root->name), OC_STR_ARG(holder->name));
+        oc_sema_note(ctx, lf->borrow_span, "active borrow '" OC_STR_FMT "' created here",
+                     OC_STR_ARG(holder->name));
+        return false;
+    }
+    const OcLoan *l = NULL;
+    const OcSymbol *holder = find_loan_on(ctx, root, has_field, field, false, &l);
+    if (holder != NULL) {
+        oc_sema_error(ctx, span,
+                      "cannot move '" OC_STR_FMT "' while '" OC_STR_FMT "' holds a %s borrow of it",
+                      OC_STR_ARG(root->name), OC_STR_ARG(holder->name),
+                      l->is_mut ? "mutable" : "shared");
+        oc_sema_note(ctx, l->span, "borrow of '" OC_STR_FMT "' held by '" OC_STR_FMT "' created here",
+                     OC_STR_ARG(root->name), OC_STR_ARG(holder->name));
+        return false;
+    }
+    return true;
+}
+
+bool oc_sema_check_self_no_moved_fields(OcSemaCtx *ctx, OcSpan span) {
+    if (ctx->current_struct == NULL || ctx->flow.self_field_count == 0u) return true;
+    size_t n = oc_min_size(ctx->flow.self_field_count, ctx->current_struct->field_count);
+    for (size_t i = 0; i < n; i++) {
+        if (ctx->flow.self_fields[i].moved != OC_MOVE_NONE) {
+            oc_sema_error(ctx, span,
+                          "cannot use 'self' after moving field 'self." OC_STR_FMT "'",
+                          OC_STR_ARG(ctx->current_struct->fields[i].name));
+            oc_sema_note(ctx, ctx->flow.self_fields[i].move_span, "field moved here");
+            return false;
+        }
+    }
+    return true;
+}
+
+static size_t find_struct_field_idx(const OcStructInfo *si, OcStr name) {
+    if (si == NULL) return SIZE_MAX;
+    for (size_t i = 0; i < si->field_count; i++) {
+        if (oc_str_eq(si->fields[i].name, name)) return i;
+    }
+    return SIZE_MAX;
+}
+
+void oc_sema_consume_value(OcSemaCtx *ctx, const OcExpr *expr, const OcExprInfo *info) {
+    if (expr == NULL || info == NULL || info->type == NULL ||
+        oc_type_is_error(info->type) || !oc_type_is_owning(info->type)) {
+        return;
+    }
+    if (!info->is_lvalue) {
+        return; /* Already a freshly produced rvalue */
+    }
+    const OcExpr *u = unwrap_group_expr(expr);
+    if (u == NULL) return;
+
+    /* 1. Direct local variable move: `x` */
+    if (u->kind == OC_EXPR_IDENT && info->sym != NULL && info->sym->kind == OC_SYM_VAR &&
+        info->sym->local_id != UINT32_MAX && info->sym->local_id < ctx->flow.count) {
+        const OcSymbol *sym = info->sym;
+        OcLocalFlow *lf = &ctx->flow.vars[sym->local_id];
+        if (sym->is_scoped_resource) {
+            oc_sema_error(ctx, expr->span,
+                          "cannot move scoped resource '" OC_STR_FMT "' out of its 'with' block",
+                          OC_STR_ARG(sym->name));
+            oc_sema_note(ctx, sym->span,
+                         "'" OC_STR_FMT "' is automatically cleaned up when its 'with' block exits",
+                         OC_STR_ARG(sym->name));
+            return;
+        }
+        if (lf->defer_consumed) {
+            oc_sema_error(ctx, expr->span,
+                          "cannot move '" OC_STR_FMT "' because it is consumed by 'defer' at scope exit",
+                          OC_STR_ARG(sym->name));
+            oc_sema_note(ctx, lf->defer_span, "deferred consumption registered here");
+            return;
+        }
+        (void)oc_sema_check_move_while_borrowed(ctx, sym, false, OC_STR_LIT(""), expr->span);
+        lf->moved = OC_MOVE_MOVED;
+        lf->move_span = expr->span;
+        lf->may_hold_resource = false;
+        lf->known_null = false;
+        lf->narrowed_type = NULL;
+        lf->holds_borrow = false;
+        lf->origin.loans = NULL;
+        return;
+    }
+
+    /* 2. Whole `self` move */
+    if (u->kind == OC_EXPR_SELF && ctx->current_self_sym != NULL) {
+        const OcSymbol *ss = ctx->current_self_sym;
+        if (ss->self_kind != OC_SELF_TAKE) {
+            oc_sema_error(ctx, expr->span,
+                          "cannot move out of borrowed 'self'; use 'take self' in the method signature");
+            return;
+        }
+        (void)oc_sema_check_self_no_moved_fields(ctx, expr->span);
+        if (ss->local_id != UINT32_MAX && ss->local_id < ctx->flow.count) {
+            OcLocalFlow *lf = &ctx->flow.vars[ss->local_id];
+            if (lf->defer_consumed) {
+                oc_sema_error(ctx, expr->span,
+                              "cannot move 'self' because it is consumed by 'defer' at scope exit");
+                oc_sema_note(ctx, lf->defer_span, "deferred consumption registered here");
+                return;
+            }
+            (void)oc_sema_check_move_while_borrowed(ctx, ss, false, OC_STR_LIT(""), expr->span);
+            lf->moved = OC_MOVE_MOVED;
+            lf->move_span = expr->span;
+            lf->may_hold_resource = false;
+            lf->holds_borrow = false;
+            lf->origin.loans = NULL;
+        }
+        for (size_t i = 0; i < ctx->flow.self_field_count; i++) {
+            ctx->flow.self_fields[i].moved = OC_MOVE_MOVED;
+            ctx->flow.self_fields[i].move_span = expr->span;
+        }
+        return;
+    }
+
+    /* 3. Direct field move out of `take self`: `self.field` */
+    if (u->kind == OC_EXPR_FIELD && ctx->current_self_sym != NULL &&
+        ctx->current_self_sym->self_kind == OC_SELF_TAKE && ctx->current_struct != NULL) {
+        const OcExpr *ft = unwrap_group_expr(u->as.field.target);
+        if (ft != NULL && ft->kind == OC_EXPR_SELF) {
+            size_t fidx = find_struct_field_idx(ctx->current_struct, u->as.field.field.name);
+            if (fidx != SIZE_MAX && fidx < ctx->flow.self_field_count) {
+                OcSelfFieldFlow *sf = &ctx->flow.self_fields[fidx];
+                if (sf->defer_consumed) {
+                    oc_sema_error(ctx, expr->span,
+                                  "cannot move 'self." OC_STR_FMT "' because it is consumed by 'defer' at scope exit",
+                                  OC_STR_ARG(u->as.field.field.name));
+                    oc_sema_note(ctx, sf->defer_span, "deferred consumption registered here");
+                    return;
+                }
+                (void)oc_sema_check_move_while_borrowed(ctx, ctx->current_self_sym, true,
+                                                        u->as.field.field.name, expr->span);
+                sf->moved = OC_MOVE_MOVED;
+                sf->move_span = expr->span;
+                return;
+            }
+        }
+    }
+
+    /* 4. Raw/pointer bitwise move inside `unsafe` (e.g. `ptr[i]`, `dst.*`) */
+    if (ctx->unsafe_depth > 0u && info->lvalue_through_deref) {
+        return;
+    }
+
+    /* 5. Disallowed move out of borrowed ref, slice, array element, or struct field */
+    if (info->lvalue_through_deref) {
+        oc_sema_error(ctx, expr->span,
+                      "cannot move owning value of type '%s' out of a borrowed reference or slice",
+                      oc_type_to_cstr(&ctx->res->arena, info->type));
+        oc_sema_note(ctx, expr->span,
+                     "borrow it instead, or use 'mem.replace' / 'mem.take' on a mutable reference");
+    } else {
+        oc_sema_error(ctx, expr->span,
+                      "cannot partially move owning value of type '%s'",
+                      oc_type_to_cstr(&ctx->res->arena, info->type));
+        oc_sema_note(ctx, expr->span,
+                     "partial moves out of fields or arrays are not allowed; use 'mem.replace' / 'mem.take', or consume the whole value");
+    }
+}
+
+typedef enum {
+    OC_EXIT_SCOPE = 0,
+    OC_EXIT_RETURN,
+    OC_EXIT_BREAK,
+    OC_EXIT_CONTINUE,
+    OC_EXIT_TRY
+} OcExitKind;
+
+static void report_owning_leak(OcSemaCtx *ctx, const OcSymbol *sym, const OcLocalFlow *lf,
+                               OcExitKind exit_kind, OcSpan exit_span) {
+    bool maybe = (lf->moved == OC_MOVE_MAYBE || lf->init == OC_INIT_MAYBE);
+    const char *verb = maybe ? "may not be consumed" : "is not consumed";
+    switch (exit_kind) {
+        case OC_EXIT_TRY:
+            oc_sema_error(ctx, exit_span,
+                          "owning variable '" OC_STR_FMT "' may be leaked if 'try' propagates an error",
+                          OC_STR_ARG(sym->name));
+            oc_sema_note(ctx, sym->span,
+                         "'" OC_STR_FMT "' is declared here; add 'defer " OC_STR_FMT ".deinit()' or 'errdefer " OC_STR_FMT ".deinit()' before 'try', or bind it with 'with'",
+                         OC_STR_ARG(sym->name), OC_STR_ARG(sym->name), OC_STR_ARG(sym->name));
+            break;
+        case OC_EXIT_RETURN:
+            oc_sema_error(ctx, exit_span,
+                          "owning variable '" OC_STR_FMT "' %s before 'return'",
+                          OC_STR_ARG(sym->name), verb);
+            oc_sema_note(ctx, sym->span,
+                         "'" OC_STR_FMT "' is declared here; consume it, move it, or guard it with 'defer' / 'with'",
+                         OC_STR_ARG(sym->name));
+            break;
+        case OC_EXIT_BREAK:
+            oc_sema_error(ctx, exit_span,
+                          "owning variable '" OC_STR_FMT "' %s before 'break'",
+                          OC_STR_ARG(sym->name), verb);
+            oc_sema_note(ctx, sym->span, "'" OC_STR_FMT "' is declared here", OC_STR_ARG(sym->name));
+            break;
+        case OC_EXIT_CONTINUE:
+            oc_sema_error(ctx, exit_span,
+                          "owning variable '" OC_STR_FMT "' %s before 'continue'",
+                          OC_STR_ARG(sym->name), verb);
+            oc_sema_note(ctx, sym->span, "'" OC_STR_FMT "' is declared here", OC_STR_ARG(sym->name));
+            break;
+        case OC_EXIT_SCOPE:
+            oc_sema_error(ctx, exit_span,
+                          "owning variable '" OC_STR_FMT "' %s before leaving this scope",
+                          OC_STR_ARG(sym->name), verb);
+            if (lf->moved == OC_MOVE_MAYBE) {
+                oc_sema_note(ctx, lf->move_span,
+                             "'" OC_STR_FMT "' is moved on one path here, but not on all paths",
+                             OC_STR_ARG(sym->name));
+            } else {
+                oc_sema_note(ctx, sym->span,
+                             "'" OC_STR_FMT "' is declared here; consume it with '.deinit()', move it, or bind with 'with' / 'defer'",
+                             OC_STR_ARG(sym->name));
+            }
+            break;
+    }
+}
+
+static void check_scope_exit_ownership(OcSemaCtx *ctx, uint32_t min_depth, OcExitKind exit_kind,
+                                       OcSpan exit_span, bool is_err_return,
+                                       bool is_ambig_err_return) {
+    size_t n = oc_min_size(ctx->flow.count, ctx->local_count);
+
+    /* 1. On error exits (or ambiguous error-union returns), check errdefer doesn't use a moved local */
+    if (is_err_return || is_ambig_err_return) {
+        for (size_t i = 0; i < n; i++) {
+            const OcSymbol *sym = ctx->locals[i];
+            if (sym == NULL || sym->scope_depth < min_depth) continue;
+            const OcLocalFlow *lf = &ctx->flow.vars[i];
+            if (lf->errdefer_consumed && lf->errdefer_scope_depth >= min_depth &&
+                lf->moved != OC_MOVE_NONE) {
+                oc_sema_error(ctx, exit_span,
+                              "owning variable '" OC_STR_FMT "' was moved before this error path, but 'errdefer' still consumes it",
+                              OC_STR_ARG(sym->name));
+                oc_sema_note(ctx, lf->move_span, "value moved here");
+                oc_sema_note(ctx, lf->errdefer_span, "'errdefer' registered here");
+            }
+        }
+        if (min_depth <= ctx->fn_scope_depth && ctx->current_struct != NULL) {
+            size_t nf = oc_min_size(ctx->flow.self_field_count, ctx->current_struct->field_count);
+            for (size_t f = 0; f < nf; f++) {
+                const OcSelfFieldFlow *sf = &ctx->flow.self_fields[f];
+                if (sf->errdefer_consumed && sf->errdefer_scope_depth >= min_depth &&
+                    sf->moved != OC_MOVE_NONE) {
+                    oc_sema_error(ctx, exit_span,
+                                  "owning field 'self." OC_STR_FMT "' was moved before this error path, but 'errdefer' still consumes it",
+                                  OC_STR_ARG(ctx->current_struct->fields[f].name));
+                    oc_sema_note(ctx, sf->move_span, "field moved here");
+                    oc_sema_note(ctx, sf->errdefer_span, "'errdefer' registered here");
+                }
+            }
+        }
+    }
+
+    /* 2. Check every owning local leaving scope */
+    for (size_t i = 0; i < n; i++) {
+        const OcSymbol *sym = ctx->locals[i];
+        if (sym == NULL || sym->scope_depth < min_depth) continue;
+        if (sym->is_self) continue; /* handled below */
+        if (sym->is_scoped_resource) continue; /* `with` calls `deinit` */
+        if (sym->type == NULL || oc_type_is_error(sym->type) || !oc_type_is_owning(sym->type)) {
+            continue;
+        }
+        const OcLocalFlow *lf = &ctx->flow.vars[i];
+        if (lf->defer_consumed && lf->defer_scope_depth >= min_depth) continue;
+        if (is_err_return && !is_ambig_err_return &&
+            lf->errdefer_consumed && lf->errdefer_scope_depth >= min_depth) {
+            continue;
+        }
+        if (lf->may_hold_resource) {
+            report_owning_leak(ctx, sym, lf, exit_kind, exit_span);
+        }
+    }
+
+    /* 3. Check `take self` (and its owning fields) when exiting the function */
+    if (min_depth <= ctx->fn_scope_depth && ctx->current_self_sym != NULL &&
+        ctx->current_self_sym->self_kind == OC_SELF_TAKE && ctx->current_struct != NULL &&
+        ctx->current_self_sym->type != NULL && oc_type_is_owning(ctx->current_self_sym->type)) {
+        const OcSymbol *ss = ctx->current_self_sym;
+        const OcLocalFlow *slf = (ss->local_id < ctx->flow.count) ? &ctx->flow.vars[ss->local_id] : NULL;
+        bool whole_consumed = false;
+        if (slf != NULL) {
+            if (slf->moved == OC_MOVE_MOVED) whole_consumed = true;
+            if (slf->defer_consumed && slf->defer_scope_depth >= min_depth) whole_consumed = true;
+            if (is_err_return && !is_ambig_err_return &&
+                slf->errdefer_consumed && slf->errdefer_scope_depth >= min_depth) {
+                whole_consumed = true;
+            }
+        }
+        if (!whole_consumed) {
+            size_t nf = oc_min_size(ctx->flow.self_field_count, ctx->current_struct->field_count);
+            size_t owning_fields = 0;
+            bool any_field_touched = false;
+            for (size_t f = 0; f < nf; f++) {
+                const OcType *fty = ctx->current_struct->fields[f].type;
+                if (fty == NULL || oc_type_is_error(fty) || !oc_type_is_owning(fty)) continue;
+                owning_fields++;
+                const OcSelfFieldFlow *sf = &ctx->flow.self_fields[f];
+                if (sf->moved != OC_MOVE_NONE || sf->defer_consumed || sf->errdefer_consumed) {
+                    any_field_touched = true;
+                }
+            }
+            if (owning_fields > 0u && (ctx->current_fn_is_deinit || any_field_touched)) {
+                for (size_t f = 0; f < nf; f++) {
+                    const OcType *fty = ctx->current_struct->fields[f].type;
+                    if (fty == NULL || oc_type_is_error(fty) || !oc_type_is_owning(fty)) continue;
+                    const OcSelfFieldFlow *sf = &ctx->flow.self_fields[f];
+                    if (sf->moved == OC_MOVE_MOVED) continue;
+                    if (sf->defer_consumed && sf->defer_scope_depth >= min_depth) continue;
+                    if (is_err_return && !is_ambig_err_return &&
+                        sf->errdefer_consumed && sf->errdefer_scope_depth >= min_depth) {
+                        continue;
+                    }
+                    oc_sema_error(ctx, exit_span,
+                                  "owning field 'self." OC_STR_FMT "' %s before exiting '" OC_STR_FMT "'",
+                                  OC_STR_ARG(ctx->current_struct->fields[f].name),
+                                  sf->moved == OC_MOVE_MAYBE ? "may not be consumed" : "is not consumed",
+                                  OC_STR_ARG(ctx->current_fn_name));
+                    oc_sema_note(ctx, ctx->current_struct->fields[f].span,
+                                 "field '" OC_STR_FMT "' declared here",
+                                 OC_STR_ARG(ctx->current_struct->fields[f].name));
+                }
+            } else if (!(ctx->current_fn_is_deinit && owning_fields == 0u)) {
+                if (slf != NULL && slf->may_hold_resource) {
+                    report_owning_leak(ctx, ss, slf, exit_kind, exit_span);
+                }
+            }
+        }
+    }
+
+    /* 4. On normal block fallthrough, resolve inner-block defer/errdefer on outer locals */
+    if (exit_kind == OC_EXIT_SCOPE) {
+        for (size_t i = 0; i < n; i++) {
+            const OcSymbol *sym = ctx->locals[i];
+            if (sym == NULL || sym->scope_depth >= min_depth) continue;
+            OcLocalFlow *lf = &ctx->flow.vars[i];
+            if (lf->defer_consumed && lf->defer_scope_depth >= min_depth) {
+                lf->moved = OC_MOVE_MOVED;
+                lf->move_span = lf->defer_span;
+                lf->may_hold_resource = false;
+                lf->known_null = false;
+                lf->narrowed_type = NULL;
+                lf->defer_consumed = false;
+            }
+            if (lf->errdefer_consumed && lf->errdefer_scope_depth >= min_depth) {
+                lf->errdefer_consumed = false;
+            }
+        }
+        for (size_t f = 0; f < ctx->flow.self_field_count; f++) {
+            OcSelfFieldFlow *sf = &ctx->flow.self_fields[f];
+            if (sf->defer_consumed && sf->defer_scope_depth >= min_depth) {
+                sf->moved = OC_MOVE_MOVED;
+                sf->move_span = sf->defer_span;
+                sf->defer_consumed = false;
+            }
+            if (sf->errdefer_consumed && sf->errdefer_scope_depth >= min_depth) {
+                sf->errdefer_consumed = false;
+            }
+        }
+    }
+}
+
+void oc_sema_check_try_exit_ownership(OcSemaCtx *ctx, OcSpan span) {
+    if (!ctx->in_fn) return;
+    check_scope_exit_ownership(ctx, ctx->fn_scope_depth, OC_EXIT_TRY, span, true, false);
+}
+
+void oc_sema_check_scope_exit(OcSemaCtx *ctx, uint32_t min_depth, OcSpan span) {
+    if (!ctx->flow.terminated) {
+        check_scope_exit_ownership(ctx, min_depth, OC_EXIT_SCOPE, span, false, false);
+    }
+}
+
+static void check_loop_backedge_ownership(OcSemaCtx *ctx, const OcFlowState *entry_flow,
+                                          const OcFlowState *body_end_flow,
+                                          const OcLoopTrack *track, uint32_t loop_depth,
+                                          OcSpan loop_span) {
+    bool has_back = false;
+    OcFlowState back;
+    oc_flow_init(&back);
+    if (!body_end_flow->terminated) {
+        oc_flow_copy(&back, body_end_flow);
+        has_back = true;
+    }
+    if (track->has_continue) {
+        if (!has_back) {
+            oc_flow_copy(&back, &track->continue_flow);
+            has_back = true;
+        } else {
+            OcFlowState merged;
+            oc_flow_init(&merged);
+            oc_flow_merge(ctx, &merged, &back, &track->continue_flow);
+            oc_flow_copy(&back, &merged);
+            oc_flow_free(&merged);
+        }
+    }
+    if (!has_back) {
+        oc_flow_free(&back);
+        return;
+    }
+
+    size_t n = oc_min_size(oc_min_size(entry_flow->count, back.count), ctx->local_count);
+    for (size_t i = 0; i < n; i++) {
+        const OcSymbol *sym = ctx->locals[i];
+        if (sym == NULL || sym->scope_depth >= loop_depth) continue;
+        if (sym->type == NULL || oc_type_is_error(sym->type) || !oc_type_is_owning(sym->type)) {
+            continue;
+        }
+        const OcLocalFlow *ef = &entry_flow->vars[i];
+        const OcLocalFlow *bf = &back.vars[i];
+        if (ef->may_hold_resource && bf->moved != OC_MOVE_NONE) {
+            oc_sema_error(ctx, bf->move_span.end > bf->move_span.start ? bf->move_span : loop_span,
+                          "owning variable '" OC_STR_FMT "' is moved inside loop and cannot be used on subsequent iterations",
+                          OC_STR_ARG(sym->name));
+            oc_sema_note(ctx, sym->span, "'" OC_STR_FMT "' is declared outside the loop here",
+                         OC_STR_ARG(sym->name));
+        } else if (!ef->may_hold_resource && bf->may_hold_resource) {
+            oc_sema_error(ctx, loop_span,
+                          "owning variable '" OC_STR_FMT "' is initialized inside loop without being consumed before the next iteration",
+                          OC_STR_ARG(sym->name));
+            oc_sema_note(ctx, sym->span, "'" OC_STR_FMT "' is declared outside the loop here",
+                         OC_STR_ARG(sym->name));
+        }
+    }
+
+    size_t nf = oc_min_size(entry_flow->self_field_count, back.self_field_count);
+    if (ctx->current_struct != NULL && nf > 0u) {
+        for (size_t f = 0; f < nf && f < ctx->current_struct->field_count; f++) {
+            const OcType *fty = ctx->current_struct->fields[f].type;
+            if (fty == NULL || !oc_type_is_owning(fty)) continue;
+            if (entry_flow->self_fields[f].moved == OC_MOVE_NONE &&
+                back.self_fields[f].moved != OC_MOVE_NONE) {
+                oc_sema_error(ctx, back.self_fields[f].move_span,
+                              "owning field 'self." OC_STR_FMT "' is moved inside loop and cannot be used on subsequent iterations",
+                              OC_STR_ARG(ctx->current_struct->fields[f].name));
+            }
+        }
+    }
+
+    oc_flow_free(&back);
+}
+
 /* Stores a value's origin in a local's flow state; its direct root also becomes a loan
  * (typed by the local's own type), so mutation checks see it through any value shape */
 static void oc_flow_set_origin(OcSemaCtx *ctx, uint32_t id, OcRefOrigin o, OcSpan span) {
@@ -392,11 +963,13 @@ static const OcSymbol *loan_root(const OcSemaCtx *ctx, const OcLoan *l) {
     return l->root_id < ctx->local_count ? ctx->locals[l->root_id] : NULL;
 }
 
-/* A borrow of a pointer / slice parameter (including `mut self`, which is `*mut Self`)
- * refers to the caller's data. By-value parameters, including plain `self`, are copies
- * that die with the call. */
+/* A borrow of a pointer / slice parameter (or `self` / `mut self`, which are `*Self` / `*mut Self`)
+ * refers to the caller's data. By-value parameters, including `take self`, die with the call. */
 static bool root_outlives_function(const OcSymbol *root) {
-    return (root->is_param || root->is_self) && root->type != NULL &&
+    if (root->is_self) {
+        return root->self_kind == OC_SELF_REF || root->self_kind == OC_SELF_MUT_REF;
+    }
+    return root->is_param && root->type != NULL &&
            (root->type->kind == OC_TY_PTR || root->type->kind == OC_TY_SLICE ||
             root->type->kind == OC_TY_MANY_PTR || root->type->kind == OC_TY_STR);
 }
@@ -513,8 +1086,8 @@ void oc_sema_check_escape_assign(OcSemaCtx *ctx, uint32_t target_depth, const Oc
 
 /* --- Flow-Sensitive Smart Narrowing --- */
 
-static void narrow_list_push(OcNarrowList *list, uint32_t local_id, OcType *ty) {
-    if (list == NULL || local_id == UINT32_MAX || ty == NULL) return;
+static void narrow_list_push(OcNarrowList *list, uint32_t local_id, OcType *ty, bool known_null) {
+    if (list == NULL || local_id == UINT32_MAX || (ty == NULL && !known_null)) return;
     if (list->count >= list->cap) {
         size_t new_cap = list->cap == 0 ? 8u : list->cap * 2u;
         OcNarrowFact *next = (OcNarrowFact *)realloc(list->items, new_cap * sizeof(OcNarrowFact));
@@ -524,14 +1097,16 @@ static void narrow_list_push(OcNarrowList *list, uint32_t local_id, OcType *ty) 
     }
     list->items[list->count++] = (OcNarrowFact){
         .local_id = local_id,
-        .narrowed_type = ty
+        .narrowed_type = ty,
+        .known_null = known_null
     };
 }
 
 static void narrow_list_append(OcNarrowList *dst, const OcNarrowList *src) {
     if (dst == NULL || src == NULL) return;
     for (size_t i = 0; i < src->count; i++) {
-        narrow_list_push(dst, src->items[i].local_id, src->items[i].narrowed_type);
+        narrow_list_push(dst, src->items[i].local_id, src->items[i].narrowed_type,
+                         src->items[i].known_null);
     }
 }
 
@@ -548,7 +1123,16 @@ void oc_sema_apply_narrowing(OcSemaCtx *ctx, const OcNarrowList *facts) {
     for (size_t i = 0; i < facts->count; i++) {
         uint32_t id = facts->items[i].local_id;
         if (id < ctx->flow.count) {
-            ctx->flow.vars[id].narrowed_type = facts->items[i].narrowed_type;
+            if (facts->items[i].known_null) {
+                ctx->flow.vars[id].narrowed_type = NULL;
+                ctx->flow.vars[id].known_null = true;
+                ctx->flow.vars[id].may_hold_resource = false;
+                ctx->flow.vars[id].holds_borrow = false;
+                ctx->flow.vars[id].origin = oc_origin_none();
+            } else if (facts->items[i].narrowed_type != NULL) {
+                ctx->flow.vars[id].narrowed_type = facts->items[i].narrowed_type;
+                ctx->flow.vars[id].known_null = false;
+            }
         }
     }
 }
@@ -607,7 +1191,11 @@ OcExprInfo oc_sema_check_cond_with_narrowing(OcSemaCtx *ctx, const OcExpr *cond,
                                          tt->ty_bool, ri.type);
         }
 
-        oc_flow_copy(&ctx->flow, &saved);
+        OcFlowState after_rhs;
+        oc_flow_init(&after_rhs);
+        oc_flow_copy(&after_rhs, &ctx->flow);
+        oc_flow_merge_moves_into(&ctx->flow, &saved, &after_rhs);
+        oc_flow_free(&after_rhs);
         oc_flow_free(&saved);
 
         if (is_and) {
@@ -650,9 +1238,11 @@ OcExprInfo oc_sema_check_cond_with_narrowing(OcSemaCtx *ctx, const OcExpr *cond,
                 sym->type != NULL && sym->type->kind == OC_TY_OPTIONAL) {
                 OcType *narrowed = sym->type->as.optional.inner;
                 if (inner->as.binary.op == OC_BIN_EQ) {
-                    narrow_list_push(out_false, sym->local_id, narrowed);
+                    narrow_list_push(out_true, sym->local_id, NULL, true);
+                    narrow_list_push(out_false, sym->local_id, narrowed, false);
                 } else {
-                    narrow_list_push(out_true, sym->local_id, narrowed);
+                    narrow_list_push(out_true, sym->local_id, narrowed, false);
+                    narrow_list_push(out_false, sym->local_id, NULL, true);
                 }
             }
         }
@@ -664,7 +1254,8 @@ OcExprInfo oc_sema_check_cond_with_narrowing(OcSemaCtx *ctx, const OcExpr *cond,
 
 /* --- Loop Stack Helpers --- */
 
-static void push_loop_track(OcSemaCtx *ctx, OcStr label, bool is_loop, OcYield *yield) {
+static void push_loop_track(OcSemaCtx *ctx, OcStr label, bool is_loop, OcYield *yield,
+                            uint32_t scope_depth) {
     if (ctx->loop_stack_count >= ctx->loop_stack_cap) {
         size_t new_cap = ctx->loop_stack_cap == 0 ? 8u : ctx->loop_stack_cap * 2u;
         OcLoopTrack *next = (OcLoopTrack *)realloc(ctx->loop_stack, new_cap * sizeof(OcLoopTrack));
@@ -675,6 +1266,9 @@ static void push_loop_track(OcSemaCtx *ctx, OcStr label, bool is_loop, OcYield *
     OcLoopTrack *tr = &ctx->loop_stack[ctx->loop_stack_count++];
     tr->has_break = false;
     oc_flow_init(&tr->break_flow);
+    tr->has_continue = false;
+    oc_flow_init(&tr->continue_flow);
+    tr->scope_depth = scope_depth;
     tr->label = label;
     tr->is_loop = is_loop;
     tr->yield = yield;
@@ -915,6 +1509,9 @@ static void check_scoped_block(OcSemaCtx *ctx, const OcStmt *block, OcScopeKind 
     ctx->scope = oc_scope_new(&ctx->res->arena, prev_scope, scope_kind);
     uint32_t my_depth = ctx->scope->depth;
     oc_sema_check_block_stmts(ctx, block, y);
+    if (!ctx->flow.terminated) {
+        check_scope_exit_ownership(ctx, my_depth, OC_EXIT_SCOPE, block->span, false, false);
+    }
     oc_flow_release_scope_borrows(ctx, my_depth);
     ctx->scope = prev_scope;
 }
@@ -995,6 +1592,12 @@ static void check_binding_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
     }
 
     if (is_discard) {
+        if (has_init && !oc_type_is_error(init_info.type) && oc_type_is_owning(init_info.type)) {
+            oc_sema_error(ctx, stmt->as.binding.init->span,
+                          "cannot discard owning value of type '%s' with '_'",
+                          oc_type_to_cstr(&ctx->res->arena, init_info.type));
+            oc_sema_note(ctx, stmt->span, "bind it to a variable and consume or '.deinit()' it");
+        }
         return;
     }
 
@@ -1014,7 +1617,11 @@ static void check_binding_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
     sym->is_mut = is_var;
     sym->stmt_decl = stmt;
     sym->is_resolved = true;
-    if (is_const && has_init && init_info.is_const) {
+    if (is_const && !oc_type_is_error(final_ty) && oc_type_is_owning(final_ty)) {
+        oc_sema_error(ctx, name.span,
+                      "constant '" OC_STR_FMT "' cannot have owning type '%s'",
+                      OC_STR_ARG(name.name), oc_type_to_cstr(&ctx->res->arena, final_ty));
+    } else if (is_const && has_init && init_info.is_const) {
         sym->const_val = init_info.const_val;
     } else if (is_const && has_init && !oc_type_is_error(final_ty)) {
         oc_sema_check_const_initializer(ctx, stmt->as.binding.init, name.name);
@@ -1036,12 +1643,16 @@ static void check_binding_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
             }
             oc_flow_set_origin(ctx, id, init_info.origin, stmt->span);
             record_local_borrow(ctx, id, final_ty, init_info.origin, stmt->span);
-            /* If initialized with a concrete non-null T for an optional ?T, start narrowed! */
-            if (final_ty->kind == OC_TY_OPTIONAL &&
-                !oc_type_is_error(init_info.type) &&
-                init_info.type->kind != OC_TY_NULL &&
-                init_info.type->kind != OC_TY_OPTIONAL) {
-                ctx->flow.vars[id].narrowed_type = final_ty->as.optional.inner;
+            /* If initialized with a concrete non-null T for an optional ?T, start narrowed;
+             * if initialized with `null`, mark known_null so an owning `?T` doesn't leak. */
+            if (final_ty->kind == OC_TY_OPTIONAL && !oc_type_is_error(init_info.type)) {
+                if (init_info.type->kind == OC_TY_NULL ||
+                    (init_unw != NULL && init_unw->kind == OC_EXPR_NULL_LIT)) {
+                    ctx->flow.vars[id].known_null = true;
+                    ctx->flow.vars[id].may_hold_resource = false;
+                } else if (init_info.type->kind != OC_TY_OPTIONAL) {
+                    ctx->flow.vars[id].narrowed_type = final_ty->as.optional.inner;
+                }
             }
         }
     }
@@ -1059,7 +1670,13 @@ static void check_assign_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
 
     /* Discard assignment `_ = expr` */
     if (is_bare_ident_plain_eq && oc_str_eq_cstr(lhs_unwrapped->as.ident.name, "_")) {
-        oc_sema_check_expr_rvalue(ctx, rhs, NULL);
+        OcExprInfo ri = oc_sema_check_expr_rvalue(ctx, rhs, NULL);
+        if (!oc_type_is_error(ri.type) && oc_type_is_owning(ri.type)) {
+            oc_sema_error(ctx, rhs->span,
+                          "cannot discard owning value of type '%s' with '_'",
+                          oc_type_to_cstr(&ctx->res->arena, ri.type));
+            oc_sema_note(ctx, stmt->span, "bind it to a variable and consume or '.deinit()' it");
+        }
         return;
     }
 
@@ -1077,7 +1694,7 @@ static void check_assign_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
             expected_rhs = li.type;
         }
     } else {
-        li = oc_sema_check_expr_rvalue(ctx, lhs, NULL);
+        li = oc_sema_check_expr_place(ctx, lhs);
         expected_rhs = li.type;
     }
 
@@ -1183,21 +1800,73 @@ static void check_assign_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
         ro->loans = oc_loans_merge(ctx, ro->loans, oc_value_loans(ctx, ri.origin, expected_rhs, stmt->span));
     }
 
-    /* Update flow state for bare local variable assignment */
+    /* Update flow state for bare local variable assignment (checked AFTER RHS so `v = f(v)` works) */
     if (is_bare_ident_plain_eq && li.sym != NULL && li.sym->local_id != UINT32_MAX &&
         li.sym->local_id < ctx->flow.count) {
         uint32_t id = li.sym->local_id;
-        ctx->flow.vars[id].init = OC_INIT_INIT;
+        OcLocalFlow *lf = &ctx->flow.vars[id];
+        if (!oc_type_is_error(expected_rhs) && oc_type_is_owning(expected_rhs)) {
+            if (li.sym->is_scoped_resource) {
+                oc_sema_error(ctx, lhs->span,
+                              "cannot reassign scoped resource '" OC_STR_FMT "' inside its 'with' block",
+                              OC_STR_ARG(li.sym->name));
+            } else if (lf->defer_consumed) {
+                oc_sema_error(ctx, lhs->span,
+                              "cannot reassign '" OC_STR_FMT "' because it is consumed by 'defer' at scope exit",
+                              OC_STR_ARG(li.sym->name));
+                oc_sema_note(ctx, lf->defer_span, "deferred consumption registered here");
+            } else if (lf->may_hold_resource) {
+                oc_sema_error(ctx, lhs->span,
+                              "cannot overwrite %sunconsumed owning variable '" OC_STR_FMT "'",
+                              lf->moved == OC_MOVE_MAYBE ? "possibly " : "",
+                              OC_STR_ARG(li.sym->name));
+                oc_sema_note(ctx, lhs->span,
+                             "consume or deinit '" OC_STR_FMT "' before reassigning, or use 'mem.replace'",
+                             OC_STR_ARG(li.sym->name));
+            }
+        }
+        lf->init = OC_INIT_INIT;
+        lf->moved = OC_MOVE_NONE;
+        const OcExpr *rhs_unw = unwrap_group_expr(rhs);
+        bool is_null_rhs = (expected_rhs->kind == OC_TY_OPTIONAL) &&
+                           (ri.type->kind == OC_TY_NULL ||
+                            (rhs_unw != NULL && rhs_unw->kind == OC_EXPR_NULL_LIT));
+        lf->known_null = is_null_rhs;
+        lf->may_hold_resource = !oc_type_is_error(expected_rhs) &&
+                                oc_type_is_owning(expected_rhs) && !is_null_rhs;
         oc_flow_set_origin(ctx, id, ri.origin, stmt->span);
         record_local_borrow(ctx, id, expected_rhs, ri.origin, stmt->span);
 
         if (expected_rhs->kind == OC_TY_OPTIONAL) {
-            if (!oc_type_is_error(ri.type) && ri.type->kind != OC_TY_NULL &&
+            if (!oc_type_is_error(ri.type) && !is_null_rhs &&
                 ri.type->kind != OC_TY_OPTIONAL) {
-                ctx->flow.vars[id].narrowed_type = expected_rhs->as.optional.inner;
+                lf->narrowed_type = expected_rhs->as.optional.inner;
             } else {
-                ctx->flow.vars[id].narrowed_type = NULL;
+                lf->narrowed_type = NULL;
             }
+        }
+    } else if (op == OC_ASSIGN_EQ && !oc_type_is_error(expected_rhs) && oc_type_is_owning(expected_rhs)) {
+        /* Overwriting a field, array element, slice element, or deref of owning type */
+        bool handled = false;
+        if (lhs_unwrapped != NULL && lhs_unwrapped->kind == OC_EXPR_FIELD &&
+            ctx->current_self_sym != NULL && ctx->current_self_sym->self_kind == OC_SELF_TAKE &&
+            ctx->current_struct != NULL) {
+            const OcExpr *ft = unwrap_group_expr(lhs_unwrapped->as.field.target);
+            if (ft != NULL && ft->kind == OC_EXPR_SELF) {
+                size_t fidx = find_struct_field_idx(ctx->current_struct, lhs_unwrapped->as.field.field.name);
+                if (fidx != SIZE_MAX && fidx < ctx->flow.self_field_count &&
+                    ctx->flow.self_fields[fidx].moved == OC_MOVE_MOVED) {
+                    ctx->flow.self_fields[fidx].moved = OC_MOVE_NONE;
+                    handled = true;
+                }
+            }
+        }
+        if (!handled && !(ctx->unsafe_depth > 0u && li.lvalue_through_deref)) {
+            oc_sema_error(ctx, lhs->span,
+                          "cannot overwrite owning value of type '%s' without consuming the previous value",
+                          oc_type_to_cstr(&ctx->res->arena, expected_rhs));
+            oc_sema_note(ctx, lhs->span,
+                         "use 'mem.replace' or 'mem.take' to swap out the previous owning value");
         }
     }
     OC_UNUSED(tt);
@@ -1219,6 +1888,8 @@ static void check_return_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
                                (ret_ty->kind == OC_TY_ERROR_UNION &&
                                 ret_ty->as.error_union.ok_type->kind == OC_TY_VOID);
 
+    bool is_err_return = false;
+    bool is_ambig_err_return = false;
     if (stmt->as.ret.value == NULL) {
         if (!accepts_bare_return && !oc_type_is_error(ret_ty)) {
             oc_sema_error(ctx, stmt->span,
@@ -1227,6 +1898,13 @@ static void check_return_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
         }
     } else {
         OcExprInfo vi = oc_sema_check_expr_rvalue(ctx, stmt->as.ret.value, ret_ty);
+        if (ret_ty->kind == OC_TY_ERROR_UNION && !oc_type_is_error(vi.type)) {
+            if (vi.type->kind == OC_TY_ERROR_SET || vi.type->kind == OC_TY_ANY_ERROR) {
+                is_err_return = true;
+            } else if (vi.type->kind == OC_TY_ERROR_UNION) {
+                is_ambig_err_return = true;
+            }
+        }
         if (ret_ty->kind == OC_TY_VOID && !oc_type_is_error(vi.type) &&
             vi.type->kind != OC_TY_VOID && vi.type->kind != OC_TY_NORETURN) {
             oc_sema_error(ctx, stmt->as.ret.value->span,
@@ -1239,6 +1917,8 @@ static void check_return_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
         }
     }
 
+    check_scope_exit_ownership(ctx, ctx->fn_scope_depth, OC_EXIT_RETURN, stmt->span,
+                               is_err_return, is_ambig_err_return);
     ctx->flow.terminated = true;
     OC_UNUSED(tt);
 }
@@ -1281,8 +1961,16 @@ static void check_if_stmt(OcSemaCtx *ctx, const OcStmt *stmt, OcYield *y) {
             oc_scope_insert(ctx->scope, sym);
             uint32_t bid = oc_sema_register_local(ctx, sym, OC_INIT_INIT);
             oc_flow_set_origin(ctx, bid, ci.origin, stmt->span);
+        } else if (!oc_type_is_error(unwrapped) && oc_type_is_owning(unwrapped)) {
+            oc_sema_error(ctx, bname.span,
+                          "cannot discard owning value of type '%s' in 'if let _ = ...'",
+                          oc_type_to_cstr(&ctx->res->arena, unwrapped));
         }
         oc_sema_check_block_stmts(ctx, stmt->as.if_stmt.then_block, y);
+        if (!ctx->flow.terminated) {
+            check_scope_exit_ownership(ctx, block_depth, OC_EXIT_SCOPE,
+                                       stmt->as.if_stmt.then_block->span, false, false);
+        }
         oc_flow_release_scope_borrows(ctx, block_depth);
         ctx->scope = prev_scope;
         oc_flow_copy(&then_flow, &ctx->flow);
@@ -1342,6 +2030,12 @@ static void check_if_stmt(OcSemaCtx *ctx, const OcStmt *stmt, OcYield *y) {
 static void check_while_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
     OcTypeTable *tt = &ctx->res->types;
     OcNarrowList t_facts = { 0 }, f_facts = { 0 };
+    OcFlowState pre_cond_flow, base_flow, body_flow;
+    oc_flow_init(&pre_cond_flow);
+    oc_flow_init(&base_flow);
+    oc_flow_init(&body_flow);
+    oc_flow_copy(&pre_cond_flow, &ctx->flow);
+
     OcExprInfo ci;
     if (stmt->as.while_stmt.is_while_let) {
         ci = oc_sema_check_expr_rvalue(ctx, stmt->as.while_stmt.cond, NULL);
@@ -1359,27 +2053,34 @@ static void check_while_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
         }
     }
 
-    OcFlowState base_flow, body_flow;
-    oc_flow_init(&base_flow);
-    oc_flow_init(&body_flow);
     oc_flow_copy(&base_flow, &ctx->flow);
 
     oc_sema_apply_narrowing(ctx, &t_facts);
-    push_loop_track(ctx, stmt->label.name, false, NULL);
+    uint32_t body_depth = ctx->scope->depth + 1u;
+    push_loop_track(ctx, stmt->label.name, false, NULL, body_depth);
     if (stmt->as.while_stmt.is_while_let) {
         OcScope *prev_scope = ctx->scope;
         ctx->scope = oc_scope_new(&ctx->res->arena, prev_scope, OC_SCOPE_LOOP);
         uint32_t loop_depth = ctx->scope->depth;
         OcIdent bname = stmt->as.while_stmt.binding_name;
+        OcType *inner_ty = oc_type_is_error(ci.type) ? tt->ty_error : ci.type->as.optional.inner;
         if (!oc_str_eq_cstr(bname.name, "_")) {
             OcSymbol *sym = oc_sema_alloc_symbol(ctx, OC_SYM_VAR, bname.name, bname.span);
-            sym->type = oc_type_is_error(ci.type) ? tt->ty_error : ci.type->as.optional.inner;
+            sym->type = inner_ty;
             sym->is_mut = false;
             oc_scope_insert(ctx->scope, sym);
             uint32_t bid = oc_sema_register_local(ctx, sym, OC_INIT_INIT);
             oc_flow_set_origin(ctx, bid, ci.origin, stmt->span);
+        } else if (!oc_type_is_error(inner_ty) && oc_type_is_owning(inner_ty)) {
+            oc_sema_error(ctx, bname.span,
+                          "cannot discard owning value of type '%s' in 'while let _ = ...'",
+                          oc_type_to_cstr(&ctx->res->arena, inner_ty));
         }
         oc_sema_check_block_stmts(ctx, stmt->as.while_stmt.body, NULL);
+        if (!ctx->flow.terminated) {
+            check_scope_exit_ownership(ctx, loop_depth, OC_EXIT_SCOPE,
+                                       stmt->as.while_stmt.body->span, false, false);
+        }
         oc_flow_release_scope_borrows(ctx, loop_depth);
         ctx->scope = prev_scope;
     } else if (stmt->as.while_stmt.body != NULL) {
@@ -1387,6 +2088,8 @@ static void check_while_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
     }
     OcLoopTrack track = pop_loop_track(ctx);
     oc_flow_copy(&body_flow, &ctx->flow);
+
+    check_loop_backedge_ownership(ctx, &pre_cond_flow, &body_flow, &track, body_depth, stmt->span);
 
     /* Condition may be false on entry, so merge base_flow with body_flow and break_flow */
     oc_flow_copy(&ctx->flow, &base_flow);
@@ -1411,6 +2114,8 @@ static void check_while_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
     }
 
     oc_flow_free(&track.break_flow);
+    oc_flow_free(&track.continue_flow);
+    oc_flow_free(&pre_cond_flow);
     oc_flow_free(&base_flow);
     oc_flow_free(&body_flow);
     oc_narrow_list_free(&t_facts);
@@ -1419,7 +2124,7 @@ static void check_while_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
 
 static void check_for_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
     OcTypeTable *tt = &ctx->res->types;
-    OcExprInfo iter_info = oc_sema_check_expr_rvalue(ctx, stmt->as.for_stmt.iterable, NULL);
+    OcExprInfo iter_info = oc_sema_check_expr_place(ctx, stmt->as.for_stmt.iterable);
     OcType *elem_ty = tt->ty_error;
 
     if (!oc_type_is_error(iter_info.type)) {
@@ -1437,9 +2142,18 @@ static void check_for_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
                           oc_type_to_cstr(&ctx->res->arena, iter_info.type));
         }
     }
+    if (!oc_type_is_error(elem_ty) && oc_type_is_owning(elem_ty)) {
+        oc_sema_error(ctx, stmt->as.for_stmt.iterable->span,
+                      "cannot iterate by value over owning element type '%s'",
+                      oc_type_to_cstr(&ctx->res->arena, elem_ty));
+        oc_sema_note(ctx, stmt->span,
+                     "iterate by index (e.g. 'for i in 0..xs.len') and borrow each element");
+        elem_ty = tt->ty_error;
+    }
 
-    OcFlowState base_flow;
+    OcFlowState base_flow, body_flow;
     oc_flow_init(&base_flow);
+    oc_flow_init(&body_flow);
     oc_flow_copy(&base_flow, &ctx->flow);
 
     OcScope *prev_scope = ctx->scope;
@@ -1473,31 +2187,56 @@ static void check_for_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
         }
     }
 
-    push_loop_track(ctx, stmt->label.name, false, NULL);
+    push_loop_track(ctx, stmt->label.name, false, NULL, loop_scope_depth);
     oc_sema_check_block_stmts(ctx, stmt->as.for_stmt.body, NULL);
+    if (!ctx->flow.terminated) {
+        check_scope_exit_ownership(ctx, loop_scope_depth, OC_EXIT_SCOPE,
+                                   stmt->as.for_stmt.body->span, false, false);
+    }
     OcLoopTrack track = pop_loop_track(ctx);
+    oc_flow_copy(&body_flow, &ctx->flow);
     oc_flow_release_scope_borrows(ctx, loop_scope_depth);
     ctx->scope = prev_scope;
 
-    /* Loop might execute 0 times, so restore base flow + mark MAYBE for body inits */
-    size_t n = oc_min_size(base_flow.count, ctx->flow.count);
+    check_loop_backedge_ownership(ctx, &base_flow, &body_flow, &track, loop_scope_depth, stmt->span);
+
+    /* Loop might execute 0 times, so merge base_flow with break_flow and mark MAYBE for body inits */
+    oc_flow_copy(&ctx->flow, &base_flow);
+    if (track.has_break) {
+        OcFlowState merged;
+        oc_flow_init(&merged);
+        oc_flow_merge(ctx, &merged, &ctx->flow, &track.break_flow);
+        oc_flow_copy(&ctx->flow, &merged);
+        oc_flow_free(&merged);
+    }
+    size_t n = oc_min_size(ctx->flow.count, body_flow.count);
     for (size_t i = 0; i < n; i++) {
-        if (base_flow.vars[i].init == OC_INIT_UNINIT && ctx->flow.vars[i].init != OC_INIT_UNINIT) {
-            base_flow.vars[i].init = OC_INIT_MAYBE;
+        if (ctx->flow.vars[i].init == OC_INIT_UNINIT && body_flow.vars[i].init != OC_INIT_UNINIT) {
+            ctx->flow.vars[i].init = OC_INIT_MAYBE;
         }
     }
-    oc_flow_copy(&ctx->flow, &base_flow);
 
     oc_flow_free(&track.break_flow);
+    oc_flow_free(&track.continue_flow);
     oc_flow_free(&base_flow);
+    oc_flow_free(&body_flow);
 }
 
 static void check_loop_stmt(OcSemaCtx *ctx, const OcStmt *stmt, OcYield *y) {
-    push_loop_track(ctx, stmt->label.name, true, y);
+    OcFlowState base_flow, body_flow;
+    oc_flow_init(&base_flow);
+    oc_flow_init(&body_flow);
+    oc_flow_copy(&base_flow, &ctx->flow);
+
+    uint32_t body_depth = ctx->scope->depth + 1u;
+    push_loop_track(ctx, stmt->label.name, true, y, body_depth);
     if (stmt->as.loop_stmt.body != NULL) {
         oc_sema_check_block(ctx, stmt->as.loop_stmt.body, OC_SCOPE_LOOP);
     }
     OcLoopTrack track = pop_loop_track(ctx);
+    oc_flow_copy(&body_flow, &ctx->flow);
+
+    check_loop_backedge_ownership(ctx, &base_flow, &body_flow, &track, body_depth, stmt->span);
 
     if (!track.has_break) {
         /* Infinite loop with no break diverges */
@@ -1507,6 +2246,9 @@ static void check_loop_stmt(OcSemaCtx *ctx, const OcStmt *stmt, OcYield *y) {
         ctx->flow.terminated = false;
     }
     oc_flow_free(&track.break_flow);
+    oc_flow_free(&track.continue_flow);
+    oc_flow_free(&base_flow);
+    oc_flow_free(&body_flow);
 }
 
 static void check_match_stmt(OcSemaCtx *ctx, const OcStmt *stmt, OcYield *y) {
@@ -1565,6 +2307,30 @@ static void check_match_stmt(OcSemaCtx *ctx, const OcStmt *stmt, OcYield *y) {
             switch (pat->kind) {
                 case OC_PAT_WILDCARD:
                     has_wildcard = true;
+                    if (!oc_type_is_error(sty) && oc_type_is_owning(sty)) {
+                        if (sty->kind == OC_TY_ENUM) {
+                            const OcEnumInfo *ei = sty->as.enum_info;
+                            for (size_t v = 0; v < ei->variant_count; v++) {
+                                if (enum_covered != NULL && enum_covered[v]) continue;
+                                bool has_own = false;
+                                for (size_t p = 0; p < ei->variants[v].payload_count; p++) {
+                                    if (oc_type_is_owning(ei->variants[v].payload_types[p])) {
+                                        has_own = true;
+                                        break;
+                                    }
+                                }
+                                if (has_own) {
+                                    oc_sema_error(ctx, pat->span,
+                                                  "wildcard '_' cannot discard owning variant '" OC_STR_FMT "." OC_STR_FMT "'; match and consume its payload explicitly",
+                                                  OC_STR_ARG(ei->name), OC_STR_ARG(ei->variants[v].name));
+                                }
+                            }
+                        } else {
+                            oc_sema_error(ctx, pat->span,
+                                          "wildcard '_' cannot discard owning value of type '%s'; bind and consume it",
+                                          oc_type_to_cstr(&ctx->res->arena, sty));
+                        }
+                    }
                     if (seen_null && subj_opt_local != NULL &&
                         subj_opt_local->local_id < ctx->flow.count) {
                         ctx->flow.vars[subj_opt_local->local_id].narrowed_type = sty->as.optional.inner;
@@ -1666,7 +2432,14 @@ static void check_match_stmt(OcSemaCtx *ctx, const OcStmt *stmt, OcYield *y) {
                             size_t nbind = oc_min_size(bc, v->payload_count);
                             for (size_t b = 0; b < nbind; b++) {
                                 OcIdent bid = pat->as.path.bindings[b];
-                                if (oc_str_eq_cstr(bid.name, "_")) continue;
+                                if (oc_str_eq_cstr(bid.name, "_")) {
+                                    if (oc_type_is_owning(v->payload_types[b])) {
+                                        oc_sema_error(ctx, bid.span,
+                                                      "cannot discard owning payload of type '%s' with '_'; bind and consume it",
+                                                      oc_type_to_cstr(&ctx->res->arena, v->payload_types[b]));
+                                    }
+                                    continue;
+                                }
                                 OcSymbol *bsym = oc_sema_alloc_symbol(ctx, OC_SYM_VAR, bid.name, bid.span);
                                 bsym->type = v->payload_types[b];
                                 bsym->is_mut = false;
@@ -1748,6 +2521,9 @@ static void check_match_stmt(OcSemaCtx *ctx, const OcStmt *stmt, OcYield *y) {
             }
         }
 
+        if (!ctx->flow.terminated) {
+            check_scope_exit_ownership(ctx, arm_depth, OC_EXIT_SCOPE, arm->span, false, false);
+        }
         oc_flow_release_scope_borrows(ctx, arm_depth);
         ctx->scope = prev_scope;
 
@@ -1878,7 +2654,8 @@ static void check_stmt_impl(OcSemaCtx *ctx, const OcStmt *stmt, OcYield *y) {
 
         case OC_STMT_DEFER:
         case OC_STMT_ERRDEFER: {
-            if (stmt->kind == OC_STMT_ERRDEFER &&
+            bool is_errdefer = (stmt->kind == OC_STMT_ERRDEFER);
+            if (is_errdefer &&
                 (!ctx->in_fn || ctx->current_ret_type == NULL ||
                  ctx->current_ret_type->kind != OC_TY_ERROR_UNION)) {
                 oc_sema_error(ctx, stmt->span,
@@ -1889,6 +2666,61 @@ static void check_stmt_impl(OcSemaCtx *ctx, const OcStmt *stmt, OcYield *y) {
             oc_flow_init(&saved);
             oc_flow_copy(&saved, &ctx->flow);
             oc_sema_check_stmt(ctx, stmt->as.defer_stmt.body);
+
+            /* Record which owning bindings/fields this defer/errdefer definitely consumes */
+            uint32_t ddepth = ctx->scope != NULL ? ctx->scope->depth : 0u;
+            size_t n = oc_min_size(saved.count, ctx->flow.count);
+            for (size_t i = 0; i < n; i++) {
+                if (saved.vars[i].moved != OC_MOVE_MOVED && ctx->flow.vars[i].moved == OC_MOVE_MOVED) {
+                    if (is_errdefer) {
+                        if (saved.vars[i].defer_consumed || saved.vars[i].errdefer_consumed) {
+                            const OcSymbol *s = i < ctx->local_count ? ctx->locals[i] : NULL;
+                            if (s != NULL) {
+                                oc_sema_error(ctx, stmt->span,
+                                              "owning variable '" OC_STR_FMT "' is already consumed by another 'defer' or 'errdefer'",
+                                              OC_STR_ARG(s->name));
+                            }
+                        } else {
+                            saved.vars[i].errdefer_consumed = true;
+                            saved.vars[i].errdefer_scope_depth = ddepth;
+                            saved.vars[i].errdefer_span = stmt->span;
+                        }
+                    } else {
+                        if (saved.vars[i].defer_consumed) {
+                            const OcSymbol *s = i < ctx->local_count ? ctx->locals[i] : NULL;
+                            if (s != NULL) {
+                                oc_sema_error(ctx, stmt->span,
+                                              "owning variable '" OC_STR_FMT "' is already consumed by another 'defer'",
+                                              OC_STR_ARG(s->name));
+                            }
+                        } else {
+                            saved.vars[i].defer_consumed = true;
+                            saved.vars[i].defer_scope_depth = ddepth;
+                            saved.vars[i].defer_span = stmt->span;
+                        }
+                    }
+                }
+            }
+            size_t nf = oc_min_size(saved.self_field_count, ctx->flow.self_field_count);
+            for (size_t f = 0; f < nf; f++) {
+                if (saved.self_fields[f].moved != OC_MOVE_MOVED &&
+                    ctx->flow.self_fields[f].moved == OC_MOVE_MOVED) {
+                    if (is_errdefer) {
+                        if (!saved.self_fields[f].defer_consumed && !saved.self_fields[f].errdefer_consumed) {
+                            saved.self_fields[f].errdefer_consumed = true;
+                            saved.self_fields[f].errdefer_scope_depth = ddepth;
+                            saved.self_fields[f].errdefer_span = stmt->span;
+                        }
+                    } else {
+                        if (!saved.self_fields[f].defer_consumed) {
+                            saved.self_fields[f].defer_consumed = true;
+                            saved.self_fields[f].defer_scope_depth = ddepth;
+                            saved.self_fields[f].defer_span = stmt->span;
+                        }
+                    }
+                }
+            }
+
             oc_flow_copy(&ctx->flow, &saved);
             oc_flow_free(&saved);
             ctx->defer_depth--;
@@ -1923,37 +2755,74 @@ static void check_stmt_impl(OcSemaCtx *ctx, const OcStmt *stmt, OcYield *y) {
                               "this 'loop' is used as a value, so 'break' needs one: 'break <value>'");
             }
             if (tr != NULL) {
+                check_scope_exit_ownership(ctx, tr->scope_depth, OC_EXIT_BREAK, stmt->span, false, false);
+                /* Resolve any inner-loop defers on outer locals before recording break_flow */
+                OcFlowState cur_copy;
+                oc_flow_init(&cur_copy);
+                oc_flow_copy(&cur_copy, &ctx->flow);
+                cur_copy.terminated = false;
+                size_t cn = oc_min_size(cur_copy.count, ctx->local_count);
+                for (size_t i = 0; i < cn; i++) {
+                    if (ctx->locals[i] != NULL && ctx->locals[i]->scope_depth < tr->scope_depth) {
+                        if (cur_copy.vars[i].defer_consumed &&
+                            cur_copy.vars[i].defer_scope_depth >= tr->scope_depth) {
+                            cur_copy.vars[i].moved = OC_MOVE_MOVED;
+                            cur_copy.vars[i].move_span = cur_copy.vars[i].defer_span;
+                            cur_copy.vars[i].may_hold_resource = false;
+                            cur_copy.vars[i].defer_consumed = false;
+                        }
+                        if (cur_copy.vars[i].errdefer_consumed &&
+                            cur_copy.vars[i].errdefer_scope_depth >= tr->scope_depth) {
+                            cur_copy.vars[i].errdefer_consumed = false;
+                        }
+                    }
+                }
                 if (!tr->has_break) {
-                    oc_flow_copy(&tr->break_flow, &ctx->flow);
-                    tr->break_flow.terminated = false;
+                    oc_flow_copy(&tr->break_flow, &cur_copy);
                     tr->has_break = true;
                 } else {
                     OcFlowState merged;
                     oc_flow_init(&merged);
-                    OcFlowState cur_copy;
-                    oc_flow_init(&cur_copy);
-                    oc_flow_copy(&cur_copy, &ctx->flow);
-                    cur_copy.terminated = false;
                     oc_flow_merge(ctx, &merged, &tr->break_flow, &cur_copy);
                     oc_flow_copy(&tr->break_flow, &merged);
-                    oc_flow_free(&cur_copy);
                     oc_flow_free(&merged);
                 }
+                oc_flow_free(&cur_copy);
             }
             ctx->flow.terminated = true;
             break;
         }
 
-        case OC_STMT_CONTINUE:
+        case OC_STMT_CONTINUE: {
+            OcLoopTrack *tr = NULL;
             if (ctx->defer_depth > 0u) {
                 oc_sema_error(ctx, stmt->span, "'continue' is not allowed inside 'defer' or 'errdefer'");
             } else if (ctx->loop_depth == 0u) {
                 oc_sema_error(ctx, stmt->span, "'continue' outside of loop");
             } else {
-                (void)find_loop_track(ctx, stmt->as.jump.label);
+                tr = find_loop_track(ctx, stmt->as.jump.label);
+            }
+            if (tr != NULL) {
+                check_scope_exit_ownership(ctx, tr->scope_depth, OC_EXIT_CONTINUE, stmt->span, false, false);
+                OcFlowState cur_copy;
+                oc_flow_init(&cur_copy);
+                oc_flow_copy(&cur_copy, &ctx->flow);
+                cur_copy.terminated = false;
+                if (!tr->has_continue) {
+                    oc_flow_copy(&tr->continue_flow, &cur_copy);
+                    tr->has_continue = true;
+                } else {
+                    OcFlowState merged;
+                    oc_flow_init(&merged);
+                    oc_flow_merge(ctx, &merged, &tr->continue_flow, &cur_copy);
+                    oc_flow_copy(&tr->continue_flow, &merged);
+                    oc_flow_free(&merged);
+                }
+                oc_flow_free(&cur_copy);
             }
             ctx->flow.terminated = true;
             break;
+        }
 
         case OC_STMT_ASSERT: {
             OcNarrowList t_facts = { 0 }, f_facts = { 0 };
@@ -2017,15 +2886,22 @@ static void check_stmt_impl(OcSemaCtx *ctx, const OcStmt *stmt, OcYield *y) {
             OcType *res_ty = oc_sema_default_type(ctx, init_info.type);
             oc_ptrmap_put(&ctx->res->stmt_types, &ctx->res->arena, stmt, res_ty);
 
-            /* If the scoped resource is a generic struct with `deinit(mut self)`, ensure
+            /* If the scoped resource is a struct with `deinit(take self)`, ensure
              * `deinit` is type-checked and lowered for automatic cleanup on scope exit. */
+            bool has_valid_deinit = false;
             if (res_ty != NULL && res_ty->kind == OC_TY_STRUCT) {
                 const OcStructInfo *si = res_ty->as.struct_info;
                 const OcMethodInfo *dm = oc_struct_find_method(si, OC_STR_LIT("deinit"));
-                if (dm != NULL && !dm->is_generic && dm->has_self && dm->self_is_mut &&
+                if (dm != NULL && !dm->is_generic && dm->self_kind == OC_SELF_TAKE &&
                     dm->fn_type != NULL && dm->fn_type->as.fn_type.param_count == 0u) {
                     oc_sema_ensure_inst_method_checked(ctx, si, dm, stmt->span);
+                    has_valid_deinit = true;
                 }
+            }
+            if (res_ty != NULL && !oc_type_is_error(res_ty) && oc_type_is_owning(res_ty) && !has_valid_deinit) {
+                oc_sema_error(ctx, stmt->as.with_stmt.init->span,
+                              "'with' requires a struct with 'fn deinit(take self)', but '%s' has none",
+                              oc_type_to_cstr(&ctx->res->arena, res_ty));
             }
 
             OcScope *prev_scope = ctx->scope;
@@ -2051,6 +2927,9 @@ static void check_stmt_impl(OcSemaCtx *ctx, const OcStmt *stmt, OcYield *y) {
                 }
             }
 
+            if (!ctx->flow.terminated) {
+                check_scope_exit_ownership(ctx, with_depth, OC_EXIT_SCOPE, stmt->span, false, false);
+            }
             oc_flow_release_scope_borrows(ctx, with_depth);
             ctx->scope = prev_scope;
             break;
@@ -2109,9 +2988,16 @@ static void check_stmt_impl(OcSemaCtx *ctx, const OcStmt *stmt, OcYield *y) {
             check_assign_stmt(ctx, stmt);
             break;
 
-        case OC_STMT_EXPR:
-            oc_sema_check_expr_rvalue(ctx, stmt->as.expr_stmt.expr, NULL);
+        case OC_STMT_EXPR: {
+            OcExprInfo ei = oc_sema_check_expr_rvalue(ctx, stmt->as.expr_stmt.expr, NULL);
+            if (!oc_type_is_error(ei.type) && oc_type_is_owning(ei.type)) {
+                oc_sema_error(ctx, stmt->as.expr_stmt.expr->span,
+                              "owning value of type '%s' is discarded without being consumed",
+                              oc_type_to_cstr(&ctx->res->arena, ei.type));
+                oc_sema_note(ctx, stmt->span, "bind it to a variable and consume or '.deinit()' it");
+            }
             break;
+        }
     }
 }
 
@@ -2130,6 +3016,7 @@ void oc_sema_check_fn_body(OcSemaCtx *ctx, const OcItem *fn_item, OcType *fn_typ
     /* Reset per-function local table and flow state */
     ctx->local_count = 0;
     ctx->flow.count = 0;
+    oc_flow_ensure_self_fields(&ctx->flow, 0u);
     ctx->flow.terminated = false;
     ctx->flow.warned_unreachable = false;
     ctx->loop_depth = 0;
@@ -2142,6 +3029,8 @@ void oc_sema_check_fn_body(OcSemaCtx *ctx, const OcItem *fn_item, OcType *fn_typ
     ctx->current_ret_type = fn_type->as.fn_type.ret_type;
     ctx->current_struct = owner_struct;
     ctx->current_self_sym = NULL;
+    ctx->current_fn_is_deinit = (owner_struct != NULL &&
+                                 oc_str_eq_cstr(fn_item->as.fn_decl.name.name, "deinit"));
 
     /* Format qualified name for method audit/diagnostics (e.g. Counter.tick) */
     if (owner_struct != NULL) {
@@ -2170,11 +3059,15 @@ void oc_sema_check_fn_body(OcSemaCtx *ctx, const OcItem *fn_item, OcType *fn_typ
                 }
                 OcSymbol *ss = oc_sema_alloc_symbol(ctx, OC_SYM_VAR, OC_STR_LIT("self"), p->span);
                 ss->type = self_ty;
-                ss->is_mut = p->is_mut;
+                ss->is_mut = (p->self_kind == OC_SELF_MUT_REF || p->self_kind == OC_SELF_TAKE);
                 ss->is_param = true;
                 ss->is_self = true;
+                ss->self_kind = p->self_kind;
                 oc_scope_insert(ctx->scope, ss);
                 oc_sema_register_local(ctx, ss, OC_INIT_INIT);
+                if (p->self_kind == OC_SELF_TAKE && owner_struct->field_count > 0u) {
+                    oc_flow_ensure_self_fields(&ctx->flow, owner_struct->field_count);
+                }
                 ctx->current_self_sym = ss;
             }
             continue;
@@ -2186,6 +3079,11 @@ void oc_sema_check_fn_body(OcSemaCtx *ctx, const OcItem *fn_item, OcType *fn_typ
         sig_idx++;
 
         if (oc_str_eq_cstr(p->name.name, "_")) {
+            if (!oc_type_is_error(pty) && oc_type_is_owning(pty)) {
+                oc_sema_error(ctx, p->name.span,
+                              "cannot discard owning parameter of type '%s' with '_'",
+                              oc_type_to_cstr(&ctx->res->arena, pty));
+            }
             continue;
         }
         OcSymbol *ps = oc_sema_alloc_symbol(ctx, OC_SYM_VAR, p->name.name, p->name.span);
@@ -2205,6 +3103,11 @@ void oc_sema_check_fn_body(OcSemaCtx *ctx, const OcItem *fn_item, OcType *fn_typ
         }
     }
 
+    if (!ctx->flow.terminated) {
+        check_scope_exit_ownership(ctx, ctx->fn_scope_depth, OC_EXIT_SCOPE,
+                                   fn_item->as.fn_decl.name.span, false, false);
+    }
+
     /* Missing return check for non-void functions */
     OcType *ret = ctx->current_ret_type;
     bool needs_explicit_return = (ret != NULL) &&
@@ -2222,5 +3125,6 @@ void oc_sema_check_fn_body(OcSemaCtx *ctx, const OcItem *fn_item, OcType *fn_typ
     ctx->in_fn = false;
     ctx->current_struct = NULL;
     ctx->current_self_sym = NULL;
+    ctx->current_fn_is_deinit = false;
     ctx->scope = prev_scope;
 }

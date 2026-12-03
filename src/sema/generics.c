@@ -811,16 +811,17 @@ static OcSymbol *instantiate_fn_with_vals(OcSemaCtx *ctx,
     ctx->cur_module_prefix = def_prefix;
     ctx->scope = inst_scope;
 
-    bool has_self = false, self_is_mut = false;
+    OcSelfKind self_kind = OC_SELF_NONE;
     OcType *fn_type = oc_sema_resolve_fn_signature(ctx, cloned, (OcStructInfo *)owner_struct,
-                                                   &has_self, &self_is_mut);
+                                                   &self_kind);
     oc_ptrmap_put(&ctx->res->item_types, arena, cloned, fn_type);
 
     OcSymbol *sym = oc_sema_alloc_symbol(ctx, OC_SYM_FN, mangled_name, cloned->as.fn_decl.name.span);
     sym->type = fn_type;
     sym->is_pub = is_pub;
-    sym->is_mut = self_is_mut; /* carries self_is_mut for method lowering */
-    sym->is_self = has_self;   /* carries has_self for method lowering */
+    sym->is_mut = (self_kind == OC_SELF_MUT_REF);
+    sym->is_self = (self_kind != OC_SELF_NONE);
+    sym->self_kind = self_kind; /* carries receiver kind for method lowering */
     sym->is_resolved = true;
     sym->module_prefix = def_prefix;
     sym->def_source = def_source;

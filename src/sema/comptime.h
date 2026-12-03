@@ -14,7 +14,7 @@ bool oc_comptime_eval_expr(OcSemaCtx *ctx, const OcExpr *expr, OcConstVal *out_v
 /*
  * Evaluates a compile-time introspection builtin expression (`@type_name`,
  * `@field_count`, `@has_field`, `@field_offset`, `@field_size`, `@has_method`,
- * `@is_int`, `@is_float`, `@is_struct`, `@is_enum`, `@is_ptr`, `@is_slice`,
+ * `@is_int`, `@is_float`, `@is_struct`, `@is_enum`, `@is_ptr`, `@is_slice`, `@needs_deinit`,
  * `@target_os`, `@compile_error`).
  */
 bool oc_comptime_eval_builtin(OcSemaCtx *ctx, const OcExpr *expr, OcType **out_type, OcConstVal *out_val);

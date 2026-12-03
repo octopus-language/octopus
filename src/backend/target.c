@@ -215,13 +215,16 @@ uint64_t oc_type_storage_size(const OcType *t) {
     }
 
     if (t->kind == OC_TY_ENUM && t->as.enum_info->has_payloads) {
-        size_t max_p = 1u;
+        uint64_t max_bytes = 8u;
         for (size_t i = 0; i < t->as.enum_info->variant_count; i++) {
-            if (t->as.enum_info->variants[i].payload_count > max_p) {
-                max_p = t->as.enum_info->variants[i].payload_count;
+            uint64_t v_bytes = 0u;
+            for (size_t j = 0; j < t->as.enum_info->variants[i].payload_count; j++) {
+                uint64_t ps = oc_type_storage_size(t->as.enum_info->variants[i].payload_types[j]);
+                v_bytes += (ps < 8u ? 8u : ps);
             }
+            if (v_bytes > max_bytes) max_bytes = v_bytes;
         }
-        return (uint64_t)(1u + max_p) * 8u;
+        return 8u + max_bytes;
     }
 
     uint64_t sz = 0, al = 1;

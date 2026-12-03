@@ -382,7 +382,18 @@ static void test_generics_std_vec_e2e(OcTestCtx *ctx) {
         "        let _ = bytes.push(10)\n"
         "        let _ = bytes.push(20)\n"
         "        let _ = bytes.set(1, 30)\n"
-        "        if (bytes.get(0) orelse 0) != 10 or (bytes.get(1) orelse 0) != 30 { return 5 }\n"
+        "        if let p0 = bytes.get(0) {\n"
+        "            if p0.* != 10 { return 5 }\n"
+        "        } else { return 5 }\n"
+        "        if let p1 = bytes.get(1) {\n"
+        "            if p1.* != 30 { return 5 }\n"
+        "        } else { return 5 }\n"
+        "        if let pm = bytes.get_mut(1) {\n"
+        "            pm.* = 35\n"
+        "        } else { return 5 }\n"
+        "        if let p1b = bytes.get(1) {\n"
+        "            if p1b.* != 35 { return 5 }\n"
+        "        } else { return 5 }\n"
         "    }\n"
         "    with buf = vec.ByteBuf.new() {\n"
         "        let _ = buf.push_str(\"hello \")\n"
@@ -418,8 +429,10 @@ static void test_generics_cross_module_identity(OcTestCtx *ctx) {
         "fn main() -> i32 {\n"
         "    with v = vec.Vec[i64].new() {\n"
         "        h.push_two(&mut v)\n"
-        "        let a = v.get(0) orelse 0\n"
-        "        let b = v.get(1) orelse 0\n"
+        "        var a: i64 = 0\n"
+        "        var b: i64 = 0\n"
+        "        if let pa = v.get(0) { a = pa.* }\n"
+        "        if let pb = v.get(1) { b = pb.* }\n"
         "        let s1 = h.add_g(a, b)\n"
         "        let s2 = h.add_g[i32](20, 22)\n"
         "        if s1 != 42 or s2 != 42 { return 1 }\n"
@@ -452,7 +465,7 @@ static void test_generics_safety_and_diagnostics(OcTestCtx *ctx) {
         "    v.deinit()\n"
         "    return s.len as i32\n"
         "}\n",
-        "cannot mutably borrow 'v'", NULL));
+        "cannot move 'v' while 's' holds a shared borrow of it", NULL));
 
     /* Escape check: returning slice from local Vec[i64] rejected */
     OC_EXPECT(ctx, expect_sema_error_contains(
