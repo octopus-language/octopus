@@ -36,6 +36,25 @@ else()
     endif()
 endif()
 
+# Runtime memory / undefined-behavior checking for the compiler itself.
+#   Linux / macOS (GCC, Clang): AddressSanitizer + UndefinedBehaviorSanitizer
+#   MinGW (no sanitizer runtimes shipped): UBSan in trap mode (no runtime needed)
+#   MSVC: AddressSanitizer
+option(OC_SANITIZE "Build with AddressSanitizer / UndefinedBehaviorSanitizer" OFF)
+if(OC_SANITIZE)
+    if(MSVC)
+        add_compile_options(/fsanitize=address /Zi)
+        message(STATUS "OC_SANITIZE: AddressSanitizer (MSVC)")
+    elseif(MINGW)
+        add_compile_options(-fsanitize=undefined -fsanitize-trap=undefined -fno-omit-frame-pointer)
+        message(STATUS "OC_SANITIZE: UBSan (trap mode); AddressSanitizer is unavailable on MinGW")
+    else()
+        add_compile_options(-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
+        add_link_options(-fsanitize=address,undefined)
+        message(STATUS "OC_SANITIZE: AddressSanitizer + UndefinedBehaviorSanitizer")
+    endif()
+endif()
+
 # Core compiler library (reused by both the `oc` CLI and unit tests)
 find_package(Threads REQUIRED)
 
@@ -60,15 +79,12 @@ add_library(oc_core STATIC
     src/ir/ir_verify.c
     src/ir/ir_lower.c
     src/ir/ir_opt.c
-    src/ir/ir_opt_t2.c
-    src/ir/ir_opt_t3.c
     src/backend/target.c
     src/backend/regalloc.c
     src/backend/peephole.c
     src/backend/x64_codegen.c
     src/backend/x64_obj.c
     src/backend/driver.c
-    src/tools/fmt.c
     src/tools/test_runner.c
 )
 

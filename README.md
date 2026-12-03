@@ -17,6 +17,8 @@ Contributions are welcomed and encouraged.
 ---
 > [!NOTE]
 > Requires a C11 compiler (GCC, Clang, or MSVC) and CMake 3.20+ (Ninja optional, used automatically when available).
+>
+> Building programs with oc also requires gcc or clang on PATH, which oc invokes to link executables
 
 #### CMake
 ---
@@ -31,6 +33,10 @@ ctest --test-dir build/debug --output-on-failure
 # Strict build treating all warnings as errors
 cmake -S . -B build/debug -DCMAKE_BUILD_TYPE=Debug -DOC_WARNINGS_AS_ERRORS=ON
 cmake --build build/debug
+
+# Sanitizer build (ASan + UBSan; trapping UBSan on MinGW)
+cmake -S . -B build/sanitize -DCMAKE_BUILD_TYPE=Debug -DOC_SANITIZE=ON
+cmake --build build/sanitize
 ```
 
 #### PowerShell (Windows)

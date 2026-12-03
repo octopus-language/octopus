@@ -193,18 +193,20 @@ int oc_cmd_test(int argc, char **argv) {
                     "\n"
                     "Options:\n"
                     "  -I <dir>        Add a module search directory\n"
-                    "  -O0, -O1, -O2   Set optimization level (default: -O0)\n");
+                    "  -O0, -O1        Set optimization level (default: -O0)\n");
             return 0;
-        } else if (strcmp(argv[i], "-I") == 0 && i + 1 < argc) {
-            if (search_count < OC_ARRAY_LEN(search_paths)) search_paths[search_count++] = argv[++i];
-        } else if (strncmp(argv[i], "-I", 2u) == 0 && argv[i][2] != '\0') {
-            if (search_count < OC_ARRAY_LEN(search_paths)) search_paths[search_count++] = argv[i] + 2;
+        } else if ((strcmp(argv[i], "-I") == 0 && i + 1 < argc) ||
+                   (strncmp(argv[i], "-I", 2u) == 0 && argv[i][2] != '\0')) {
+            if (search_count >= OC_ARRAY_LEN(search_paths)) {
+                fprintf(stderr, "oc test: too many '-I' search directories (maximum %u)\n",
+                        (unsigned)OC_ARRAY_LEN(search_paths));
+                return 1;
+            }
+            search_paths[search_count++] = (argv[i][2] != '\0') ? argv[i] + 2 : argv[++i];
         } else if (strcmp(argv[i], "-O0") == 0) {
             opt = OC_OPT_O0;
         } else if (strcmp(argv[i], "-O1") == 0) {
             opt = OC_OPT_O1;
-        } else if (strcmp(argv[i], "-O2") == 0) {
-            opt = OC_OPT_O2;
         } else if (argv[i][0] == '-') {
             fprintf(stderr, "oc test: unknown option '%s'\n", argv[i]);
             return 1;

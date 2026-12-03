@@ -39,15 +39,15 @@ Byte slice helpers and bump-allocated scoped `Arena` ([std/mem.oct](../std/mem.o
 | `eq_bytes` | `fn eq_bytes(a: []u8, b: []u8) -> bool` |
 
 #### `Arena`
-Use with `with arena = mem.Arena.new(bytes) { ... }` for automatic `deinit()` and compile-time escape checking.
+Use with `with arena = mem.Arena.new(bytes) { ... }` for automatic `deinit()` and compile-time escape checking. Allocation borrows the arena immutably, so several allocations can be live at once; `reset` and `deinit` take `mut self` and are rejected at compile time while any allocation is still in use.
 
 | Method | Signature |
 | --- | --- |
 | `new` | `fn new(capacity: usize) -> Arena` |
-| `alloc_bytes` | `fn alloc_bytes(mut self, size: usize) -> ?[]mut u8` |
-| `alloc_zeroed` | `fn alloc_zeroed(mut self, size: usize) -> ?[]mut u8` |
-| `alloc_i64` | `fn alloc_i64(mut self, count: usize) -> ?[]mut i64` |
-| `alloc_str_copy` | `fn alloc_str_copy(mut self, s: str) -> ?str` |
+| `alloc_bytes` | `fn alloc_bytes(self, size: usize) -> ?[]mut u8` |
+| `alloc_zeroed` | `fn alloc_zeroed(self, size: usize) -> ?[]mut u8` |
+| `alloc_i64` | `fn alloc_i64(self, count: usize) -> ?[]mut i64` |
+| `alloc_str_copy` | `fn alloc_str_copy(self, s: str) -> ?str` |
 | `reset` | `fn reset(mut self)` |
 | `used` / `remaining` | `fn used(self) -> usize` / `fn remaining(self) -> usize` |
 | `deinit` | `fn deinit(mut self)` |
@@ -74,7 +74,7 @@ Growable heap containers implementing `deinit(mut self)` for `with` ([std/vec.oc
 | `reserve` | `fn reserve(mut self, needed: usize) -> bool` |
 | `push` / `pop` | `fn push(mut self, value: i64) -> bool` / `fn pop(mut self) -> ?i64` |
 | `get` / `set` | `fn get(self, idx: usize) -> ?i64` / `fn set(mut self, idx: usize, value: i64) -> bool` |
-| `as_slice` | `fn as_slice(self) -> []i64` |
+| `len` / `as_slice` | `fn len(self) -> usize` / `fn as_slice(self) -> []i64` |
 | `clear` / `deinit` | `fn clear(mut self)` / `fn deinit(mut self)` |
 
 #### `ByteBuf`
@@ -83,6 +83,7 @@ Growable heap containers implementing `deinit(mut self)` for `with` ([std/vec.oc
 | `new` / `with_capacity` | `fn new() -> ByteBuf` / `fn with_capacity(cap: usize) -> ByteBuf` |
 | `reserve` | `fn reserve(mut self, needed: usize) -> bool` |
 | `push` / `push_str` | `fn push(mut self, b: u8) -> bool` / `fn push_str(mut self, s: str) -> bool` |
+| `len` | `fn len(self) -> usize` |
 | `as_slice` / `as_str` | `fn as_slice(self) -> []u8` / `fn as_str(self) -> str` |
 | `clear` / `deinit` | `fn clear(mut self)` / `fn deinit(mut self)` |
 

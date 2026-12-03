@@ -118,22 +118,13 @@ static void test_ir_spec_program_all_levels(OcTestCtx *ctx) {
         "    return 1\n"
         "}\n";
 
-    OcOptLevel levels[] = { OC_OPT_O0, OC_OPT_O1, OC_OPT_O2 };
+    OcOptLevel levels[] = { OC_OPT_O0, OC_OPT_O1 };
     for (size_t i = 0; i < OC_ARRAY_LEN(levels); i++) {
         IrFixture f;
         OcIrOptStats stats = { 0 };
         OC_EXPECT(ctx, compile_to_ir(code, levels[i], &stats, &f));
         OC_EXPECT_EQ_U64(ctx, f.diag.error_count, 0u);
         OC_EXPECT_EQ_U64(ctx, f.ir.fn_count, 4u);
-
-        if (levels[i] == OC_OPT_O2) {
-            const OcIrFn *sum_fn = find_ir_fn(&f.ir, "sum_positive");
-            const OcIrFn *find_fn = find_ir_fn(&f.ir, "find_first");
-            OC_EXPECT(ctx, sum_fn != NULL && find_fn != NULL);
-            /* Both loops' bounds checks are statically proven safe and elided at -O2! */
-            OC_EXPECT_EQ_U64(ctx, count_ir_op(sum_fn, OC_IR_BOUNDS_CHECK), 0u);
-            OC_EXPECT_EQ_U64(ctx, count_ir_op(find_fn, OC_IR_BOUNDS_CHECK), 0u);
-        }
 
         OcStrBuf dump;
         oc_strbuf_init(&dump);
@@ -250,14 +241,19 @@ static void test_ir_const_fold_and_algebraic_simplify(OcTestCtx *ctx) {
         "fn arithmetic(x: i32, u: u32) -> i32 {\n"
         "    let c = 2 + 3 * 4\n"
         "    let a = (x + 0) * 1\n"
-        "    let b = a * 8\n"
+        "    let b = a *% 8\n"
         "    let z = x - x\n"
         "    let w = x ^ x\n"
         "    let q = u / 4\n"
         "    let r = u % 8\n"
-        "    let dead = x * 123\n"
+        "    let dead = x *% 123\n"
         "    let _ = dead\n"
         "    return c + b + z + w + (q as i32) + (r as i32)\n"
+        "}\n"
+        "fn checked(x: i32) -> i32 {\n"
+        "    let unused = x * 1000\n"
+        "    let _ = unused\n"
+        "    return x * 8\n"
         "}\n";
 
     IrFixture f;
@@ -269,7 +265,9 @@ static void test_ir_const_fold_and_algebraic_simplify(OcTestCtx *ctx) {
 
     const OcIrFn *fn = find_ir_fn(&f.ir, "arithmetic");
     OC_EXPECT(ctx, fn != NULL);
-    /* No MUL, DIV, or MOD should remain (x*8->shl, u/4->shr, u%8->and, dead x*123 removed!) */
+    /* No multiply, DIV, or MOD should remain (x *% 8 -> shl, u/4 -> shr, u%8 -> and,
+     * dead wrapping x *% 123 removed) */
+    OC_EXPECT_EQ_U64(ctx, count_ir_op(fn, OC_IR_WRAP_MUL), 0u);
     OC_EXPECT_EQ_U64(ctx, count_ir_op(fn, OC_IR_MUL), 0u);
     OC_EXPECT_EQ_U64(ctx, count_ir_op(fn, OC_IR_DIV), 0u);
     OC_EXPECT_EQ_U64(ctx, count_ir_op(fn, OC_IR_MOD), 0u);
@@ -277,10 +275,17 @@ static void test_ir_const_fold_and_algebraic_simplify(OcTestCtx *ctx) {
     OC_EXPECT(ctx, count_ir_op(fn, OC_IR_SHR) >= 1u);
     OC_EXPECT(ctx, count_ir_op(fn, OC_IR_BIT_AND) >= 1u);
 
+    /* Checked `*` keeps its overflow check: it is neither turned into a shift nor removed
+     * when unused (it could still panic, which must not depend on the optimization level) */
+    const OcIrFn *cf = find_ir_fn(&f.ir, "checked");
+    OC_EXPECT(ctx, cf != NULL);
+    OC_EXPECT_EQ_U64(ctx, count_ir_op(cf, OC_IR_MUL), 2u);
+    OC_EXPECT_EQ_U64(ctx, count_ir_op(cf, OC_IR_SHL), 0u);
+
     free_ir_fixture(&f);
 }
 
-static void test_ir_cfg_simplification_and_sccp(OcTestCtx *ctx) {
+static void test_ir_cfg_simplification(OcTestCtx *ctx) {
     const char *code =
         "fn fold_branch() -> i32 {\n"
         "    var x: i32 = 10\n"
@@ -290,35 +295,19 @@ static void test_ir_cfg_simplification_and_sccp(OcTestCtx *ctx) {
         "        x = 99\n"
         "    }\n"
         "    return x\n"
-        "}\n"
-        "fn sccp_loop_invariant(flag: bool) -> i32 {\n"
-        "    var k: i32 = 7\n"
-        "    if flag {\n"
-        "        k = 7\n"
-        "    }\n"
-        "    return k + 3\n"
         "}\n";
 
     IrFixture f;
-    OcIrOptStats stats = { 0 };
-    OC_EXPECT(ctx, compile_to_ir(code, OC_OPT_O2, &stats, &f));
-
+    OC_EXPECT(ctx, compile_to_ir(code, OC_OPT_O1, NULL, &f));
     const OcIrFn *fb = find_ir_fn(&f.ir, "fold_branch");
     OC_EXPECT(ctx, fb != NULL);
-    /* Entire branch collapses to a single block returning constant 42! */
+    /* mem2reg + constant folding + CFG simplification collapse the branch entirely */
     OC_EXPECT_EQ_U64(ctx, count_live_blocks(fb), 1u);
     OC_EXPECT_EQ_U64(ctx, count_ir_op(fb, OC_IR_BR_COND), 0u);
-
-    /* Verify sccp_loop_invariant folds k + 3 -> 10 across identical branch params! */
-    const OcIrFn *sl = find_ir_fn(&f.ir, "sccp_loop_invariant");
-    OC_EXPECT(ctx, sl != NULL);
-    OC_EXPECT_EQ_U64(ctx, count_ir_op(sl, OC_IR_ADD), 0u);
-    OC_EXPECT_EQ_U64(ctx, count_live_blocks(sl), 1u);
-
     free_ir_fixture(&f);
 }
 
-static void test_ir_value_range_bounds_check_elision(OcTestCtx *ctx) {
+static void test_ir_bounds_checks_emitted(OcTestCtx *ctx) {
     const char *code =
         "fn loop_slice(nums: []i32) -> i32 {\n"
         "    var sum: i32 = 0\n"
@@ -358,54 +347,6 @@ static void test_ir_value_range_bounds_check_elision(OcTestCtx *ctx) {
     OC_EXPECT_EQ_U64(ctx, count_ir_op(find_ir_fn(&f0.ir, "oob_loop"), OC_IR_BOUNDS_CHECK), 1u);
     free_ir_fixture(&f0);
 
-    /* At -O2, the 3 statically safe accesses are elided, while the 2 unsafe ones are preserved! */
-    IrFixture f2;
-    OcIrOptStats stats = { 0 };
-    OC_EXPECT(ctx, compile_to_ir(code, OC_OPT_O2, &stats, &f2));
-    OC_EXPECT_EQ_U64(ctx, stats.bounds_checks_elided, 3u);
-    OC_EXPECT_EQ_U64(ctx, count_ir_op(find_ir_fn(&f2.ir, "loop_slice"), OC_IR_BOUNDS_CHECK), 0u);
-    OC_EXPECT_EQ_U64(ctx, count_ir_op(find_ir_fn(&f2.ir, "bitmask_array"), OC_IR_BOUNDS_CHECK), 0u);
-    OC_EXPECT_EQ_U64(ctx, count_ir_op(find_ir_fn(&f2.ir, "guarded_slice"), OC_IR_BOUNDS_CHECK), 0u);
-    OC_EXPECT_EQ_U64(ctx, count_ir_op(find_ir_fn(&f2.ir, "unguarded_slice"), OC_IR_BOUNDS_CHECK), 1u);
-    OC_EXPECT_EQ_U64(ctx, count_ir_op(find_ir_fn(&f2.ir, "oob_loop"), OC_IR_BOUNDS_CHECK), 1u);
-    free_ir_fixture(&f2);
-}
-
-static void test_ir_value_range_null_and_div_elision(OcTestCtx *ctx) {
-    const char *code =
-        "struct Node { value: i32 }\n"
-        "fn safe_null_guard(p: ?*Node) -> i32 {\n"
-        "    if p == null {\n"
-        "        return 0\n"
-        "    }\n"
-        "    return p.value\n"
-        "}\n"
-        "fn safe_div_pos(a: i32, d: i32) -> i32 {\n"
-        "    if d > 0 {\n"
-        "        return a / d\n"
-        "    }\n"
-        "    return 0\n"
-        "}\n"
-        "fn safe_div_const(a: i32) -> i32 {\n"
-        "    return a / 3\n"
-        "}\n"
-        "fn unchecked_div(a: i32, d: i32) -> i32 {\n"
-        "    return a / d\n"
-        "}\n";
-
-    IrFixture f2;
-    OcIrOptStats stats = { 0 };
-    OC_EXPECT(ctx, compile_to_ir(code, OC_OPT_O2, &stats, &f2));
-
-    OC_EXPECT_EQ_U64(ctx, count_ir_op(find_ir_fn(&f2.ir, "safe_null_guard"), OC_IR_NULL_CHECK), 0u);
-    OC_EXPECT(ctx, stats.null_checks_elided >= 1u);
-
-    OC_EXPECT_EQ_U64(ctx, count_ir_op(find_ir_fn(&f2.ir, "safe_div_pos"), OC_IR_DIV_ZERO_CHECK), 0u);
-    OC_EXPECT_EQ_U64(ctx, count_ir_op(find_ir_fn(&f2.ir, "safe_div_const"), OC_IR_DIV_ZERO_CHECK), 0u);
-    OC_EXPECT_EQ_U64(ctx, count_ir_op(find_ir_fn(&f2.ir, "unchecked_div"), OC_IR_DIV_ZERO_CHECK), 1u);
-    OC_EXPECT(ctx, stats.div_checks_elided >= 2u);
-
-    free_ir_fixture(&f2);
 }
 
 static void test_ir_errors_match_and_defer(OcTestCtx *ctx) {
@@ -436,7 +377,7 @@ static void test_ir_errors_match_and_defer(OcTestCtx *ctx) {
         "}\n";
 
     IrFixture f;
-    OC_EXPECT(ctx, compile_to_ir(code, OC_OPT_O2, NULL, &f));
+    OC_EXPECT(ctx, compile_to_ir(code, OC_OPT_O1, NULL, &f));
     OC_EXPECT_EQ_U64(ctx, f.diag.error_count, 0u);
     OC_EXPECT(ctx, find_ir_fn(&f.ir, "puts") != NULL);
     OC_EXPECT(ctx, find_ir_fn(&f.ir, "puts")->is_extern);
@@ -449,8 +390,7 @@ void oc_register_ir_tests(OcTestCtx *ctx) {
     oc_run_test(ctx, "ir/verifier_rejects_malformed", test_ir_verifier_rejects_malformed);
     oc_run_test(ctx, "ir/mem2reg_ssa_promotion", test_ir_mem2reg_ssa_promotion);
     oc_run_test(ctx, "ir/const_fold_and_algebraic_simplify", test_ir_const_fold_and_algebraic_simplify);
-    oc_run_test(ctx, "ir/cfg_simplification_and_sccp", test_ir_cfg_simplification_and_sccp);
-    oc_run_test(ctx, "ir/value_range_bounds_check_elision", test_ir_value_range_bounds_check_elision);
-    oc_run_test(ctx, "ir/value_range_null_and_div_elision", test_ir_value_range_null_and_div_elision);
+    oc_run_test(ctx, "ir/cfg_simplification", test_ir_cfg_simplification);
+    oc_run_test(ctx, "ir/bounds_checks_emitted", test_ir_bounds_checks_emitted);
     oc_run_test(ctx, "ir/errors_match_and_defer", test_ir_errors_match_and_defer);
 }

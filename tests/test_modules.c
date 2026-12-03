@@ -219,11 +219,11 @@ static void test_systems_primitives_e2e(OcTestCtx *ctx) {
     const char *path = "oc_mod_sysprim.oct";
     OC_EXPECT(ctx, write_temp_file(path, src));
 
-    int exit_o0 = -1, exit_o2 = -1;
+    int exit_o0 = -1, exit_o1 = -1;
     OC_EXPECT(ctx, build_and_run_program("sysprim", path, NULL, 0u, OC_OPT_O0, &exit_o0, NULL));
     OC_EXPECT_EQ_U64(ctx, (uint64_t)exit_o0, 0u);
-    OC_EXPECT(ctx, build_and_run_program("sysprim", path, NULL, 0u, OC_OPT_O2, &exit_o2, NULL));
-    OC_EXPECT_EQ_U64(ctx, (uint64_t)exit_o2, 0u);
+    OC_EXPECT(ctx, build_and_run_program("sysprim", path, NULL, 0u, OC_OPT_O1, &exit_o1, NULL));
+    OC_EXPECT_EQ_U64(ctx, (uint64_t)exit_o1, 0u);
 
     remove(path);
 }
@@ -346,11 +346,11 @@ static void test_scoped_with_deinit_e2e(OcTestCtx *ctx) {
     const char *path = "oc_mod_with_deinit.oct";
     OC_EXPECT(ctx, write_temp_file(path, src));
 
-    int exit_o0 = -1, exit_o2 = -1;
+    int exit_o0 = -1, exit_o1 = -1;
     OC_EXPECT(ctx, build_and_run_program("with_deinit", path, NULL, 0u, OC_OPT_O0, &exit_o0, NULL));
     OC_EXPECT_EQ_U64(ctx, (uint64_t)exit_o0, 0u);
-    OC_EXPECT(ctx, build_and_run_program("with_deinit", path, NULL, 0u, OC_OPT_O2, &exit_o2, NULL));
-    OC_EXPECT_EQ_U64(ctx, (uint64_t)exit_o2, 0u);
+    OC_EXPECT(ctx, build_and_run_program("with_deinit", path, NULL, 0u, OC_OPT_O1, &exit_o1, NULL));
+    OC_EXPECT_EQ_U64(ctx, (uint64_t)exit_o1, 0u);
 
     remove(path);
 }
@@ -423,13 +423,160 @@ static void test_c_ffi_e2e(OcTestCtx *ctx) {
     const char *path = "oc_mod_ffi.oct";
     OC_EXPECT(ctx, write_temp_file(path, src));
 
-    int exit_o0 = -1, exit_o2 = -1;
+    int exit_o0 = -1, exit_o1 = -1;
     OC_EXPECT(ctx, build_and_run_program("ffi", path, NULL, 0u, OC_OPT_O0, &exit_o0, NULL));
     OC_EXPECT_EQ_U64(ctx, (uint64_t)exit_o0, 0u);
-    OC_EXPECT(ctx, build_and_run_program("ffi", path, NULL, 0u, OC_OPT_O2, &exit_o2, NULL));
-    OC_EXPECT_EQ_U64(ctx, (uint64_t)exit_o2, 0u);
+    OC_EXPECT(ctx, build_and_run_program("ffi", path, NULL, 0u, OC_OPT_O1, &exit_o1, NULL));
+    OC_EXPECT_EQ_U64(ctx, (uint64_t)exit_o1, 0u);
 
     remove(path);
+}
+
+static bool expect_sema_ok(const char *code) {
+    const char *path = "oc_mod_sema_pos.oct";
+    if (!write_temp_file(path, code)) return false;
+    const char *spaths[1] = { OC_SOURCE_DIR };
+    OcLoadOptions lopts = { .search_paths = spaths, .search_path_count = 1u };
+    OcDiagEngine diag;
+    oc_diag_init(&diag);
+    OcProgram prog;
+    bool ok = oc_program_load(path, &lopts, &diag, &prog) && !oc_diag_has_errors(&diag);
+    OcSemaResult sema;
+    memset(&sema, 0, sizeof(sema));
+    if (ok) {
+        ok = oc_sema_analyze_program(&prog, &diag, &sema) && !oc_diag_has_errors(&diag);
+        oc_sema_result_destroy(&sema);
+    }
+    if (!ok) oc_diag_print_all(&diag, stderr);
+    oc_program_destroy(&prog);
+    oc_diag_destroy(&diag);
+    remove(path);
+    return ok;
+}
+
+/* Borrows survive being passed through calls, struct values and field stores; private
+ * struct members stay private across modules. */
+static void test_borrows_through_values_and_privacy(OcTestCtx *ctx) {
+    /* A struct returned from a call keeps the receiver borrowed (use-after-free otherwise) */
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "import std.vec\n"
+        "struct View { s: []i64 }\n"
+        "fn wrap(s: []i64) -> View { return View { s: s } }\n"
+        "fn main() -> i32 {\n"
+        "    var v = vec.VecI64.new()\n"
+        "    let _ = v.push(7)\n"
+        "    let w = wrap(v.as_slice())\n"
+        "    v.deinit()\n"
+        "    return w.s[0] as i32\n"
+        "}\n",
+        "holds a shared borrow"));
+    /* ... also through a struct literal and a field store */
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "import std.vec\n"
+        "struct View { s: []i64 }\n"
+        "fn main() -> i32 {\n"
+        "    var v = vec.VecI64.new()\n"
+        "    var w = View { s: [] }\n"
+        "    w.s = v.as_slice()\n"
+        "    let _ = v.push(1)\n"
+        "    return w.s.len as i32\n"
+        "}\n",
+        "holds a shared borrow"));
+    /* Argument borrowed from the mutably borrowed receiver in the same call */
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "import std.vec\n"
+        "fn main() -> i32 {\n"
+        "    var b = vec.ByteBuf.new()\n"
+        "    let _ = b.push_str(b.as_str())\n"
+        "    return 0\n"
+        "}\n",
+        "both mutably and immutably in the same call"));
+    /* A borrow of a local returned inside a struct */
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "struct View { s: []i64 }\n"
+        "fn wrap(s: []i64) -> View { return View { s: s } }\n"
+        "fn make() -> View {\n"
+        "    var arr: [4]i64 = [1, 2, 3, 4]\n"
+        "    return wrap(arr[0..4])\n"
+        "}\n"
+        "fn main() -> i32 { return make().s[0] as i32 }\n",
+        "does not outlive function"));
+    /* Plain `self` is a by-value copy: a reference into its inline storage can't be returned */
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "struct View { s: []i64 }\n"
+        "fn wrap(s: []i64) -> View { return View { s: s } }\n"
+        "struct Buf {\n"
+        "    arr: [4]i64,\n"
+        "    pub fn view(self) -> View { return wrap(self.arr[0..4]) }\n"
+        "}\n"
+        "fn main() -> i32 {\n"
+        "    let b = Buf { arr: [1, 2, 3, 4] }\n"
+        "    return b.view().s[0] as i32\n"
+        "}\n",
+        "does not outlive function"));
+    /* Arena: reset while an allocation is in use */
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "import std.mem\n"
+        "fn main() -> i32 {\n"
+        "    with ar = mem.Arena.new(64) {\n"
+        "        if let a = ar.alloc_i64(2) {\n"
+        "            ar.reset()\n"
+        "            return a[0] as i32\n"
+        "        }\n"
+        "    }\n"
+        "    return 0\n"
+        "}\n",
+        "holds a shared borrow"));
+    /* ...while any number of allocations may be live together, and a borrow ends with its block */
+    OC_EXPECT(ctx, expect_sema_ok(
+        "import std.mem\n"
+        "import std.vec\n"
+        "fn main() -> i32 {\n"
+        "    var r: i64 = 0\n"
+        "    with ar = mem.Arena.new(64) {\n"
+        "        if let a = ar.alloc_i64(2) {\n"
+        "            if let b = ar.alloc_i64(2) {\n"
+        "                a[0] = 1\n"
+        "                b[0] = 2\n"
+        "                r = a[0] + b[0]\n"
+        "            }\n"
+        "        }\n"
+        "    }\n"
+        "    var v = vec.VecI64.new()\n"
+        "    {\n"
+        "        let s = v.as_slice()\n"
+        "        r = r + (s.len as i64)\n"
+        "    }\n"
+        "    let _ = v.push(r)\n"
+        "    v.deinit()\n"
+        "    return r as i32\n"
+        "}\n"));
+
+    /* Privacy: fields and methods without `pub` are module-private */
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "import std.vec\n"
+        "fn main() -> i32 {\n"
+        "    var v = vec.VecI64.new()\n"
+        "    v.len = 100000\n"
+        "    return 0\n"
+        "}\n",
+        "field 'len' of struct 'VecI64' is private"));
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "import std.mem\n"
+        "fn main() -> i32 {\n"
+        "    let a = mem.Arena { block: null, capacity: 99 }\n"
+        "    return 0\n"
+        "}\n",
+        "cannot construct 'Arena' outside its module"));
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "import std.mem\n"
+        "fn main() -> i32 {\n"
+        "    with ar = mem.Arena.new(64) {\n"
+        "        let _ = ar.reserve(8)\n"
+        "    }\n"
+        "    return 0\n"
+        "}\n",
+        "method 'reserve' of struct 'Arena' is private"));
 }
 
 static void test_multi_file_modules_and_visibility(OcTestCtx *ctx) {
@@ -473,10 +620,10 @@ static void test_multi_file_modules_and_visibility(OcTestCtx *ctx) {
     OC_EXPECT(ctx, write_temp_file("oc_modtest_math/vec.oct", vec_src));
     OC_EXPECT(ctx, write_temp_file("oc_modtest_main.oct", main_ok_src));
 
-    int exit_o2 = -1;
+    int exit_o1 = -1;
     OC_EXPECT(ctx, build_and_run_program("multifile", "oc_modtest_main.oct", NULL, 0u,
-                                         OC_OPT_O2, &exit_o2, NULL));
-    OC_EXPECT_EQ_U64(ctx, (uint64_t)exit_o2, 0u);
+                                         OC_OPT_O1, &exit_o1, NULL));
+    OC_EXPECT_EQ_U64(ctx, (uint64_t)exit_o1, 0u);
 
     /* Private symbol access must be rejected */
     OC_EXPECT(ctx, expect_sema_error_contains(main_priv_src, "private"));
@@ -511,6 +658,55 @@ static void test_multi_file_modules_and_visibility(OcTestCtx *ctx) {
     remove("oc_modtest_main.oct");
     remove("oc_modtest_math/vec.oct");
     (void)OC_RMDIR("oc_modtest_math");
+}
+
+/* The same file reached through a relative path (importer-relative) and through an
+ * absolute `-I` search path must load as ONE module with ONE set of types. */
+static void test_module_identity_across_paths(OcTestCtx *ctx) {
+    (void)OC_MKDIR("oc_modid");
+    (void)OC_MKDIR("oc_modid/lib");
+
+    OC_EXPECT(ctx, write_temp_file("oc_modid/lib/shape.oct",
+        "pub struct Box {\n"
+        "    v: i64,\n"
+        "    pub fn new(v: i64) -> Box { return Box { v: v } }\n"
+        "    pub fn inc(mut self) { self.v += 1 }\n"
+        "    pub fn get(self) -> i64 { return self.v }\n"
+        "}\n"));
+    /* Resolves `lib.shape` via the absolute search path (not importer-relative) */
+    OC_EXPECT(ctx, write_temp_file("oc_modid/lib/user.oct",
+        "import lib.shape as shape\n"
+        "pub fn bump(b: *mut shape.Box) { b.inc() }\n"));
+    /* Resolves `lib.shape` importer-relative, i.e. through a relative path */
+    OC_EXPECT(ctx, write_temp_file("oc_modid/main.oct",
+        "import lib.shape as shape\n"
+        "import lib.user as user\n"
+        "fn main() -> i32 {\n"
+        "    var b = shape.Box.new(41)\n"
+        "    user.bump(&mut b)\n"
+        "    if b.get() != 42 { return 1 }\n"
+        "    return 0\n"
+        "}\n"));
+
+    char *abs_main = oc_fs_canonical_path("oc_modid/main.oct");
+    OC_EXPECT(ctx, abs_main != NULL);
+    if (abs_main != NULL) {
+        size_t n = strlen(abs_main);
+        while (n > 0 && abs_main[n - 1u] != '/' && abs_main[n - 1u] != '\\') n--;
+        if (n > 0) abs_main[n - 1u] = '\0'; /* absolute directory of main.oct */
+        const char *spaths[1] = { abs_main };
+        int exit_code = -1;
+        OC_EXPECT(ctx, build_and_run_program("modid", "oc_modid/main.oct", spaths, 1u,
+                                             OC_OPT_O0, &exit_code, NULL));
+        OC_EXPECT_EQ_U64(ctx, (uint64_t)exit_code, 0u);
+        free(abs_main);
+    }
+
+    remove("oc_modid/main.oct");
+    remove("oc_modid/lib/user.oct");
+    remove("oc_modid/lib/shape.oct");
+    (void)OC_RMDIR("oc_modid/lib");
+    (void)OC_RMDIR("oc_modid");
 }
 
 static void test_std_library_e2e(OcTestCtx *ctx) {
@@ -614,7 +810,7 @@ static void test_std_library_e2e(OcTestCtx *ctx) {
     const char *spaths[1] = { OC_SOURCE_DIR };
 
     for (int level = 0; level < 2; level++) {
-        OcOptLevel opt = (level == 0) ? OC_OPT_O0 : OC_OPT_O2;
+        OcOptLevel opt = (level == 0) ? OC_OPT_O0 : OC_OPT_O1;
         int exit_code = -1;
         OcStrBuf out;
         oc_strbuf_init(&out);
@@ -640,5 +836,7 @@ void oc_register_module_tests(OcTestCtx *ctx) {
     oc_run_test(ctx, "modules.scoped_with_deinit_e2e", test_scoped_with_deinit_e2e);
     oc_run_test(ctx, "modules.c_ffi_e2e", test_c_ffi_e2e);
     oc_run_test(ctx, "modules.multi_file_and_visibility", test_multi_file_modules_and_visibility);
+    oc_run_test(ctx, "modules.borrows_through_values_and_privacy", test_borrows_through_values_and_privacy);
+    oc_run_test(ctx, "modules.module_identity_across_paths", test_module_identity_across_paths);
     oc_run_test(ctx, "modules.std_library_e2e", test_std_library_e2e);
 }

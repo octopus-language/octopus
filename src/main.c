@@ -14,7 +14,6 @@
 #include "ir/ir_lower.h"
 #include "ir/ir_opt.h"
 #include "sema/sema.h"
-#include "tools/fmt.h"
 #include "tools/test_runner.h"
 
 #include <inttypes.h>
@@ -52,7 +51,7 @@ static void print_usage(FILE *stream) {
             "Options:\n"
             "  -o <path>           Write output binary, object (-c), or assembly (-S) to <path>\n"
             "  -I <dir>            Add a module import search directory (repeatable)\n"
-            "  -O0, -O1, -O2       Set optimization level (default: -O0)\n"
+            "  -O0, -O1            Set optimization level (default: -O0)\n"
             "  -c                  Emit native object file (.obj / .o) without linking\n"
             "  -S                  Emit x86-64 assembly (.s) instead of linking a binary\n"
             "  -g                  Emit debug line information\n"
@@ -138,9 +137,10 @@ static bool parse_args(int argc, char **argv, OcCliOptions *opts, OcDiagEngine *
             opts->opt_level = OC_OPT_O1;
             continue;
         }
-        if (strcmp(arg, "-O2") == 0) {
-            opts->opt_level = OC_OPT_O2;
-            continue;
+        if (strncmp(arg, "-O", 2u) == 0) {
+            oc_diag_report(diag, OC_DIAG_ERROR, NULL, oc_span_make(0, 0),
+                           "unsupported optimization level '%s' (available: -O0, -O1)", arg);
+            return false;
         }
         if (strcmp(arg, "-o") == 0) {
             if (i + 1 >= argc) {
@@ -191,9 +191,6 @@ static bool parse_args(int argc, char **argv, OcCliOptions *opts, OcDiagEngine *
 }
 
 int main(int argc, char **argv) {
-    if (argc >= 2 && strcmp(argv[1], "fmt") == 0) {
-        return oc_cmd_fmt(argc - 2, argv + 2);
-    }
     if (argc >= 2 && strcmp(argv[1], "test") == 0) {
         return oc_cmd_test(argc - 2, argv + 2);
     }

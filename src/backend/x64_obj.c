@@ -440,12 +440,12 @@ static void emit_modrm_mem(AsmState *st, uint8_t reg_field, const AsmOp *mem) {
     }
 
     if (need_sib) {
-        bb_u8(b, (uint8_t)((mod << 6u) | ((reg_field & 7u) << 3u) | 4u));
+        bb_u8(b, (uint8_t)(((unsigned)mod << 6u) | ((reg_field & 7u) << 3u) | 4u));
         uint8_t sc = (mem->scale == 8u) ? 3u : (mem->scale == 4u) ? 2u : (mem->scale == 2u) ? 1u : 0u;
         uint8_t idx = mem->has_index ? (mem->index_reg & 7u) : 4u;
-        bb_u8(b, (uint8_t)((sc << 6u) | (idx << 3u) | (base & 7u)));
+        bb_u8(b, (uint8_t)(((unsigned)sc << 6u) | ((unsigned)idx << 3u) | (base & 7u)));
     } else {
-        bb_u8(b, (uint8_t)((mod << 6u) | ((reg_field & 7u) << 3u) | (base & 7u)));
+        bb_u8(b, (uint8_t)(((unsigned)mod << 6u) | ((reg_field & 7u) << 3u) | (base & 7u)));
     }
 
     if (!mem->has_base || mod == 2u) {
@@ -471,7 +471,7 @@ static bool encode_alu_op(AsmState *st, uint8_t alu_idx, const AsmOp *dst, const
         if (w == 2u) bb_u8(b, 0x66u);
         bool force = (w == 1u && (dst->reg >= 4u || src->reg >= 4u));
         emit_rex(b, w == 8u, src->reg >= 8u, false, dst->reg >= 8u, force);
-        bb_u8(b, (uint8_t)((alu_idx << 3u) | (w == 1u ? 0u : 1u)));
+        bb_u8(b, (uint8_t)(((unsigned)alu_idx << 3u) | (w == 1u ? 0u : 1u)));
         emit_modrm_rr(b, src->reg, dst->reg);
         return true;
     }
@@ -519,7 +519,7 @@ static bool encode_alu_op(AsmState *st, uint8_t alu_idx, const AsmOp *dst, const
         uint8_t w = dst->width;
         if (w == 2u) bb_u8(b, 0x66u);
         emit_rex_for_mem(b, w == 8u, dst->reg, src, false);
-        bb_u8(b, (uint8_t)((alu_idx << 3u) | (w == 1u ? 2u : 3u)));
+        bb_u8(b, (uint8_t)(((unsigned)alu_idx << 3u) | (w == 1u ? 2u : 3u)));
         emit_modrm_mem(st, dst->reg, src);
         return true;
     }
@@ -580,7 +580,9 @@ static bool encode_instruction(AsmState *st, OcStr mnem, const AsmOp *ops, size_
         static const struct { const char *name; uint8_t cc; } jccs[] = {
             { "je",  0x84u }, { "jz",  0x84u }, { "jne", 0x85u }, { "jnz", 0x85u },
             { "jb",  0x82u }, { "jae", 0x83u }, { "jbe", 0x86u }, { "ja",  0x87u },
-            { "jl",  0x8Cu }, { "jge", 0x8Du }, { "jle", 0x8Eu }, { "jg",  0x8Fu }
+            { "jl",  0x8Cu }, { "jge", 0x8Du }, { "jle", 0x8Eu }, { "jg",  0x8Fu },
+            { "jo",  0x80u }, { "jno", 0x81u }, { "jc",  0x82u }, { "jnc", 0x83u },
+            { "js",  0x88u }, { "jns", 0x89u }
         };
         for (size_t i = 0; i < OC_ARRAY_LEN(jccs); i++) {
             if (oc_str_eq_cstr(mnem, jccs[i].name)) {
@@ -614,11 +616,12 @@ static bool encode_instruction(AsmState *st, OcStr mnem, const AsmOp *ops, size_
         }
     }
 
-    /* Unary GPR: neg, not, idiv, div */
+    /* Unary GPR: neg, not, mul, idiv, div */
     if (nops == 1u && ops[0].kind == OP_GPR) {
         uint8_t ext = 255u;
         if (oc_str_eq_cstr(mnem, "not")) ext = 2u;
         else if (oc_str_eq_cstr(mnem, "neg")) ext = 3u;
+        else if (oc_str_eq_cstr(mnem, "mul")) ext = 4u;
         else if (oc_str_eq_cstr(mnem, "div")) ext = 6u;
         else if (oc_str_eq_cstr(mnem, "idiv")) ext = 7u;
         if (ext != 255u) {
@@ -833,9 +836,11 @@ static bool encode_instruction(AsmState *st, OcStr mnem, const AsmOp *ops, size_
 
     /* SSE2 scalar & packed instructions */
     if (nops == 2u) {
-        /* movss / movsd / movdqu */
-        if (oc_str_eq_cstr(mnem, "movss") || oc_str_eq_cstr(mnem, "movsd") || oc_str_eq_cstr(mnem, "movdqu")) {
-            uint8_t pfx = oc_str_eq_cstr(mnem, "movsd") ? 0xF2u : 0xF3u;
+        /* movss / movsd / movdqu / movupd */
+        if (oc_str_eq_cstr(mnem, "movss") || oc_str_eq_cstr(mnem, "movsd") ||
+            oc_str_eq_cstr(mnem, "movdqu") || oc_str_eq_cstr(mnem, "movupd")) {
+            uint8_t pfx = oc_str_eq_cstr(mnem, "movsd") ? 0xF2u
+                        : oc_str_eq_cstr(mnem, "movupd") ? 0x66u : 0xF3u;
             uint8_t op_ld = oc_str_eq_cstr(mnem, "movdqu") ? 0x6Fu : 0x10u;
             uint8_t op_st = oc_str_eq_cstr(mnem, "movdqu") ? 0x7Fu : 0x11u;
             bb_u8(b, pfx);
@@ -860,6 +865,34 @@ static bool encode_instruction(AsmState *st, OcStr mnem, const AsmOp *ops, size_
             return false;
         }
 
+        /* movd xmm, r32 / movd r32, xmm */
+        if (oc_str_eq_cstr(mnem, "movd")) {
+            bb_u8(b, 0x66u);
+            if (ops[0].kind == OP_XMM && ops[1].kind == OP_GPR) {
+                emit_rex(b, false, ops[0].reg >= 8u, false, ops[1].reg >= 8u, false);
+                bb_u8(b, 0x0Fu); bb_u8(b, 0x6Eu);
+                emit_modrm_rr(b, ops[0].reg, ops[1].reg);
+                return true;
+            }
+            if (ops[0].kind == OP_GPR && ops[1].kind == OP_XMM) {
+                emit_rex(b, false, ops[1].reg >= 8u, false, ops[0].reg >= 8u, false);
+                bb_u8(b, 0x0Fu); bb_u8(b, 0x7Eu);
+                emit_modrm_rr(b, ops[1].reg, ops[0].reg);
+                return true;
+            }
+            return false;
+        }
+
+        /* psrldq xmm, imm8 */
+        if (oc_str_eq_cstr(mnem, "psrldq") && ops[0].kind == OP_XMM && ops[1].kind == OP_IMM) {
+            bb_u8(b, 0x66u);
+            emit_rex(b, false, false, false, ops[0].reg >= 8u, false);
+            bb_u8(b, 0x0Fu); bb_u8(b, 0x73u);
+            emit_modrm_rr(b, 3u, ops[0].reg);
+            bb_u8(b, (uint8_t)ops[1].imm);
+            return true;
+        }
+
         /* General SSE2 2-op: prefix(optional) + REX + 0F + op2 + ModRM */
         static const struct { const char *name; uint8_t pfx; uint8_t op2; bool rex_w; } sse_ops[] = {
             { "addss",   0xF3u, 0x58u, false }, { "subss",   0xF3u, 0x5Cu, false },
@@ -868,8 +901,13 @@ static bool encode_instruction(AsmState *st, OcStr mnem, const AsmOp *ops, size_
             { "mulsd",   0xF2u, 0x59u, false }, { "divsd",   0xF2u, 0x5Eu, false },
             { "addps",   0x00u, 0x58u, false }, { "subps",   0x00u, 0x5Cu, false },
             { "mulps",   0x00u, 0x59u, false },
+            { "addpd",   0x66u, 0x58u, false }, { "subpd",   0x66u, 0x5Cu, false },
+            { "mulpd",   0x66u, 0x59u, false },
             { "paddd",   0x66u, 0xFEu, false }, { "psubd",   0x66u, 0xFAu, false },
+            { "pxor",    0x66u, 0xEFu, false }, { "xorps",   0x00u, 0x57u, false },
             { "xorpd",   0x66u, 0x57u, false },
+            { "movhlps", 0x00u, 0x12u, false }, { "unpcklpd",0x66u, 0x14u, false },
+            { "unpckhpd",0x66u, 0x15u, false },
             { "ucomiss", 0x00u, 0x2Eu, false }, { "ucomisd", 0x66u, 0x2Eu, false },
             { "cvtss2sd",0xF3u, 0x5Au, false }, { "cvtsd2ss",0xF2u, 0x5Au, false },
             { "cvtsi2ss",0xF3u, 0x2Au, true  }, { "cvtsi2sd",0xF2u, 0x2Au, true  },
@@ -895,6 +933,25 @@ static bool encode_instruction(AsmState *st, OcStr mnem, const AsmOp *ops, size_
                 }
                 return false;
             }
+        }
+    }
+
+    /* SSE2 3-operand shuffle: pshufd / shufps */
+    if (nops == 3u && ops[0].kind == OP_XMM && ops[1].kind == OP_XMM && ops[2].kind == OP_IMM) {
+        if (oc_str_eq_cstr(mnem, "pshufd")) {
+            bb_u8(b, 0x66u);
+            emit_rex(b, false, ops[0].reg >= 8u, false, ops[1].reg >= 8u, false);
+            bb_u8(b, 0x0Fu); bb_u8(b, 0x70u);
+            emit_modrm_rr(b, ops[0].reg, ops[1].reg);
+            bb_u8(b, (uint8_t)ops[2].imm);
+            return true;
+        }
+        if (oc_str_eq_cstr(mnem, "shufps")) {
+            emit_rex(b, false, ops[0].reg >= 8u, false, ops[1].reg >= 8u, false);
+            bb_u8(b, 0x0Fu); bb_u8(b, 0xC6u);
+            emit_modrm_rr(b, ops[0].reg, ops[1].reg);
+            bb_u8(b, (uint8_t)ops[2].imm);
+            return true;
         }
     }
 
@@ -1039,6 +1096,16 @@ static bool parse_and_assemble_line(AsmState *st, OcStr line) {
         }
         if (pos < rest.len && rest.data[pos] == ',') pos++;
     }
+    if (pos < rest.len) {
+        /* More operands than any supported x86-64 form takes: never drop them silently */
+        if (st->diag != NULL) {
+            oc_diag_report(st->diag, OC_DIAG_ERROR, NULL, oc_span_make(0, 0),
+                           "internal x86-64 encoder: too many operands in '" OC_STR_FMT "'",
+                           OC_STR_ARG(line));
+        }
+        st->had_error = true;
+        return false;
+    }
 
     if (!encode_instruction(st, mnem, ops, nops)) {
         if (st->diag != NULL) {
@@ -1150,13 +1217,15 @@ static bool write_coff_x64(AsmState *st, const char *obj_path) {
     }
 
     /* Compute layout offsets */
+    bool reloc_ovfl = (reloc_count >= 0xFFFFu);
+    size_t stored_relocs = reloc_ovfl ? (reloc_count + 1u) : reloc_count;
     uint32_t hdr_size = 20u + (uint32_t)num_sections * 40u;
     uint32_t text_off = hdr_size;
     uint32_t text_sz = (uint32_t)st->text.len;
     uint32_t rodata_off = text_off + text_sz;
     uint32_t rodata_sz = (uint32_t)st->rodata.len;
     uint32_t reloc_off = rodata_off + rodata_sz;
-    uint32_t symtab_off = reloc_off + (uint32_t)(reloc_count * 10u);
+    uint32_t symtab_off = reloc_off + (uint32_t)(stored_relocs * 10u);
 
     ByteBuf out;
     bb_init(&out);
@@ -1178,9 +1247,9 @@ static bool write_coff_x64(AsmState *st, const char *obj_path) {
     bb_u32(&out, text_sz > 0 ? text_off : 0u);
     bb_u32(&out, reloc_count > 0 ? reloc_off : 0u);
     bb_u32(&out, 0u);
-    bb_u16(&out, (uint16_t)reloc_count);
+    bb_u16(&out, reloc_ovfl ? 0xFFFFu : (uint16_t)reloc_count);
     bb_u16(&out, 0u);
-    bb_u32(&out, 0x60500020u); /* CODE | EXECUTE | READ | ALIGN_16BYTES */
+    bb_u32(&out, 0x60500020u | (reloc_ovfl ? 0x01000000u : 0u)); /* CODE | EXECUTE | READ | ALIGN_16BYTES [+ NRELOC_OVFL] */
 
     /* Section 2: .rdata (40 bytes) */
     if (has_rodata) {
@@ -1203,6 +1272,11 @@ static bool write_coff_x64(AsmState *st, const char *obj_path) {
     }
 
     /* Relocations */
+    if (reloc_ovfl) {
+        bb_u32(&out, (uint32_t)stored_relocs);
+        bb_u32(&out, 0u);
+        bb_u16(&out, 0u);
+    }
     for (size_t i = 0; i < reloc_count; i++) {
         bb_u32(&out, relocs[i].va);
         bb_u32(&out, relocs[i].sym);
@@ -1258,7 +1332,7 @@ static void elf_emit_shdr(ByteBuf *out, uint32_t name, uint32_t type, uint64_t f
 static void elf_emit_sym(ByteBuf *out, uint32_t name, uint8_t bind, uint8_t type,
                          uint16_t shndx, uint64_t val, uint64_t size) {
     bb_u32(out, name);
-    bb_u8(out, (uint8_t)((bind << 4u) | (type & 0xFu)));
+    bb_u8(out, (uint8_t)(((unsigned)bind << 4u) | (type & 0xFu)));
     bb_u8(out, 0u);
     bb_u16(out, shndx);
     bb_u64(out, val);

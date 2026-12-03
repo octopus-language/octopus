@@ -848,7 +848,9 @@ static void pass2_resolve_signatures(OcSemaCtx *ctx) {
                             .name = af->name.name,
                             .span = af->span,
                             .type = oc_sema_resolve_type(ctx, af->type),
-                            .offset = 0
+                            .offset = 0,
+                            /* C-layout `extern struct` fields are always public */
+                            .is_pub = af->is_pub || item->as.struct_decl.is_extern
                         };
                     }
                 }
@@ -993,6 +995,45 @@ static void pass2_resolve_signatures(OcSemaCtx *ctx) {
     }
 }
 
+#define OC_BODY_IN_PROGRESS ((const void *)&oc_body_state_tags[0])
+#define OC_BODY_DONE        ((const void *)&oc_body_state_tags[1])
+static const char oc_body_state_tags[2] = { 0, 0 };
+
+bool oc_sema_ensure_fn_body_checked(OcSemaCtx *ctx, const OcItem *fn_item, OcType *fn_type,
+                                    OcStructInfo *owner_struct) {
+    if (fn_item == NULL || fn_type == NULL || fn_type->kind != OC_TY_FN) return true;
+    const void *state = oc_ptrmap_get(ctx->body_state, fn_item);
+    if (state == OC_BODY_DONE) return true;
+    if (state == OC_BODY_IN_PROGRESS) return false;
+    oc_ptrmap_put(ctx->body_state, &ctx->res->arena, fn_item, OC_BODY_IN_PROGRESS);
+
+    /* Check with a clean per-function state at module scope, then restore the caller's */
+    OcSemaCtx saved = *ctx;
+    ctx->scope = ctx->cur_module_scope;
+    ctx->locals = NULL;
+    ctx->local_count = 0;
+    ctx->local_cap = 0;
+    oc_flow_init(&ctx->flow);
+    ctx->loop_stack = NULL;
+    ctx->loop_stack_count = 0;
+    ctx->loop_stack_cap = 0;
+
+    oc_sema_check_fn_body(ctx, fn_item, fn_type, owner_struct);
+
+    bool nested_error = ctx->had_error;
+    oc_flow_free(&ctx->flow);
+    free(ctx->locals);
+    for (size_t i = 0; i < ctx->loop_stack_count; i++) {
+        oc_flow_free(&ctx->loop_stack[i].break_flow);
+    }
+    free(ctx->loop_stack);
+    *ctx = saved;
+    ctx->had_error = ctx->had_error || nested_error;
+
+    oc_ptrmap_put(ctx->body_state, &ctx->res->arena, fn_item, OC_BODY_DONE);
+    return true;
+}
+
 static void pass3_check_bodies(OcSemaCtx *ctx) {
     for (size_t i = 0; i < ctx->mod->item_count; i++) {
         const OcItem *item = ctx->mod->items[i];
@@ -1002,7 +1043,7 @@ static void pass3_check_bodies(OcSemaCtx *ctx) {
                 sym->type->kind != OC_TY_FN) {
                 continue;
             }
-            oc_sema_check_fn_body(ctx, item, sym->type, NULL);
+            (void)oc_sema_ensure_fn_body_checked(ctx, item, sym->type, NULL);
         } else if (item->kind == OC_ITEM_STRUCT) {
             OcSymbol *sym = oc_scope_lookup_local(ctx->cur_module_scope, item->as.struct_decl.name.name);
             if (sym == NULL || sym->item_decl != item || sym->type->kind != OC_TY_STRUCT) {
@@ -1010,7 +1051,7 @@ static void pass3_check_bodies(OcSemaCtx *ctx) {
             }
             OcStructInfo *info = sym->type->as.struct_info;
             for (size_t m = 0; m < info->method_count; m++) {
-                oc_sema_check_fn_body(ctx, info->methods[m].item, info->methods[m].fn_type, info);
+                (void)oc_sema_ensure_fn_body_checked(ctx, info->methods[m].item, info->methods[m].fn_type, info);
             }
         }
     }
@@ -1029,6 +1070,7 @@ static void init_sema_result_base(OcSemaResult *out_result, const OcModule *root
     oc_ptrmap_init(&out_result->expr_types, &out_result->arena, 512u);
     oc_ptrmap_init(&out_result->expr_symbols, &out_result->arena, 512u);
     oc_ptrmap_init(&out_result->expr_consts, &out_result->arena, 256u);
+    oc_ptrmap_init(&out_result->expr_const_strs, &out_result->arena, 64u);
     oc_ptrmap_init(&out_result->item_types, &out_result->arena, 128u);
     oc_ptrmap_init(&out_result->stmt_types, &out_result->arena, 256u);
 }
@@ -1048,6 +1090,9 @@ bool oc_sema_analyze(const OcModule *mod, OcDiagEngine *diag, OcSemaResult *out_
     ctx.res = out_result;
     ctx.cur_module_scope = out_result->module_scope;
     ctx.scope = out_result->module_scope;
+    OcPtrMap body_state;
+    oc_ptrmap_init(&body_state, &out_result->arena, 256u);
+    ctx.body_state = &body_state;
     oc_flow_init(&ctx.flow);
 
     predeclare_primitives(&ctx);
@@ -1085,6 +1130,9 @@ bool oc_sema_analyze_program(const OcProgram *prog, OcDiagEngine *diag, OcSemaRe
     ctx.prog = prog;
     ctx.diag = diag;
     ctx.res = out_result;
+    OcPtrMap body_state;
+    oc_ptrmap_init(&body_state, &out_result->arena, 256u);
+    ctx.body_state = &body_state;
     oc_flow_init(&ctx.flow);
     predeclare_primitives(&ctx);
 
@@ -1143,6 +1191,14 @@ const OcType *oc_sema_stmt_type(const OcSemaResult *res, const OcStmt *stmt) {
 bool oc_sema_expr_const_u64(const OcSemaResult *res, const OcExpr *expr, uint64_t *out_val) {
     if (res == NULL || expr == NULL) return false;
     const uint64_t *p = (const uint64_t *)oc_ptrmap_get(&res->expr_consts, expr);
+    if (p == NULL) return false;
+    if (out_val != NULL) *out_val = *p;
+    return true;
+}
+
+bool oc_sema_expr_const_str(const OcSemaResult *res, const OcExpr *expr, OcStr *out_val) {
+    if (res == NULL || expr == NULL) return false;
+    const OcStr *p = (const OcStr *)oc_ptrmap_get(&res->expr_const_strs, expr);
     if (p == NULL) return false;
     if (out_val != NULL) *out_val = *p;
     return true;

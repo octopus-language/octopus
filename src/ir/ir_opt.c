@@ -801,8 +801,11 @@ bool oc_ir_pass_const_fold_and_simplify(OcIrFn *fn, const OcTypeTable *types, Oc
 
             if (inst->op == OC_IR_NEG && oc_type_is_int(inst->type)) {
                 uint64_t c0 = 0;
-                if (is_const_int(fn, inst->op0, &c0)) {
-                    make_const_int_inplace(inst, (uint64_t)(0u - c0));
+                uint64_t neg_out = 0;
+                /* `-x` is checked: fold only when it is representable (0 - x without overflow) */
+                if (is_const_int(fn, inst->op0, &c0) &&
+                    oc_int_eval(inst->type, OC_INTOP_SUB, 0u, c0, &neg_out) == OC_INTEVAL_OK) {
+                    make_const_int_inplace(inst, neg_out);
                     any_changed = true;
                     if (stats != NULL) stats->constants_folded++;
                     continue;
@@ -940,53 +943,33 @@ bool oc_ir_pass_const_fold_and_simplify(OcIrFn *fn, const OcTypeTable *types, Oc
 
             if (!oc_type_is_int(inst->type)) continue;
 
-            /* Both operands constant integers */
+            /* Both operands constant integers: evaluate with the language's exact integer
+             * semantics. Anything that would trap at run time (overflow, division by zero,
+             * out-of-range shift) is left in place for the runtime check. */
             if (k0 && k1) {
-                bool is_signed = oc_type_is_signed_int(inst->type);
-                int64_t sa = oc_ir_opt_sext_int(inst->type, c0);
-                int64_t sb = oc_ir_opt_sext_int(inst->type, c1);
-                uint64_t ua = oc_ir_opt_mask_int(inst->type, c0);
-                uint64_t ub = oc_ir_opt_mask_int(inst->type, c1);
-                bool folded = true;
-                uint64_t out = 0;
-
+                OcIntOp iop = OC_INTOP_ADD;
+                bool foldable = true;
                 switch (inst->op) {
-                    case OC_IR_ADD:
-                    case OC_IR_WRAP_ADD: out = ua + ub; break;
-                    case OC_IR_SUB:
-                    case OC_IR_WRAP_SUB: out = ua - ub; break;
-                    case OC_IR_MUL:
-                    case OC_IR_WRAP_MUL: out = ua * ub; break;
-                    case OC_IR_DIV:
-                        if (ub == 0 || (is_signed && sa == INT64_MIN && sb == -1)) {
-                            folded = false;
-                        } else {
-                            out = is_signed ? (uint64_t)(sa / sb) : (ua / ub);
-                        }
-                        break;
-                    case OC_IR_MOD:
-                        if (ub == 0 || (is_signed && sa == INT64_MIN && sb == -1)) {
-                            folded = false;
-                        } else {
-                            out = is_signed ? (uint64_t)(sa % sb) : (ua % ub);
-                        }
-                        break;
-                    case OC_IR_BIT_AND: out = ua & ub; break;
-                    case OC_IR_BIT_OR:  out = ua | ub; break;
-                    case OC_IR_BIT_XOR: out = ua ^ ub; break;
-                    case OC_IR_SHL:
-                        if (ub < 64u) out = ua << ub;
-                        else folded = false;
-                        break;
-                    case OC_IR_SHR:
-                        if (ub < 64u) out = is_signed ? (uint64_t)(sa >> ub) : (ua >> ub);
-                        else folded = false;
-                        break;
-                    default:
-                        folded = false;
-                        break;
+                    case OC_IR_ADD:      iop = OC_INTOP_ADD; break;
+                    case OC_IR_SUB:      iop = OC_INTOP_SUB; break;
+                    case OC_IR_MUL:      iop = OC_INTOP_MUL; break;
+                    case OC_IR_WRAP_ADD: iop = OC_INTOP_WRAP_ADD; break;
+                    case OC_IR_WRAP_SUB: iop = OC_INTOP_WRAP_SUB; break;
+                    case OC_IR_WRAP_MUL: iop = OC_INTOP_WRAP_MUL; break;
+                    case OC_IR_DIV:      iop = OC_INTOP_DIV; break;
+                    case OC_IR_MOD:      iop = OC_INTOP_MOD; break;
+                    case OC_IR_BIT_AND:  iop = OC_INTOP_AND; break;
+                    case OC_IR_BIT_OR:   iop = OC_INTOP_OR; break;
+                    case OC_IR_BIT_XOR:  iop = OC_INTOP_XOR; break;
+                    case OC_IR_SHL:      iop = OC_INTOP_SHL; break;
+                    case OC_IR_SHR:      iop = OC_INTOP_SHR; break;
+                    default:             foldable = false; break;
                 }
-                if (folded) {
+                if (iop == OC_INTOP_SHL || iop == OC_INTOP_SHR) {
+                    c1 = oc_int_canonical(fn->values[inst->op1].type, c1); /* amount keeps its type */
+                }
+                uint64_t out = 0;
+                if (foldable && oc_int_eval(inst->type, iop, c0, c1, &out) == OC_INTEVAL_OK) {
                     make_const_int_inplace(inst, out);
                     any_changed = true;
                     if (stats != NULL) stats->constants_folded++;
@@ -1041,7 +1024,9 @@ bool oc_ir_pass_const_fold_and_simplify(OcIrFn *fn, const OcTypeTable *types, Oc
                         inst->is_dead = true;
                         any_changed = true;
                         if (stats != NULL) stats->algebraic_simplified++;
-                    } else if (k1 || k0) {
+                    } else if ((k1 || k0) && inst->op == OC_IR_WRAP_MUL) {
+                        /* Only the wrapping multiply may become a shift: `shl` cannot detect
+                         * the overflow that a checked `*` must trap on. */
                         uint64_t factor = k1 ? c1 : c0;
                         OcValId other = k1 ? inst->op0 : inst->op1;
                         uint64_t shift = 0;
@@ -1223,6 +1208,32 @@ static void strip_branch_arg_at(OcIrBranch *br, size_t idx) {
     br->arg_count--;
 }
 
+/* An unused instruction whose runtime check could still fail (checked overflow, signed
+ * MIN / -1, out-of-range shift) is not dead: removing it would make a program panic at
+ * -O0 but not at -O1. Constant operands that provably pass are folded away earlier. */
+static bool inst_may_trap(const OcIrFn *fn, const OcIrInst *inst) {
+    if (inst->type == NULL || !oc_type_is_int(inst->type)) return false;
+    uint64_t c = 0;
+    uint64_t dummy = 0;
+    switch (inst->op) {
+        case OC_IR_ADD:
+        case OC_IR_SUB:
+        case OC_IR_MUL:
+        case OC_IR_NEG:
+            return true;
+        case OC_IR_DIV:
+            if (!oc_type_is_signed_int(inst->type)) return false; /* zero divisor: separate check */
+            return !(is_const_int(fn, inst->op1, &c) && oc_ir_opt_sext_int(inst->type, c) != -1);
+        case OC_IR_SHL:
+        case OC_IR_SHR:
+            return !(is_const_int(fn, inst->op1, &c) &&
+                     oc_int_eval(inst->type, OC_INTOP_SHL, 0u,
+                                 oc_int_canonical(fn->values[inst->op1].type, c), &dummy) == OC_INTEVAL_OK);
+        default:
+            return false;
+    }
+}
+
 bool oc_ir_pass_dce(OcIrFn *fn, OcIrOptStats *stats) {
     if (fn == NULL || fn->is_extern || fn->block_count == 0 || fn->val_count == 0) {
         return false;
@@ -1243,7 +1254,7 @@ bool oc_ir_pass_dce(OcIrFn *fn, OcIrOptStats *stats) {
             if (blk->removed) continue;
             for (size_t i = 0; i < blk->inst_count; i++) {
                 OcIrInst *inst = &blk->insts[i];
-                if (inst->is_dead || oc_ir_op_has_side_effects(inst->op)) continue;
+                if (inst->is_dead || oc_ir_op_has_side_effects(inst->op) || inst_may_trap(fn, inst)) continue;
                 if (inst->result != OC_VAL_INVALID && uses[inst->result] == 0u) {
                     inst->is_dead = true;
                     changed = true;
@@ -1494,79 +1505,17 @@ static bool run_tier1_cleanup(OcIrFn *fn, const OcTypeTable *types, OcIrOptStats
     return any;
 }
 
-static bool run_tier2_passes(OcIrFn *fn, const OcTypeTable *types,
-                             OcIrOptStats *stats, OcDiagEngine *verify_diag) {
-    if (oc_ir_pass_sroa(fn, stats)) {
-        oc_ir_pass_mem2reg(fn, stats);
-        run_tier1_cleanup(fn, types, stats);
-    }
-    if (verify_diag != NULL && !oc_ir_verify_fn(fn, verify_diag)) return false;
-
-    if (oc_ir_pass_tco(fn, stats)) {
-        oc_ir_pass_cfg_simplify(fn, stats);
-    }
-    if (verify_diag != NULL && !oc_ir_verify_fn(fn, verify_diag)) return false;
-
-    if (oc_ir_pass_escape_stack_promote(fn, types, stats)) {
-        run_tier1_cleanup(fn, types, stats);
-    }
-    if (verify_diag != NULL && !oc_ir_verify_fn(fn, verify_diag)) return false;
-
-    if (oc_ir_pass_sccp(fn, types, stats)) {
-        run_tier1_cleanup(fn, types, stats);
-    }
-    if (verify_diag != NULL && !oc_ir_verify_fn(fn, verify_diag)) return false;
-
-    if (oc_ir_pass_gvn(fn, stats)) {
-        run_tier1_cleanup(fn, types, stats);
-    }
-    if (verify_diag != NULL && !oc_ir_verify_fn(fn, verify_diag)) return false;
-
-    if (oc_ir_pass_licm(fn, stats)) {
-        run_tier1_cleanup(fn, types, stats);
-    }
-    if (verify_diag != NULL && !oc_ir_verify_fn(fn, verify_diag)) return false;
-
-    if (oc_ir_pass_iv_simplify(fn, stats)) {
-        run_tier1_cleanup(fn, types, stats);
-    }
-    if (verify_diag != NULL && !oc_ir_verify_fn(fn, verify_diag)) return false;
-
-    if (oc_ir_pass_value_range(fn, stats)) {
-        oc_ir_pass_dce(fn, stats);
-        oc_ir_pass_cfg_simplify(fn, stats);
-    }
-    if (verify_diag != NULL && !oc_ir_verify_fn(fn, verify_diag)) return false;
-
-    if (oc_ir_pass_auto_vectorize(fn, stats)) {
-        oc_ir_pass_dce(fn, stats);
-        oc_ir_pass_cfg_simplify(fn, stats);
-    }
-    if (verify_diag != NULL && !oc_ir_verify_fn(fn, verify_diag)) return false;
-
-    return true;
-}
-
 bool oc_ir_optimize_fn(OcIrFn *fn, const OcTypeTable *types, OcOptLevel level,
                        OcIrOptStats *stats, OcDiagEngine *verify_diag) {
     if (fn == NULL || fn->is_extern || level == OC_OPT_O0) {
         return true;
     }
 
-    /* Tier 1 (-O1 and above) */
-    if (level >= OC_OPT_O2) {
-        oc_ir_pass_sroa(fn, stats);
-    }
     oc_ir_pass_mem2reg(fn, stats);
     if (verify_diag != NULL && !oc_ir_verify_fn(fn, verify_diag)) return false;
 
     run_tier1_cleanup(fn, types, stats);
     if (verify_diag != NULL && !oc_ir_verify_fn(fn, verify_diag)) return false;
-
-    /* Tier 2 (-O2) */
-    if (level >= OC_OPT_O2) {
-        if (!run_tier2_passes(fn, types, stats, verify_diag)) return false;
-    }
 
     return true;
 }
@@ -1578,20 +1527,6 @@ bool oc_ir_optimize_module(OcIrModule *mod, OcOptLevel level,
     for (size_t i = 0; i < mod->fn_count; i++) {
         if (!oc_ir_optimize_fn(mod->fns[i], mod->types, level, stats, verify_diag)) {
             ok = false;
-        }
-    }
-    if (ok && level >= OC_OPT_O2) {
-        if (oc_ir_pass_inline(mod, stats)) {
-            for (size_t i = 0; i < mod->fn_count; i++) {
-                OcIrFn *fn = mod->fns[i];
-                if (fn->is_extern) continue;
-                oc_ir_pass_sroa(fn, stats);
-                oc_ir_pass_mem2reg(fn, stats);
-                run_tier1_cleanup(fn, mod->types, stats);
-                if (!run_tier2_passes(fn, mod->types, stats, verify_diag)) {
-                    ok = false;
-                }
-            }
         }
     }
     return ok;

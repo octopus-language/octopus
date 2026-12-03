@@ -61,13 +61,109 @@ OcRefOrigin oc_origin_none(void) {
     };
 }
 
-OcRefOrigin oc_origin_merge(OcRefOrigin a, OcRefOrigin b) {
-    if (!a.is_local) return b;
-    if (!b.is_local) return a;
-    return a.scope_depth >= b.scope_depth ? a : b;
+/* --- Loans --- */
+
+static bool has_mut_ref_depth(const OcType *t, uint32_t depth) {
+    if (t == NULL || depth > 32u) return false;
+    switch (t->kind) {
+        case OC_TY_PTR:
+        case OC_TY_MANY_PTR:
+        case OC_TY_SLICE:
+            return t->as.ptr.is_mut || has_mut_ref_depth(t->as.ptr.elem, depth + 1u);
+        case OC_TY_ARRAY:
+            return has_mut_ref_depth(t->as.array.elem, depth + 1u);
+        case OC_TY_OPTIONAL:
+            return has_mut_ref_depth(t->as.optional.inner, depth + 1u);
+        case OC_TY_ERROR_UNION:
+            return has_mut_ref_depth(t->as.error_union.ok_type, depth + 1u);
+        case OC_TY_STRUCT:
+            for (size_t i = 0; i < t->as.struct_info->field_count; i++) {
+                if (has_mut_ref_depth(t->as.struct_info->fields[i].type, depth + 1u)) return true;
+            }
+            return false;
+        case OC_TY_ENUM:
+            for (size_t i = 0; i < t->as.enum_info->variant_count; i++) {
+                for (size_t j = 0; j < t->as.enum_info->variants[i].payload_count; j++) {
+                    if (has_mut_ref_depth(t->as.enum_info->variants[i].payload_types[j], depth + 1u)) return true;
+                }
+            }
+            return false;
+        default:
+            return false;
+    }
 }
 
-void oc_flow_merge(OcFlowState *dst, const OcFlowState *a, const OcFlowState *b) {
+bool oc_type_has_mut_ref(const OcType *t) {
+    return has_mut_ref_depth(t, 0u);
+}
+
+static bool loan_same(const OcLoan *a, const OcLoan *b) {
+    return a->root_id == b->root_id && a->is_mut == b->is_mut && a->is_storage == b->is_storage &&
+           a->has_field == b->has_field &&
+           (!a->has_field || oc_str_eq(a->field, b->field));
+}
+
+static bool loans_contain(const OcLoan *list, const OcLoan *l) {
+    for (; list != NULL; list = list->next) {
+        if (loan_same(list, l)) return true;
+    }
+    return false;
+}
+
+const OcLoan *oc_loans_merge(OcSemaCtx *ctx, const OcLoan *a, const OcLoan *b) {
+    if (a == NULL || a == b) return b;
+    if (b == NULL) return a;
+    const OcLoan *out = b;
+    for (const OcLoan *l = a; l != NULL; l = l->next) {
+        if (loans_contain(out, l)) continue;
+        OcLoan *n = OC_ARENA_NEW(&ctx->res->arena, OcLoan);
+        OC_ASSERT(n != NULL);
+        *n = *l;
+        n->next = out;
+        out = n;
+    }
+    return out;
+}
+
+const OcLoan *oc_loans_add(OcSemaCtx *ctx, const OcLoan *list, const OcSymbol *root, bool is_mut,
+                           bool is_storage, bool has_field, OcStr field, OcSpan span) {
+    if (root == NULL || root->local_id == UINT32_MAX) return list;
+    OcLoan probe = { .root_id = root->local_id, .is_mut = is_mut, .is_storage = is_storage, .has_field = has_field,
+                     .field = field, .span = span, .next = NULL };
+    if (loans_contain(list, &probe)) return list;
+    OcLoan *n = OC_ARENA_NEW(&ctx->res->arena, OcLoan);
+    OC_ASSERT(n != NULL);
+    *n = probe;
+    n->next = list;
+    return n;
+}
+
+const OcLoan *oc_value_loans(OcSemaCtx *ctx, OcRefOrigin o, const OcType *ty, OcSpan span) {
+    if (ty != NULL && !oc_type_can_hold_ref(ty)) return NULL;
+    const OcLoan *out = o.loans;
+    if (o.is_local && o.local != NULL) {
+        /* A loan already recorded on this root (e.g. by a method call, with the method's
+         * own `self` / `mut self` mutability) is more precise than the value's type */
+        for (const OcLoan *l = out; l != NULL; l = l->next) {
+            if (l->root_id == o.local->local_id) return out;
+        }
+        out = oc_loans_add(ctx, out, o.local, oc_type_has_mut_ref(ty), true, o.has_field, o.field_name, span);
+    }
+    return out;
+}
+
+OcRefOrigin oc_origin_merge(OcSemaCtx *ctx, OcRefOrigin a, OcRefOrigin b) {
+    OcRefOrigin r = !a.is_local ? b : (!b.is_local ? a : (a.scope_depth >= b.scope_depth ? a : b));
+    /* The root that is not kept as the direct origin stays tracked as a loan */
+    const OcLoan *la = a.loans;
+    const OcLoan *lb = b.loans;
+    if (a.is_local && a.local != r.local) la = oc_loans_add(ctx, la, a.local, true, true, a.has_field, a.field_name, a.local->span);
+    if (b.is_local && b.local != r.local) lb = oc_loans_add(ctx, lb, b.local, true, true, b.has_field, b.field_name, b.local->span);
+    r.loans = oc_loans_merge(ctx, la, lb);
+    return r;
+}
+
+void oc_flow_merge(OcSemaCtx *ctx, OcFlowState *dst, const OcFlowState *a, const OcFlowState *b) {
     if (a->terminated && !b->terminated) {
         oc_flow_copy(dst, b);
         return;
@@ -108,7 +204,7 @@ void oc_flow_merge(OcFlowState *dst, const OcFlowState *a, const OcFlowState *b)
             m.narrowed_type = fa.narrowed_type;
         }
 
-        m.origin = oc_origin_merge(fa.origin, fb.origin);
+        m.origin = oc_origin_merge(ctx, fa.origin, fb.origin);
 
         if (fa.holds_borrow && fb.holds_borrow) {
             m.holds_borrow = true;
@@ -146,6 +242,7 @@ void oc_flow_release_scope_borrows(OcSemaCtx *ctx, uint32_t min_depth) {
     for (size_t i = 0; i < n; i++) {
         if (ctx->locals[i] != NULL && ctx->locals[i]->scope_depth >= min_depth) {
             ctx->flow.vars[i].holds_borrow = false;
+            ctx->flow.vars[i].origin.loans = NULL;
         }
     }
 }
@@ -155,6 +252,24 @@ void oc_flow_release_scope_borrows(OcSemaCtx *ctx, uint32_t min_depth) {
 static bool fields_overlap(bool a_has, OcStr a_field, bool b_has, OcStr b_field) {
     if (!a_has || !b_has) return true;
     return oc_str_eq(a_field, b_field);
+}
+
+/* Finds a live local (other than `root`) holding a loan on `root` that overlaps `field`;
+ * with `only_mut`, only mutable loans count. Returns the holder and sets `*out_loan`. */
+static const OcSymbol *find_loan_on(OcSemaCtx *ctx, const OcSymbol *root, bool has_field, OcStr field,
+                                    bool only_mut, const OcLoan **out_loan) {
+    size_t n = oc_min_size(ctx->flow.count, ctx->local_count);
+    for (size_t i = 0; i < n; i++) {
+        if (i == root->local_id || ctx->locals[i] == NULL) continue;
+        for (const OcLoan *l = ctx->flow.vars[i].origin.loans; l != NULL; l = l->next) {
+            if (l->root_id != root->local_id) continue;
+            if (only_mut && !l->is_mut) continue;
+            if (!fields_overlap(has_field, field, l->has_field, l->field)) continue;
+            *out_loan = l;
+            return ctx->locals[i];
+        }
+    }
+    return NULL;
 }
 
 bool oc_sema_check_borrow(OcSemaCtx *ctx, const OcSymbol *root, bool has_field, OcStr field,
@@ -192,6 +307,18 @@ bool oc_sema_check_borrow(OcSemaCtx *ctx, const OcSymbol *root, bool has_field, 
             return false;
         }
     }
+
+    const OcLoan *l = NULL;
+    const OcSymbol *holder = find_loan_on(ctx, root, has_field, field, !is_mut, &l);
+    if (holder != NULL) {
+        oc_sema_error(ctx, span,
+                      "cannot %sborrow '" OC_STR_FMT "' while '" OC_STR_FMT "' holds a %s borrow of it",
+                      is_mut ? "mutably " : "", OC_STR_ARG(root->name), OC_STR_ARG(holder->name),
+                      l->is_mut ? "mutable" : "shared");
+        oc_sema_note(ctx, l->span, "borrow of '" OC_STR_FMT "' held by '" OC_STR_FMT "' created here",
+                     OC_STR_ARG(root->name), OC_STR_ARG(holder->name));
+        return false;
+    }
     return true;
 }
 
@@ -217,7 +344,26 @@ static bool check_direct_mutation_while_borrowed(OcSemaCtx *ctx, const OcSymbol 
                      OC_STR_ARG(holder->name));
         return false;
     }
+    const OcLoan *l = NULL;
+    const OcSymbol *holder = find_loan_on(ctx, root, has_field, field, false, &l);
+    if (holder != NULL) {
+        oc_sema_error(ctx, span,
+                      "cannot modify '" OC_STR_FMT "' while borrowed by '" OC_STR_FMT "'",
+                      OC_STR_ARG(root->name), OC_STR_ARG(holder->name));
+        oc_sema_note(ctx, l->span, "borrow of '" OC_STR_FMT "' held by '" OC_STR_FMT "' created here",
+                     OC_STR_ARG(root->name), OC_STR_ARG(holder->name));
+        return false;
+    }
     return true;
+}
+
+/* Stores a value's origin in a local's flow state; its direct root also becomes a loan
+ * (typed by the local's own type), so mutation checks see it through any value shape */
+static void oc_flow_set_origin(OcSemaCtx *ctx, uint32_t id, OcRefOrigin o, OcSpan span) {
+    if (id >= ctx->flow.count) return;
+    const OcType *ty = (id < ctx->local_count && ctx->locals[id] != NULL) ? ctx->locals[id]->type : NULL;
+    o.loans = oc_value_loans(ctx, o, ty, span);
+    ctx->flow.vars[id].origin = o;
 }
 
 static void record_local_borrow(OcSemaCtx *ctx, uint32_t holder_id, const OcType *ty,
@@ -238,8 +384,34 @@ static void record_local_borrow(OcSemaCtx *ctx, uint32_t holder_id, const OcType
     ctx->flow.vars[holder_id].borrow_span = span;
 }
 
+static const OcSymbol *loan_root(const OcSemaCtx *ctx, const OcLoan *l) {
+    return l->root_id < ctx->local_count ? ctx->locals[l->root_id] : NULL;
+}
+
+/* A borrow of a pointer / slice parameter (including `mut self`, which is `*mut Self`)
+ * refers to the caller's data. By-value parameters, including plain `self`, are copies
+ * that die with the call. */
+static bool root_outlives_function(const OcSymbol *root) {
+    return (root->is_param || root->is_self) && root->type != NULL &&
+           (root->type->kind == OC_TY_PTR || root->type->kind == OC_TY_SLICE ||
+            root->type->kind == OC_TY_MANY_PTR || root->type->kind == OC_TY_STR);
+}
+
 void oc_sema_check_escape_return(OcSemaCtx *ctx, OcRefOrigin origin, OcSpan span) {
-    if (ctx->unsafe_depth > 0u || !origin.is_local || origin.local == NULL) {
+    if (ctx->unsafe_depth > 0u) return;
+    if (!origin.is_local || origin.local == NULL) {
+        for (const OcLoan *l = origin.loans; l != NULL; l = l->next) {
+            const OcSymbol *root = loan_root(ctx, l);
+            if (root == NULL || root_outlives_function(root)) continue;
+            /* A by-value parameter is a shallow copy: memory it merely refers to outlives it */
+            if ((root->is_param || root->is_self) && !l->is_storage) continue;
+            oc_sema_error(ctx, span,
+                          "returned value borrows %s '" OC_STR_FMT "', which does not outlive function '" OC_STR_FMT "'",
+                          root->is_scoped_resource ? "scoped resource" : "local variable",
+                          OC_STR_ARG(root->name), OC_STR_ARG(ctx->current_fn_name));
+            oc_sema_note(ctx, l->span, "borrow of '" OC_STR_FMT "' created here", OC_STR_ARG(root->name));
+            return;
+        }
         return;
     }
     if (origin.local->is_scoped_resource) {
@@ -261,7 +433,20 @@ void oc_sema_check_escape_return(OcSemaCtx *ctx, OcRefOrigin origin, OcSpan span
 
 void oc_sema_check_escape_assign(OcSemaCtx *ctx, uint32_t target_depth, const OcSymbol *target_sym,
                                  bool target_through_deref, OcRefOrigin rhs_origin, OcSpan span) {
-    if (ctx->unsafe_depth > 0u || !rhs_origin.is_local || rhs_origin.local == NULL) {
+    if (ctx->unsafe_depth > 0u) return;
+    if (!rhs_origin.is_local || rhs_origin.local == NULL) {
+        for (const OcLoan *l = rhs_origin.loans; l != NULL; l = l->next) {
+            const OcSymbol *root = loan_root(ctx, l);
+            if (root == NULL) continue;
+            bool escapes = target_through_deref ? !root_outlives_function(root)
+                                                : root->scope_depth > target_depth;
+            if (!escapes) continue;
+            oc_sema_error(ctx, span,
+                          "assigned value borrows '" OC_STR_FMT "', which does not live as long as the %s",
+                          OC_STR_ARG(root->name), target_through_deref ? "pointer target" : "assigned variable");
+            oc_sema_note(ctx, l->span, "borrow of '" OC_STR_FMT "' created here", OC_STR_ARG(root->name));
+            return;
+        }
         return;
     }
     if (target_through_deref) {
@@ -569,7 +754,7 @@ static void check_binding_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
                 oc_sema_check_borrow(ctx, init_info.origin.local, init_info.origin.has_field,
                                      init_info.origin.field_name, true, stmt->as.binding.init->span);
             }
-            ctx->flow.vars[id].origin = init_info.origin;
+            oc_flow_set_origin(ctx, id, init_info.origin, stmt->span);
             record_local_borrow(ctx, id, final_ty, init_info.origin, stmt->span);
             /* If initialized with a concrete non-null T for an optional ?T, start narrowed! */
             if (final_ty->kind == OC_TY_OPTIONAL &&
@@ -711,12 +896,19 @@ static void check_assign_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
     oc_sema_check_escape_assign(ctx, target_depth, li.lvalue_root,
                                 li.lvalue_through_deref, ri.origin, stmt->span);
 
+    /* Storing a borrowing value into part of a local: the local now holds those loans too */
+    if (!is_bare_ident_plain_eq && !li.lvalue_through_deref && li.lvalue_root != NULL &&
+        li.lvalue_root->local_id != UINT32_MAX && li.lvalue_root->local_id < ctx->flow.count) {
+        OcRefOrigin *ro = &ctx->flow.vars[li.lvalue_root->local_id].origin;
+        ro->loans = oc_loans_merge(ctx, ro->loans, oc_value_loans(ctx, ri.origin, expected_rhs, stmt->span));
+    }
+
     /* Update flow state for bare local variable assignment */
     if (is_bare_ident_plain_eq && li.sym != NULL && li.sym->local_id != UINT32_MAX &&
         li.sym->local_id < ctx->flow.count) {
         uint32_t id = li.sym->local_id;
         ctx->flow.vars[id].init = OC_INIT_INIT;
-        ctx->flow.vars[id].origin = ri.origin;
+        oc_flow_set_origin(ctx, id, ri.origin, stmt->span);
         record_local_borrow(ctx, id, expected_rhs, ri.origin, stmt->span);
 
         if (expected_rhs->kind == OC_TY_OPTIONAL) {
@@ -805,7 +997,7 @@ static void check_if_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
             sym->is_mut = false;
             oc_scope_insert(ctx->scope, sym);
             uint32_t bid = oc_sema_register_local(ctx, sym, OC_INIT_INIT);
-            ctx->flow.vars[bid].origin = ci.origin;
+            oc_flow_set_origin(ctx, bid, ci.origin, stmt->span);
         }
         if (stmt->as.if_stmt.then_block != NULL) {
             const OcStmt *blk = stmt->as.if_stmt.then_block;
@@ -824,7 +1016,7 @@ static void check_if_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
         }
         oc_flow_copy(&else_flow, &ctx->flow);
 
-        oc_flow_merge(&ctx->flow, &then_flow, &else_flow);
+        oc_flow_merge(ctx, &ctx->flow, &then_flow, &else_flow);
         oc_flow_free(&base_flow);
         oc_flow_free(&then_flow);
         oc_flow_free(&else_flow);
@@ -860,7 +1052,7 @@ static void check_if_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
     }
     oc_flow_copy(&else_flow, &ctx->flow);
 
-    oc_flow_merge(&ctx->flow, &then_flow, &else_flow);
+    oc_flow_merge(ctx, &ctx->flow, &then_flow, &else_flow);
 
     oc_narrow_list_free(&t_facts);
     oc_narrow_list_free(&f_facts);
@@ -897,7 +1089,7 @@ static void check_while_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
     if (track.has_break) {
         OcFlowState merged;
         oc_flow_init(&merged);
-        oc_flow_merge(&merged, &ctx->flow, &track.break_flow);
+        oc_flow_merge(ctx, &merged, &ctx->flow, &track.break_flow);
         oc_flow_copy(&ctx->flow, &merged);
         oc_flow_free(&merged);
     }
@@ -957,7 +1149,7 @@ static void check_for_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
         oc_scope_insert(ctx->scope, sym);
         uint32_t id = oc_sema_register_local(ctx, sym, OC_INIT_INIT);
         if (oc_type_can_hold_ref(elem_ty)) {
-            ctx->flow.vars[id].origin = iter_info.origin;
+            oc_flow_set_origin(ctx, id, iter_info.origin, stmt->span);
         }
     }
 
@@ -1139,7 +1331,7 @@ static void check_match_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
                                 } else {
                                     uint32_t lid = oc_sema_register_local(ctx, bsym, OC_INIT_INIT);
                                     if (oc_type_can_hold_ref(bsym->type)) {
-                                        ctx->flow.vars[lid].origin = subj.origin;
+                                        oc_flow_set_origin(ctx, lid, subj.origin, stmt->span);
                                     }
                                 }
                             }
@@ -1164,7 +1356,7 @@ static void check_match_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
                         bsym->is_mut = false;
                         oc_scope_insert(ctx->scope, bsym);
                         uint32_t lid = oc_sema_register_local(ctx, bsym, OC_INIT_INIT);
-                        ctx->flow.vars[lid].origin = subj.origin;
+                        oc_flow_set_origin(ctx, lid, subj.origin, stmt->span);
                     } else if (!oc_type_is_error(sty)) {
                         oc_sema_error(ctx, pat->span,
                                       "path pattern cannot match value of type '%s'",
@@ -1195,7 +1387,7 @@ static void check_match_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
         } else {
             OcFlowState next_m;
             oc_flow_init(&next_m);
-            oc_flow_merge(&next_m, &merged_flow, &ctx->flow);
+            oc_flow_merge(ctx, &next_m, &merged_flow, &ctx->flow);
             oc_flow_copy(&merged_flow, &next_m);
             oc_flow_free(&next_m);
         }
@@ -1248,7 +1440,7 @@ static void check_match_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
     } else if (have_merged) {
         OcFlowState next_m;
         oc_flow_init(&next_m);
-        oc_flow_merge(&next_m, &base_flow, &merged_flow);
+        oc_flow_merge(ctx, &next_m, &base_flow, &merged_flow);
         oc_flow_copy(&ctx->flow, &next_m);
         oc_flow_free(&next_m);
     } else {
@@ -1335,7 +1527,7 @@ void oc_sema_check_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
                     oc_flow_init(&cur_copy);
                     oc_flow_copy(&cur_copy, &ctx->flow);
                     cur_copy.terminated = false;
-                    oc_flow_merge(&merged, &tr->break_flow, &cur_copy);
+                    oc_flow_merge(ctx, &merged, &tr->break_flow, &cur_copy);
                     oc_flow_copy(&tr->break_flow, &merged);
                     oc_flow_free(&cur_copy);
                     oc_flow_free(&merged);
@@ -1409,7 +1601,7 @@ void oc_sema_check_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
                 sym->is_resolved = true;
                 oc_scope_insert(ctx->scope, sym);
                 uint32_t id = oc_sema_register_local(ctx, sym, OC_INIT_INIT);
-                ctx->flow.vars[id].origin = init_info.origin;
+                oc_flow_set_origin(ctx, id, init_info.origin, stmt->span);
             }
 
             if (stmt->as.with_stmt.body != NULL && stmt->as.with_stmt.body->kind == OC_STMT_BLOCK) {

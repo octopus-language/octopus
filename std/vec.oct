@@ -115,6 +115,10 @@ pub struct VecI64 {
         return false
     }
 
+    pub fn len(self) -> usize {
+        return self.len
+    }
+
     pub fn as_slice(self) -> []i64 {
         if let ptr = self.data {
             unsafe {
@@ -222,6 +226,10 @@ pub struct ByteBuf {
             return true
         }
         return false
+    }
+
+    pub fn len(self) -> usize {
+        return self.len
     }
 
     pub fn as_slice(self) -> []u8 {

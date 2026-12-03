@@ -22,8 +22,9 @@ static char *dup_cstr(const char *s) {
     return copy;
 }
 
-static char *normalize_path(const char *path) {
-    /* Convert backslashes to forward slashes and collapse simple './' and 'dir/../' */
+/* Lexically normalizes a path: forward slashes, lowercase on Windows, `.` segments
+ * dropped and `dir/..` pairs collapsed. Any number of segments is supported. */
+static char *normalize_path_lexical(const char *path) {
     size_t n = strlen(path);
     char *tmp = (char *)malloc(n + 1u);
     OC_ASSERT(tmp != NULL);
@@ -36,39 +37,35 @@ static char *normalize_path(const char *path) {
         tmp[i] = c;
     }
 
-    /* Collapse leading "./" */
-    const char *p = tmp;
-    while (p[0] == '.' && p[1] == '/') {
-        p += 2;
-    }
-
-    /* Split on '/' and collapse ".." segments */
-    const char *segs[128];
-    size_t seg_lens[128];
+    /* Segment starts and lengths; a path of n bytes has at most n/2 + 1 segments */
+    size_t seg_cap = n / 2u + 1u;
+    size_t *seg_starts = (size_t *)malloc(seg_cap * sizeof(size_t));
+    size_t *seg_lens = (size_t *)malloc(seg_cap * sizeof(size_t));
+    OC_ASSERT(seg_starts != NULL && seg_lens != NULL);
     size_t seg_count = 0;
-    bool leading_slash = (*p == '/');
-    if (leading_slash) p++;
 
-    while (*p != '\0') {
-        while (*p == '/') p++;
-        if (*p == '\0') break;
-        const char *start = p;
-        while (*p != '\0' && *p != '/') p++;
-        size_t slen = (size_t)(p - start);
-        if (slen == 1u && start[0] == '.') {
+    size_t p = 0;
+    bool leading_slash = (tmp[0] == '/');
+    while (p < n) {
+        while (p < n && tmp[p] == '/') p++;
+        if (p >= n) break;
+        size_t start = p;
+        while (p < n && tmp[p] != '/') p++;
+        size_t slen = p - start;
+        if (slen == 1u && tmp[start] == '.') {
             continue;
         }
-        if (slen == 2u && start[0] == '.' && start[1] == '.' && seg_count > 0 &&
-            !(seg_lens[seg_count - 1u] == 2u &&
-              segs[seg_count - 1u][0] == '.' && segs[seg_count - 1u][1] == '.')) {
+        bool is_dotdot = (slen == 2u && tmp[start] == '.' && tmp[start + 1u] == '.');
+        if (is_dotdot && seg_count > 0 &&
+            !(seg_lens[seg_count - 1u] == 2u && tmp[seg_starts[seg_count - 1u]] == '.' &&
+              tmp[seg_starts[seg_count - 1u] + 1u] == '.')) {
             seg_count--;
             continue;
         }
-        if (seg_count < 128u) {
-            segs[seg_count] = start;
-            seg_lens[seg_count] = slen;
-            seg_count++;
-        }
+        OC_ASSERT(seg_count < seg_cap);
+        seg_starts[seg_count] = start;
+        seg_lens[seg_count] = slen;
+        seg_count++;
     }
 
     OcStrBuf out;
@@ -76,11 +73,23 @@ static char *normalize_path(const char *path) {
     if (leading_slash) oc_strbuf_push_char(&out, '/');
     for (size_t i = 0; i < seg_count; i++) {
         if (i > 0) oc_strbuf_push_char(&out, '/');
-        oc_strbuf_push_str(&out, oc_str_from_parts(segs[i], seg_lens[i]));
+        oc_strbuf_push_str(&out, oc_str_from_parts(tmp + seg_starts[i], seg_lens[i]));
     }
     char *res = dup_cstr(oc_strbuf_cstr(&out));
     oc_strbuf_free(&out);
+    free(seg_starts);
+    free(seg_lens);
     free(tmp);
+    return res;
+}
+
+/* Module identity key: the canonical absolute path when the file exists, so that the
+ * same file reached through a relative path, an absolute `-I` path, or `..` hops is
+ * loaded exactly once. Falls back to the lexical form for unresolvable paths. */
+static char *normalize_path(const char *path) {
+    char *canon = oc_fs_canonical_path(path);
+    char *res = normalize_path_lexical(canon != NULL ? canon : path);
+    free(canon);
     return res;
 }
 

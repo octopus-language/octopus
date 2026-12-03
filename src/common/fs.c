@@ -1,10 +1,33 @@
+#if !defined(_WIN32) && !defined(_XOPEN_SOURCE)
+#define _XOPEN_SOURCE 700 /* realpath() under strict -std=c11 */
+#endif
+
 #include "common/fs.h"
 
 #include <errno.h>
+#include <limits.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* Keep offsets strictly within uint32_t so OcSpan stays compact (8 bytes) */
 #define OC_MAX_SOURCE_SIZE ((size_t)(UINT32_MAX - 1u))
+
+char *oc_fs_canonical_path(const char *path) {
+    if (path == NULL || path[0] == '\0') return NULL;
+#if defined(_WIN32)
+    char *full = _fullpath(NULL, path, 0);
+    if (full == NULL) return NULL;
+    FILE *probe = fopen(full, "rb");
+    if (probe == NULL) {
+        free(full);
+        return NULL;
+    }
+    fclose(probe);
+    return full;
+#else
+    return realpath(path, NULL);
+#endif
+}
 
 const char *oc_file_error_str(OcFileError err) {
     switch (err) {

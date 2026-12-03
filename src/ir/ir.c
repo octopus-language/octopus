@@ -19,7 +19,7 @@ static void free_inst(OcIrInst *inst) {
     oc_ir_branch_free(&inst->br_false);
 }
 
-static void free_fn(OcIrFn *fn) {
+void oc_ir_fn_free_contents(OcIrFn *fn) {
     if (fn == NULL) return;
     for (size_t b = 0; b < fn->block_count; b++) {
         OcIrBlock *blk = &fn->blocks[b];
@@ -32,12 +32,21 @@ static void free_fn(OcIrFn *fn) {
     free(fn->blocks);
     free(fn->values);
     free(fn->slots);
+    fn->blocks = NULL;
+    fn->block_count = 0;
+    fn->block_cap = 0;
+    fn->values = NULL;
+    fn->val_count = 0;
+    fn->val_cap = 0;
+    fn->slots = NULL;
+    fn->slot_count = 0;
+    fn->slot_cap = 0;
 }
 
 void oc_ir_module_destroy(OcIrModule *mod) {
     if (mod == NULL) return;
     for (size_t i = 0; i < mod->fn_count; i++) {
-        free_fn(mod->fns[i]);
+        oc_ir_fn_free_contents(mod->fns[i]);
     }
     free(mod->fns);
     oc_arena_destroy(&mod->arena);
@@ -475,7 +484,6 @@ const char *oc_ir_op_name(OcIrOp op) {
         case OC_IR_BOUNDS_CHECK:   return "bounds_check";
         case OC_IR_NULL_CHECK:     return "null_check";
         case OC_IR_DIV_ZERO_CHECK: return "div_zero_check";
-        case OC_IR_SIMD_BINOP:     return "simd.binop";
         case OC_IR_CALL:           return "call";
         case OC_IR_CALL_INDIRECT:  return "call.ind";
         case OC_IR_BR:             return "br";
@@ -553,14 +561,6 @@ static void format_inst(const OcIrInst *inst, OcStrBuf *out) {
             break;
         case OC_IR_ERR_FAIL:
             oc_strbuf_push_fmt(out, " tag=%" PRIu32, inst->field_idx);
-            break;
-        case OC_IR_SIMD_BINOP:
-            oc_strbuf_push_fmt(out, " %s(", oc_ir_op_name((OcIrOp)inst->imm_u64));
-            for (size_t i = 0; i < inst->arg_count; i++) {
-                if (i > 0) oc_strbuf_push_cstr(out, ", ");
-                oc_strbuf_push_fmt(out, "v%" PRIu32, inst->args[i]);
-            }
-            oc_strbuf_push_char(out, ')');
             break;
         case OC_IR_CALL:
             oc_strbuf_push_fmt(out, " @" OC_STR_FMT "(", OC_STR_ARG(inst->str_val));

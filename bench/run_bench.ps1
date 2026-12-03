@@ -48,7 +48,7 @@ foreach ($name in $Benchmarks) {
     $cSrc   = Join-Path $PSScriptRoot "$name.c"
     $expectedExit = $null
 
-    foreach ($opt in @("-O0", "-O1", "-O2")) {
+    foreach ($opt in @("-O0", "-O1")) {
         $exe = Join-Path $OutDir "${name}_oc_${opt}.exe"
         $compMs = Measure-CommandMs { & $OcPath $opt $octSrc -o $exe }
         if ($LASTEXITCODE -ne 0) { throw "oc $opt failed on $octSrc" }

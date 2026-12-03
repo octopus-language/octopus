@@ -15,7 +15,6 @@ typedef struct {
     size_t cmp_branch_fused;
     size_t div_strength_reduced;
     size_t peephole_edits;
-    size_t simd_loops_emitted;
 } OcCodegenStats;
 
 typedef struct {

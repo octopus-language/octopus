@@ -416,7 +416,6 @@ bool oc_ir_verify_fn(const OcIrFn *fn, OcDiagEngine *diag) {
                     break;
 
                 case OC_IR_ENUM_MAKE:
-                case OC_IR_SIMD_BINOP:
                 case OC_IR_CALL:
                     for (size_t a = 0; a < inst->arg_count; a++) {
                         verify_use(&v, inst->args[a], blk->id, idx, "call/enum arg");

@@ -343,6 +343,130 @@ void oc_int_type_bounds(const OcType *t, int64_t *out_min_signed, uint64_t *out_
     if (out_is_signed != NULL) *out_is_signed = is_signed;
 }
 
+/* Bounds of `t`, treating untyped / unknown integers as `i64`. */
+static void int_eval_bounds(const OcType *t, int64_t *min_s, uint64_t *max_u, bool *is_signed,
+                            uint32_t *bits) {
+    if (t == NULL || !oc_type_is_concrete_int(t)) {
+        *min_s = INT64_MIN;
+        *max_u = (uint64_t)INT64_MAX;
+        *is_signed = true;
+    } else {
+        oc_int_type_bounds(t, min_s, max_u, is_signed);
+    }
+    uint64_t span = *is_signed ? (*max_u << 1u) | 1u : *max_u; /* 2^bits - 1 */
+    uint32_t n = 0;
+    while (n < 64u && (span >> n) != 0u) n++;
+    *bits = n;
+}
+
+uint64_t oc_int_canonical(const OcType *t, uint64_t raw) {
+    int64_t min_s = 0;
+    uint64_t max_u = 0;
+    bool is_signed = false;
+    uint32_t bits = 64u;
+    int_eval_bounds(t, &min_s, &max_u, &is_signed, &bits);
+    if (bits >= 64u) return raw;
+    uint64_t mask = (UINT64_C(1) << bits) - 1u;
+    raw &= mask;
+    if (is_signed && raw > max_u) raw |= ~mask; /* sign-extend */
+    return raw;
+}
+
+OcIntEvalStatus oc_int_eval(const OcType *t, OcIntOp op, uint64_t a, uint64_t b, uint64_t *out) {
+    int64_t min_s = 0;
+    uint64_t max_u = 0;
+    bool sgn = false;
+    uint32_t bits = 64u;
+    int_eval_bounds(t, &min_s, &max_u, &sgn, &bits);
+    a = oc_int_canonical(t, a);
+    if (op != OC_INTOP_SHL && op != OC_INTOP_SHR) b = oc_int_canonical(t, b);
+    int64_t sa = (int64_t)a;
+    int64_t sb = (int64_t)b;
+    int64_t max_s = (int64_t)max_u;
+    uint64_t r = 0;
+
+    switch (op) {
+        case OC_INTOP_ADD:
+        case OC_INTOP_SUB:
+        case OC_INTOP_MUL:
+            if (sgn) {
+                int64_t v = 0;
+                if (op == OC_INTOP_ADD) {
+                    if ((sb > 0 && sa > INT64_MAX - sb) || (sb < 0 && sa < INT64_MIN - sb)) return OC_INTEVAL_OVERFLOW;
+                    v = sa + sb;
+                } else if (op == OC_INTOP_SUB) {
+                    if ((sb < 0 && sa > INT64_MAX + sb) || (sb > 0 && sa < INT64_MIN + sb)) return OC_INTEVAL_OVERFLOW;
+                    v = sa - sb;
+                } else {
+                    if (sa != 0 && sb != 0) {
+                        if ((sa == -1 && sb == INT64_MIN) || (sb == -1 && sa == INT64_MIN)) return OC_INTEVAL_OVERFLOW;
+                        bool ovf = (sa > 0) ? ((sb > 0) ? (sa > INT64_MAX / sb) : (sb < INT64_MIN / sa))
+                                            : ((sb > 0) ? (sa < INT64_MIN / sb) : (sa < INT64_MAX / sb));
+                        if (ovf) return OC_INTEVAL_OVERFLOW;
+                    }
+                    v = sa * sb;
+                }
+                if (v < min_s || v > max_s) return OC_INTEVAL_OVERFLOW;
+                r = (uint64_t)v;
+            } else {
+                if (op == OC_INTOP_ADD) {
+                    r = a + b;
+                    if (r < a) return OC_INTEVAL_OVERFLOW;
+                } else if (op == OC_INTOP_SUB) {
+                    if (a < b) return OC_INTEVAL_OVERFLOW;
+                    r = a - b;
+                } else {
+                    if (a != 0u && b > UINT64_MAX / a) return OC_INTEVAL_OVERFLOW;
+                    r = a * b;
+                }
+                if (r > max_u) return OC_INTEVAL_OVERFLOW;
+            }
+            break;
+
+        case OC_INTOP_WRAP_ADD: r = oc_int_canonical(t, a + b); break;
+        case OC_INTOP_WRAP_SUB: r = oc_int_canonical(t, a - b); break;
+        case OC_INTOP_WRAP_MUL: r = oc_int_canonical(t, a * b); break;
+
+        case OC_INTOP_DIV:
+        case OC_INTOP_MOD:
+            if (b == 0u) return OC_INTEVAL_DIV_ZERO;
+            if (sgn) {
+                if (sb == -1) {
+                    if (op == OC_INTOP_MOD) {
+                        r = 0u;
+                    } else {
+                        if (sa == min_s) return OC_INTEVAL_OVERFLOW;
+                        r = (uint64_t)(-sa);
+                    }
+                } else {
+                    r = (uint64_t)(op == OC_INTOP_DIV ? sa / sb : sa % sb);
+                }
+            } else {
+                r = (op == OC_INTOP_DIV) ? a / b : a % b;
+            }
+            break;
+
+        case OC_INTOP_AND: r = a & b; break;
+        case OC_INTOP_OR:  r = a | b; break;
+        case OC_INTOP_XOR: r = a ^ b; break;
+
+        case OC_INTOP_SHL:
+        case OC_INTOP_SHR:
+            /* `b` is the amount; a negative signed amount is a huge pattern and fails too */
+            if (b >= bits) return OC_INTEVAL_SHIFT_RANGE;
+            if (op == OC_INTOP_SHL) {
+                r = oc_int_canonical(t, a << b);
+            } else if (sgn && sa < 0) {
+                r = ~((~a) >> b); /* arithmetic shift without implementation-defined `>>` */
+            } else {
+                r = a >> b;
+            }
+            break;
+    }
+    *out = oc_int_canonical(t, r);
+    return OC_INTEVAL_OK;
+}
+
 bool oc_int_type_fits_u64(const OcType *t, uint64_t magnitude, bool is_negative) {
     if (t == NULL) return false;
     if (t->kind == OC_TY_UNTYPED_INT) return true;

@@ -98,7 +98,8 @@ error IoError {
 ```
 
 **Layout attributes** | `@packed` removes inter-field padding; `@align(N)` enforces power-of-two alignment.\
-**Methods** | Declared inside `struct`. `self` receives by value; `mut self` receives `*mut Self`.
+**Methods** | Declared inside `struct`. `self` receives by value; `mut self` receives `*mut Self`.\
+**Member privacy** | Fields and methods are private to the struct's module unless marked `pub` (`pub x: i64`, `pub fn new(...)`). Outside the module, a struct with private fields can't be built with a literal; it must come from a `pub` constructor. Fields of `extern struct` are always public.
 
 ### Declarations, Modules & FFI
 ---
@@ -145,7 +146,20 @@ Calling `extern` functions requires an `unsafe` block.
 | 15 | Assignment | `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=` | Right |
 
 > [!NOTE]
-> Bitwise ops bind tighter than comparisons (`(flags & MASK) == 0` needs no extra parentheses). Explicit wrapping math uses `+%`, `-%`, `*%`. Numeric conversions require explicit `as`.
+> Bitwise ops bind tighter than comparisons (`(flags & MASK) == 0` needs no extra parentheses). Numeric conversions require explicit `as`.
+
+#### Integer Arithmetic
+Integer arithmetic is exact or it stops the program; it never silently produces a different number.
+
+| Operation | Result |
+| --- | --- |
+| `+`, `-`, `*`, unary `-`, and `+=` / `-=` / `*=` | Checked: panics with `integer overflow` when the exact result doesn't fit the type |
+| `+%`, `-%`, `*%` | Wrap modulo 2^bits (two's complement) |
+| `/`, `%` | Panic with `division by zero` for a zero divisor. Signed `MIN / -1` panics with `integer overflow in division`; `x % -1` is `0`. Division truncates toward zero. |
+| `<<`, `>>` | The shift amount must satisfy `0 <= amount < bits` or the program panics with `shift amount out of range`. `<<` discards high bits; `>>` is arithmetic for signed types and logical for unsigned types. |
+| `as` between integer types | Explicit conversion: truncates or sign/zero-extends |
+
+The same rules apply in constant expressions and `comptime` evaluation, where a violation is a compile-time error instead of a panic. These semantics are identical at every optimization level.
 
 **Slicing** | `arr[start..end]`, `slice[start..end]`, and `s[start..end]` produce bounds-checked slices/substrings. Slicing `[*]T` requires `unsafe`.\
 **String/byte casts** | `str as []u8` is safe; `[]u8 as str` requires `unsafe`.
@@ -200,10 +214,23 @@ fn scratch_sum() -> i64 {
 }
 ```
 
-#### Compile-Time Evaluation (`comptime`)
+#### Compile-Time Evaluation & Introspection (`comptime`)
 **`comptime expr`** | Evaluates pure Octopus functions and expressions at compile time.\
 **`comptime if`** | Evaluates a condition at compile time and compiles only the taken branch.\
 **`comptime assert`** | Fails compilation with an optional message if the condition is false.
+
+Compile-time introspection builtins:
+| Builtin | Return Type | Meaning |
+| --- | --- | --- |
+| `@type_name(T)` | `str` | Canonical name of type `T` |
+| `@field_count(T)` | `usize` | Field count (struct) or variant count (enum / error set) |
+| `@has_field(T, "name")` | `bool` | Whether struct `T` has field `"name"` (or enum has variant) |
+| `@field_offset(T, "name")` | `usize` | Byte offset of field `"name"` in struct `T` |
+| `@field_size(T, "name")` | `usize` | Byte size of field `"name"` in struct `T` |
+| `@has_method(T, "name")` | `bool` | Whether struct `T` defines method `"name"` |
+| `@is_int(T)` / `@is_float(T)` / `@is_struct(T)` / `@is_enum(T)` / `@is_ptr(T)` / `@is_slice(T)` | `bool` | Type kind predicates |
+| `@target_os()` | `str` | Target operating system (`"windows"`, `"linux"`, `"macos"`) |
+| `@compile_error("msg")` | `noreturn` | Emits a compile-time error when reached |
 
 ```octopus
 fn fact(n: i64) -> i64 {
@@ -212,16 +239,28 @@ fn fact(n: i64) -> i64 {
 }
 
 const FACT6: i64 = comptime fact(6)
+// const BIG: i64 = comptime fact(25)   // error: integer overflow in comptime evaluation
+
+fn check_layout() {
+    comptime assert(@has_method(Vec2, "add"), "Vec2 must define add")
+}
 ```
+
+`comptime assert` and `comptime if` are statements, so they appear inside function bodies. `comptime` evaluation uses the same checked integer semantics as run time. It is limited to 100,000 evaluation steps and a call depth of 64.
 
 ### Safety Guarantees
 ---
 **Immutability by default** | Bindings, pointers, and slices are immutable unless marked `var` or `mut`.\
 **Definite initialization** | Reading uninitialized or partially initialized variables is a compile-time error.\
 **Non-null & narrowing** | `*T` is non-null; `?T` must be unwrapped or narrowed before use.\
-**Bounds-checked slices** | Indexing checks `index < len`; value-range analysis elides provably safe checks.\
-**Scoped aliasing & escape** | Rejects overlapping mutable aliases and escaping stack or scoped-arena references.\
+**Bounds-checked slices** | Indexing checks `index < len`; out-of-range access panics.\
+**Checked integers** | Overflow, division by zero and out-of-range shifts panic (see Integer Arithmetic); wrapping is explicit (`+%`, `-%`, `*%`).\
+**Borrows** | A value that may hold a reference into a local borrows that local. This covers slices and pointers, struct values containing them, and the results of calls given borrowed arguments or a borrowed receiver. While the borrow is alive (until the holder's block ends or it is reassigned), the local can't be modified, passed to a `mut self` method, or borrowed mutably. Mutable borrows also exclude shared ones, including within a single call (`buf.push_str(buf.as_str())`).\
+**Escape** | Values borrowing a local can't be returned from its function or stored somewhere that outlives it. This includes references allocated from a `with`-scoped resource.\
 **Auditable `unsafe`** | Raw pointer deref/index/arithmetic, unchecked casts, and `extern` calls require `unsafe { ... }` and are listed by `oc --audit-unsafe`.
+
+#### Panics
+A failed runtime check prints `<file>:<line>: panic: <reason>` to standard error, flushes C stdio buffers, and exits with status **101**. The reason is one of `index out of bounds`, `unwrapped a null optional`, `division by zero`, `integer overflow`, `integer overflow in division`, `shift amount out of range`, or `reached unreachable code`. Panics can't be caught. Under `oc test`, a panicking test ends the whole test run with that message.
 
 ### Grammar (EBNF)
 ---
@@ -237,7 +276,7 @@ ParamList      = Param { "," Param } [ "," ] ;
 Param          = [ "mut" ] "self" | Ident ":" Type ;
 
 StructDecl     = [ "extern" ] "struct" Ident "{" { FieldDecl | FnDecl } "}" ;
-FieldDecl      = Ident ":" Type [ "," | Term ] ;
+FieldDecl      = [ "pub" ] Ident ":" Type [ "," | Term ] ;
 EnumDecl       = "enum" Ident "{" { Ident [ "(" TypeList ")" ] [ "," | Term ] } "}" ;
 ErrorDecl      = "error" Ident "{" { Ident [ "," | Term ] } "}" ;
 ConstDecl      = "const" Ident [ ":" Type ] "=" Expr Term ;

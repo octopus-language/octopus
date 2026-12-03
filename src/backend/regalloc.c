@@ -463,7 +463,10 @@ void oc_regalloc_run(const OcIrFn *fn, const OcTargetInfo *target, OcRegAllocRes
 
             /* Record exact clobber constraints for values live across call/div/var-shift */
             bool is_call = (inst->op == OC_IR_CALL || inst->op == OC_IR_CALL_INDIRECT);
-            bool is_div = (inst->op == OC_IR_DIV || inst->op == OC_IR_MOD);
+            /* div/idiv and the checked 64-bit unsigned `mul` all write rdx */
+            bool is_div = (inst->op == OC_IR_DIV || inst->op == OC_IR_MOD) ||
+                          (inst->op == OC_IR_MUL && inst->type != NULL && oc_type_is_int(inst->type) &&
+                           !oc_type_is_signed_int(inst->type) && oc_type_scalar_bytes(inst->type) == 8u);
             bool is_vshift = ((inst->op == OC_IR_SHL || inst->op == OC_IR_SHR) &&
                               !is_const_int_val(fn, inst->op1));
             if (is_call || is_div || is_vshift) {

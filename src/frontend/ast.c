@@ -321,6 +321,17 @@ static void dump_expr(const OcExpr *expr, FILE *out, int depth) {
             fputs("Comptime\n", out);
             dump_expr(expr->as.comptime_expr.expr, out, depth + 1);
             break;
+        case OC_EXPR_BUILTIN:
+            fprintf(out, "Builtin(@" OC_STR_FMT, OC_STR_ARG(expr->as.builtin.name.name));
+            if (expr->as.builtin.type_arg != NULL) {
+                fputs(", ", out);
+                dump_type_inline(expr->as.builtin.type_arg, out);
+            }
+            fputs(")\n", out);
+            for (size_t i = 0; i < expr->as.builtin.arg_count; i++) {
+                dump_expr(expr->as.builtin.args[i], out, depth + 1);
+            }
+            break;
         case OC_EXPR_GROUP:
             fputs("Group\n", out);
             dump_expr(expr->as.group.inner, out, depth + 1);

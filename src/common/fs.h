@@ -31,6 +31,11 @@ OcFileError oc_source_load(const char *path, OcSourceFile *out_file);
 OcFileError oc_source_from_memory(const char *virtual_path, OcStr content, OcSourceFile *out_file);
 void oc_source_free(OcSourceFile *file);
 
+/* Resolves `path` to an absolute, canonical path naming the same file (symlinks and
+ * `.`/`..` resolved where the platform allows). Returns a malloc'd string the caller
+ * frees, or NULL if the path cannot be resolved (e.g. the file does not exist). */
+char *oc_fs_canonical_path(const char *path);
+
 OcStr oc_source_as_str(const OcSourceFile *file);
 OcLineCol oc_source_line_col(const OcSourceFile *file, uint32_t offset);
 OcStr oc_source_line_text(const OcSourceFile *file, uint32_t line_1based);

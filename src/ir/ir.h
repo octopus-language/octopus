@@ -91,8 +91,6 @@ typedef enum {
     OC_IR_NULL_CHECK,
     OC_IR_DIV_ZERO_CHECK,
 
-    /* Vectorized SIMD Loop Kernel (args: dst_ptr, a_ptr, b_ptr, len; imm_u64: elem OcIrOp) */
-    OC_IR_SIMD_BINOP,
 
     /* Calls */
     OC_IR_CALL,
@@ -216,6 +214,7 @@ void oc_ir_module_destroy(OcIrModule *mod);
 
 OcIrFn *oc_ir_fn_new(OcIrModule *mod, OcStr name, const OcType *const *param_types,
                      size_t param_count, const OcType *ret_type, bool is_extern, OcStr abi);
+void oc_ir_fn_free_contents(OcIrFn *fn);
 
 /* Block, slot, value & instruction builders */
 OcBlockId oc_ir_block_new(OcIrFn *fn, OcStr label);

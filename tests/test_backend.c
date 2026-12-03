@@ -1,4 +1,5 @@
 #include "backend/driver.h"
+#include "backend/peephole.h"
 #include "backend/target.h"
 #include "backend/x64_codegen.h"
 #include "common/diag.h"
@@ -67,8 +68,19 @@ static int decode_exit_code(int raw_status) {
 #endif
 }
 
-static bool build_and_run_e2e(const char *name, const char *code, OcOptLevel opt,
-                              int *out_exit_code, OcStrBuf *out_stdout) {
+static void slurp_file(const char *path, OcStrBuf *out) {
+    FILE *fp = fopen(path, "rb");
+    if (fp == NULL) return;
+    char buf[256];
+    size_t nread = 0;
+    while ((nread = fread(buf, 1u, sizeof(buf), fp)) > 0) {
+        oc_strbuf_push_str(out, oc_str_from_parts(buf, nread));
+    }
+    fclose(fp);
+}
+
+static bool build_and_run_e2e_io(const char *name, const char *code, OcOptLevel opt,
+                                 int *out_exit_code, OcStrBuf *out_stdout, OcStrBuf *out_stderr) {
     OcDiagEngine diag;
     oc_diag_init(&diag);
 
@@ -84,13 +96,15 @@ static bool build_and_run_e2e(const char *name, const char *code, OcOptLevel opt
         return false;
     }
 
-    OcStrBuf exe_path, out_file, cmd;
+    OcStrBuf exe_path, out_file, err_file, cmd;
     oc_strbuf_init(&exe_path);
     oc_strbuf_init(&out_file);
+    oc_strbuf_init(&err_file);
     oc_strbuf_init(&cmd);
 
     oc_strbuf_push_fmt(&exe_path, "oc_e2e_%s_O%d%s", name, (int)opt, tinfo->exe_ext);
     oc_strbuf_push_fmt(&out_file, "oc_e2e_%s_O%d.stdout.txt", name, (int)opt);
+    oc_strbuf_push_fmt(&err_file, "oc_e2e_%s_O%d.stderr.txt", name, (int)opt);
 
     bool ok = oc_backend_assemble_and_link(oc_strbuf_as_str(&asm_buf), host,
                                            oc_strbuf_cstr(&exe_path), false, &diag);
@@ -100,9 +114,11 @@ static bool build_and_run_e2e(const char *name, const char *code, OcOptLevel opt
     }
 
 #if defined(_WIN32)
-    oc_strbuf_push_fmt(&cmd, ".\\%s > \"%s\"", oc_strbuf_cstr(&exe_path), oc_strbuf_cstr(&out_file));
+    oc_strbuf_push_fmt(&cmd, ".\\%s > \"%s\" 2> \"%s\"", oc_strbuf_cstr(&exe_path),
+                       oc_strbuf_cstr(&out_file), oc_strbuf_cstr(&err_file));
 #else
-    oc_strbuf_push_fmt(&cmd, "./%s > \"%s\"", oc_strbuf_cstr(&exe_path), oc_strbuf_cstr(&out_file));
+    oc_strbuf_push_fmt(&cmd, "./%s > \"%s\" 2> \"%s\"", oc_strbuf_cstr(&exe_path),
+                       oc_strbuf_cstr(&out_file), oc_strbuf_cstr(&err_file));
 #endif
 
     int raw = system(oc_strbuf_cstr(&cmd));
@@ -110,27 +126,25 @@ static bool build_and_run_e2e(const char *name, const char *code, OcOptLevel opt
         *out_exit_code = decode_exit_code(raw);
     }
 
-    if (out_stdout != NULL) {
-        FILE *fp = fopen(oc_strbuf_cstr(&out_file), "rb");
-        if (fp != NULL) {
-            char buf[256];
-            size_t nread = 0;
-            while ((nread = fread(buf, 1u, sizeof(buf), fp)) > 0) {
-                oc_strbuf_push_str(out_stdout, oc_str_from_parts(buf, nread));
-            }
-            fclose(fp);
-        }
-    }
+    if (out_stdout != NULL) slurp_file(oc_strbuf_cstr(&out_file), out_stdout);
+    if (out_stderr != NULL) slurp_file(oc_strbuf_cstr(&err_file), out_stderr);
 
 cleanup:
     remove(oc_strbuf_cstr(&exe_path));
     remove(oc_strbuf_cstr(&out_file));
+    remove(oc_strbuf_cstr(&err_file));
     oc_strbuf_free(&exe_path);
     oc_strbuf_free(&out_file);
+    oc_strbuf_free(&err_file);
     oc_strbuf_free(&cmd);
     oc_strbuf_free(&asm_buf);
     oc_diag_destroy(&diag);
     return ok;
+}
+
+static bool build_and_run_e2e(const char *name, const char *code, OcOptLevel opt,
+                              int *out_exit_code, OcStrBuf *out_stdout) {
+    return build_and_run_e2e_io(name, code, opt, out_exit_code, out_stdout, NULL);
 }
 
 static void test_backend_win64_vs_sysv_abi(OcTestCtx *ctx) {
@@ -157,7 +171,7 @@ static void test_backend_win64_vs_sysv_abi(OcTestCtx *ctx) {
     OcStrBuf win_asm;
     oc_strbuf_init(&win_asm);
     OcCodegenStats win_stats = { 0 };
-    OC_EXPECT(ctx, compile_code_to_asm(code, OC_OPT_O2, OC_TARGET_WIN64, &win_asm, &win_stats, &diag));
+    OC_EXPECT(ctx, compile_code_to_asm(code, OC_OPT_O1, OC_TARGET_WIN64, &win_asm, &win_stats, &diag));
     const char *ws = oc_strbuf_cstr(&win_asm);
     OC_EXPECT(ctx, strstr(ws, ".intel_syntax noprefix") != NULL);
     OC_EXPECT(ctx, strstr(ws, ".section .rdata,\"dr\"") != NULL);
@@ -172,7 +186,7 @@ static void test_backend_win64_vs_sysv_abi(OcTestCtx *ctx) {
     OcStrBuf sysv_asm;
     oc_strbuf_init(&sysv_asm);
     OcCodegenStats sysv_stats = { 0 };
-    OC_EXPECT(ctx, compile_code_to_asm(code, OC_OPT_O2, OC_TARGET_SYSV, &sysv_asm, &sysv_stats, &diag));
+    OC_EXPECT(ctx, compile_code_to_asm(code, OC_OPT_O1, OC_TARGET_SYSV, &sysv_asm, &sysv_stats, &diag));
     const char *ss = oc_strbuf_cstr(&sysv_asm);
     OC_EXPECT(ctx, strstr(ss, ".section .rodata") != NULL);
     OC_EXPECT(ctx, strstr(ss, ".type sum_loop, @function") != NULL);
@@ -195,7 +209,7 @@ static void test_backend_e2e_arithmetic_and_exit(OcTestCtx *ctx) {
         "    return r\n"
         "}\n";
 
-    OcOptLevel levels[] = { OC_OPT_O0, OC_OPT_O1, OC_OPT_O2 };
+    OcOptLevel levels[] = { OC_OPT_O0, OC_OPT_O1 };
     for (size_t i = 0; i < OC_ARRAY_LEN(levels); i++) {
         int exit_code = -1;
         OC_EXPECT(ctx, build_and_run_e2e("arith", code, levels[i], &exit_code, NULL));
@@ -217,7 +231,7 @@ static void test_backend_e2e_stdout_ffi(OcTestCtx *ctx) {
     int exit_code = -1;
     OcStrBuf stdout_buf;
     oc_strbuf_init(&stdout_buf);
-    OC_EXPECT(ctx, build_and_run_e2e("stdout", code, OC_OPT_O2, &exit_code, &stdout_buf));
+    OC_EXPECT(ctx, build_and_run_e2e("stdout", code, OC_OPT_O1, &exit_code, &stdout_buf));
     OC_EXPECT_EQ_U64(ctx, (uint64_t)exit_code, 0u);
     OC_EXPECT(ctx, strstr(oc_strbuf_cstr(&stdout_buf), "Hello from Octopus!") != NULL);
     oc_strbuf_free(&stdout_buf);
@@ -263,7 +277,7 @@ static void test_backend_e2e_spec_complete_program(OcTestCtx *ctx) {
         "    return 1\n"
         "}\n";
 
-    OcOptLevel levels[] = { OC_OPT_O0, OC_OPT_O1, OC_OPT_O2 };
+    OcOptLevel levels[] = { OC_OPT_O0, OC_OPT_O1 };
     for (size_t i = 0; i < OC_ARRAY_LEN(levels); i++) {
         int exit_code = -1;
         OC_EXPECT(ctx, build_and_run_e2e("spec", code, levels[i], &exit_code, NULL));
@@ -303,7 +317,7 @@ static void test_backend_e2e_recursion_many_args_and_swap(OcTestCtx *ctx) {
         "}\n";
 
     int exit_code = -1;
-    OC_EXPECT(ctx, build_and_run_e2e("rec_args", code, OC_OPT_O2, &exit_code, NULL));
+    OC_EXPECT(ctx, build_and_run_e2e("rec_args", code, OC_OPT_O1, &exit_code, NULL));
     OC_EXPECT_EQ_U64(ctx, (uint64_t)exit_code, 0u);
 }
 
@@ -344,15 +358,147 @@ static void test_backend_e2e_enums_errors_optionals_floats(OcTestCtx *ctx) {
         "}\n";
 
     int exit_code = -1;
-    OC_EXPECT(ctx, build_and_run_e2e("features", code, OC_OPT_O2, &exit_code, NULL));
+    OC_EXPECT(ctx, build_and_run_e2e("features", code, OC_OPT_O1, &exit_code, NULL));
     OC_EXPECT_EQ_U64(ctx, (uint64_t)exit_code, 0u);
 }
 
+/* Runtime checks report "<file>:<line>: panic: <reason>" on stderr and exit with 101,
+ * identically at every optimization level (operands come through calls, so nothing folds) */
+static void test_backend_e2e_runtime_panics(OcTestCtx *ctx) {
+    static const struct {
+        const char *name;
+        const char *code;
+        const char *expected;
+    } cases[] = {
+        { "p_add", "fn add(a: i32, b: i32) -> i32 { return a + b }\n"
+                   "fn main() -> i32 { return add(2147483647, 1) }\n",
+          "e2e.oct:1: panic: integer overflow" },
+        { "p_mul8", "fn mul(a: i8, b: i8) -> i8 { return a * b }\n"
+                    "fn main() -> i32 { return mul(16, 8) as i32 }\n",
+          "e2e.oct:1: panic: integer overflow" },
+        { "p_usub", "fn sub(a: u64, b: u64) -> u64 { return a - b }\n"
+                    "fn main() -> i32 { return sub(1, 2) as i32 }\n",
+          "e2e.oct:1: panic: integer overflow" },
+        { "p_neg", "fn neg(a: i64) -> i64 { return -a }\n"
+                   "fn main() -> i32 { return neg(-9223372036854775807 - 1) as i32 }\n",
+          "e2e.oct:1: panic: integer overflow" },
+        { "p_divz", "fn div(a: i32, b: i32) -> i32 { return a / b }\n"
+                    "fn main() -> i32 { return div(1, 0) }\n",
+          "e2e.oct:1: panic: division by zero" },
+        { "p_divo", "fn div(a: i32, b: i32) -> i32 { return a / b }\n"
+                    "fn main() -> i32 { return div(-2147483647 - 1, -1) }\n",
+          "e2e.oct:1: panic: integer overflow in division" },
+        { "p_shl", "fn shl(a: i64, n: i64) -> i64 { return a << n }\n"
+                   "fn main() -> i32 { return shl(1, 64) as i32 }\n",
+          "e2e.oct:1: panic: shift amount out of range" },
+        { "p_idx", "fn get(a: []i64, i: usize) -> i64 { return a[i] }\n"
+                   "fn main() -> i32 {\n"
+                   "    var arr: [4]i64 = [1, 2, 3, 4]\n"
+                   "    return get(arr[0..4], 7) as i32\n"
+                   "}\n",
+          "e2e.oct:1: panic: index out of bounds" },
+    };
+    OcOptLevel levels[] = { OC_OPT_O0, OC_OPT_O1 };
+    for (size_t c = 0; c < OC_ARRAY_LEN(cases); c++) {
+        for (size_t i = 0; i < OC_ARRAY_LEN(levels); i++) {
+            int exit_code = -1;
+            OcStrBuf err;
+            oc_strbuf_init(&err);
+            OC_EXPECT(ctx, build_and_run_e2e_io(cases[c].name, cases[c].code, levels[i], &exit_code, NULL, &err));
+            OC_EXPECT_EQ_U64(ctx, (uint64_t)exit_code, 101u);
+            if (strstr(oc_strbuf_cstr(&err), cases[c].expected) == NULL) {
+                fprintf(stderr, "    case %s -O%d: stderr was '%s'\n", cases[c].name, (int)levels[i],
+                        oc_strbuf_cstr(&err));
+                OC_EXPECT(ctx, false);
+            }
+            oc_strbuf_free(&err);
+        }
+    }
+}
+
+/* Regressions found by differential fuzzing: narrow-integer canonical form, narrow
+ * negative immediates in comparisons, and stack-passed argument counts above 32 */
+static void test_backend_e2e_narrow_ints_and_wide_calls(OcTestCtx *ctx) {
+    const char *narrow =
+        "fn f(a: i8, b: i8, c: i8) -> i64 {\n"
+        "    let s = a +% b\n"
+        "    var r: i64 = 0\n"
+        "    if s < 0 { r = r + 1000 }\n"
+        "    r = r + ((s / c) as i64) * 10\n"
+        "    let t: u8 = (a as u8) +% (b as u8) +% (b as u8)\n"
+        "    r = r + (t / 7) as i64\n"
+        "    let m: i16 = (a as i16) *% 400\n"
+        "    return r + (m >> 2) as i64\n"
+        "}\n"
+        "fn ge_min(p: i8) -> i64 {\n"
+        "    if p >= (-128 as i8) { return 1 }\n"
+        "    return 0\n"
+        "}\n"
+        "fn main() -> i32 {\n"
+        "    let r = f(100, 100, 3) + 5558\n" /* f(100, 100, 3) == -5558 */
+        "    return (r + ge_min(0) * 40 + ge_min(-128) * 2) as i32\n"
+        "}\n";
+
+    OcStrBuf wide;
+    oc_strbuf_init(&wide);
+    oc_strbuf_push_cstr(&wide, "fn f(");
+    for (int i = 0; i < 48; i++) oc_strbuf_push_fmt(&wide, "%sa%d: i64", i ? ", " : "", i);
+    oc_strbuf_push_cstr(&wide, ") -> i64 {\n    return a0");
+    for (int i = 1; i < 48; i++) oc_strbuf_push_fmt(&wide, " + a%d * %d", i, i % 2 ? 1 : 2);
+    oc_strbuf_push_cstr(&wide, "\n}\nfn main() -> i32 {\n    return (f(");
+    for (int i = 0; i < 48; i++) oc_strbuf_push_fmt(&wide, "%s%d", i ? ", " : "", i);
+    oc_strbuf_push_cstr(&wide, ") % 251) as i32\n}\n");
+    /* sum of odd i (576) + 2 * sum of even i (2 * 552) = 1680; 1680 % 251 = 174 */
+
+    OcOptLevel levels[] = { OC_OPT_O0, OC_OPT_O1 };
+    for (size_t i = 0; i < OC_ARRAY_LEN(levels); i++) {
+        int exit_code = -1;
+        OC_EXPECT(ctx, build_and_run_e2e("narrow", narrow, levels[i], &exit_code, NULL));
+        OC_EXPECT_EQ_U64(ctx, (uint64_t)exit_code, 42u);
+        exit_code = -1;
+        OC_EXPECT(ctx, build_and_run_e2e("wide", oc_strbuf_cstr(&wide), levels[i], &exit_code, NULL));
+        OC_EXPECT_EQ_U64(ctx, (uint64_t)exit_code, 174u);
+    }
+    oc_strbuf_free(&wide);
+}
+
+static void peephole_case(OcTestCtx *ctx, const char *input, const char *expected) {
+    OcStrBuf buf;
+    oc_strbuf_init(&buf);
+    oc_strbuf_push_cstr(&buf, input);
+    oc_x64_peephole_optimize(&buf);
+    OC_EXPECT_STR_EQ(ctx, oc_strbuf_cstr(&buf), expected);
+    oc_strbuf_free(&buf);
+}
+
+static void test_backend_peephole_rules(OcTestCtx *ctx) {
+    /* 64-bit self-move is a no-op and is removed */
+    peephole_case(ctx, "    mov rax, rax\n    ret\n", "    ret\n");
+    /* 32-bit self-move zero-extends the upper half: it must be kept */
+    peephole_case(ctx, "    mov ecx, ecx\n    ret\n", "    mov ecx, ecx\n    ret\n");
+    /* 64-bit store + reload of the same slot: reload removed */
+    peephole_case(ctx,
+                  "    mov qword ptr [rbp - 8], rax\n    mov rax, qword ptr [rbp - 8]\n    ret\n",
+                  "    mov qword ptr [rbp - 8], rax\n    ret\n");
+    /* 32-bit inverse move rewrites the upper half: it must be kept */
+    peephole_case(ctx, "    mov eax, ecx\n    mov ecx, eax\n    ret\n",
+                  "    mov eax, ecx\n    mov ecx, eax\n    ret\n");
+    /* `mov r, 0` -> `xor` only when flags are dead before anything reads them */
+    peephole_case(ctx, "    mov rax, 0\n    cmp rdx, 3\n    jl .L1\n",
+                  "    xor eax, eax\n    cmp rdx, 3\n    jl .L1\n");
+    /* Flags set by `cmp` are still live two instructions later: no rewrite */
+    peephole_case(ctx, "    cmp rdx, 3\n    mov rax, 0\n    mov rcx, 1\n    jl .L1\n",
+                  "    cmp rdx, 3\n    mov rax, 0\n    mov rcx, 1\n    jl .L1\n");
+}
+
 void oc_register_backend_tests(OcTestCtx *ctx) {
+    oc_run_test(ctx, "backend/peephole_rules", test_backend_peephole_rules);
     oc_run_test(ctx, "backend/win64_vs_sysv_abi", test_backend_win64_vs_sysv_abi);
     oc_run_test(ctx, "backend/e2e_arithmetic_and_exit", test_backend_e2e_arithmetic_and_exit);
     oc_run_test(ctx, "backend/e2e_stdout_ffi", test_backend_e2e_stdout_ffi);
     oc_run_test(ctx, "backend/e2e_spec_complete_program", test_backend_e2e_spec_complete_program);
     oc_run_test(ctx, "backend/e2e_recursion_many_args_and_swap", test_backend_e2e_recursion_many_args_and_swap);
     oc_run_test(ctx, "backend/e2e_enums_errors_optionals_floats", test_backend_e2e_enums_errors_optionals_floats);
+    oc_run_test(ctx, "backend/e2e_runtime_panics", test_backend_e2e_runtime_panics);
+    oc_run_test(ctx, "backend/e2e_narrow_ints_and_wide_calls", test_backend_e2e_narrow_ints_and_wide_calls);
 }

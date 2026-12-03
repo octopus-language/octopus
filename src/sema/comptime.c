@@ -92,9 +92,131 @@ static OcConstVal ct_make_bool(bool b) {
     };
 }
 
+static OcConstVal ct_make_str(OcStr s) {
+    return (OcConstVal){
+        .kind = OC_CONST_STR,
+        .str_val = s
+    };
+}
+
+OcStr oc_comptime_decode_str_lit(OcArena *arena, OcStr lexeme) {
+    const char *s = lexeme.data;
+    size_t n = lexeme.len;
+    if (n >= 2u && s[0] == '"' && s[n - 1u] == '"') {
+        s++;
+        n -= 2u;
+    }
+    char *buf = (char *)oc_arena_alloc(arena, n + 1u);
+    OC_ASSERT(buf != NULL);
+    size_t out_len = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (s[i] == '\\' && i + 1u < n) {
+            i++;
+            switch (s[i]) {
+                case 'n':  buf[out_len++] = '\n'; break;
+                case 'r':  buf[out_len++] = '\r'; break;
+                case 't':  buf[out_len++] = '\t'; break;
+                case '\\': buf[out_len++] = '\\'; break;
+                case '"':  buf[out_len++] = '"'; break;
+                case '\'': buf[out_len++] = '\''; break;
+                case '0':  buf[out_len++] = '\0'; break;
+                default:   buf[out_len++] = s[i]; break;
+            }
+        } else {
+            buf[out_len++] = s[i];
+        }
+    }
+    buf[out_len] = '\0';
+    return oc_str_from_parts(buf, out_len);
+}
+
 static int64_t ct_as_i64(const OcConstVal *v) {
     if (v->kind == OC_CONST_BOOL) return v->bool_val ? 1 : 0;
     return v->is_negative ? v->i64_val : (int64_t)v->u64_val;
+}
+
+/* --- Typed integer arithmetic: identical semantics to run time (see oc_int_eval) --- */
+
+static const OcType *ct_expr_type(CtEnv *env, const OcExpr *expr) {
+    if (expr == NULL) return NULL;
+    return (const OcType *)oc_ptrmap_get(&env->sema->res->expr_types, expr);
+}
+
+static uint64_t ct_bits(const OcConstVal *v) {
+    if (v->kind == OC_CONST_BOOL) return v->bool_val ? 1u : 0u;
+    return v->is_negative ? (uint64_t)v->i64_val : v->u64_val;
+}
+
+static bool ct_type_is_unsigned(const OcType *t) {
+    return t != NULL && oc_type_is_concrete_int(t) && !oc_type_is_signed_int(t);
+}
+
+static OcConstVal ct_from_bits(const OcType *t, uint64_t bits) {
+    if (ct_type_is_unsigned(t)) {
+        return (OcConstVal){
+            .kind = OC_CONST_INT,
+            .u64_val = bits,
+            .i64_val = (int64_t)bits,
+            .is_negative = false
+        };
+    }
+    return ct_make_i64((int64_t)bits);
+}
+
+static bool ct_int_op(CtEnv *env, OcSpan span, const OcType *t, OcIntOp op,
+                      const OcConstVal *a, const OcConstVal *b, OcConstVal *out) {
+    uint64_t r = 0;
+    switch (oc_int_eval(t, op, ct_bits(a), ct_bits(b), &r)) {
+        case OC_INTEVAL_OK:
+            *out = ct_from_bits(t, r);
+            return true;
+        case OC_INTEVAL_OVERFLOW:
+            oc_sema_error(env->sema, span, "integer overflow in comptime evaluation (type '%s')",
+                          oc_type_to_cstr(&env->sema->res->arena, t != NULL ? t : env->sema->res->types.ty_i64));
+            return false;
+        case OC_INTEVAL_DIV_ZERO:
+            oc_sema_error(env->sema, span, "division by zero in comptime expression");
+            return false;
+        case OC_INTEVAL_SHIFT_RANGE:
+            oc_sema_error(env->sema, span, "shift amount out of range in comptime expression");
+            return false;
+    }
+    return false;
+}
+
+static bool ct_binop_to_intop(OcBinaryOp op, OcIntOp *out) {
+    switch (op) {
+        case OC_BIN_ADD:      *out = OC_INTOP_ADD; return true;
+        case OC_BIN_SUB:      *out = OC_INTOP_SUB; return true;
+        case OC_BIN_MUL:      *out = OC_INTOP_MUL; return true;
+        case OC_BIN_WRAP_ADD: *out = OC_INTOP_WRAP_ADD; return true;
+        case OC_BIN_WRAP_SUB: *out = OC_INTOP_WRAP_SUB; return true;
+        case OC_BIN_WRAP_MUL: *out = OC_INTOP_WRAP_MUL; return true;
+        case OC_BIN_DIV:      *out = OC_INTOP_DIV; return true;
+        case OC_BIN_MOD:      *out = OC_INTOP_MOD; return true;
+        case OC_BIN_BIT_AND:  *out = OC_INTOP_AND; return true;
+        case OC_BIN_BIT_OR:   *out = OC_INTOP_OR; return true;
+        case OC_BIN_BIT_XOR:  *out = OC_INTOP_XOR; return true;
+        case OC_BIN_SHL:      *out = OC_INTOP_SHL; return true;
+        case OC_BIN_SHR:      *out = OC_INTOP_SHR; return true;
+        default:              return false;
+    }
+}
+
+static bool ct_assignop_to_intop(OcAssignOp op, OcIntOp *out) {
+    switch (op) {
+        case OC_ASSIGN_ADD:     *out = OC_INTOP_ADD; return true;
+        case OC_ASSIGN_SUB:     *out = OC_INTOP_SUB; return true;
+        case OC_ASSIGN_MUL:     *out = OC_INTOP_MUL; return true;
+        case OC_ASSIGN_DIV:     *out = OC_INTOP_DIV; return true;
+        case OC_ASSIGN_MOD:     *out = OC_INTOP_MOD; return true;
+        case OC_ASSIGN_BIT_AND: *out = OC_INTOP_AND; return true;
+        case OC_ASSIGN_BIT_OR:  *out = OC_INTOP_OR; return true;
+        case OC_ASSIGN_BIT_XOR: *out = OC_INTOP_XOR; return true;
+        case OC_ASSIGN_SHL:     *out = OC_INTOP_SHL; return true;
+        case OC_ASSIGN_SHR:     *out = OC_INTOP_SHR; return true;
+        default:                return false;
+    }
 }
 
 static bool ct_eval_expr(CtEnv *env, const OcExpr *expr, OcConstVal *out);
@@ -143,6 +265,18 @@ static bool ct_eval_call(CtEnv *env, const OcExpr *expr, OcConstVal *out) {
     }
 
     const OcItem *fn_item = fn_sym->item_decl;
+
+    /* Evaluation uses the callee's recorded expression types (integer widths): make sure its
+     * body has been checked. Imported modules are analyzed first, so this only checks bodies
+     * of the current module that pass 3 has not reached yet. */
+    if (oc_scope_lookup_local(env->sema->cur_module_scope, fn_item->as.fn_decl.name.name) == fn_sym &&
+        !oc_sema_ensure_fn_body_checked(env->sema, fn_item, fn_sym->type, NULL)) {
+        oc_sema_error(env->sema, expr->span,
+                      "cannot evaluate '" OC_STR_FMT "' at comptime while its own body is being checked",
+                      OC_STR_ARG(fn_item->as.fn_decl.name.name));
+        return false;
+    }
+
     if (expr->as.call.arg_count != fn_item->as.fn_decl.param_count) {
         oc_sema_error(env->sema, expr->span, "wrong argument count in comptime call");
         return false;
@@ -221,6 +355,15 @@ static bool ct_eval_expr(CtEnv *env, const OcExpr *expr, OcConstVal *out) {
             *out = ct_make_bool(expr->as.bool_val);
             return true;
 
+        case OC_EXPR_STRING_LIT:
+            *out = ct_make_str(oc_comptime_decode_str_lit(&env->sema->res->arena, expr->as.lit_text));
+            return true;
+
+        case OC_EXPR_BUILTIN: {
+            OcType *bty = NULL;
+            return oc_comptime_eval_builtin(env->sema, expr, &bty, out);
+        }
+
         case OC_EXPR_CHAR_LIT: {
             uint32_t cp = 0;
             if (expr->as.lit_text.len >= 3u) {
@@ -286,7 +429,30 @@ static bool ct_eval_expr(CtEnv *env, const OcExpr *expr, OcConstVal *out) {
                     }
                 }
             }
+            OcConstVal tv;
+            if (ct_eval_expr(env, tgt, &tv) && tv.kind == OC_CONST_STR &&
+                oc_str_eq_cstr(expr->as.field.field.name, "len")) {
+                *out = ct_make_i64((int64_t)tv.str_val.len);
+                return true;
+            }
             oc_sema_error(env->sema, expr->span, "field access is not supported in comptime expression");
+            return false;
+        }
+
+        case OC_EXPR_INDEX: {
+            OcConstVal tv, iv;
+            if (!ct_eval_expr(env, expr->as.index.target, &tv)) return false;
+            if (!ct_eval_expr(env, expr->as.index.index, &iv)) return false;
+            if (tv.kind == OC_CONST_STR) {
+                int64_t idx = ct_as_i64(&iv);
+                if (idx < 0 || (size_t)idx >= tv.str_val.len) {
+                    oc_sema_error(env->sema, expr->span, "comptime string index out of bounds");
+                    return false;
+                }
+                *out = ct_make_i64((uint8_t)tv.str_val.data[idx]);
+                return true;
+            }
+            oc_sema_error(env->sema, expr->span, "indexing is only supported on strings in comptime expressions");
             return false;
         }
 
@@ -294,15 +460,18 @@ static bool ct_eval_expr(CtEnv *env, const OcExpr *expr, OcConstVal *out) {
             OcConstVal ov;
             if (!ct_eval_expr(env, expr->as.unary.operand, &ov)) return false;
             switch (expr->as.unary.op) {
-                case OC_UNARY_NEG:
-                    *out = ct_make_i64(-ct_as_i64(&ov));
-                    return true;
+                case OC_UNARY_NEG: {
+                    OcConstVal zero = ct_make_i64(0);
+                    return ct_int_op(env, expr->span, ct_expr_type(env, expr), OC_INTOP_SUB, &zero, &ov, out);
+                }
                 case OC_UNARY_POS:
                     *out = ov;
                     return true;
-                case OC_UNARY_BIT_NOT:
-                    *out = ct_make_i64(~ct_as_i64(&ov));
+                case OC_UNARY_BIT_NOT: {
+                    const OcType *t = ct_expr_type(env, expr);
+                    *out = ct_from_bits(t, oc_int_canonical(t, ~ct_bits(&ov)));
                     return true;
+                }
                 case OC_UNARY_LOG_NOT:
                     *out = ct_make_bool(ov.kind == OC_CONST_BOOL ? !ov.bool_val : (ct_as_i64(&ov) == 0));
                     return true;
@@ -340,41 +509,36 @@ static bool ct_eval_expr(CtEnv *env, const OcExpr *expr, OcConstVal *out) {
 
             OcConstVal rv;
             if (!ct_eval_expr(env, expr->as.binary.rhs, &rv)) return false;
-            int64_t a = ct_as_i64(&lv);
-            int64_t b = ct_as_i64(&rv);
+            if (lv.kind == OC_CONST_STR && rv.kind == OC_CONST_STR) {
+                if (op == OC_BIN_EQ) {
+                    *out = ct_make_bool(oc_str_eq(lv.str_val, rv.str_val));
+                    return true;
+                }
+                if (op == OC_BIN_NEQ) {
+                    *out = ct_make_bool(!oc_str_eq(lv.str_val, rv.str_val));
+                    return true;
+                }
+                oc_sema_error(env->sema, expr->span, "unsupported string operator in comptime expression");
+                return false;
+            }
+            OcIntOp iop = OC_INTOP_ADD;
+            if (ct_binop_to_intop(op, &iop)) {
+                return ct_int_op(env, expr->span, ct_expr_type(env, expr), iop, &lv, &rv, out);
+            }
 
+            /* Comparisons: unsigned operands compare as unsigned 64-bit patterns */
+            uint64_t ua = ct_bits(&lv);
+            uint64_t ub = ct_bits(&rv);
+            int64_t a = (int64_t)ua;
+            int64_t b = (int64_t)ub;
+            bool uns = ct_type_is_unsigned(ct_expr_type(env, expr->as.binary.lhs));
             switch (op) {
-                case OC_BIN_ADD:
-                case OC_BIN_WRAP_ADD: *out = ct_make_i64((int64_t)((uint64_t)a + (uint64_t)b)); return true;
-                case OC_BIN_SUB:
-                case OC_BIN_WRAP_SUB: *out = ct_make_i64((int64_t)((uint64_t)a - (uint64_t)b)); return true;
-                case OC_BIN_MUL:
-                case OC_BIN_WRAP_MUL: *out = ct_make_i64((int64_t)((uint64_t)a * (uint64_t)b)); return true;
-                case OC_BIN_DIV:
-                    if (b == 0) {
-                        oc_sema_error(env->sema, expr->span, "division by zero in comptime expression");
-                        return false;
-                    }
-                    *out = ct_make_i64(a / b);
-                    return true;
-                case OC_BIN_MOD:
-                    if (b == 0) {
-                        oc_sema_error(env->sema, expr->span, "modulo by zero in comptime expression");
-                        return false;
-                    }
-                    *out = ct_make_i64(a % b);
-                    return true;
-                case OC_BIN_BIT_AND: *out = ct_make_i64((int64_t)((uint64_t)a & (uint64_t)b)); return true;
-                case OC_BIN_BIT_OR:  *out = ct_make_i64((int64_t)((uint64_t)a | (uint64_t)b)); return true;
-                case OC_BIN_BIT_XOR: *out = ct_make_i64((int64_t)((uint64_t)a ^ (uint64_t)b)); return true;
-                case OC_BIN_SHL:     *out = ct_make_i64((int64_t)((uint64_t)a << ((uint64_t)b & 63u))); return true;
-                case OC_BIN_SHR:     *out = ct_make_i64(a >> ((uint64_t)b & 63u)); return true;
-                case OC_BIN_EQ:      *out = ct_make_bool(a == b); return true;
-                case OC_BIN_NEQ:     *out = ct_make_bool(a != b); return true;
-                case OC_BIN_LT:      *out = ct_make_bool(a < b); return true;
-                case OC_BIN_LE:      *out = ct_make_bool(a <= b); return true;
-                case OC_BIN_GT:      *out = ct_make_bool(a > b); return true;
-                case OC_BIN_GE:      *out = ct_make_bool(a >= b); return true;
+                case OC_BIN_EQ:      *out = ct_make_bool(ua == ub); return true;
+                case OC_BIN_NEQ:     *out = ct_make_bool(ua != ub); return true;
+                case OC_BIN_LT:      *out = ct_make_bool(uns ? ua < ub : a < b); return true;
+                case OC_BIN_LE:      *out = ct_make_bool(uns ? ua <= ub : a <= b); return true;
+                case OC_BIN_GT:      *out = ct_make_bool(uns ? ua > ub : a > b); return true;
+                case OC_BIN_GE:      *out = ct_make_bool(uns ? ua >= ub : a >= b); return true;
                 default: return false;
             }
         }
@@ -387,19 +551,8 @@ static bool ct_eval_expr(CtEnv *env, const OcExpr *expr, OcConstVal *out) {
                 *out = ct_make_bool(ct_as_i64(&sv) != 0);
                 return true;
             }
-            int64_t v = ct_as_i64(&sv);
-            if (dst != NULL) {
-                switch (dst->kind) {
-                    case OC_TY_I8:  v = (int8_t)v; break;
-                    case OC_TY_U8:  v = (uint8_t)v; break;
-                    case OC_TY_I16: v = (int16_t)v; break;
-                    case OC_TY_U16: v = (uint16_t)v; break;
-                    case OC_TY_I32: v = (int32_t)v; break;
-                    case OC_TY_U32: v = (int64_t)(uint32_t)v; break;
-                    default: break;
-                }
-            }
-            *out = ct_make_i64(v);
+            /* `as` between integers is an explicit truncating / extending conversion */
+            *out = ct_from_bits(dst, oc_int_canonical(dst, ct_bits(&sv)));
             return true;
         }
 
@@ -446,27 +599,18 @@ static CtFlow ct_eval_stmt(CtEnv *env, const OcStmt *stmt) {
             }
             OcConstVal rv;
             if (!ct_eval_expr(env, stmt->as.assign.rhs, &rv)) return CT_ERROR;
-            int64_t cur = ct_as_i64(&b->val);
-            int64_t rhs = ct_as_i64(&rv);
-            switch (stmt->as.assign.op) {
-                case OC_ASSIGN_EQ:      b->val = rv; break;
-                case OC_ASSIGN_ADD:     b->val = ct_make_i64((int64_t)((uint64_t)cur + (uint64_t)rhs)); break;
-                case OC_ASSIGN_SUB:     b->val = ct_make_i64((int64_t)((uint64_t)cur - (uint64_t)rhs)); break;
-                case OC_ASSIGN_MUL:     b->val = ct_make_i64((int64_t)((uint64_t)cur * (uint64_t)rhs)); break;
-                case OC_ASSIGN_DIV:
-                    if (rhs == 0) { oc_sema_error(env->sema, stmt->span, "division by zero in comptime"); return CT_ERROR; }
-                    b->val = ct_make_i64(cur / rhs);
-                    break;
-                case OC_ASSIGN_MOD:
-                    if (rhs == 0) { oc_sema_error(env->sema, stmt->span, "modulo by zero in comptime"); return CT_ERROR; }
-                    b->val = ct_make_i64(cur % rhs);
-                    break;
-                case OC_ASSIGN_BIT_AND: b->val = ct_make_i64((int64_t)((uint64_t)cur & (uint64_t)rhs)); break;
-                case OC_ASSIGN_BIT_OR:  b->val = ct_make_i64((int64_t)((uint64_t)cur | (uint64_t)rhs)); break;
-                case OC_ASSIGN_BIT_XOR: b->val = ct_make_i64((int64_t)((uint64_t)cur ^ (uint64_t)rhs)); break;
-                case OC_ASSIGN_SHL:     b->val = ct_make_i64((int64_t)((uint64_t)cur << ((uint64_t)rhs & 63u))); break;
-                case OC_ASSIGN_SHR:     b->val = ct_make_i64(cur >> ((uint64_t)rhs & 63u)); break;
+            if (stmt->as.assign.op == OC_ASSIGN_EQ) {
+                b->val = rv;
+                return CT_OK;
             }
+            OcIntOp iop = OC_INTOP_ADD;
+            if (!ct_assignop_to_intop(stmt->as.assign.op, &iop)) {
+                oc_sema_error(env->sema, stmt->span, "unsupported assignment operator in comptime evaluation");
+                return CT_ERROR;
+            }
+            OcConstVal res;
+            if (!ct_int_op(env, stmt->span, ct_expr_type(env, lhs), iop, &b->val, &rv, &res)) return CT_ERROR;
+            b->val = res;
             return CT_OK;
         }
 
@@ -565,4 +709,185 @@ bool oc_comptime_eval_expr(OcSemaCtx *ctx, const OcExpr *expr, OcConstVal *out_v
     bool ok = ct_eval_expr(&env, expr, out_val);
     free(env.vars);
     return ok;
+}
+
+bool oc_comptime_eval_builtin(OcSemaCtx *ctx, const OcExpr *expr, OcType **out_type, OcConstVal *out_val) {
+    OC_ASSERT(ctx != NULL && expr != NULL && expr->kind == OC_EXPR_BUILTIN);
+    OcTypeTable *tt = &ctx->res->types;
+    OcStr bname = expr->as.builtin.name.name;
+
+    if (oc_str_eq_cstr(bname, "target_os")) {
+        if (expr->as.builtin.type_arg != NULL || expr->as.builtin.arg_count != 0u) {
+            oc_sema_error(ctx, expr->span, "'@target_os' takes no arguments");
+            if (out_type != NULL) *out_type = tt->ty_error;
+            return false;
+        }
+#if defined(_WIN32)
+        OcStr os_name = OC_STR_LIT("windows");
+#elif defined(__APPLE__)
+        OcStr os_name = OC_STR_LIT("macos");
+#else
+        OcStr os_name = OC_STR_LIT("linux");
+#endif
+        if (out_type != NULL) *out_type = tt->ty_str;
+        if (out_val != NULL) *out_val = ct_make_str(os_name);
+        return true;
+    }
+
+    if (oc_str_eq_cstr(bname, "compile_error")) {
+        if (expr->as.builtin.arg_count != 1u) {
+            oc_sema_error(ctx, expr->span, "'@compile_error' requires 1 string message argument");
+            if (out_type != NULL) *out_type = tt->ty_error;
+            return false;
+        }
+        OcConstVal mv;
+        memset(&mv, 0, sizeof(mv));
+        if (oc_comptime_eval_expr(ctx, expr->as.builtin.args[0], &mv) && mv.kind == OC_CONST_STR) {
+            oc_sema_error(ctx, expr->span, "compile error: " OC_STR_FMT, OC_STR_ARG(mv.str_val));
+        } else {
+            oc_sema_error(ctx, expr->span, "compile error triggered");
+        }
+        if (out_type != NULL) *out_type = tt->ty_noreturn;
+        return false;
+    }
+
+    /* All remaining builtins require a leading Type argument */
+    if (expr->as.builtin.type_arg == NULL) {
+        oc_sema_error(ctx, expr->span, "unknown or malformed builtin '@" OC_STR_FMT "'", OC_STR_ARG(bname));
+        if (out_type != NULL) *out_type = tt->ty_error;
+        return false;
+    }
+
+    OcType *ty = oc_sema_resolve_type(ctx, expr->as.builtin.type_arg);
+    if (oc_type_is_error(ty)) {
+        if (out_type != NULL) *out_type = tt->ty_error;
+        return false;
+    }
+
+    if (oc_str_eq_cstr(bname, "type_name")) {
+        if (expr->as.builtin.arg_count != 0u) {
+            oc_sema_error(ctx, expr->span, "'@type_name' takes 1 type argument");
+            if (out_type != NULL) *out_type = tt->ty_error;
+            return false;
+        }
+        const char *ts = oc_type_to_cstr(&ctx->res->arena, ty);
+        if (out_type != NULL) *out_type = tt->ty_str;
+        if (out_val != NULL) *out_val = ct_make_str(oc_str_from_cstr(ts));
+        return true;
+    }
+
+    if (oc_str_eq_cstr(bname, "field_count")) {
+        if (expr->as.builtin.arg_count != 0u) {
+            oc_sema_error(ctx, expr->span, "'@field_count' takes 1 type argument");
+            if (out_type != NULL) *out_type = tt->ty_error;
+            return false;
+        }
+        uint64_t cnt = 0;
+        if (ty->kind == OC_TY_STRUCT && ty->as.struct_info != NULL) {
+            cnt = ty->as.struct_info->field_count;
+        } else if (ty->kind == OC_TY_ENUM && ty->as.enum_info != NULL) {
+            cnt = ty->as.enum_info->variant_count;
+        } else if (ty->kind == OC_TY_ERROR_SET && ty->as.error_set_info != NULL) {
+            cnt = ty->as.error_set_info->variant_count;
+        }
+        if (out_type != NULL) *out_type = tt->ty_usize;
+        if (out_val != NULL) *out_val = ct_make_i64((int64_t)cnt);
+        return true;
+    }
+
+    if (oc_str_eq_cstr(bname, "is_int") || oc_str_eq_cstr(bname, "is_float") ||
+        oc_str_eq_cstr(bname, "is_struct") || oc_str_eq_cstr(bname, "is_enum") ||
+        oc_str_eq_cstr(bname, "is_ptr") || oc_str_eq_cstr(bname, "is_slice")) {
+        if (expr->as.builtin.arg_count != 0u) {
+            oc_sema_error(ctx, expr->span, "'@" OC_STR_FMT "' takes 1 type argument", OC_STR_ARG(bname));
+            if (out_type != NULL) *out_type = tt->ty_error;
+            return false;
+        }
+        bool ans = false;
+        if (oc_str_eq_cstr(bname, "is_int")) ans = oc_type_is_int(ty);
+        else if (oc_str_eq_cstr(bname, "is_float")) ans = oc_type_is_float(ty);
+        else if (oc_str_eq_cstr(bname, "is_struct")) ans = (ty->kind == OC_TY_STRUCT);
+        else if (oc_str_eq_cstr(bname, "is_enum")) ans = (ty->kind == OC_TY_ENUM);
+        else if (oc_str_eq_cstr(bname, "is_ptr")) ans = oc_type_is_pointer_like(ty);
+        else if (oc_str_eq_cstr(bname, "is_slice")) ans = (ty->kind == OC_TY_SLICE);
+        if (out_type != NULL) *out_type = tt->ty_bool;
+        if (out_val != NULL) *out_val = ct_make_bool(ans);
+        return true;
+    }
+
+    /* 2-arg type + string name introspection builtins */
+    if (oc_str_eq_cstr(bname, "has_field") || oc_str_eq_cstr(bname, "field_offset") ||
+        oc_str_eq_cstr(bname, "field_size") || oc_str_eq_cstr(bname, "has_method")) {
+        if (expr->as.builtin.arg_count != 1u) {
+            oc_sema_error(ctx, expr->span, "'@" OC_STR_FMT "' requires (Type, \"name\")", OC_STR_ARG(bname));
+            if (out_type != NULL) *out_type = tt->ty_error;
+            return false;
+        }
+        OcConstVal nv;
+        memset(&nv, 0, sizeof(nv));
+        if (!oc_comptime_eval_expr(ctx, expr->as.builtin.args[0], &nv) || nv.kind != OC_CONST_STR) {
+            oc_sema_error(ctx, expr->as.builtin.args[0]->span,
+                          "second argument to '@" OC_STR_FMT "' must be a comptime string", OC_STR_ARG(bname));
+            if (out_type != NULL) *out_type = tt->ty_error;
+            return false;
+        }
+        OcStr member = nv.str_val;
+
+        if (oc_str_eq_cstr(bname, "has_field")) {
+            bool found = false;
+            if (ty->kind == OC_TY_STRUCT && ty->as.struct_info != NULL) {
+                found = (oc_struct_find_field(ty->as.struct_info, member) != NULL);
+            } else if (ty->kind == OC_TY_ENUM && ty->as.enum_info != NULL) {
+                found = (oc_enum_find_variant(ty->as.enum_info, member) != NULL);
+            }
+            if (out_type != NULL) *out_type = tt->ty_bool;
+            if (out_val != NULL) *out_val = ct_make_bool(found);
+            return true;
+        }
+
+        if (oc_str_eq_cstr(bname, "has_method")) {
+            bool found = false;
+            if (ty->kind == OC_TY_STRUCT && ty->as.struct_info != NULL) {
+                found = (oc_struct_find_method(ty->as.struct_info, member) != NULL);
+            }
+            if (out_type != NULL) *out_type = tt->ty_bool;
+            if (out_val != NULL) *out_val = ct_make_bool(found);
+            return true;
+        }
+
+        /* field_offset / field_size require a struct type with a known layout */
+        if (ty->kind != OC_TY_STRUCT || ty->as.struct_info == NULL) {
+            oc_sema_error(ctx, expr->span, "'@" OC_STR_FMT "' requires a struct type", OC_STR_ARG(bname));
+            if (out_type != NULL) *out_type = tt->ty_error;
+            return false;
+        }
+        uint64_t tsz = 0, tal = 1;
+        if (!oc_type_layout(ty, &tsz, &tal)) {
+            oc_sema_error(ctx, expr->span, "cannot compute layout for struct in '@" OC_STR_FMT "'", OC_STR_ARG(bname));
+            if (out_type != NULL) *out_type = tt->ty_error;
+            return false;
+        }
+        const OcStructFieldInfo *fi = oc_struct_find_field(ty->as.struct_info, member);
+        if (fi == NULL) {
+            oc_sema_error(ctx, expr->span, "struct '" OC_STR_FMT "' has no field '" OC_STR_FMT "'",
+                          OC_STR_ARG(ty->as.struct_info->name), OC_STR_ARG(member));
+            if (out_type != NULL) *out_type = tt->ty_error;
+            return false;
+        }
+        uint64_t ans = 0;
+        if (oc_str_eq_cstr(bname, "field_offset")) {
+            ans = fi->offset;
+        } else {
+            uint64_t fsz = 0, fal = 1;
+            oc_type_layout(fi->type, &fsz, &fal);
+            ans = fsz;
+        }
+        if (out_type != NULL) *out_type = tt->ty_usize;
+        if (out_val != NULL) *out_val = ct_make_i64((int64_t)ans);
+        return true;
+    }
+
+    oc_sema_error(ctx, expr->span, "unknown comptime builtin '@" OC_STR_FMT "'", OC_STR_ARG(bname));
+    if (out_type != NULL) *out_type = tt->ty_error;
+    return false;
 }

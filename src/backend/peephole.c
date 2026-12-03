@@ -66,6 +66,32 @@ static bool line_reads_flags(OcStr line) {
     return false;
 }
 
+/* True when an operand is a full 64-bit location (64-bit GPR or `qword ptr` memory).
+ * Moves between narrower locations are never no-ops on x86-64: a 32-bit register
+ * write zero-extends into the upper half, so `mov ecx, ecx` must be kept. */
+static bool is_full_width_operand(OcStr s) {
+    if (is_reg64_name(s, NULL)) return true;
+    return oc_str_starts_with(s, OC_STR_LIT("qword ptr "));
+}
+
+static bool line_writes_flags_only(OcStr line) {
+    static const char *const writers[] = {
+        "cmp ", "test ", "add ", "sub ", "and ", "or ", "xor ", "neg ", "inc ", "dec ",
+        "imul ", "shl ", "shr ", "sar ", "ucomisd ", "ucomiss ", "comisd ", "comiss "
+    };
+    OcStr t = trim_ws(line);
+    for (size_t i = 0; i < OC_ARRAY_LEN(writers); i++) {
+        if (oc_str_starts_with(t, oc_str_from_cstr(writers[i]))) return true;
+    }
+    return false;
+}
+
+static bool line_preserves_flags(OcStr line) {
+    OcStr t = trim_ws(line);
+    return oc_str_starts_with(t, OC_STR_LIT("mov")) || oc_str_starts_with(t, OC_STR_LIT("lea ")) ||
+           oc_str_starts_with(t, OC_STR_LIT("push ")) || oc_str_starts_with(t, OC_STR_LIT("pop "));
+}
+
 static size_t next_live_line(const AsmLine *lines, size_t count, size_t start) {
     for (size_t i = start; i < count; i++) {
         if (lines[i].removed) continue;
@@ -115,7 +141,7 @@ size_t oc_x64_peephole_optimize(OcStrBuf *asm_buf) {
         /* Rule 1: Redundant self-move `mov X, X` */
         OcStr dst = { 0 }, src = { 0 };
         if (parse_mov(tcur, &dst, &src)) {
-            if (oc_str_eq(dst, src)) {
+            if (oc_str_eq(dst, src) && is_full_width_operand(dst)) {
                 lines[i].removed = true;
                 edits++;
                 continue;
@@ -124,11 +150,20 @@ size_t oc_x64_peephole_optimize(OcStrBuf *asm_buf) {
             /* Rule 2: `mov reg64, 0` -> `xor reg32, reg32` when next live instruction does not read flags */
             const char *r32 = NULL;
             if (oc_str_eq_cstr(src, "0") && is_reg64_name(dst, &r32)) {
-                size_t nxt = next_live_line(lines, line_count, i + 1u);
-                bool flag_sensitive = false;
-                if (nxt != SIZE_MAX) {
-                    OcStr nl = oc_str_from_parts(lines[nxt].ptr, lines[nxt].len);
-                    flag_sensitive = line_reads_flags(nl);
+                /* `xor` clobbers flags: only rewrite when the flags are provably dead, i.e. a
+                 * flag-writing instruction (or call/ret) is reached through flag-preserving
+                 * instructions before any flag reader, label, or jump. */
+                bool flag_sensitive = true;
+                for (size_t k = next_live_line(lines, line_count, i + 1u); k != SIZE_MAX;
+                     k = next_live_line(lines, line_count, k + 1u)) {
+                    OcStr nl = trim_ws(oc_str_from_parts(lines[k].ptr, lines[k].len));
+                    if (line_reads_flags(nl)) break;
+                    if (line_writes_flags_only(nl) || oc_str_starts_with(nl, OC_STR_LIT("call ")) ||
+                        oc_str_eq_cstr(nl, "ret")) {
+                        flag_sensitive = false;
+                        break;
+                    }
+                    if (!line_preserves_flags(nl)) break;
                 }
                 if (!flag_sensitive) {
                     snprintf(lines[i].repl_buf, sizeof(lines[i].repl_buf), "    xor %s, %s", r32, r32);
@@ -143,7 +178,8 @@ size_t oc_x64_peephole_optimize(OcStrBuf *asm_buf) {
                 OcStr nline = oc_str_from_parts(lines[nxt].ptr, lines[nxt].len);
                 OcStr ndst = { 0 }, nsrc = { 0 };
                 if (parse_mov(nline, &ndst, &nsrc)) {
-                    if (oc_str_eq(ndst, src) && oc_str_eq(nsrc, dst)) {
+                    if (oc_str_eq(ndst, src) && oc_str_eq(nsrc, dst) &&
+                        is_full_width_operand(dst) && is_full_width_operand(src)) {
                         lines[nxt].removed = true;
                         edits++;
                     }

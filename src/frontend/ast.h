@@ -98,6 +98,7 @@ typedef enum {
     OC_EXPR_SIZEOF,
     OC_EXPR_ALIGNOF,
     OC_EXPR_COMPTIME,
+    OC_EXPR_BUILTIN,
     OC_EXPR_GROUP
 } OcExprKind;
 
@@ -211,6 +212,12 @@ struct OcExpr {
         struct {
             OcExpr *expr;
         } comptime_expr;
+        struct {
+            OcIdent name;
+            OcTypeNode *type_arg; /* Optional first type argument */
+            OcExpr **args;
+            size_t arg_count;
+        } builtin;
     } as;
 };
 
@@ -369,6 +376,7 @@ typedef struct {
     OcIdent name;
     OcTypeNode *type;
     OcSpan span;
+    bool is_pub; /* visible outside the defining module */
 } OcStructField;
 
 typedef struct {

@@ -17,7 +17,7 @@ for name in fib sum_slice collatz; do
     oct_src="$ROOT/bench/$name.oct"
     c_src="$ROOT/bench/$name.c"
 
-    for opt in -O0 -O1 -O2; do
+    for opt in -O0 -O1; do
         bin="$OUT_DIR/${name}_oc_${opt}"
         "$OC" "$opt" "$oct_src" -o "$bin"
         set +e

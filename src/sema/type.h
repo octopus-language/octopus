@@ -64,6 +64,7 @@ typedef struct {
     OcSpan span;
     OcType *type;
     uint64_t offset;
+    bool is_pub;
 } OcStructFieldInfo;
 
 typedef struct {
@@ -219,6 +220,43 @@ bool oc_type_is_concrete_int(const OcType *t);
 bool oc_int_type_fits_u64(const OcType *t, uint64_t value, bool is_negative);
 void oc_int_type_bounds(const OcType *t, int64_t *out_min_signed, uint64_t *out_max_unsigned,
                         bool *out_is_signed);
+
+/* --- Integer Semantics (single source of truth for runtime, constant folding & comptime) ---
+ * Values are 64-bit bit patterns in canonical form for their type: sign-extended for
+ * signed types, zero-extended for unsigned. Untyped integers use `i64` semantics.
+ *   `+ - *`        checked: OVERFLOW when the exact result does not fit the type
+ *   `+% -% *%`     wrap modulo 2^bits
+ *   `/ %`          DIV_ZERO for a zero divisor; signed MIN / -1 is OVERFLOW; x % -1 == 0
+ *   `<< >>`        SHIFT_RANGE unless 0 <= amount < bits; `<<` drops high bits,
+ *                  `>>` is arithmetic for signed and logical for unsigned types */
+typedef enum {
+    OC_INTOP_ADD = 0,
+    OC_INTOP_SUB,
+    OC_INTOP_MUL,
+    OC_INTOP_WRAP_ADD,
+    OC_INTOP_WRAP_SUB,
+    OC_INTOP_WRAP_MUL,
+    OC_INTOP_DIV,
+    OC_INTOP_MOD,
+    OC_INTOP_AND,
+    OC_INTOP_OR,
+    OC_INTOP_XOR,
+    OC_INTOP_SHL,
+    OC_INTOP_SHR
+} OcIntOp;
+
+typedef enum {
+    OC_INTEVAL_OK = 0,
+    OC_INTEVAL_OVERFLOW,
+    OC_INTEVAL_DIV_ZERO,
+    OC_INTEVAL_SHIFT_RANGE
+} OcIntEvalStatus;
+
+/* Wraps an arbitrary 64-bit pattern into `t` and returns its canonical form. */
+uint64_t oc_int_canonical(const OcType *t, uint64_t raw);
+/* Evaluates `a op b` in integer type `t`; `*out` is set only on OC_INTEVAL_OK. For shifts,
+ * `b` is the amount in canonical form for its *own* type (it is not narrowed to `t`). */
+OcIntEvalStatus oc_int_eval(const OcType *t, OcIntOp op, uint64_t a, uint64_t b, uint64_t *out);
 
 /* Computes byte size and alignment (64-bit target). Returns false on cycle or unsized type. */
 bool oc_type_layout(OcType *t, uint64_t *out_size, uint64_t *out_align);

@@ -665,6 +665,29 @@ static OcValId lower_call_expr(OcLowerCtx *c, const OcExpr *expr) {
     return res;
 }
 
+static OcStr quote_str_for_ir(OcArena *arena, OcStr raw) {
+    OcStrBuf sb;
+    oc_strbuf_init(&sb);
+    oc_strbuf_push_char(&sb, '"');
+    for (size_t i = 0; i < raw.len; i++) {
+        char ch = raw.data[i];
+        if (ch == '\\') oc_strbuf_push_cstr(&sb, "\\\\");
+        else if (ch == '"') oc_strbuf_push_cstr(&sb, "\\\"");
+        else if (ch == '\n') oc_strbuf_push_cstr(&sb, "\\n");
+        else if (ch == '\r') oc_strbuf_push_cstr(&sb, "\\r");
+        else if (ch == '\t') oc_strbuf_push_cstr(&sb, "\\t");
+        else if (ch == '\0') oc_strbuf_push_cstr(&sb, "\\0");
+        else oc_strbuf_push_char(&sb, ch);
+    }
+    oc_strbuf_push_char(&sb, '"');
+    char *copy = (char *)oc_arena_alloc(arena, sb.len + 1u);
+    OC_ASSERT(copy != NULL);
+    memcpy(copy, oc_strbuf_cstr(&sb), sb.len + 1u);
+    OcStr res = oc_str_from_parts(copy, sb.len);
+    oc_strbuf_free(&sb);
+    return res;
+}
+
 static OcValId lower_expr(OcLowerCtx *c, const OcExpr *expr) {
     if (expr == NULL) return OC_VAL_INVALID;
     const OcType *ty = expr_type(c, expr);
@@ -738,6 +761,10 @@ static OcValId lower_expr(OcLowerCtx *c, const OcExpr *expr) {
                 }
                 if (sym->kind == OC_SYM_CONST && sym->const_val.kind == OC_CONST_BOOL) {
                     return oc_ir_emit_const_bool(c->fn, c->cur_bb, c->types->ty_bool, sym->const_val.bool_val);
+                }
+                if (sym->kind == OC_SYM_CONST && sym->const_val.kind == OC_CONST_STR) {
+                    return oc_ir_emit_const_str(c->fn, c->cur_bb, c->types->ty_str,
+                                                quote_str_for_ir(&c->ir->arena, sym->const_val.str_val));
                 }
                 if (sym->kind == OC_SYM_FN) {
                     OcStr cname = sym->is_extern
@@ -888,6 +915,10 @@ static OcValId lower_expr(OcLowerCtx *c, const OcExpr *expr) {
                     }
                     if (msym->kind == OC_SYM_CONST && msym->const_val.kind == OC_CONST_BOOL) {
                         return oc_ir_emit_const_bool(c->fn, c->cur_bb, c->types->ty_bool, msym->const_val.bool_val);
+                    }
+                    if (msym->kind == OC_SYM_CONST && msym->const_val.kind == OC_CONST_STR) {
+                        return oc_ir_emit_const_str(c->fn, c->cur_bb, c->types->ty_str,
+                                                    quote_str_for_ir(&c->ir->arena, msym->const_val.str_val));
                     }
                     if (msym->kind == OC_SYM_FN) {
                         OcStr cname = msym->is_extern
@@ -1187,7 +1218,14 @@ static OcValId lower_expr(OcLowerCtx *c, const OcExpr *expr) {
             return res;
         }
 
-        case OC_EXPR_COMPTIME: {
+        case OC_EXPR_COMPTIME:
+        case OC_EXPR_BUILTIN: {
+            if (ty->kind == OC_TY_STR) {
+                OcStr sv = { NULL, 0u };
+                oc_sema_expr_const_str(c->sema, expr, &sv);
+                return oc_ir_emit_const_str(c->fn, c->cur_bb, c->types->ty_str,
+                                            quote_str_for_ir(&c->ir->arena, sv));
+            }
             uint64_t val = 0;
             oc_sema_expr_const_u64(c->sema, expr, &val);
             if (ty->kind == OC_TY_BOOL) {

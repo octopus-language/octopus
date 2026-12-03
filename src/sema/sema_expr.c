@@ -338,6 +338,8 @@ typedef struct {
 
 static bool call_borrows_overlap(const OcCallArgBorrow *a, const OcCallArgBorrow *b) {
     if (a->root_id != b->root_id) return false;
+    /* Several entries of one argument (its direct root and its loans) never conflict */
+    if (a->span.start == b->span.start && a->span.end == b->span.end) return false;
     if (!a->is_mut && !b->is_mut) return false;
     if (a->has_field && b->has_field && !oc_str_eq(a->field, b->field)) {
         return false;
@@ -367,10 +369,44 @@ static void check_call_arg_aliasing(OcSemaCtx *ctx, const OcCallArgBorrow *borro
     }
 }
 
-static void record_arg_borrow_if_any(const OcExprInfo *arg_info, const OcType *param_ty,
-                                     OcSpan arg_span,
-                                     OcCallArgBorrow *borrows, size_t *borrow_count, size_t max_b) {
-    if (*borrow_count >= max_b || param_ty == NULL) return;
+typedef struct {
+    OcCallArgBorrow *items;
+    size_t count;
+    size_t cap;
+} OcCallBorrowList;
+
+static void call_borrow_push(OcSemaCtx *ctx, OcCallBorrowList *list, OcCallArgBorrow b) {
+    if (list->count >= list->cap) {
+        size_t nc = list->cap == 0 ? 8u : list->cap * 2u;
+        OcCallArgBorrow *next = OC_ARENA_NEW_ARRAY(&ctx->res->arena, OcCallArgBorrow, nc);
+        OC_ASSERT(next != NULL);
+        if (list->count > 0) memcpy(next, list->items, list->count * sizeof(OcCallArgBorrow));
+        list->items = next;
+        list->cap = nc;
+    }
+    list->items[list->count++] = b;
+}
+
+/* Records what an argument borrows: for the same-call aliasing check (`buf.push_str(buf.as_str())`)
+ * and, through `*result_loans`, for the call's result, which may hold any of those references. */
+static void record_arg_borrow_if_any(OcSemaCtx *ctx, const OcExprInfo *arg_info, const OcType *param_ty,
+                                     OcSpan arg_span, OcCallBorrowList *borrows,
+                                     const OcLoan **result_loans) {
+    if (param_ty == NULL) return;
+    const OcLoan *loans = oc_value_loans(ctx, arg_info->origin, param_ty, arg_span);
+    *result_loans = oc_loans_merge(ctx, *result_loans, loans);
+    for (const OcLoan *l = arg_info->origin.loans; l != NULL; l = l->next) {
+        if (oc_type_can_hold_ref(param_ty) && l->root_id < ctx->local_count && ctx->locals[l->root_id] != NULL) {
+            call_borrow_push(ctx, borrows, (OcCallArgBorrow){
+                .root_id = l->root_id,
+                .has_field = l->has_field,
+                .field = l->field,
+                .is_mut = l->is_mut,
+                .span = arg_span,
+                .root_name = ctx->locals[l->root_id]->name
+            });
+        }
+    }
     bool param_is_mut_ref = (param_ty->kind == OC_TY_PTR && param_ty->as.ptr.is_mut) ||
                             (param_ty->kind == OC_TY_SLICE && param_ty->as.ptr.is_mut);
     bool param_is_ref = param_is_mut_ref ||
@@ -380,26 +416,38 @@ static void record_arg_borrow_if_any(const OcExprInfo *arg_info, const OcType *p
 
     if (arg_info->origin.is_local && arg_info->origin.local != NULL &&
         arg_info->origin.local->local_id != UINT32_MAX) {
-        borrows[(*borrow_count)++] = (OcCallArgBorrow){
+        call_borrow_push(ctx, borrows, (OcCallArgBorrow){
             .root_id = arg_info->origin.local->local_id,
             .has_field = arg_info->origin.has_field,
             .field = arg_info->origin.field_name,
             .is_mut = param_is_mut_ref,
             .span = arg_span,
             .root_name = arg_info->origin.local->name
-        };
+        });
     } else if (arg_info->sym != NULL && arg_info->sym->local_id != UINT32_MAX &&
                (arg_info->type->kind == OC_TY_PTR || arg_info->type->kind == OC_TY_SLICE)) {
         /* Passing the same slice/pointer variable twice (e.g. copy_slice(buf, buf)) */
-        borrows[(*borrow_count)++] = (OcCallArgBorrow){
+        call_borrow_push(ctx, borrows, (OcCallArgBorrow){
             .root_id = arg_info->sym->local_id,
             .has_field = false,
             .field = OC_STR_LIT(""),
             .is_mut = param_is_mut_ref,
             .span = arg_span,
             .root_name = arg_info->sym->name
-        };
+        });
     }
+}
+
+/* Struct members without `pub` are visible only inside the struct's own module: the
+ * module controls its invariants (e.g. a vector's length can't be set from outside). */
+static bool struct_member_visible(const OcSemaCtx *ctx, const OcStructInfo *si, bool is_pub) {
+    return is_pub || oc_str_eq(si->module_prefix, ctx->cur_module_prefix);
+}
+
+static OcExprInfo call_result_info(OcType *ret, const OcLoan *arg_loans) {
+    OcExprInfo res = make_expr_info(ret);
+    if (oc_type_can_hold_ref(ret)) res.origin.loans = arg_loans;
+    return res;
 }
 
 /* --- Core Expression Checking --- */
@@ -413,8 +461,8 @@ static OcExprInfo check_call_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
     const OcExpr *callee = expr->as.call.callee;
     size_t argc = expr->as.call.arg_count;
 
-    OcCallArgBorrow call_borrows[64];
-    size_t call_borrow_count = 0;
+    OcCallBorrowList call_borrows = { 0 };
+    const OcLoan *arg_loans = NULL; /* what the call's result may borrow from */
 
     /* Special handling for `target.member(args...)` (methods, static methods, enum constructors) */
     if (callee != NULL && callee->kind == OC_EXPR_FIELD) {
@@ -474,14 +522,13 @@ static OcExprInfo check_call_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
                 OcExprInfo ai = oc_sema_check_expr_rvalue(ctx, expr->as.call.args[i], pt);
                 if (pt != NULL) {
                     oc_sema_check_coerce(ctx, expr->as.call.args[i], &ai, pt, "function argument");
-                    record_arg_borrow_if_any(&ai, pt, expr->as.call.args[i]->span,
-                                             call_borrows, &call_borrow_count, OC_ARRAY_LEN(call_borrows));
+                    record_arg_borrow_if_any(ctx, &ai, pt, expr->as.call.args[i]->span, &call_borrows, &arg_loans);
                 }
             }
-            check_call_arg_aliasing(ctx, call_borrows, call_borrow_count);
+            check_call_arg_aliasing(ctx, call_borrows.items, call_borrows.count);
             OcType *ret = msym->type->as.fn_type.ret_type;
             if (ret->kind == OC_TY_NORETURN) ctx->flow.terminated = true;
-            return make_expr_info(ret);
+            return call_result_info(ret, arg_loans);
         }
 
         /* Type-qualified call: Enum.Variant(payload...) or Struct.static_method(...) */
@@ -507,7 +554,7 @@ static OcExprInfo check_call_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
                     if (pt != NULL) {
                         oc_sema_check_coerce(ctx, expr->as.call.args[i], &ai, pt, "enum variant payload");
                     }
-                    merged_origin = oc_origin_merge(merged_origin, ai.origin);
+                    merged_origin = oc_origin_merge(ctx, merged_origin, ai.origin);
                 }
                 OcExprInfo res = make_expr_info(tinfo.type);
                 res.origin = merged_origin;
@@ -517,6 +564,11 @@ static OcExprInfo check_call_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
             if (tinfo.type->kind == OC_TY_STRUCT) {
                 const OcStructInfo *si = tinfo.type->as.struct_info;
                 const OcMethodInfo *m = oc_struct_find_method(si, member.name);
+                if (m != NULL && !struct_member_visible(ctx, si, m->is_pub)) {
+                    oc_sema_error(ctx, member.span,
+                                  "method '" OC_STR_FMT "' of struct '" OC_STR_FMT "' is private to its module",
+                                  OC_STR_ARG(member.name), OC_STR_ARG(si->name));
+                }
                 if (m == NULL) {
                     report_unknown_struct_method(ctx, member.span, si, member.name);
                     return make_expr_info(tt->ty_error);
@@ -540,14 +592,13 @@ static OcExprInfo check_call_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
                     OcExprInfo ai = oc_sema_check_expr_rvalue(ctx, expr->as.call.args[i], pt);
                     if (pt != NULL) {
                         oc_sema_check_coerce(ctx, expr->as.call.args[i], &ai, pt, "function argument");
-                        record_arg_borrow_if_any(&ai, pt, expr->as.call.args[i]->span,
-                                                 call_borrows, &call_borrow_count, OC_ARRAY_LEN(call_borrows));
+                        record_arg_borrow_if_any(ctx, &ai, pt, expr->as.call.args[i]->span, &call_borrows, &arg_loans);
                     }
                 }
-                check_call_arg_aliasing(ctx, call_borrows, call_borrow_count);
+                check_call_arg_aliasing(ctx, call_borrows.items, call_borrows.count);
                 OcType *ret = fty->as.fn_type.ret_type;
                 if (ret->kind == OC_TY_NORETURN) ctx->flow.terminated = true;
-                OcExprInfo mres = make_expr_info(ret);
+                OcExprInfo mres = call_result_info(ret, arg_loans);
                 /* If receiver is a `with`-scoped arena/resource and return holds refs, bind origin to that scope! */
                 if (tinfo.lvalue_root != NULL && tinfo.lvalue_root->is_scoped_resource &&
                     oc_type_can_hold_ref(ret)) {
@@ -556,7 +607,8 @@ static OcExprInfo check_call_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
                         .scope_depth = tinfo.lvalue_root->scope_depth,
                         .local = tinfo.lvalue_root,
                         .field_name = OC_STR_LIT(""),
-                        .has_field = false
+                        .has_field = false,
+                        .loans = mres.origin.loans
                     };
                 }
                 return mres;
@@ -586,6 +638,11 @@ static OcExprInfo check_call_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
         if (recv_ty->kind == OC_TY_STRUCT) {
             const OcStructInfo *si = recv_ty->as.struct_info;
             const OcMethodInfo *m = oc_struct_find_method(si, member.name);
+            if (m != NULL && !struct_member_visible(ctx, si, m->is_pub)) {
+                oc_sema_error(ctx, member.span,
+                              "method '" OC_STR_FMT "' of struct '" OC_STR_FMT "' is private to its module",
+                              OC_STR_ARG(member.name), OC_STR_ARG(si->name));
+            }
             if (m != NULL) {
                 if (!m->has_self) {
                     oc_sema_error(ctx, expr->span,
@@ -624,14 +681,27 @@ static OcExprInfo check_call_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
                            tinfo.lvalue_root != NULL && tinfo.lvalue_root->local_id != UINT32_MAX) {
                     oc_sema_check_borrow(ctx, tinfo.lvalue_root, tinfo.has_lvalue_field,
                                          tinfo.lvalue_field, true, target->span);
-                    call_borrows[call_borrow_count++] = (OcCallArgBorrow){
+                    call_borrow_push(ctx, &call_borrows, (OcCallArgBorrow){
                         .root_id = tinfo.lvalue_root->local_id,
                         .has_field = tinfo.has_lvalue_field,
                         .field = tinfo.lvalue_field,
                         .is_mut = true,
                         .span = target->span,
                         .root_name = tinfo.lvalue_root->name
-                    };
+                    });
+                } else if (!m->self_is_mut && !auto_deref &&
+                           tinfo.lvalue_root != NULL && tinfo.lvalue_root->local_id != UINT32_MAX) {
+                    /* A `self` call reads the receiver: it conflicts with a live mutable borrow */
+                    oc_sema_check_borrow(ctx, tinfo.lvalue_root, tinfo.has_lvalue_field,
+                                         tinfo.lvalue_field, false, target->span);
+                    call_borrow_push(ctx, &call_borrows, (OcCallArgBorrow){
+                        .root_id = tinfo.lvalue_root->local_id,
+                        .has_field = tinfo.has_lvalue_field,
+                        .field = tinfo.lvalue_field,
+                        .is_mut = false,
+                        .span = target->span,
+                        .root_name = tinfo.lvalue_root->name
+                    });
                 }
 
                 const OcType *fty = m->fn_type;
@@ -646,14 +716,24 @@ static OcExprInfo check_call_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
                     OcExprInfo ai = oc_sema_check_expr_rvalue(ctx, expr->as.call.args[i], pt);
                     if (pt != NULL) {
                         oc_sema_check_coerce(ctx, expr->as.call.args[i], &ai, pt, "method argument");
-                        record_arg_borrow_if_any(&ai, pt, expr->as.call.args[i]->span,
-                                                 call_borrows, &call_borrow_count, OC_ARRAY_LEN(call_borrows));
+                        record_arg_borrow_if_any(ctx, &ai, pt, expr->as.call.args[i]->span, &call_borrows, &arg_loans);
                     }
                 }
-                check_call_arg_aliasing(ctx, call_borrows, call_borrow_count);
+                check_call_arg_aliasing(ctx, call_borrows.items, call_borrows.count);
                 OcType *ret = fty->as.fn_type.ret_type;
                 if (ret->kind == OC_TY_NORETURN) ctx->flow.terminated = true;
-                OcExprInfo mres = make_expr_info(ret);
+                OcExprInfo mres = call_result_info(ret, arg_loans);
+                /* The result may borrow from the receiver (and from whatever it borrows) */
+                if (oc_type_can_hold_ref(ret)) {
+                    const OcLoan *rl = oc_value_loans(ctx, tinfo.origin, tinfo.type, target->span);
+                    if (tinfo.lvalue_root != NULL && tinfo.lvalue_root->local_id != UINT32_MAX) {
+                        /* A by-value `self` callee only sees a copy, so (by its own escape check)
+                         * its result can't point into the receiver's storage */
+                        rl = oc_loans_add(ctx, rl, tinfo.lvalue_root, m->self_is_mut, m->self_is_mut,
+                                          tinfo.has_lvalue_field, tinfo.lvalue_field, target->span);
+                    }
+                    mres.origin.loans = oc_loans_merge(ctx, mres.origin.loans, rl);
+                }
                 /* If receiver is a `with`-scoped arena/resource and return holds refs, bind origin to that scope! */
                 if (tinfo.lvalue_root != NULL && tinfo.lvalue_root->is_scoped_resource &&
                     oc_type_can_hold_ref(ret)) {
@@ -662,7 +742,8 @@ static OcExprInfo check_call_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
                         .scope_depth = tinfo.lvalue_root->scope_depth,
                         .local = tinfo.lvalue_root,
                         .field_name = OC_STR_LIT(""),
-                        .has_field = false
+                        .has_field = false,
+                        .loans = mres.origin.loans
                     };
                 }
                 return mres;
@@ -718,18 +799,17 @@ static OcExprInfo check_call_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
         OcExprInfo ai = oc_sema_check_expr_rvalue(ctx, expr->as.call.args[i], pt);
         if (pt != NULL) {
             oc_sema_check_coerce(ctx, expr->as.call.args[i], &ai, pt, "function argument");
-            record_arg_borrow_if_any(&ai, pt, expr->as.call.args[i]->span,
-                                     call_borrows, &call_borrow_count, OC_ARRAY_LEN(call_borrows));
+            record_arg_borrow_if_any(ctx, &ai, pt, expr->as.call.args[i]->span, &call_borrows, &arg_loans);
         }
     }
 
-    check_call_arg_aliasing(ctx, call_borrows, call_borrow_count);
+    check_call_arg_aliasing(ctx, call_borrows.items, call_borrows.count);
 
     OcType *ret = cinfo.type->as.fn_type.ret_type;
     if (ret->kind == OC_TY_NORETURN) {
         ctx->flow.terminated = true;
     }
-    return make_expr_info(ret);
+    return call_result_info(ret, arg_loans);
 }
 
 static OcExprInfo check_field_expr(OcSemaCtx *ctx, const OcExpr *expr) {
@@ -882,6 +962,12 @@ static OcExprInfo check_field_expr(OcSemaCtx *ctx, const OcExpr *expr) {
         report_unknown_struct_field(ctx, field.span, si, field.name);
         return make_expr_info(tt->ty_error);
     }
+    if (!struct_member_visible(ctx, si, finfo->is_pub)) {
+        oc_sema_error(ctx, field.span,
+                      "field '" OC_STR_FMT "' of struct '" OC_STR_FMT "' is private to its module",
+                      OC_STR_ARG(field.name), OC_STR_ARG(si->name));
+        oc_sema_note(ctx, finfo->span, "declared here without 'pub'");
+    }
 
     OcExprInfo res = make_expr_info(finfo->type);
     res.is_lvalue = is_lvalue;
@@ -897,6 +983,59 @@ static OcExprInfo check_field_expr(OcSemaCtx *ctx, const OcExpr *expr) {
     }
     res.origin = oc_type_can_hold_ref(finfo->type) ? tinfo.origin : oc_origin_none();
     return res;
+}
+
+/* Folds `li op ri` for a concrete integer type with the same semantics as run time
+ * (oc_int_eval). An operation on constants that is certain to panic is a compile error. */
+static void fold_concrete_int_binary(OcSemaCtx *ctx, const OcExpr *expr, OcType *t, OcBinaryOp op,
+                                     const OcExprInfo *li, const OcExprInfo *ri, OcExprInfo *res) {
+    if (!li->is_const || !ri->is_const ||
+        li->const_val.kind != OC_CONST_INT || ri->const_val.kind != OC_CONST_INT) {
+        return;
+    }
+    OcIntOp iop = OC_INTOP_ADD;
+    switch (op) {
+        case OC_BIN_ADD:      iop = OC_INTOP_ADD; break;
+        case OC_BIN_SUB:      iop = OC_INTOP_SUB; break;
+        case OC_BIN_MUL:      iop = OC_INTOP_MUL; break;
+        case OC_BIN_WRAP_ADD: iop = OC_INTOP_WRAP_ADD; break;
+        case OC_BIN_WRAP_SUB: iop = OC_INTOP_WRAP_SUB; break;
+        case OC_BIN_WRAP_MUL: iop = OC_INTOP_WRAP_MUL; break;
+        case OC_BIN_DIV:      iop = OC_INTOP_DIV; break;
+        case OC_BIN_MOD:      iop = OC_INTOP_MOD; break;
+        case OC_BIN_BIT_AND:  iop = OC_INTOP_AND; break;
+        case OC_BIN_BIT_OR:   iop = OC_INTOP_OR; break;
+        case OC_BIN_BIT_XOR:  iop = OC_INTOP_XOR; break;
+        case OC_BIN_SHL:      iop = OC_INTOP_SHL; break;
+        case OC_BIN_SHR:      iop = OC_INTOP_SHR; break;
+        default: return;
+    }
+    const OcConstVal *a = &li->const_val;
+    const OcConstVal *b = &ri->const_val;
+    uint64_t abits = a->is_negative ? (uint64_t)a->i64_val : a->u64_val;
+    uint64_t bbits = b->is_negative ? (uint64_t)b->i64_val : b->u64_val;
+    uint64_t r = 0;
+    switch (oc_int_eval(t, iop, abits, bbits, &r)) {
+        case OC_INTEVAL_OK:
+            break;
+        case OC_INTEVAL_OVERFLOW:
+            oc_sema_error(ctx, expr->span, "integer overflow in constant expression of type '%s'",
+                          oc_type_to_cstr(&ctx->res->arena, t));
+            return;
+        case OC_INTEVAL_DIV_ZERO:
+            oc_sema_error(ctx, expr->as.binary.rhs->span, "division by zero");
+            return;
+        case OC_INTEVAL_SHIFT_RANGE:
+            return; /* reported by the shift check */
+    }
+    bool neg = oc_type_is_signed_int(t) && (int64_t)r < 0;
+    res->is_const = true;
+    res->const_val = (OcConstVal){
+        .kind = OC_CONST_INT,
+        .u64_val = neg ? (0u - r) : r,
+        .i64_val = (int64_t)r,
+        .is_negative = neg
+    };
 }
 
 static OcExprInfo check_binary_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *expected) {
@@ -988,16 +1127,32 @@ static OcExprInfo check_binary_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *
     /* Unify untyped numeric literals with concrete numeric peers */
     OcType *lt = li.type;
     OcType *rt = ri.type;
+    bool retype_ok = true;
     if (lt->kind == OC_TY_UNTYPED_INT && oc_type_is_concrete_int(rt)) {
-        if (li.is_const) check_int_const_range(ctx, expr->as.binary.lhs->span, &li.const_val, rt);
+        if (li.is_const) retype_ok = check_int_const_range(ctx, expr->as.binary.lhs->span, &li.const_val, rt);
         lt = rt;
     } else if (rt->kind == OC_TY_UNTYPED_INT && oc_type_is_concrete_int(lt)) {
-        if (ri.is_const) check_int_const_range(ctx, expr->as.binary.rhs->span, &ri.const_val, lt);
+        if (ri.is_const) retype_ok = check_int_const_range(ctx, expr->as.binary.rhs->span, &ri.const_val, lt);
         rt = lt;
     } else if (lt->kind == OC_TY_UNTYPED_FLOAT && (rt->kind == OC_TY_F32 || rt->kind == OC_TY_F64)) {
         lt = rt;
     } else if (rt->kind == OC_TY_UNTYPED_FLOAT && (lt->kind == OC_TY_F32 || lt->kind == OC_TY_F64)) {
         rt = lt;
+    }
+
+    /* Re-type an untyped constant side against its concrete peer so that lowering
+     * evaluates the operation at the unified width (e.g. `3 > x` with `x: i64` must
+     * compare as i64, not truncate `x` to the literal's default `i32`). Untyped
+     * operands are pure constant expressions, so checking them again is side-effect free. */
+    if (retype_ok && lt != li.type && li.is_const) {
+        li = oc_sema_check_expr_rvalue(ctx, expr->as.binary.lhs, lt);
+        li.type = lt;
+        record_expr_result(ctx, expr->as.binary.lhs, &li);
+    }
+    if (retype_ok && rt != ri.type && ri.is_const) {
+        ri = oc_sema_check_expr_rvalue(ctx, expr->as.binary.rhs, rt);
+        ri.type = rt;
+        record_expr_result(ctx, expr->as.binary.rhs, &ri);
     }
 
     /* Equality / Inequality */
@@ -1032,6 +1187,12 @@ static OcExprInfo check_binary_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *
             res.is_const = true;
             res.const_val.kind = OC_CONST_BOOL;
             res.const_val.bool_val = (op == OC_BIN_EQ) ? eq : !eq;
+        } else if (ok && li.is_const && ri.is_const &&
+                   li.const_val.kind == OC_CONST_STR && ri.const_val.kind == OC_CONST_STR) {
+            bool eq = oc_str_eq(li.const_val.str_val, ri.const_val.str_val);
+            res.is_const = true;
+            res.const_val.kind = OC_CONST_BOOL;
+            res.const_val.bool_val = (op == OC_BIN_EQ) ? eq : !eq;
         }
         return res;
     }
@@ -1060,8 +1221,22 @@ static OcExprInfo check_binary_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *
         }
         if (ri.is_const && ri.const_val.kind == OC_CONST_INT && ri.const_val.is_negative) {
             oc_sema_error(ctx, expr->as.binary.rhs->span, "shift amount cannot be negative");
+            return make_expr_info(lt);
+        }
+        if (oc_type_is_concrete_int(lt) && ri.is_const && ri.const_val.kind == OC_CONST_INT) {
+            uint64_t ignored = 0;
+            if (oc_int_eval(lt, OC_INTOP_SHL, 0u, ri.const_val.u64_val, &ignored) == OC_INTEVAL_SHIFT_RANGE) {
+                oc_sema_error(ctx, expr->as.binary.rhs->span,
+                              "shift amount %" PRIu64 " is out of range for '%s'",
+                              ri.const_val.u64_val, oc_type_to_cstr(&ctx->res->arena, lt));
+                return make_expr_info(lt);
+            }
         }
         OcExprInfo res = make_expr_info(lt);
+        if (oc_type_is_concrete_int(lt)) {
+            fold_concrete_int_binary(ctx, expr, lt, op, &li, &ri, &res);
+            return res;
+        }
         if (li.is_const && ri.is_const &&
             li.const_val.kind == OC_CONST_INT && ri.const_val.kind == OC_CONST_INT &&
             !li.const_val.is_negative && !ri.const_val.is_negative && ri.const_val.u64_val < 64u) {
@@ -1111,7 +1286,14 @@ static OcExprInfo check_binary_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *
 
     OcExprInfo res = make_expr_info(lt);
 
-    /* Compile-time constant folding for integer arithmetic */
+    /* Typed operands: the language's exact integer semantics */
+    if (oc_type_is_concrete_int(lt)) {
+        fold_concrete_int_binary(ctx, expr, lt, op, &li, &ri, &res);
+        return res;
+    }
+
+    /* Untyped literals: exact non-negative arithmetic (range-checked when the result is
+     * coerced to a concrete type) */
     if (li.is_const && ri.is_const &&
         li.const_val.kind == OC_CONST_INT && ri.const_val.kind == OC_CONST_INT &&
         !li.const_val.is_negative && !ri.const_val.is_negative) {
@@ -1159,6 +1341,26 @@ static OcExprInfo check_cast_expr(OcSemaCtx *ctx, const OcExpr *expr) {
     OcTypeTable *tt = &ctx->res->types;
     OcType *dst = oc_sema_resolve_type(ctx, expr->as.cast_expr.target_type);
     OcExprInfo src_info = oc_sema_check_expr_rvalue(ctx, expr->as.cast_expr.expr, NULL);
+
+    /* An untyped integer constant operand must not be silently truncated to the
+     * default `i32`: type it as the cast target when it fits there, otherwise as the
+     * narrowest of i32 / i64 / u64 that holds it, then convert. */
+    if (src_info.type != NULL && src_info.type->kind == OC_TY_UNTYPED_INT && src_info.is_const &&
+        src_info.const_val.kind == OC_CONST_INT && !oc_type_is_error(dst)) {
+        const OcConstVal *cv = &src_info.const_val;
+        OcType *lit_ty = NULL;
+        if (oc_type_is_concrete_int(dst) && oc_int_type_fits_u64(dst, cv->u64_val, cv->is_negative)) {
+            lit_ty = dst;
+        } else if (oc_int_type_fits_u64(tt->ty_i32, cv->u64_val, cv->is_negative)) {
+            lit_ty = tt->ty_i32;
+        } else if (oc_int_type_fits_u64(tt->ty_i64, cv->u64_val, cv->is_negative)) {
+            lit_ty = tt->ty_i64;
+        } else {
+            lit_ty = tt->ty_u64;
+        }
+        src_info = oc_sema_check_expr_rvalue(ctx, expr->as.cast_expr.expr, lit_ty);
+        oc_sema_check_coerce(ctx, expr->as.cast_expr.expr, &src_info, lit_ty, "cast operand");
+    }
     OcType *src = src_info.type;
 
     if (oc_type_is_error(dst) || oc_type_is_error(src)) {
@@ -1301,6 +1503,11 @@ static OcExprInfo check_expr_impl(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
 
         case OC_EXPR_STRING_LIT:
             info.type = tt->ty_str;
+            info.is_const = true;
+            info.const_val = (OcConstVal){
+                .kind = OC_CONST_STR,
+                .str_val = oc_comptime_decode_str_lit(&ctx->res->arena, expr->as.lit_text)
+            };
             break;
 
         case OC_EXPR_BOOL_LIT:
@@ -1541,11 +1748,16 @@ static OcExprInfo check_expr_impl(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
                     info.type = tt->ty_error;
                 } else {
                     info.type = oi.type;
-                    if (oi.is_const && oi.const_val.kind == OC_CONST_INT) {
+                    if (oi.is_const && oi.const_val.kind == OC_CONST_INT && oc_type_is_concrete_int(oi.type)) {
+                        /* -x == 0 - x with checked semantics (-MIN overflows) */
+                        OcExprInfo zero = oi;
+                        zero.const_val = (OcConstVal){ .kind = OC_CONST_INT };
+                        fold_concrete_int_binary(ctx, expr, oi.type, OC_BIN_SUB, &zero, &oi, &info);
+                    } else if (oi.is_const && oi.const_val.kind == OC_CONST_INT) {
                         info.is_const = true;
                         info.const_val = oi.const_val;
                         info.const_val.is_negative = !oi.const_val.is_negative && oi.const_val.u64_val != 0u;
-                        info.const_val.i64_val = -oi.const_val.i64_val;
+                        info.const_val.i64_val = (int64_t)(0u - (uint64_t)oi.const_val.i64_val);
                     }
                 }
             } else if (op == OC_UNARY_POS) {
@@ -1796,7 +2008,7 @@ static OcExprInfo check_expr_impl(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
                 } else {
                     oc_sema_check_coerce(ctx, el, &ei, inferred, "array literal element");
                 }
-                merged = oc_origin_merge(merged, ei.origin);
+                merged = oc_origin_merge(ctx, merged, ei.origin);
             }
             if (oc_type_is_error(inferred)) {
                 info.type = tt->ty_error;
@@ -1822,6 +2034,14 @@ static OcExprInfo check_expr_impl(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
                 break;
             }
             const OcStructInfo *si = sty->as.struct_info;
+            for (size_t f = 0; f < si->field_count; f++) {
+                if (!struct_member_visible(ctx, si, si->fields[f].is_pub)) {
+                    oc_sema_error(ctx, expr->as.struct_lit.type_path->span,
+                                  "cannot construct '" OC_STR_FMT "' outside its module: field '" OC_STR_FMT "' is private",
+                                  OC_STR_ARG(si->name), OC_STR_ARG(si->fields[f].name));
+                    break;
+                }
+            }
             bool *seen = NULL;
             if (si->field_count > 0) {
                 seen = (bool *)calloc(si->field_count, sizeof(bool));
@@ -1852,7 +2072,7 @@ static OcExprInfo check_expr_impl(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
                 OcType *ftype = si->fields[found_idx].type;
                 OcExprInfo vi = oc_sema_check_expr_rvalue(ctx, fi->value, ftype);
                 oc_sema_check_coerce(ctx, fi->value, &vi, ftype, "struct field initializer");
-                merged = oc_origin_merge(merged, vi.origin);
+                merged = oc_origin_merge(ctx, merged, vi.origin);
             }
 
             for (size_t f = 0; f < si->field_count; f++) {
@@ -1886,7 +2106,7 @@ static OcExprInfo check_expr_impl(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
             OcExprInfo ri = oc_sema_check_expr_rvalue(ctx, expr->as.orelse_expr.fallback, inner);
             oc_sema_check_coerce(ctx, expr->as.orelse_expr.fallback, &ri, inner, "'orelse' fallback");
             info.type = inner;
-            info.origin = oc_origin_merge(li.origin, ri.origin);
+            info.origin = oc_origin_merge(ctx, li.origin, ri.origin);
             break;
         }
 
@@ -1938,7 +2158,7 @@ static OcExprInfo check_expr_impl(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
             } else if (expr->as.catch_expr.handler_expr != NULL) {
                 OcExprInfo hi = oc_sema_check_expr_rvalue(ctx, expr->as.catch_expr.handler_expr, ok_ty);
                 oc_sema_check_coerce(ctx, expr->as.catch_expr.handler_expr, &hi, ok_ty, "'catch' fallback");
-                origin = oc_origin_merge(origin, hi.origin);
+                origin = oc_origin_merge(ctx, origin, hi.origin);
             }
 
             ctx->scope = prev_scope;
@@ -1954,6 +2174,41 @@ static OcExprInfo check_expr_impl(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
                 OcConstVal cv;
                 memset(&cv, 0, sizeof(cv));
                 if (oc_comptime_eval_expr(ctx, expr->as.comptime_expr.expr, &cv)) {
+                    if (cv.kind == OC_CONST_STR) {
+                        OcStr *stored = OC_ARENA_NEW(&ctx->res->arena, OcStr);
+                        OC_ASSERT(stored != NULL);
+                        *stored = cv.str_val;
+                        oc_ptrmap_put(&ctx->res->expr_const_strs, &ctx->res->arena, expr, stored);
+                    } else {
+                        uint64_t bits = (cv.kind == OC_CONST_BOOL)
+                            ? (cv.bool_val ? 1u : 0u)
+                            : (cv.is_negative ? (uint64_t)cv.i64_val : cv.u64_val);
+                        uint64_t *stored = OC_ARENA_NEW(&ctx->res->arena, uint64_t);
+                        OC_ASSERT(stored != NULL);
+                        *stored = bits;
+                        oc_ptrmap_put(&ctx->res->expr_consts, &ctx->res->arena, expr, stored);
+                    }
+                    info.is_const = true;
+                    info.const_val = cv;
+                }
+            }
+            break;
+        }
+
+        case OC_EXPR_BUILTIN: {
+            OcType *bty = tt->ty_error;
+            OcConstVal cv;
+            memset(&cv, 0, sizeof(cv));
+            if (oc_comptime_eval_builtin(ctx, expr, &bty, &cv)) {
+                info.type = bty;
+                info.is_const = true;
+                info.const_val = cv;
+                if (cv.kind == OC_CONST_STR) {
+                    OcStr *stored = OC_ARENA_NEW(&ctx->res->arena, OcStr);
+                    OC_ASSERT(stored != NULL);
+                    *stored = cv.str_val;
+                    oc_ptrmap_put(&ctx->res->expr_const_strs, &ctx->res->arena, expr, stored);
+                } else {
                     uint64_t bits = (cv.kind == OC_CONST_BOOL)
                         ? (cv.bool_val ? 1u : 0u)
                         : (cv.is_negative ? (uint64_t)cv.i64_val : cv.u64_val);
@@ -1961,9 +2216,9 @@ static OcExprInfo check_expr_impl(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
                     OC_ASSERT(stored != NULL);
                     *stored = bits;
                     oc_ptrmap_put(&ctx->res->expr_consts, &ctx->res->arena, expr, stored);
-                    info.is_const = true;
-                    info.const_val = cv;
                 }
+            } else {
+                info.type = bty;
             }
             break;
         }

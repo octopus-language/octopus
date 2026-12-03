@@ -724,6 +724,54 @@ static OcExpr *parse_prefix_expr(OcParser *p, bool allow_struct_lit) {
             return e;
         }
 
+        case OC_TOK_AT: {
+            advance_tok(p);
+            OcIdent bname;
+            expect_ident(p, &bname);
+            expect_tok(p, OC_TOK_LPAREN, "'('");
+            bool takes_type =
+                oc_str_eq_cstr(bname.name, "type_name") ||
+                oc_str_eq_cstr(bname.name, "field_count") ||
+                oc_str_eq_cstr(bname.name, "has_field") ||
+                oc_str_eq_cstr(bname.name, "field_offset") ||
+                oc_str_eq_cstr(bname.name, "field_size") ||
+                oc_str_eq_cstr(bname.name, "has_method") ||
+                oc_str_eq_cstr(bname.name, "is_int") ||
+                oc_str_eq_cstr(bname.name, "is_float") ||
+                oc_str_eq_cstr(bname.name, "is_struct") ||
+                oc_str_eq_cstr(bname.name, "is_enum") ||
+                oc_str_eq_cstr(bname.name, "is_ptr") ||
+                oc_str_eq_cstr(bname.name, "is_slice");
+            OcTypeNode *type_arg = NULL;
+            OcTempBuf args;
+            temp_init(&args, sizeof(OcExpr *));
+            if (takes_type && peek(p).kind != OC_TOK_RPAREN) {
+                type_arg = parse_type(p);
+                if (match_tok(p, OC_TOK_COMMA)) {
+                    while (!is_eof(p) && peek(p).kind != OC_TOK_RPAREN) {
+                        OcExpr *arg = parse_expr(p);
+                        if (arg != NULL) temp_push(&args, &arg);
+                        else break;
+                        if (!match_tok(p, OC_TOK_COMMA)) break;
+                    }
+                }
+            } else {
+                while (!is_eof(p) && peek(p).kind != OC_TOK_RPAREN) {
+                    OcExpr *arg = parse_expr(p);
+                    if (arg != NULL) temp_push(&args, &arg);
+                    else break;
+                    if (!match_tok(p, OC_TOK_COMMA)) break;
+                }
+            }
+            expect_tok(p, OC_TOK_RPAREN, "')'");
+            OcExpr *e = alloc_expr(p, OC_EXPR_BUILTIN, oc_span_merge(t.span, prev_tok(p).span));
+            e->as.builtin.name = bname;
+            e->as.builtin.type_arg = type_arg;
+            e->as.builtin.args = (OcExpr **)temp_commit(
+                &args, &p->mod->arena, _Alignof(OcExpr *), &e->as.builtin.arg_count);
+            return e;
+        }
+
         case OC_TOK_LPAREN: {
             advance_tok(p);
             OcExpr *inner = parse_expr(p);
@@ -1608,6 +1656,7 @@ static OcItem *parse_struct_item(OcParser *p, bool is_pub, bool is_extern, OcSpa
             OcTypeNode *ftype = parse_type(p);
             OcStructField f = {
                 .name = fname,
+                .is_pub = member_pub,
                 .type = ftype,
                 .span = oc_span_merge(fname.span, ftype != NULL ? ftype->span : fname.span)
             };

@@ -9,12 +9,30 @@ typedef enum {
     OC_INIT_INIT
 } OcInitState;
 
+/* A loan: a value may hold a reference into (or derived from) local `root_id`. Loan lists
+ * are immutable and arena-allocated, so flow states can be copied by value. */
+typedef struct OcLoan {
+    uint32_t root_id;
+    bool is_mut;
+    /* true: may point into the root's own storage (`&x`, `arr[..]`, a `mut self` receiver).
+     * false: only into memory the root owns or refers to (result of a by-value `self` call),
+     * which still blocks mutation of the root but survives the root's own copy dying. */
+    bool is_storage;
+    bool has_field;
+    OcStr field;
+    OcSpan span;
+    const struct OcLoan *next;
+} OcLoan;
+
 typedef struct {
     bool is_local;
     uint32_t scope_depth;
     const OcSymbol *local;
     OcStr field_name;
     bool has_field;
+    /* Every local this value may borrow from, including through calls, struct fields
+     * and other values (in addition to the direct `local` root above) */
+    const OcLoan *loans;
 } OcRefOrigin;
 
 typedef struct {
@@ -103,6 +121,10 @@ typedef struct {
     size_t loop_stack_count;
     size_t loop_stack_cap;
 
+    /* Function items whose bodies are checked (or being checked): comptime evaluation
+     * needs a callee's expression types, so it may check a body ahead of pass 3 */
+    OcPtrMap *body_state;
+
     bool had_error;
 } OcSemaCtx;
 
@@ -113,6 +135,10 @@ const void *oc_ptrmap_get(const OcPtrMap *map, const void *key);
 
 /* Diagnostic & audit helpers (sema.c) */
 void oc_sema_error(OcSemaCtx *ctx, OcSpan span, const char *fmt, ...);
+/* Type-checks `fn_item`'s body now if pass 3 has not reached it yet. Returns false when the
+ * body is still being checked further up the stack (a cyclic comptime dependency). */
+bool oc_sema_ensure_fn_body_checked(OcSemaCtx *ctx, const OcItem *fn_item, OcType *fn_type,
+                                    OcStructInfo *owner_struct);
 void oc_sema_warning(OcSemaCtx *ctx, OcSpan span, const char *fmt, ...);
 void oc_sema_note(OcSemaCtx *ctx, OcSpan span, const char *fmt, ...);
 
@@ -149,11 +175,18 @@ void oc_flow_init(OcFlowState *f);
 void oc_flow_free(OcFlowState *f);
 void oc_flow_ensure(OcFlowState *f, size_t count);
 void oc_flow_copy(OcFlowState *dst, const OcFlowState *src);
-void oc_flow_merge(OcFlowState *dst, const OcFlowState *a, const OcFlowState *b);
+void oc_flow_merge(OcSemaCtx *ctx, OcFlowState *dst, const OcFlowState *a, const OcFlowState *b);
 void oc_flow_release_scope_borrows(OcSemaCtx *ctx, uint32_t min_depth);
 
 OcRefOrigin oc_origin_none(void);
-OcRefOrigin oc_origin_merge(OcRefOrigin a, OcRefOrigin b);
+OcRefOrigin oc_origin_merge(OcSemaCtx *ctx, OcRefOrigin a, OcRefOrigin b);
+/* Borrow tracking through values (sema_stmt.c) */
+bool oc_type_has_mut_ref(const OcType *t);
+const OcLoan *oc_loans_merge(OcSemaCtx *ctx, const OcLoan *a, const OcLoan *b);
+const OcLoan *oc_loans_add(OcSemaCtx *ctx, const OcLoan *list, const OcSymbol *root, bool is_mut,
+                           bool is_storage, bool has_field, OcStr field, OcSpan span);
+/* All loans carried by a value of type `ty` with origin `o` (its direct root becomes a loan) */
+const OcLoan *oc_value_loans(OcSemaCtx *ctx, OcRefOrigin o, const OcType *ty, OcSpan span);
 bool oc_sema_check_borrow(OcSemaCtx *ctx, const OcSymbol *root, bool has_field, OcStr field,
                           bool is_mut, OcSpan span);
 void oc_sema_check_escape_return(OcSemaCtx *ctx, OcRefOrigin origin, OcSpan span);

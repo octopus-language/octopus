@@ -19,7 +19,8 @@ typedef enum {
 typedef enum {
     OC_CONST_NONE = 0,
     OC_CONST_INT,
-    OC_CONST_BOOL
+    OC_CONST_BOOL,
+    OC_CONST_STR
 } OcConstKind;
 
 typedef struct {
@@ -28,6 +29,7 @@ typedef struct {
     uint64_t u64_val;
     bool is_negative;
     bool bool_val;
+    OcStr str_val; /* Unquoted raw bytes (for OC_CONST_STR) */
 } OcConstVal;
 
 typedef struct OcSymbol {

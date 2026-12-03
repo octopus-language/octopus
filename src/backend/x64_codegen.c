@@ -18,6 +18,22 @@ typedef struct {
     bool is_f32;
 } OcFloatPoolEntry;
 
+/* Why a runtime safety check failed; selects the panic message. */
+typedef enum {
+    OC_TRAP_BOUNDS = 0,
+    OC_TRAP_NULL,
+    OC_TRAP_DIV_ZERO,
+    OC_TRAP_OVERFLOW,
+    OC_TRAP_DIV_OVERFLOW,
+    OC_TRAP_SHIFT,
+    OC_TRAP_UNREACHABLE
+} OcTrapKind;
+
+typedef struct {
+    OcTrapKind kind;
+    uint32_t line;
+} OcTrapSite;
+
 typedef struct {
     const OcIrModule *mod;
     const OcTargetInfo *target;
@@ -35,11 +51,16 @@ typedef struct {
     size_t float_count;
     size_t float_cap;
 
+    /* Runtime safety-check failure sites of the current function (deduplicated) */
+    OcTrapSite *traps;
+    size_t trap_count;
+    size_t trap_cap;
+    bool used_panic; /* Module needs the shared `__oc_panic` routine */
+
     /* Per-function state */
     const OcIrFn *fn;
     uint32_t fn_idx;
     OcRegAllocResult ra;
-    bool need_trap_label;
     uint32_t edge_label_counter;
     bool *fused_cmp_val; /* Values fused directly into br_cond */
 } OcX64Ctx;
@@ -153,6 +174,108 @@ static uint32_t intern_float_const(OcX64Ctx *cg, double val, bool is_f32) {
     uint32_t id = (uint32_t)cg->float_count;
     cg->floats[cg->float_count++] = (OcFloatPoolEntry){ .id = id, .bits = bits, .is_f32 = is_f32 };
     return id;
+}
+
+/* --- Runtime Safety-Check Failures (panics) ---
+ *
+ * Every failing check jumps to a per-function stub `.Lf<fn>_trap<k>` that passes a
+ * "<file>:<line>: panic: <reason>\n" message to the module-local `__oc_panic`, which
+ * flushes stdout, writes the message to stderr and exits with status 101. */
+
+#define OC_PANIC_EXIT_CODE 101
+
+static const char *trap_reason(OcTrapKind kind) {
+    switch (kind) {
+        case OC_TRAP_BOUNDS:       return "index out of bounds";
+        case OC_TRAP_NULL:         return "unwrapped a null optional";
+        case OC_TRAP_DIV_ZERO:     return "division by zero";
+        case OC_TRAP_OVERFLOW:     return "integer overflow";
+        case OC_TRAP_DIV_OVERFLOW: return "integer overflow in division";
+        case OC_TRAP_SHIFT:        return "shift amount out of range";
+        case OC_TRAP_UNREACHABLE:  return "reached unreachable code";
+    }
+    return "runtime check failed";
+}
+
+/* Returns the index of the trap stub for (kind, line) in the current function. */
+static uint32_t trap_site(OcX64Ctx *cg, OcTrapKind kind, uint32_t line) {
+    for (size_t i = 0; i < cg->trap_count; i++) {
+        if (cg->traps[i].kind == kind && cg->traps[i].line == line) return (uint32_t)i;
+    }
+    if (cg->trap_count >= cg->trap_cap) {
+        size_t nc = cg->trap_cap == 0 ? 8u : cg->trap_cap * 2u;
+        cg->traps = (OcTrapSite *)realloc(cg->traps, nc * sizeof(OcTrapSite));
+        OC_ASSERT(cg->traps != NULL);
+        cg->trap_cap = nc;
+    }
+    cg->traps[cg->trap_count] = (OcTrapSite){ .kind = kind, .line = line };
+    return (uint32_t)cg->trap_count++;
+}
+
+/* Builds the panic message as a quoted, escaped string lexeme for the string pool. */
+static void build_panic_lexeme(const OcX64Ctx *cg, const OcTrapSite *site, OcStrBuf *out) {
+    const char *path = (cg->fn->source != NULL && cg->fn->source->path != NULL) ? cg->fn->source->path
+                     : (cg->mod->source != NULL && cg->mod->source->path != NULL) ? cg->mod->source->path
+                     : "<unknown>";
+    oc_strbuf_push_char(out, '"');
+    for (const char *p = path; *p != '\0'; p++) {
+        if (*p == '\\') oc_strbuf_push_char(out, '/');
+        else if (*p == '"') oc_strbuf_push_cstr(out, "\\\"");
+        else oc_strbuf_push_char(out, *p);
+    }
+    if (site->line > 0u) {
+        oc_strbuf_push_fmt(out, ":%" PRIu32, site->line);
+    }
+    oc_strbuf_push_fmt(out, ": panic: %s\\n\"", trap_reason(site->kind));
+}
+
+static void emit_trap_stubs(OcX64Ctx *cg) {
+    if (cg->trap_count == 0) return;
+    bool win64 = (cg->target->kind == OC_TARGET_WIN64);
+    for (size_t i = 0; i < cg->trap_count; i++) {
+        OcStrBuf lex;
+        oc_strbuf_init(&lex);
+        build_panic_lexeme(cg, &cg->traps[i], &lex);
+        size_t msg_len = 0;
+        uint32_t sid = intern_string_lit(cg, oc_strbuf_as_str(&lex), &msg_len);
+        oc_strbuf_free(&lex);
+        oc_strbuf_push_fmt(cg->out, ".Lf%" PRIu32 "_trap%zu:\n", cg->fn_idx, i);
+        oc_strbuf_push_fmt(cg->out, "    lea %s, [rip + .Lstr_%" PRIu32 "]\n", win64 ? "rcx" : "rdi", sid);
+        oc_strbuf_push_fmt(cg->out, "    mov %s, %zu\n", win64 ? "edx" : "esi", msg_len);
+        oc_strbuf_push_cstr(cg->out, "    call __oc_panic\n");
+    }
+    cg->used_panic = true;
+}
+
+/* `__oc_panic(msg, len)`: never returns. Local to the object, so separately compiled
+ * objects never clash. Re-aligns the stack itself since it is reached from any point. */
+static void emit_panic_routine(OcX64Ctx *cg) {
+    bool win64 = (cg->target->kind == OC_TARGET_WIN64);
+    const char *write_fn = win64 ? "_write" : "write";
+    oc_strbuf_push_fmt(cg->out, ".extern fflush\n.extern %s\n.extern exit\n\n", write_fn);
+    oc_strbuf_push_cstr(cg->out, "__oc_panic:\n    push rbp\n    mov rbp, rsp\n    and rsp, -16\n    sub rsp, 48\n");
+    if (win64) {
+        oc_strbuf_push_cstr(cg->out,
+            "    mov qword ptr [rbp - 8], rcx\n"
+            "    mov qword ptr [rbp - 16], rdx\n"
+            "    xor ecx, ecx\n"
+            "    call fflush\n"
+            "    mov ecx, 2\n"
+            "    mov rdx, qword ptr [rbp - 8]\n"
+            "    mov r8, qword ptr [rbp - 16]\n");
+        oc_strbuf_push_fmt(cg->out, "    call %s\n    mov ecx, %d\n    call exit\n", write_fn, OC_PANIC_EXIT_CODE);
+    } else {
+        oc_strbuf_push_cstr(cg->out,
+            "    mov qword ptr [rbp - 8], rdi\n"
+            "    mov qword ptr [rbp - 16], rsi\n"
+            "    xor edi, edi\n"
+            "    call fflush\n"
+            "    mov edi, 2\n"
+            "    mov rsi, qword ptr [rbp - 8]\n"
+            "    mov rdx, qword ptr [rbp - 16]\n");
+        oc_strbuf_push_fmt(cg->out, "    call %s\n    mov edi, %d\n    call exit\n", write_fn, OC_PANIC_EXIT_CODE);
+    }
+    oc_strbuf_push_cstr(cg->out, "    ud2\n\n");
 }
 
 /* --- Low-Level Register/Stack Move Helpers --- */
@@ -327,7 +450,11 @@ static bool get_const_int(const OcIrFn *fn, OcValId v, uint64_t *out_u) {
     if (blk->removed || val->def_index >= blk->inst_count) return false;
     const OcIrInst *inst = &blk->insts[val->def_index];
     if (inst->op == OC_IR_CONST_INT) {
-        if (out_u != NULL) *out_u = inst->imm_u64;
+        /* Canonical form for the constant's type (e.g. `-128 as i8` is 0xFF..80, not 0x80),
+         * so immediates agree with the register form of the same value */
+        if (out_u != NULL) {
+            *out_u = oc_type_is_int(inst->type) ? oc_int_canonical(inst->type, inst->imm_u64) : inst->imm_u64;
+        }
         return true;
     }
     return false;
@@ -443,13 +570,85 @@ static bool type_uses_sret(const OcType *t) {
            oc_type_storage_size(t) > 16u;
 }
 
+/* --- Integer Width Discipline & Checked Arithmetic ---
+ *
+ * 8- and 16-bit integers are computed in 32-bit registers. Their canonical register
+ * form is the value sign-extended (signed) or zero-extended (unsigned / bool) into the
+ * full register, so later compares, divisions and shifts see the true value. Every
+ * operation that can leave stale upper bits re-canonicalizes its result. */
+
+static void emit_canonicalize_narrow(OcX64Ctx *cg, OcValId v, const OcType *ty) {
+    if (v == OC_VAL_INVALID || ty == NULL) return;
+    bool is_bool = (ty->kind == OC_TY_BOOL);
+    if (!is_bool && !oc_type_is_int(ty)) return;
+    uint32_t bytes = oc_type_scalar_bytes(ty);
+    if (bytes >= 4u) return;
+    bool sgn = !is_bool && oc_type_is_signed_int(ty);
+    const OcValLoc *loc = &cg->ra.val_locs[v];
+    if (loc->kind != OC_LOC_REG && loc->kind != OC_LOC_STACK) return;
+    OcX64Reg r = (loc->kind == OC_LOC_REG) ? loc->reg : OC_REG_RAX;
+    if (loc->kind == OC_LOC_STACK) emit_load_val_to_reg(cg, v, OC_REG_RAX);
+    oc_strbuf_push_fmt(cg->out, "    %s %s, %s\n", sgn ? "movsx" : "movzx",
+                       oc_x64_reg_name(r, 4u), oc_x64_reg_name(r, bytes));
+    if (loc->kind == OC_LOC_STACK) emit_store_reg_to_val(cg, OC_REG_RAX, v);
+}
+
+static void emit_jump_to_trap(OcX64Ctx *cg, const char *jcc, uint32_t trap) {
+    oc_strbuf_push_fmt(cg->out, "    %s .Lf%" PRIu32 "_trap%" PRIu32 "\n", jcc, cg->fn_idx, trap);
+}
+
+/* Narrow (8/16-bit) result in eax: trap unless it equals its own width-extension. */
+static void emit_narrow_range_check(OcX64Ctx *cg, uint32_t bytes, bool sgn, uint32_t trap) {
+    oc_strbuf_push_fmt(cg->out, "    %s r11d, %s\n    cmp r11d, eax\n",
+                       sgn ? "movsx" : "movzx", oc_x64_reg_name(OC_REG_RAX, bytes));
+    emit_jump_to_trap(cg, "jne", trap);
+}
+
+/* Checked `a + b`, `a - b`, `a * b` on integers: traps on overflow of the result type.
+ * Uses only the scratch registers rax / r11 (and rdx for 64-bit unsigned `mul`, which
+ * the register allocator treats as clobbered like division). */
+static void emit_checked_int_arith(OcX64Ctx *cg, const OcIrInst *inst) {
+    const OcType *ty = inst->type;
+    uint32_t bytes = oc_type_scalar_bytes(ty);
+    bool sgn = oc_type_is_signed_int(ty);
+    uint32_t trap = trap_site(cg, OC_TRAP_OVERFLOW, inst->debug_line);
+    const char *mnem = (inst->op == OC_IR_ADD) ? "add" : (inst->op == OC_IR_SUB) ? "sub" : "imul";
+
+    emit_load_val_to_reg(cg, inst->op0, OC_REG_RAX);
+    emit_load_val_to_reg(cg, inst->op1, OC_REG_R11);
+
+    if (bytes < 4u) {
+        const char *ext = sgn ? "movsx" : "movzx";
+        oc_strbuf_push_fmt(cg->out, "    %s eax, %s\n    %s r11d, %s\n", ext,
+                           oc_x64_reg_name(OC_REG_RAX, bytes), ext, oc_x64_reg_name(OC_REG_R11, bytes));
+        oc_strbuf_push_fmt(cg->out, "    %s eax, r11d\n", mnem);
+        emit_narrow_range_check(cg, bytes, sgn, trap); /* also leaves eax canonical */
+    } else if (inst->op == OC_IR_MUL && !sgn) {
+        if (bytes == 4u) {
+            /* 32x32 -> 64-bit exact product; overflow iff the high half is non-zero */
+            oc_strbuf_push_cstr(cg->out, "    mov eax, eax\n    mov r11d, r11d\n    imul rax, r11\n"
+                                         "    mov r11, rax\n    shr r11, 32\n");
+            emit_jump_to_trap(cg, "jne", trap);
+        } else {
+            oc_strbuf_push_cstr(cg->out, "    mul r11\n");
+            emit_jump_to_trap(cg, "jo", trap);
+        }
+    } else {
+        oc_strbuf_push_fmt(cg->out, "    %s %s, %s\n", mnem,
+                           oc_x64_reg_name(OC_REG_RAX, bytes), oc_x64_reg_name(OC_REG_R11, bytes));
+        /* signed: OF; unsigned add/sub: CF (carry / borrow) */
+        emit_jump_to_trap(cg, sgn ? "jo" : "jc", trap);
+    }
+    emit_store_reg_to_val(cg, OC_REG_RAX, inst->result);
+}
+
 static void emit_call(OcX64Ctx *cg, const OcIrInst *inst) {
     const OcTargetInfo *t = cg->target;
 
     /* Separate register arguments (up to arg_gpr_count / arg_xmm_count) and stack arguments */
-    OcCopyOp reg_copies[16];
+    OcCopyOp reg_copies[32];
     size_t reg_copy_count = 0;
-    struct { OcX64Reg reg; uint32_t rbp_off; } post_leas[8];
+    struct { OcX64Reg reg; uint32_t rbp_off; } post_leas[16];
     size_t post_lea_count = 0;
 
     uint32_t gpr_idx = 0;
@@ -458,6 +657,7 @@ static void emit_call(OcX64Ctx *cg, const OcIrInst *inst) {
 
     bool uses_sret = (inst->result != OC_VAL_INVALID && type_uses_sret(inst->type));
     if (uses_sret) {
+        OC_ASSERT(post_lea_count < OC_ARRAY_LEN(post_leas));
         post_leas[post_lea_count].reg = t->arg_gprs[gpr_idx++];
         post_leas[post_lea_count].rbp_off = cg->ra.val_locs[inst->result].stack_off;
         post_lea_count++;
@@ -494,6 +694,7 @@ static void emit_call(OcX64Ctx *cg, const OcIrInst *inst) {
                 if (gpr_idx < t->arg_gpr_count) {
                     OcValLoc d = { .kind = OC_LOC_REG, .reg = t->arg_gprs[gpr_idx], .size = 8u };
                     OcValLoc s = { .kind = OC_LOC_STACK, .stack_off = word_off, .size = 8u };
+                    OC_ASSERT(reg_copy_count < OC_ARRAY_LEN(reg_copies));
                     reg_copies[reg_copy_count++] = (OcCopyOp){ .dst = d, .src = s, .done = false };
                     gpr_idx++;
                 } else {
@@ -510,6 +711,7 @@ static void emit_call(OcX64Ctx *cg, const OcIrInst *inst) {
                 if (gpr_idx < t->arg_gpr_count) {
                     OcValLoc d = { .kind = OC_LOC_REG, .reg = t->arg_gprs[gpr_idx], .size = 8u };
                     OcValLoc s = { .kind = OC_LOC_STACK, .stack_off = aloc->stack_off, .size = 8u };
+                    OC_ASSERT(reg_copy_count < OC_ARRAY_LEN(reg_copies));
                     reg_copies[reg_copy_count++] = (OcCopyOp){ .dst = d, .src = s, .done = false };
                     gpr_idx++;
                 } else {
@@ -520,6 +722,7 @@ static void emit_call(OcX64Ctx *cg, const OcIrInst *inst) {
                 }
             } else {
                 if (gpr_idx < t->arg_gpr_count) {
+                    OC_ASSERT(post_lea_count < OC_ARRAY_LEN(post_leas));
                     post_leas[post_lea_count].reg = t->arg_gprs[gpr_idx++];
                     post_leas[post_lea_count].rbp_off = aloc->stack_off;
                     post_lea_count++;
@@ -534,6 +737,7 @@ static void emit_call(OcX64Ctx *cg, const OcIrInst *inst) {
             /* Scalar integer / pointer */
             if (gpr_idx < t->arg_gpr_count) {
                 OcValLoc d = { .kind = OC_LOC_REG, .reg = t->arg_gprs[gpr_idx], .size = 8u };
+                OC_ASSERT(reg_copy_count < OC_ARRAY_LEN(reg_copies));
                 reg_copies[reg_copy_count++] = (OcCopyOp){ .dst = d, .src = *aloc, .done = false };
                 gpr_idx++;
             } else {
@@ -710,13 +914,19 @@ static void emit_inst(OcX64Ctx *cg, OcBlockId bid, const OcIrInst *inst, OcBlock
                 break;
             }
 
+            /* `+ - *` trap on overflow; only the explicit `+% -% *%` forms wrap */
+            if (inst->op == OC_IR_ADD || inst->op == OC_IR_SUB || inst->op == OC_IR_MUL) {
+                emit_checked_int_arith(cg, inst);
+                break;
+            }
+
             uint32_t w = oc_type_scalar_bytes(inst->type);
             if (w < 4u) w = 4u;
             OcValLoc dloc = cg->ra.val_locs[inst->result];
             OcX64Reg dst = dloc.kind == OC_LOC_REG ? dloc.reg : OC_REG_RAX;
 
-            /* LEA folding for ADD(a, b) / ADD(a, imm) and MUL(a, 3|5|9) */
-            if (inst->op == OC_IR_ADD || inst->op == OC_IR_WRAP_ADD) {
+            /* LEA folding for wrapping ADD(a, b) / ADD(a, imm) and MUL(a, 3|5|9) */
+            if (inst->op == OC_IR_WRAP_ADD) {
                 uint64_t imm = 0;
                 if (get_const_int(cg->fn, inst->op1, &imm) &&
                     (int64_t)imm >= INT32_MIN && (int64_t)imm <= INT32_MAX) {
@@ -743,7 +953,7 @@ static void emit_inst(OcX64Ctx *cg, OcBlockId bid, const OcIrInst *inst, OcBlock
                     if (dloc.kind == OC_LOC_STACK) emit_store_reg_to_val(cg, dst, inst->result);
                     break;
                 }
-            } else if (inst->op == OC_IR_MUL || inst->op == OC_IR_WRAP_MUL) {
+            } else if (inst->op == OC_IR_WRAP_MUL) {
                 uint64_t imm = 0;
                 if (get_const_int(cg->fn, inst->op1, &imm) && (imm == 3u || imm == 5u || imm == 9u)) {
                     OcX64Reg ra = get_val_in_reg(cg, inst->op0, OC_REG_RAX);
@@ -764,8 +974,8 @@ static void emit_inst(OcX64Ctx *cg, OcBlockId bid, const OcIrInst *inst, OcBlock
                 work = OC_REG_RAX;
             }
             emit_mov_rr(cg, work, ra);
-            const char *mnem = (inst->op == OC_IR_ADD || inst->op == OC_IR_WRAP_ADD) ? "add"
-                             : (inst->op == OC_IR_SUB || inst->op == OC_IR_WRAP_SUB) ? "sub"
+            const char *mnem = (inst->op == OC_IR_WRAP_ADD) ? "add"
+                             : (inst->op == OC_IR_WRAP_SUB) ? "sub"
                              : "imul";
             oc_strbuf_push_fmt(cg->out, "    %s %s, %s\n", mnem,
                                oc_x64_reg_name(work, w), oc_x64_reg_name(rb, w));
@@ -941,8 +1151,32 @@ static void emit_inst(OcX64Ctx *cg, OcBlockId bid, const OcIrInst *inst, OcBlock
             emit_load_val_to_reg(cg, inst->op0, OC_REG_RAX);
             emit_load_val_to_reg(cg, inst->op1, OC_REG_R10);
             if (is_signed) {
+                /* Divisor -1 is handled without `idiv`: MIN / -1 overflows (and would fault
+                 * in hardware), while x % -1 is always 0. */
+                uint32_t bytes = oc_type_scalar_bytes(inst->type);
+                uint32_t lbl = cg->edge_label_counter++;
+                oc_strbuf_push_fmt(cg->out, "    cmp %s, -1\n    jne .Lf%" PRIu32 "_dv%" PRIu32 "\n",
+                                   oc_x64_reg_name(OC_REG_R10, w), cg->fn_idx, lbl);
+                if (inst->op == OC_IR_DIV) {
+                    uint32_t trap = trap_site(cg, OC_TRAP_DIV_OVERFLOW, inst->debug_line);
+                    if (bytes < 4u) {
+                        oc_strbuf_push_cstr(cg->out, "    neg eax\n");
+                        emit_narrow_range_check(cg, bytes, true, trap);
+                    } else {
+                        oc_strbuf_push_fmt(cg->out, "    neg %s\n", oc_x64_reg_name(OC_REG_RAX, w));
+                        emit_jump_to_trap(cg, "jo", trap);
+                    }
+                } else {
+                    oc_strbuf_push_cstr(cg->out, "    xor eax, eax\n");
+                }
+                emit_store_reg_to_val(cg, OC_REG_RAX, inst->result);
+                oc_strbuf_push_fmt(cg->out, "    jmp .Lf%" PRIu32 "_dd%" PRIu32 "\n", cg->fn_idx, lbl);
+                oc_strbuf_push_fmt(cg->out, ".Lf%" PRIu32 "_dv%" PRIu32 ":\n", cg->fn_idx, lbl);
                 oc_strbuf_push_cstr(cg->out, w == 4u ? "    cdq\n" : "    cqo\n");
                 oc_strbuf_push_fmt(cg->out, "    idiv %s\n", oc_x64_reg_name(OC_REG_R10, w));
+                emit_store_reg_to_val(cg, inst->op == OC_IR_DIV ? OC_REG_RAX : OC_REG_RDX, inst->result);
+                oc_strbuf_push_fmt(cg->out, ".Lf%" PRIu32 "_dd%" PRIu32 ":\n", cg->fn_idx, lbl);
+                break;
             } else {
                 oc_strbuf_push_cstr(cg->out, "    xor edx, edx\n");
                 oc_strbuf_push_fmt(cg->out, "    div %s\n", oc_x64_reg_name(OC_REG_R10, w));
@@ -963,13 +1197,25 @@ static void emit_inst(OcX64Ctx *cg, OcBlockId bid, const OcIrInst *inst, OcBlock
                                    sfx, sz, cg->ra.val_locs[inst->result].stack_off);
                 break;
             }
-            uint32_t w = oc_type_scalar_bytes(inst->type);
-            if (w < 4u) w = 4u;
-            OcValLoc dloc = cg->ra.val_locs[inst->result];
-            OcX64Reg dst = dloc.kind == OC_LOC_REG ? dloc.reg : OC_REG_RAX;
-            emit_load_val_to_reg(cg, inst->op0, dst);
-            oc_strbuf_push_fmt(cg->out, "    neg %s\n", oc_x64_reg_name(dst, w));
-            if (dloc.kind == OC_LOC_STACK) emit_store_reg_to_val(cg, dst, inst->result);
+            /* Checked integer negation: `-MIN` overflows; for unsigned only `-0` is in range */
+            uint32_t bytes = oc_type_scalar_bytes(inst->type);
+            bool sgn = oc_type_is_signed_int(inst->type);
+            uint32_t trap = trap_site(cg, OC_TRAP_OVERFLOW, inst->debug_line);
+            emit_load_val_to_reg(cg, inst->op0, OC_REG_RAX);
+            if (!sgn) {
+                uint32_t tw = bytes < 4u ? 4u : bytes;
+                oc_strbuf_push_fmt(cg->out, "    test %s, %s\n",
+                                   oc_x64_reg_name(OC_REG_RAX, tw), oc_x64_reg_name(OC_REG_RAX, tw));
+                emit_jump_to_trap(cg, "jne", trap);
+            } else if (bytes < 4u) {
+                oc_strbuf_push_fmt(cg->out, "    movsx eax, %s\n    neg eax\n",
+                                   oc_x64_reg_name(OC_REG_RAX, bytes));
+                emit_narrow_range_check(cg, bytes, true, trap);
+            } else {
+                oc_strbuf_push_fmt(cg->out, "    neg %s\n", oc_x64_reg_name(OC_REG_RAX, bytes));
+                emit_jump_to_trap(cg, "jo", trap);
+            }
+            emit_store_reg_to_val(cg, OC_REG_RAX, inst->result);
             break;
         }
 
@@ -1029,14 +1275,24 @@ static void emit_inst(OcX64Ctx *cg, OcBlockId bid, const OcIrInst *inst, OcBlock
                              : (oc_type_is_signed_int(inst->type) ? "sar" : "shr");
             OcValLoc dloc = cg->ra.val_locs[inst->result];
             OcX64Reg dst = dloc.kind == OC_LOC_REG ? dloc.reg : OC_REG_RAX;
+            /* The shift amount must be below the operand's bit width (checked, never masked) */
+            uint32_t bits = oc_type_scalar_bytes(inst->type) * 8u;
             uint64_t imm = 0;
-            if (get_const_int(cg->fn, inst->op1, &imm)) {
+            bool const_amount = get_const_int(cg->fn, inst->op1, &imm);
+            if (const_amount && imm < bits) {
                 emit_load_val_to_reg(cg, inst->op0, dst);
                 oc_strbuf_push_fmt(cg->out, "    %s %s, %" PRIu64 "\n",
-                                   mnem, oc_x64_reg_name(dst, w), imm & 63u);
+                                   mnem, oc_x64_reg_name(dst, w), imm);
+            } else if (const_amount) {
+                /* Constant amount >= width: always fails (rcx is not touched) */
+                emit_jump_to_trap(cg, "jmp", trap_site(cg, OC_TRAP_SHIFT, inst->debug_line));
+                break;
             } else {
-                emit_load_val_to_reg(cg, inst->op0, OC_REG_RAX);
+                uint32_t trap = trap_site(cg, OC_TRAP_SHIFT, inst->debug_line);
+                emit_load_val_to_reg(cg, inst->op0, OC_REG_RAX); /* before rcx is overwritten */
                 emit_load_val_to_reg(cg, inst->op1, OC_REG_RCX);
+                oc_strbuf_push_fmt(cg->out, "    cmp rcx, %" PRIu32 "\n", bits);
+                emit_jump_to_trap(cg, "jae", trap);
                 oc_strbuf_push_fmt(cg->out, "    %s %s, cl\n",
                                    mnem, oc_x64_reg_name(OC_REG_RAX, w));
                 emit_mov_rr(cg, dst, OC_REG_RAX);
@@ -1455,7 +1711,7 @@ static void emit_inst(OcX64Ctx *cg, OcBlockId bid, const OcIrInst *inst, OcBlock
         }
 
         case OC_IR_BOUNDS_CHECK: {
-            cg->need_trap_label = true;
+            uint32_t trap = trap_site(cg, OC_TRAP_BOUNDS, inst->debug_line);
             OcX64Reg ridx = get_val_in_reg(cg, inst->op0, OC_REG_RAX);
             OcX64Reg rlen = get_val_in_reg(cg, inst->op1, OC_REG_R10);
             const OcType *it = cg->fn->values[inst->op0].type;
@@ -1467,102 +1723,34 @@ static void emit_inst(OcX64Ctx *cg, OcBlockId bid, const OcIrInst *inst, OcBlock
                 }
                 ridx = OC_REG_RAX;
             }
-            oc_strbuf_push_fmt(cg->out, "    cmp %s, %s\n    jae .Lf%" PRIu32 "_trap\n",
-                               oc_x64_reg_name(ridx, 8u), oc_x64_reg_name(rlen, 8u), cg->fn_idx);
+            oc_strbuf_push_fmt(cg->out, "    cmp %s, %s\n    jae .Lf%" PRIu32 "_trap%" PRIu32 "\n",
+                               oc_x64_reg_name(ridx, 8u), oc_x64_reg_name(rlen, 8u), cg->fn_idx, trap);
             break;
         }
 
         case OC_IR_NULL_CHECK: {
-            cg->need_trap_label = true;
+            uint32_t trap = trap_site(cg, OC_TRAP_NULL, inst->debug_line);
             const OcType *ot = cg->fn->values[inst->op0].type;
             if (oc_type_val_class(ot) == OC_VCLASS_INT) {
                 OcX64Reg r = get_val_in_reg(cg, inst->op0, OC_REG_RAX);
-                oc_strbuf_push_fmt(cg->out, "    test %s, %s\n    jz .Lf%" PRIu32 "_trap\n",
-                                   oc_x64_reg_name(r, 8u), oc_x64_reg_name(r, 8u), cg->fn_idx);
+                oc_strbuf_push_fmt(cg->out, "    test %s, %s\n    jz .Lf%" PRIu32 "_trap%" PRIu32 "\n",
+                                   oc_x64_reg_name(r, 8u), oc_x64_reg_name(r, 8u), cg->fn_idx, trap);
             } else {
                 const OcValLoc *oloc = &cg->ra.val_locs[inst->op0];
-                oc_strbuf_push_fmt(cg->out, "    cmp qword ptr [rbp - %" PRIu32 "], 0\n    je .Lf%" PRIu32 "_trap\n",
-                                   oloc->stack_off - 8u, cg->fn_idx);
+                uint32_t payload_sz = oloc->size >= 16u ? (oloc->size - 8u) : 8u;
+                oc_strbuf_push_fmt(cg->out, "    cmp qword ptr [rbp - %" PRIu32 "], 0\n    je .Lf%" PRIu32 "_trap%" PRIu32 "\n",
+                                   oloc->stack_off - payload_sz, cg->fn_idx, trap);
             }
             break;
         }
 
         case OC_IR_DIV_ZERO_CHECK: {
-            cg->need_trap_label = true;
+            uint32_t trap = trap_site(cg, OC_TRAP_DIV_ZERO, inst->debug_line);
             uint32_t w = oc_type_scalar_bytes(cg->fn->values[inst->op0].type);
             if (w < 4u) w = 4u;
             OcX64Reg r = get_val_in_reg(cg, inst->op0, OC_REG_RAX);
-            oc_strbuf_push_fmt(cg->out, "    test %s, %s\n    jz .Lf%" PRIu32 "_trap\n",
-                               oc_x64_reg_name(r, w), oc_x64_reg_name(r, w), cg->fn_idx);
-            break;
-        }
-
-        case OC_IR_SIMD_BINOP: {
-            /* args[0]=dst, args[1]=a, args[2]=b, args[3]=len; imm_u64=elem OcIrOp */
-            uint32_t lid = cg->edge_label_counter++;
-            OcIrOp eop = (OcIrOp)inst->imm_u64;
-            bool is_f32 = (inst->type != NULL && inst->type->kind == OC_TY_F32);
-            const char *vec_op = is_f32
-                ? ((eop == OC_IR_SUB) ? "subps" : (eop == OC_IR_MUL) ? "mulps" : "addps")
-                : ((eop == OC_IR_SUB || eop == OC_IR_WRAP_SUB) ? "psubd" : "paddd");
-            const char *scl_op = is_f32
-                ? ((eop == OC_IR_SUB) ? "subss" : (eop == OC_IR_MUL) ? "mulss" : "addss")
-                : ((eop == OC_IR_SUB || eop == OC_IR_WRAP_SUB) ? "sub" : "add");
-
-            /* Stage 4 arguments on stack, save 4 scratch regs (rcx, rdx, rsi, rdi) */
-            for (size_t a = 0; a < 4u; a++) {
-                emit_load_val_to_reg(cg, inst->args[a], OC_REG_RAX);
-                oc_strbuf_push_cstr(cg->out, "    push rax\n");
-            }
-            oc_strbuf_push_cstr(cg->out, "    push rcx\n    push rdx\n    push rsi\n    push rdi\n");
-            oc_strbuf_push_cstr(cg->out,
-                                "    mov rdx, qword ptr [rsp + 56]\n"
-                                "    mov rsi, qword ptr [rsp + 48]\n"
-                                "    mov rdi, qword ptr [rsp + 40]\n"
-                                "    mov rcx, qword ptr [rsp + 32]\n");
-            if (oc_type_scalar_bytes(cg->fn->values[inst->args[3]].type) == 4u) {
-                oc_strbuf_push_cstr(cg->out, "    movsxd rcx, ecx\n");
-            }
-            /* Vector loop: process 4 elements (16 bytes) per iteration */
-            oc_strbuf_push_fmt(cg->out,
-                               "    xor eax, eax\n"
-                               "    mov r10, rcx\n"
-                               "    and r10, -4\n"
-                               ".Lf%" PRIu32 "_vloop%" PRIu32 ":\n"
-                               "    cmp rax, r10\n"
-                               "    jge .Lf%" PRIu32 "_vtail%" PRIu32 "\n"
-                               "    movdqu xmm0, xmmword ptr [rsi + rax*4]\n"
-                               "    movdqu xmm1, xmmword ptr [rdi + rax*4]\n"
-                               "    %s xmm0, xmm1\n"
-                               "    movdqu xmmword ptr [rdx + rax*4], xmm0\n"
-                               "    add rax, 4\n"
-                               "    jmp .Lf%" PRIu32 "_vloop%" PRIu32 "\n"
-                               ".Lf%" PRIu32 "_vtail%" PRIu32 ":\n"
-                               "    cmp rax, rcx\n"
-                               "    jge .Lf%" PRIu32 "_vdone%" PRIu32 "\n",
-                               cg->fn_idx, lid, cg->fn_idx, lid, vec_op,
-                               cg->fn_idx, lid, cg->fn_idx, lid, cg->fn_idx, lid);
-            if (is_f32) {
-                oc_strbuf_push_fmt(cg->out,
-                                   "    movss xmm0, dword ptr [rsi + rax*4]\n"
-                                   "    %s xmm0, dword ptr [rdi + rax*4]\n"
-                                   "    movss dword ptr [rdx + rax*4], xmm0\n",
-                                   scl_op);
-            } else {
-                oc_strbuf_push_fmt(cg->out,
-                                   "    mov r11d, dword ptr [rsi + rax*4]\n"
-                                   "    %s r11d, dword ptr [rdi + rax*4]\n"
-                                   "    mov dword ptr [rdx + rax*4], r11d\n",
-                                   scl_op);
-            }
-            oc_strbuf_push_fmt(cg->out,
-                               "    add rax, 1\n"
-                               "    jmp .Lf%" PRIu32 "_vtail%" PRIu32 "\n"
-                               ".Lf%" PRIu32 "_vdone%" PRIu32 ":\n"
-                               "    pop rdi\n    pop rsi\n    pop rdx\n    pop rcx\n"
-                               "    add rsp, 32\n",
-                               cg->fn_idx, lid, cg->fn_idx, lid);
-            if (cg->stats != NULL) cg->stats->simd_loops_emitted++;
+            oc_strbuf_push_fmt(cg->out, "    test %s, %s\n    jz .Lf%" PRIu32 "_trap%" PRIu32 "\n",
+                               oc_x64_reg_name(r, w), oc_x64_reg_name(r, w), cg->fn_idx, trap);
             break;
         }
 
@@ -1608,8 +1796,10 @@ static void emit_inst(OcX64Ctx *cg, OcBlockId bid, const OcIrInst *inst, OcBlock
                         oc_strbuf_push_fmt(cg->out, "    test %s, %s\n",
                                            oc_x64_reg_name(r, 8u), oc_x64_reg_name(r, 8u));
                     } else {
+                        const OcValLoc *oloc = &cg->ra.val_locs[cdef->op0];
+                        uint32_t payload_sz = oloc->size >= 16u ? (oloc->size - 8u) : 8u;
                         oc_strbuf_push_fmt(cg->out, "    cmp qword ptr [rbp - %" PRIu32 "], 0\n",
-                                           cg->ra.val_locs[cdef->op0].stack_off - 8u);
+                                           oloc->stack_off - payload_sz);
                     }
                     jcc_true = "jne";
                     jcc_false = "je";
@@ -1688,9 +1878,27 @@ static void emit_inst(OcX64Ctx *cg, OcBlockId bid, const OcIrInst *inst, OcBlock
             break;
         }
 
-        case OC_IR_UNREACHABLE:
-            cg->need_trap_label = true;
-            oc_strbuf_push_fmt(cg->out, "    jmp .Lf%" PRIu32 "_trap\n", cg->fn_idx);
+        case OC_IR_UNREACHABLE: {
+            uint32_t trap = trap_site(cg, OC_TRAP_UNREACHABLE, inst->debug_line);
+            oc_strbuf_push_fmt(cg->out, "    jmp .Lf%" PRIu32 "_trap%" PRIu32 "\n", cg->fn_idx, trap);
+            break;
+        }
+    }
+
+    /* Restore the canonical form of 8/16-bit results whose computation (32-bit wrapping
+     * arithmetic, `not`, `shl`) or producer (a C function returning a narrow value) can
+     * leave stale upper register bits. */
+    switch (inst->op) {
+        case OC_IR_WRAP_ADD:
+        case OC_IR_WRAP_SUB:
+        case OC_IR_WRAP_MUL:
+        case OC_IR_BIT_NOT:
+        case OC_IR_SHL:
+        case OC_IR_CALL:
+        case OC_IR_CALL_INDIRECT:
+            emit_canonicalize_narrow(cg, inst->result, inst->type);
+            break;
+        default:
             break;
     }
 }
@@ -1747,7 +1955,7 @@ static void emit_function(OcX64Ctx *cg, const OcIrFn *fn, uint32_t fn_idx) {
 
     cg->fn = fn;
     cg->fn_idx = fn_idx;
-    cg->need_trap_label = false;
+    cg->trap_count = 0u;
     cg->edge_label_counter = 0u;
     oc_regalloc_run(fn, cg->target, &cg->ra);
     detect_fusable_cmps(cg);
@@ -1773,7 +1981,24 @@ static void emit_function(OcX64Ctx *cg, const OcIrFn *fn, uint32_t fn_idx) {
     /* Prologue */
     oc_strbuf_push_cstr(cg->out, "    push rbp\n    mov rbp, rsp\n");
     if (cg->ra.frame_size > 0u) {
-        oc_strbuf_push_fmt(cg->out, "    sub rsp, %" PRIu32 "\n", cg->ra.frame_size);
+        if (cg->target->kind == OC_TARGET_WIN64 && cg->ra.frame_size >= 4096u) {
+            /* Touch each 4KB guard page sequentially for large Win64 stack frames */
+            oc_strbuf_push_fmt(cg->out,
+                               "    mov eax, %" PRIu32 "\n"
+                               ".Lf%" PRIu32 "_stkprobe:\n"
+                               "    cmp rax, 4096\n"
+                               "    jle .Lf%" PRIu32 "_stkprobe_done\n"
+                               "    sub rsp, 4096\n"
+                               "    sub rax, 4096\n"
+                               "    mov r10, qword ptr [rsp]\n"
+                               "    jmp .Lf%" PRIu32 "_stkprobe\n"
+                               ".Lf%" PRIu32 "_stkprobe_done:\n"
+                               "    sub rsp, rax\n"
+                               "    mov r10, qword ptr [rsp]\n",
+                               cg->ra.frame_size, cg->fn_idx, cg->fn_idx, cg->fn_idx, cg->fn_idx);
+        } else {
+            oc_strbuf_push_fmt(cg->out, "    sub rsp, %" PRIu32 "\n", cg->ra.frame_size);
+        }
     }
     for (size_t k = 0; k < cg->ra.used_callee_count; k++) {
         uint32_t off = cg->ra.local_bytes + (uint32_t)((k + 1u) * 8u);
@@ -1784,8 +2009,21 @@ static void emit_function(OcX64Ctx *cg, const OcIrFn *fn, uint32_t fn_idx) {
     /* Unpack incoming ABI parameters into entry block parameter locations */
     const OcTargetInfo *t = cg->target;
     const OcIrBlock *entry = &fn->blocks[0];
-    OcCopyOp entry_copies[16];
+    OcCopyOp entry_copies[32];
     size_t entry_copy_count = 0;
+    /* Every parameter contributes at most two stack words (PAIR class), so the
+     * unpack list is sized from the parameter count rather than a fixed cap. */
+    typedef struct {
+        OcValId pv;
+        uint32_t in_off;
+        uint32_t dst_off;
+        uint32_t agg_size;
+        uint8_t kind; /* 0=scalar/float to val, 1=word to stack dst_off, 2=agg ptr copy */
+    } StackUnpack;
+    size_t stack_unpack_cap = entry->param_count * 2u + 1u;
+    StackUnpack *stack_unpacks = (StackUnpack *)malloc(stack_unpack_cap * sizeof(StackUnpack));
+    OC_ASSERT(stack_unpacks != NULL);
+    size_t stack_unpack_count = 0;
 
     uint32_t gpr_idx = 0;
     uint32_t xmm_idx = 0;
@@ -1817,8 +2055,13 @@ static void emit_function(OcX64Ctx *cg, const OcIrFn *fn, uint32_t fn_idx) {
                 xmm_idx++;
             } else {
                 uint32_t in_off = 16u + t->shadow_space + stack_slot * 8u;
-                oc_strbuf_push_fmt(cg->out, "    mov rax, qword ptr [rbp + %" PRIu32 "]\n", in_off);
-                oc_strbuf_push_fmt(cg->out, "    mov qword ptr [rbp - %" PRIu32 "], rax\n", ploc.stack_off);
+                OC_ASSERT(stack_unpack_count < stack_unpack_cap);
+                stack_unpacks[stack_unpack_count].pv = pv;
+                stack_unpacks[stack_unpack_count].in_off = in_off;
+                stack_unpacks[stack_unpack_count].dst_off = ploc.stack_off;
+                stack_unpacks[stack_unpack_count].agg_size = 0u;
+                stack_unpacks[stack_unpack_count].kind = 1u;
+                stack_unpack_count++;
                 stack_slot++;
             }
         } else if (vc == OC_VCLASS_PAIR) {
@@ -1827,41 +2070,73 @@ static void emit_function(OcX64Ctx *cg, const OcIrFn *fn, uint32_t fn_idx) {
                 if (gpr_idx < t->arg_gpr_count) {
                     OcValLoc d = { .kind = OC_LOC_STACK, .stack_off = dst_off, .size = 8u };
                     OcValLoc s = { .kind = OC_LOC_REG, .reg = t->arg_gprs[gpr_idx], .size = 8u };
+                    OC_ASSERT(entry_copy_count < OC_ARRAY_LEN(entry_copies));
                     entry_copies[entry_copy_count++] = (OcCopyOp){ .dst = d, .src = s, .done = false };
                     gpr_idx++;
                 } else {
                     uint32_t in_off = 16u + t->shadow_space + stack_slot * 8u;
-                    oc_strbuf_push_fmt(cg->out, "    mov rax, qword ptr [rbp + %" PRIu32 "]\n", in_off);
-                    oc_strbuf_push_fmt(cg->out, "    mov qword ptr [rbp - %" PRIu32 "], rax\n", dst_off);
+                    OC_ASSERT(stack_unpack_count < stack_unpack_cap);
+                    stack_unpacks[stack_unpack_count].pv = pv;
+                    stack_unpacks[stack_unpack_count].in_off = in_off;
+                    stack_unpacks[stack_unpack_count].dst_off = dst_off;
+                    stack_unpacks[stack_unpack_count].agg_size = 0u;
+                    stack_unpacks[stack_unpack_count].kind = 1u;
+                    stack_unpack_count++;
                     stack_slot++;
                 }
             }
         } else if (vc == OC_VCLASS_AGGREGATE && ploc.size > 8u) {
             /* Received pointer to caller-allocated aggregate */
-            OcX64Reg ptr_r = OC_REG_RAX;
             if (gpr_idx < t->arg_gpr_count) {
-                ptr_r = t->arg_gprs[gpr_idx++];
+                emit_mem_copy_words(cg, OC_REG_RBP, ploc.stack_off, t->arg_gprs[gpr_idx++], 0u, ploc.size, true, false);
             } else {
                 uint32_t in_off = 16u + t->shadow_space + stack_slot * 8u;
-                oc_strbuf_push_fmt(cg->out, "    mov rax, qword ptr [rbp + %" PRIu32 "]\n", in_off);
+                OC_ASSERT(stack_unpack_count < stack_unpack_cap);
+                stack_unpacks[stack_unpack_count].pv = pv;
+                stack_unpacks[stack_unpack_count].in_off = in_off;
+                stack_unpacks[stack_unpack_count].dst_off = ploc.stack_off;
+                stack_unpacks[stack_unpack_count].agg_size = ploc.size;
+                stack_unpacks[stack_unpack_count].kind = 2u;
+                stack_unpack_count++;
                 stack_slot++;
             }
-            emit_mem_copy_words(cg, OC_REG_RBP, ploc.stack_off, ptr_r, 0u, ploc.size, true, false);
         } else {
             if (gpr_idx < t->arg_gpr_count) {
                 OcValLoc s = { .kind = OC_LOC_REG, .reg = t->arg_gprs[gpr_idx], .size = 8u };
+                OC_ASSERT(entry_copy_count < OC_ARRAY_LEN(entry_copies));
                 entry_copies[entry_copy_count++] = (OcCopyOp){ .dst = ploc, .src = s, .done = false };
                 gpr_idx++;
             } else {
                 uint32_t in_off = 16u + t->shadow_space + stack_slot * 8u;
-                oc_strbuf_push_fmt(cg->out, "    mov rax, qword ptr [rbp + %" PRIu32 "]\n", in_off);
-                emit_store_reg_to_val(cg, OC_REG_RAX, pv);
+                OC_ASSERT(stack_unpack_count < stack_unpack_cap);
+                stack_unpacks[stack_unpack_count].pv = pv;
+                stack_unpacks[stack_unpack_count].in_off = in_off;
+                stack_unpacks[stack_unpack_count].dst_off = ploc.stack_off;
+                stack_unpacks[stack_unpack_count].agg_size = 0u;
+                stack_unpacks[stack_unpack_count].kind = 0u;
+                stack_unpack_count++;
                 stack_slot++;
             }
         }
     }
 
     emit_parallel_copies(cg, entry_copies, entry_copy_count);
+
+    /* Now unpack stack-passed parameters safely after all incoming GPRs have been moved */
+    for (size_t i = 0; i < stack_unpack_count; i++) {
+        if (stack_unpacks[i].kind == 0u) {
+            oc_strbuf_push_fmt(cg->out, "    mov rax, qword ptr [rbp + %" PRIu32 "]\n", stack_unpacks[i].in_off);
+            emit_store_reg_to_val(cg, OC_REG_RAX, stack_unpacks[i].pv);
+        } else if (stack_unpacks[i].kind == 1u) {
+            oc_strbuf_push_fmt(cg->out, "    mov rax, qword ptr [rbp + %" PRIu32 "]\n", stack_unpacks[i].in_off);
+            oc_strbuf_push_fmt(cg->out, "    mov qword ptr [rbp - %" PRIu32 "], rax\n", stack_unpacks[i].dst_off);
+        } else {
+            oc_strbuf_push_fmt(cg->out, "    mov r10, qword ptr [rbp + %" PRIu32 "]\n", stack_unpacks[i].in_off);
+            emit_mem_copy_words(cg, OC_REG_RBP, stack_unpacks[i].dst_off, OC_REG_R10, 0u,
+                                stack_unpacks[i].agg_size, true, false);
+        }
+    }
+    free(stack_unpacks);
 
     /* Emit basic blocks in RPO order */
     for (size_t r = 0; r < cg->ra.block_order_count; r++) {
@@ -1885,9 +2160,7 @@ static void emit_function(OcX64Ctx *cg, const OcIrFn *fn, uint32_t fn_idx) {
         }
     }
 
-    if (cg->need_trap_label) {
-        oc_strbuf_push_fmt(cg->out, ".Lf%" PRIu32 "_trap:\n    ud2\n", cg->fn_idx);
-    }
+    emit_trap_stubs(cg);
 
     oc_strbuf_push_char(cg->out, '\n');
 
@@ -1938,6 +2211,10 @@ bool oc_x64_emit_module_ex(const OcIrModule *mod, OcTargetKind target_kind,
         cg.last_debug_line = 0;
         emit_function(&cg, mod->fns[i], (uint32_t)i);
     }
+    if (cg.used_panic) {
+        emit_panic_routine(&cg);
+    }
+    free(cg.traps);
 
     /* Emit read-only constant pool (strings & floats) */
     if (cg.string_count > 0 || cg.float_count > 0) {

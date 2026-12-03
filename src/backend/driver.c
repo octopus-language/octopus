@@ -85,14 +85,15 @@ bool oc_backend_assemble_and_link(OcStr asm_text, OcTargetKind target,
         goto cleanup;
     }
 
-    /* Step 2: Link into native executable (try gcc, fallback to clang, then cc) */
+    /* Step 2: Link into native executable (try gcc, fallback to clang) */
+    const char *extra_flags = (target == OC_TARGET_SYSV) ? " -pthread" : "";
     oc_strbuf_clear(&cmd);
-    oc_strbuf_push_fmt(&cmd, "gcc \"%s\" -o \"%s\"",
-                       oc_strbuf_cstr(&obj_path), output_path);
+    oc_strbuf_push_fmt(&cmd, "gcc \"%s\" -o \"%s\"%s",
+                       oc_strbuf_cstr(&obj_path), output_path, extra_flags);
     if (run_tool_cmd(oc_strbuf_cstr(&cmd)) != 0) {
         oc_strbuf_clear(&cmd);
-        oc_strbuf_push_fmt(&cmd, "clang \"%s\" -o \"%s\"",
-                           oc_strbuf_cstr(&obj_path), output_path);
+        oc_strbuf_push_fmt(&cmd, "clang \"%s\" -o \"%s\"%s",
+                           oc_strbuf_cstr(&obj_path), output_path, extra_flags);
         if (run_tool_cmd(oc_strbuf_cstr(&cmd)) != 0) {
             if (diag != NULL) {
                 oc_diag_report(diag, OC_DIAG_ERROR, NULL, oc_span_make(0, 0),

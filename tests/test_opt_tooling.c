@@ -12,7 +12,6 @@
 #include "ir/ir_lower.h"
 #include "ir/ir_opt.h"
 #include "sema/sema.h"
-#include "tools/fmt.h"
 #include "tools/test_runner.h"
 #include "test_harness.h"
 
@@ -113,100 +112,7 @@ static bool compile_opt_e2e(const char *name, const char *code, OcOptLevel opt,
     return ok;
 }
 
-static void test_opt_sroa_gvn_licm_iv_inline(OcTestCtx *ctx) {
-    const char *code =
-        "struct Vec2 {\n"
-        "    x: i64,\n"
-        "    y: i64,\n"
-        "}\n"
-        "fn square(v: i64) -> i64 {\n"
-        "    return v * v\n"
-        "}\n"
-        "fn kernel(a: i64, b: i64, n: i64) -> i64 {\n"
-        "    var p = Vec2 { x: a, y: b }\n"
-        "    var acc: i64 = 0\n"
-        "    for i in 0..n {\n"
-        "        let inv = (a * b) + (b * a)\n"
-        "        let idx = ((i + 2) + 3)\n"
-        "        p.x = p.x + 1\n"
-        "        acc += inv + idx + square(p.y)\n"
-        "    }\n"
-        "    return acc + p.x\n"
-        "}\n"
-        "fn main() -> i32 {\n"
-        "    // a=3, b=4, n=5: inv=24, square(4)=16, idx=5..9 (sum 35)\n"
-        "    // acc = 5*(24+16) + 35 = 235; p.x = 3+5 = 8; total = 243\n"
-        "    let r = kernel(3, 4, 5)\n"
-        "    if r == 243 { return 0 }\n"
-        "    return 1\n"
-        "}\n";
-
-    OcIrOptStats istats = { 0 };
-    OcCodegenStats cstats = { 0 };
-    int exit_code = -1;
-
-    OC_EXPECT(ctx, compile_opt_e2e("sroa_gvn", code, OC_OPT_O2, &istats, &cstats, NULL, &exit_code));
-    OC_EXPECT_EQ_U64(ctx, (uint64_t)exit_code, 0u);
-    OC_EXPECT(ctx, istats.sroa_structs_split > 0u);
-    OC_EXPECT(ctx, istats.gvn_eliminated > 0u);
-    OC_EXPECT(ctx, istats.licm_hoisted > 0u);
-    OC_EXPECT(ctx, istats.iv_simplified > 0u);
-    OC_EXPECT(ctx, istats.calls_inlined > 0u);
-}
-
-static void test_opt_tco_deep_recursion_e2e(OcTestCtx *ctx) {
-    const char *code =
-        "fn sum_tail(n: i64, acc: i64) -> i64 {\n"
-        "    if n <= 0 {\n"
-        "        return acc\n"
-        "    }\n"
-        "    return sum_tail(n - 1, acc + n)\n"
-        "}\n"
-        "fn main() -> i32 {\n"
-        "    let total = sum_tail(500000, 0)\n"
-        "    // 500000 * 500001 / 2 = 125000250000\n"
-        "    if total == 125000250000 { return 0 }\n"
-        "    return 1\n"
-        "}\n";
-
-    OcIrOptStats istats = { 0 };
-    int exit_code = -1;
-    OC_EXPECT(ctx, compile_opt_e2e("tco", code, OC_OPT_O2, &istats, NULL, NULL, &exit_code));
-    OC_EXPECT(ctx, istats.tail_calls_optimized > 0u);
-    OC_EXPECT_EQ_U64(ctx, (uint64_t)exit_code, 0u);
-}
-
-static void test_opt_escape_stack_promote_e2e(OcTestCtx *ctx) {
-    const char *code =
-        "extern \"C\" fn malloc(size: usize) -> ?[*]mut u8\n"
-        "extern \"C\" fn free(ptr: ?[*]mut u8)\n"
-        "fn scratch_calc(seed: u8) -> u8 {\n"
-        "    var res: u8 = 0\n"
-        "    unsafe {\n"
-        "        let raw = malloc(32)\n"
-        "        if let p = raw {\n"
-        "            p[0] = seed\n"
-        "            p[1] = seed + 10\n"
-        "            res = p[0] + p[1]\n"
-        "            free(p)\n"
-        "        }\n"
-        "    }\n"
-        "    return res\n"
-        "}\n"
-        "fn main() -> i32 {\n"
-        "    let v = scratch_calc(16)\n"
-        "    if v == 42 { return 0 }\n"
-        "    return 1\n"
-        "}\n";
-
-    OcIrOptStats istats = { 0 };
-    int exit_code = -1;
-    OC_EXPECT(ctx, compile_opt_e2e("stack_prom", code, OC_OPT_O2, &istats, NULL, NULL, &exit_code));
-    OC_EXPECT(ctx, istats.allocs_stack_promoted > 0u);
-    OC_EXPECT_EQ_U64(ctx, (uint64_t)exit_code, 0u);
-}
-
-static void test_opt_regalloc_div_peephole_simd_e2e(OcTestCtx *ctx) {
+static void test_opt_regalloc_div_peephole_e2e(OcTestCtx *ctx) {
     const char *code =
         "fn check_divs(x: i32, ux: u32) -> i32 {\n"
         "    let a = x / 10\n"
@@ -271,16 +177,10 @@ static void test_opt_regalloc_div_peephole_simd_e2e(OcTestCtx *ctx) {
     oc_strbuf_init(&asm_buf);
     int exit_code = -1;
 
-    OC_EXPECT(ctx, compile_opt_e2e("div_simd", code, OC_OPT_O2, &istats, &cstats, &asm_buf, &exit_code));
+    OC_EXPECT(ctx, compile_opt_e2e("div_peep", code, OC_OPT_O1, &istats, &cstats, &asm_buf, &exit_code));
     OC_EXPECT_EQ_U64(ctx, (uint64_t)exit_code, 0u);
     OC_EXPECT(ctx, cstats.copies_coalesced > 0u);
     OC_EXPECT(ctx, cstats.div_strength_reduced >= 6u);
-    OC_EXPECT(ctx, cstats.peephole_edits > 0u);
-    OC_EXPECT(ctx, istats.loops_vectorized >= 2u);
-    OC_EXPECT(ctx, cstats.simd_loops_emitted >= 2u);
-    OC_EXPECT(ctx, strstr(oc_strbuf_cstr(&asm_buf), "paddd") != NULL);
-    OC_EXPECT(ctx, strstr(oc_strbuf_cstr(&asm_buf), "addps") != NULL);
-    OC_EXPECT(ctx, strstr(oc_strbuf_cstr(&asm_buf), "movdqu") != NULL);
     oc_strbuf_free(&asm_buf);
 }
 
@@ -366,6 +266,45 @@ static void test_direct_coff_elf_and_debug_info(OcTestCtx *ctx) {
     oc_diag_destroy(&diag);
 }
 
+/* Runs the front end on `code` and checks that it fails with a diagnostic containing `needle`. */
+static bool sema_rejects_with(const char *code, const char *needle) {
+    OcDiagEngine diag;
+    oc_diag_init(&diag);
+    OcSourceFile src;
+    if (oc_source_from_memory("bad_ct.oct", oc_str_from_cstr(code), &src) != OC_FILE_OK) {
+        oc_diag_destroy(&diag);
+        return false;
+    }
+    OcTokenList tokens;
+    oc_token_list_init(&tokens);
+    OcLexer lex;
+    oc_lexer_init(&lex, &src, &diag);
+    bool ok = oc_lexer_tokenize_all(&lex, &tokens);
+    OcModule mod;
+    memset(&mod, 0, sizeof(mod));
+    if (ok) ok = oc_parse_module(&src, &tokens, &diag, &mod);
+    OcSemaResult sema;
+    memset(&sema, 0, sizeof(sema));
+    bool ran_sema = false;
+    if (ok) {
+        ok = oc_sema_analyze(&mod, &diag, &sema);
+        ran_sema = true;
+    }
+    bool saw_msg = false;
+    for (size_t i = 0; i < diag.count; i++) {
+        if (strstr(diag.items[i].message, needle) != NULL) {
+            saw_msg = true;
+            break;
+        }
+    }
+    if (ran_sema) oc_sema_result_destroy(&sema);
+    oc_module_destroy(&mod);
+    oc_token_list_free(&tokens);
+    oc_source_free(&src);
+    oc_diag_destroy(&diag);
+    return !ok && saw_msg;
+}
+
 static void test_comptime_eval_if_assert_e2e(OcTestCtx *ctx) {
     const char *code =
         "fn fact(n: i64) -> i64 {\n"
@@ -394,79 +333,39 @@ static void test_comptime_eval_if_assert_e2e(OcTestCtx *ctx) {
         "    return 1\n"
         "}\n";
 
-    int exit_o0 = -1, exit_o2 = -1;
+    int exit_o0 = -1, exit_o1 = -1;
     OC_EXPECT(ctx, compile_opt_e2e("comptime", code, OC_OPT_O0, NULL, NULL, NULL, &exit_o0));
     OC_EXPECT_EQ_U64(ctx, (uint64_t)exit_o0, 0u);
-    OC_EXPECT(ctx, compile_opt_e2e("comptime", code, OC_OPT_O2, NULL, NULL, NULL, &exit_o2));
-    OC_EXPECT_EQ_U64(ctx, (uint64_t)exit_o2, 0u);
+    OC_EXPECT(ctx, compile_opt_e2e("comptime", code, OC_OPT_O1, NULL, NULL, NULL, &exit_o1));
+    OC_EXPECT_EQ_U64(ctx, (uint64_t)exit_o1, 0u);
 
     /* Negative test: failing comptime assert must produce a compile-time error */
-    const char *bad_assert =
-        "fn main() -> i32 {\n"
-        "    comptime assert(2 + 2 == 5, \"math broken\")\n"
-        "    return 0\n"
-        "}\n";
-    OcDiagEngine diag;
-    oc_diag_init(&diag);
-    OcSourceFile src;
-    OC_EXPECT(ctx, oc_source_from_memory("bad_ct.oct", oc_str_from_cstr(bad_assert), &src) == OC_FILE_OK);
-    OcTokenList tokens;
-    oc_token_list_init(&tokens);
-    OcLexer lex;
-    oc_lexer_init(&lex, &src, &diag);
-    oc_lexer_tokenize_all(&lex, &tokens);
-    OcModule mod;
-    oc_parse_module(&src, &tokens, &diag, &mod);
-    OcSemaResult sema;
-    bool ok = oc_sema_analyze(&mod, &diag, &sema);
-    OC_EXPECT(ctx, !ok);
-    bool saw_msg = false;
-    for (size_t i = 0; i < diag.count; i++) {
-        if (strstr(diag.items[i].message, "math broken") != NULL) {
-            saw_msg = true;
-            break;
-        }
-    }
-    OC_EXPECT(ctx, saw_msg);
-    oc_sema_result_destroy(&sema);
-    oc_module_destroy(&mod);
-    oc_token_list_free(&tokens);
-    oc_source_free(&src);
-    oc_diag_destroy(&diag);
+    OC_EXPECT(ctx, sema_rejects_with("fn main() -> i32 {\n"
+                                     "    comptime assert(2 + 2 == 5, \"math broken\")\n"
+                                     "    return 0\n"
+                                     "}\n",
+                                     "math broken"));
+
+    /* Comptime arithmetic has the same checked semantics as run time */
+    OC_EXPECT(ctx, sema_rejects_with("fn fact(n: i64) -> i64 {\n"
+                                     "    if n <= 1 { return 1 }\n"
+                                     "    return n * fact(n - 1)\n"
+                                     "}\n"
+                                     "const BIG: i64 = comptime fact(25)\n"
+                                     "fn main() -> i32 { return (BIG % 7) as i32 }\n",
+                                     "integer overflow"));
+    OC_EXPECT(ctx, sema_rejects_with("fn sh(n: i32) -> i32 { return 1 << n }\n"
+                                     "const S: i32 = comptime sh(32)\n"
+                                     "fn main() -> i32 { return S }\n",
+                                     "shift amount out of range"));
+    OC_EXPECT(ctx, sema_rejects_with("fn d(a: i32, b: i32) -> i32 { return a / b }\n"
+                                     "const Q: i32 = comptime d(-2147483647 - 1, -1)\n"
+                                     "fn main() -> i32 { return Q }\n",
+                                     "integer overflow"));
 }
 
-static void test_tools_fmt_and_test_runner(OcTestCtx *ctx) {
-    /* 1. Formatter canonicalization & idempotence */
-    const char *messy =
-        "fn add(a:i32,b:i32)->i32{\n"
-        "\t  let x=a+b   \n"
-        "\n\n\n"
-        "  if x==42{\n"
-        "return x\n"
-        "}\n"
-        "return -x\n"
-        "}\n";
-    const char *expected =
-        "fn add(a: i32, b: i32) -> i32 {\n"
-        "    let x = a + b\n"
-        "\n"
-        "    if x == 42 {\n"
-        "        return x\n"
-        "    }\n"
-        "    return -x\n"
-        "}\n";
-
-    OcStrBuf fmt1, fmt2;
-    oc_strbuf_init(&fmt1);
-    oc_strbuf_init(&fmt2);
-    oc_format_source(oc_str_from_cstr(messy), &fmt1);
-    OC_EXPECT_STR_EQ(ctx, oc_strbuf_cstr(&fmt1), expected);
-    oc_format_source(oc_strbuf_as_str(&fmt1), &fmt2);
-    OC_EXPECT_STR_EQ(ctx, oc_strbuf_cstr(&fmt2), oc_strbuf_cstr(&fmt1));
-    oc_strbuf_free(&fmt1);
-    oc_strbuf_free(&fmt2);
-
-    /* 2. `oc test` runner on a temporary .oct test file */
+static void test_tools_test_runner(OcTestCtx *ctx) {
+    /* `oc test` runner on a temporary .oct test file */
     const char *test_src =
         "fn fact(n: i64) -> i64 {\n"
         "    if n <= 1 { return 1 }\n"
@@ -486,7 +385,7 @@ static void test_tools_fmt_and_test_runner(OcTestCtx *ctx) {
     fwrite(test_src, 1u, strlen(test_src), fp);
     fclose(fp);
 
-    char arg0[] = "-O2";
+    char arg0[] = "-O1";
     char arg1[] = "oc_tool_runner_sample.oct";
     char *argv_test[2] = { arg0, arg1 };
     int rc = oc_cmd_test(2, argv_test);
@@ -495,11 +394,8 @@ static void test_tools_fmt_and_test_runner(OcTestCtx *ctx) {
 }
 
 void oc_register_opt_tooling_tests(OcTestCtx *ctx) {
-    oc_run_test(ctx, "opt.sroa_gvn_licm_iv_inline", test_opt_sroa_gvn_licm_iv_inline);
-    oc_run_test(ctx, "opt.tco_deep_recursion_e2e", test_opt_tco_deep_recursion_e2e);
-    oc_run_test(ctx, "opt.escape_stack_promote_e2e", test_opt_escape_stack_promote_e2e);
-    oc_run_test(ctx, "opt.regalloc_div_peephole_simd_e2e", test_opt_regalloc_div_peephole_simd_e2e);
+    oc_run_test(ctx, "opt.regalloc_div_peephole_e2e", test_opt_regalloc_div_peephole_e2e);
     oc_run_test(ctx, "backend.direct_coff_elf_and_debug_info", test_direct_coff_elf_and_debug_info);
     oc_run_test(ctx, "comptime.eval_if_assert_e2e", test_comptime_eval_if_assert_e2e);
-    oc_run_test(ctx, "tools.fmt_and_test_runner", test_tools_fmt_and_test_runner);
+    oc_run_test(ctx, "tools.test_runner", test_tools_test_runner);
 }
