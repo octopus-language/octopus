@@ -11,6 +11,8 @@ typedef struct {
     int failed;
     const char *current_test;
     bool current_failed;
+    const char *only;  /* run just this test (`--run <name>`), or NULL for all */
+    bool list_only;    /* print test names (`--list`) instead of running */
 } OcTestCtx;
 
 static inline bool oc_expect_impl(OcTestCtx *ctx, bool cond, const char *expr,
@@ -55,6 +57,11 @@ static inline bool oc_expect_str_eq_impl(OcTestCtx *ctx, const char *actual, con
 typedef void (*OcTestFn)(OcTestCtx *ctx);
 
 static inline void oc_run_test(OcTestCtx *ctx, const char *name, OcTestFn fn) {
+    if (ctx->list_only) {
+        printf("%s\n", name);
+        return;
+    }
+    if (ctx->only != NULL && strcmp(ctx->only, name) != 0) return;
     ctx->total++;
     ctx->current_test = name;
     ctx->current_failed = false;

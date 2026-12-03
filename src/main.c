@@ -44,7 +44,6 @@ static void print_usage(FILE *stream) {
     fprintf(stream,
             "Usage: oc [options] <source.oct>\n"
             "       oc test [options] <source.oct>\n"
-            "       oc fmt [options] <source.oct>\n"
             "\n"
             "The Octopus Programming Language Compiler\n"
             "\n"
@@ -291,6 +290,7 @@ int main(int argc, char **argv) {
     }
 
     OcIrModule ir;
+    memset(&ir, 0, sizeof(ir));
     bool ran_ir = false;
     if (ran_sema && !oc_diag_has_errors(&diag)) {
         if (oc_ir_lower_program(&prog, &sema, &diag, &ir)) {

@@ -21,3 +21,5 @@ compile_commands.json
 
 # Other
 /exclude
+__pycache__/
+*.pyc

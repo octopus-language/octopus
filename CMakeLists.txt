@@ -125,5 +125,28 @@ if(BUILD_TESTING)
     target_link_libraries(oc_tests PRIVATE oc_core oc_warnings)
     target_include_directories(oc_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     target_compile_definitions(oc_tests PRIVATE OC_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
-    add_test(NAME oc_unit_tests COMMAND oc_tests)
+
+    # MSVC AddressSanitizer: the executables need the ASan runtime DLL beside them
+    if(OC_SANITIZE AND MSVC)
+        get_filename_component(OC_MSVC_BIN_DIR "${CMAKE_C_COMPILER}" DIRECTORY)
+        set(OC_ASAN_DLL "${OC_MSVC_BIN_DIR}/clang_rt.asan_dynamic-x86_64.dll")
+        if(EXISTS "${OC_ASAN_DLL}")
+            foreach(oc_target IN ITEMS oc oc_tests)
+                add_custom_command(TARGET ${oc_target} POST_BUILD
+                    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${OC_ASAN_DLL}" "$<TARGET_FILE_DIR:${oc_target}>"
+                    VERBATIM)
+            endforeach()
+        endif()
+    endif()
+
+    # One CTest test per unit test, discovered from `oc_tests --list` after each build
+    set(OC_TEST_INCLUDE_FILE "${CMAKE_CURRENT_BINARY_DIR}/oc_tests_discovered.cmake")
+    add_custom_command(TARGET oc_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND}
+            -D "TEST_EXE=$<TARGET_FILE:oc_tests>"
+            -D "OUT_FILE=${OC_TEST_INCLUDE_FILE}"
+            -D "WORK_ROOT=${CMAKE_CURRENT_BINARY_DIR}/test_work"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/OcDiscoverTests.cmake"
+        VERBATIM)
+    set_property(DIRECTORY APPEND PROPERTY TEST_INCLUDE_FILES "${OC_TEST_INCLUDE_FILE}")
 endif()

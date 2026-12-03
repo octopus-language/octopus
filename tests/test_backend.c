@@ -52,6 +52,10 @@ static bool compile_code_to_asm(const char *code, OcOptLevel opt, OcTargetKind t
     if (ok) ok = oc_ir_optimize_module(&ir, opt, NULL, diag);
     if (ok) ok = oc_x64_emit_module(&ir, target, out_asm, stats, diag);
 
+    if (!ok) {
+        oc_diag_print_all(diag, stderr);
+    }
+
     if (ran_ir) oc_ir_module_destroy(&ir);
     if (ran_sema) oc_sema_result_destroy(&sema);
     oc_module_destroy(&mod);
@@ -90,7 +94,6 @@ static bool build_and_run_e2e_io(const char *name, const char *code, OcOptLevel 
     const OcTargetInfo *tinfo = oc_target_info(host);
 
     if (!compile_code_to_asm(code, opt, host, &asm_buf, NULL, &diag)) {
-        oc_diag_print_all(&diag, stderr);
         oc_strbuf_free(&asm_buf);
         oc_diag_destroy(&diag);
         return false;
@@ -344,6 +347,27 @@ static void test_backend_e2e_enums_errors_optionals_floats(OcTestCtx *ctx) {
         "    if flag { return 15 }\n"
         "    return null\n"
         "}\n"
+        "fn neg64(x: f64) -> f64 { return -x }\n"
+        "fn neg32(x: f32) -> f32 { return -x }\n"
+        "fn f64_bits(x: f64) -> u64 {\n"
+        "    let v: f64 = x\n"
+        "    unsafe {\n"
+        "        let p: *u64 = (&v as *f64) as *u64\n"
+        "        return p.*\n"
+        "    }\n"
+        "}\n"
+        "fn f32_bits(x: f32) -> u32 {\n"
+        "    let v: f32 = x\n"
+        "    unsafe {\n"
+        "        let p: *u32 = (&v as *f32) as *u32\n"
+        "        return p.*\n"
+        "    }\n"
+        "}\n"
+        "fn make_nan64(z: f64) -> f64 { return z / z }\n"
+        "fn make_nan32(z: f32) -> f32 { return z / z }\n"
+        "fn u64_to_f64(u: u64) -> f64 { return u as f64 }\n"
+        "fn u64_to_f32(u: u64) -> f32 { return u as f32 }\n"
+        "fn i8_to_f64(v: i8) -> f64 { return v as f64 }\n"
         "fn main() -> i32 {\n"
         "    let a = safe_div(84, 2) catch 0\n"
         "    let b = safe_div(10, 0) catch 5\n"
@@ -351,15 +375,43 @@ static void test_backend_e2e_enums_errors_optionals_floats(OcTestCtx *ctx) {
         "    let d = eval(Expr.Lit(7))\n"
         "    let f: f64 = 2.5 + 1.5\n"
         "    let fi: i32 = f as i32\n"
-        "    if a == 42 and b == 5 and c == 3 and d == 7 and fi == 4 {\n"
-        "        return 0\n"
-        "    }\n"
-        "    return 1\n"
+        "    if a != 42 or b != 5 or c != 3 or d != 7 or fi != 4 { return 1 }\n"
+        "    // Float negation must flip the sign bit: -(+0.0) == -0.0, -(-0.0) == +0.0\n"
+        "    let nz64: f64 = neg64(0.0)\n"
+        "    if f64_bits(nz64) != 0x8000000000000000 { return 2 }\n"
+        "    if f64_bits(neg64(nz64)) != 0 { return 3 }\n"
+        "    if (1.0 / nz64) > 0.0 { return 4 }\n"
+        "    if f64_bits(-0.0) != 0x8000000000000000 { return 5 }\n"
+        "    let nz32: f32 = neg32(0.0)\n"
+        "    if f32_bits(nz32) != 0x80000000 { return 6 }\n"
+        "    if f32_bits(neg32(nz32)) != 0 { return 7 }\n"
+        "    if ((1.0 as f32) / nz32) > (0.0 as f32) { return 8 }\n"
+        "    // IEEE 754 NaN comparisons (both value form and fused branch form)\n"
+        "    let nan64: f64 = make_nan64(0.0)\n"
+        "    if nan64 == nan64 { return 9 }\n"
+        "    if not (nan64 != nan64) { return 10 }\n"
+        "    if nan64 < 0.0 or nan64 <= 0.0 or nan64 > 0.0 or nan64 >= 0.0 { return 11 }\n"
+        "    let eq_v: bool = (nan64 == nan64)\n"
+        "    let ne_v: bool = (nan64 != nan64)\n"
+        "    let lt_v: bool = (nan64 < 0.0)\n"
+        "    let le_v: bool = (nan64 <= 0.0)\n"
+        "    if eq_v or (not ne_v) or lt_v or le_v { return 12 }\n"
+        "    let nan32: f32 = make_nan32(0.0 as f32)\n"
+        "    if nan32 == nan32 or not (nan32 != nan32) or nan32 < (0.0 as f32) or nan32 <= (0.0 as f32) { return 13 }\n"
+        "    // Unsigned u64 (MSB set) and narrow signed i8 -> float conversions\n"
+        "    if u64_to_f64(0xFFFFFFFFFFFFFFFF as u64) < 0.0 { return 14 }\n"
+        "    if f64_bits(u64_to_f64(0x8000000000000000 as u64)) != 0x43E0000000000000 { return 15 }\n"
+        "    if f32_bits(u64_to_f32(0x8000000000000000 as u64)) != 0x5F000000 { return 16 }\n"
+        "    if i8_to_f64(-1 as i8) != -1.0 { return 17 }\n"
+        "    return 0\n"
         "}\n";
 
-    int exit_code = -1;
-    OC_EXPECT(ctx, build_and_run_e2e("features", code, OC_OPT_O1, &exit_code, NULL));
-    OC_EXPECT_EQ_U64(ctx, (uint64_t)exit_code, 0u);
+    OcOptLevel levels[] = { OC_OPT_O0, OC_OPT_O1 };
+    for (size_t i = 0; i < OC_ARRAY_LEN(levels); i++) {
+        int exit_code = -1;
+        OC_EXPECT(ctx, build_and_run_e2e("features", code, levels[i], &exit_code, NULL));
+        OC_EXPECT_EQ_U64(ctx, (uint64_t)exit_code, 0u);
+    }
 }
 
 /* Runtime checks report "<file>:<line>: panic: <reason>" on stderr and exit with 101,

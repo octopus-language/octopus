@@ -266,8 +266,10 @@ static void test_direct_coff_elf_and_debug_info(OcTestCtx *ctx) {
     oc_diag_destroy(&diag);
 }
 
-/* Runs the front end on `code` and checks that it fails with a diagnostic containing `needle`. */
-static bool sema_rejects_with(const char *code, const char *needle) {
+/* Runs the front end on `code` and checks that it fails with an error matching `err_needle`
+ * at `err_line` (if > 0) and a note matching `note_needle` at `note_line` (if > 0). */
+static bool sema_rejects_with_note(const char *code, const char *err_needle, uint32_t err_line,
+                                   const char *note_needle, uint32_t note_line) {
     OcDiagEngine diag;
     oc_diag_init(&diag);
     OcSourceFile src;
@@ -290,11 +292,19 @@ static bool sema_rejects_with(const char *code, const char *needle) {
         ok = oc_sema_analyze(&mod, &diag, &sema);
         ran_sema = true;
     }
-    bool saw_msg = false;
+    bool saw_err = false;
+    bool saw_note = (note_needle == NULL);
     for (size_t i = 0; i < diag.count; i++) {
-        if (strstr(diag.items[i].message, needle) != NULL) {
-            saw_msg = true;
-            break;
+        const OcDiag *d = &diag.items[i];
+        uint32_t line = (d->source != NULL) ? oc_source_line_col(d->source, d->span.start).line : 0u;
+        if (d->severity == OC_DIAG_ERROR && strstr(d->message, err_needle) != NULL &&
+            (err_line == 0u || line == err_line)) {
+            saw_err = true;
+        }
+        if (note_needle != NULL && d->severity == OC_DIAG_NOTE &&
+            strstr(d->message, note_needle) != NULL &&
+            (note_line == 0u || line == note_line)) {
+            saw_note = true;
         }
     }
     if (ran_sema) oc_sema_result_destroy(&sema);
@@ -302,7 +312,12 @@ static bool sema_rejects_with(const char *code, const char *needle) {
     oc_token_list_free(&tokens);
     oc_source_free(&src);
     oc_diag_destroy(&diag);
-    return !ok && saw_msg;
+    return !ok && saw_err && saw_note;
+}
+
+/* Runs the front end on `code` and checks that it fails with a diagnostic containing `needle`. */
+static bool sema_rejects_with(const char *code, const char *needle) {
+    return sema_rejects_with_note(code, needle, 0u, NULL, 0u);
 }
 
 static void test_comptime_eval_if_assert_e2e(OcTestCtx *ctx) {
@@ -346,22 +361,26 @@ static void test_comptime_eval_if_assert_e2e(OcTestCtx *ctx) {
                                      "}\n",
                                      "math broken"));
 
-    /* Comptime arithmetic has the same checked semantics as run time */
-    OC_EXPECT(ctx, sema_rejects_with("fn fact(n: i64) -> i64 {\n"
-                                     "    if n <= 1 { return 1 }\n"
-                                     "    return n * fact(n - 1)\n"
-                                     "}\n"
-                                     "const BIG: i64 = comptime fact(25)\n"
-                                     "fn main() -> i32 { return (BIG % 7) as i32 }\n",
-                                     "integer overflow"));
-    OC_EXPECT(ctx, sema_rejects_with("fn sh(n: i32) -> i32 { return 1 << n }\n"
-                                     "const S: i32 = comptime sh(32)\n"
-                                     "fn main() -> i32 { return S }\n",
-                                     "shift amount out of range"));
-    OC_EXPECT(ctx, sema_rejects_with("fn d(a: i32, b: i32) -> i32 { return a / b }\n"
-                                     "const Q: i32 = comptime d(-2147483647 - 1, -1)\n"
-                                     "fn main() -> i32 { return Q }\n",
-                                     "integer overflow"));
+    /* Comptime arithmetic has the same checked semantics as run time, and callee errors
+     * attach a call-site note pointing back to the comptime invocation. */
+    OC_EXPECT(ctx, sema_rejects_with_note("fn fact(n: i64) -> i64 {\n"
+                                          "    if n <= 1 { return 1 }\n"
+                                          "    return n * fact(n - 1)\n"
+                                          "}\n"
+                                          "const BIG: i64 = comptime fact(25)\n"
+                                          "fn main() -> i32 { return (BIG % 7) as i32 }\n",
+                                          "integer overflow", 3u,
+                                          "in comptime call to 'fact'", 5u));
+    OC_EXPECT(ctx, sema_rejects_with_note("fn sh(n: i32) -> i32 { return 1 << n }\n"
+                                          "const S: i32 = comptime sh(32)\n"
+                                          "fn main() -> i32 { return S }\n",
+                                          "shift amount out of range", 1u,
+                                          "in comptime call to 'sh'", 2u));
+    OC_EXPECT(ctx, sema_rejects_with_note("fn d(a: i32, b: i32) -> i32 { return a / b }\n"
+                                          "const Q: i32 = comptime d(-2147483647 - 1, -1)\n"
+                                          "fn main() -> i32 { return Q }\n",
+                                          "integer overflow", 1u,
+                                          "in comptime call to 'd'", 2u));
 }
 
 static void test_tools_test_runner(OcTestCtx *ctx) {
@@ -391,6 +410,49 @@ static void test_tools_test_runner(OcTestCtx *ctx) {
     int rc = oc_cmd_test(2, argv_test);
     OC_EXPECT_EQ_U64(ctx, (uint64_t)rc, 0u);
     remove(tpath);
+
+    /* A panicking test must be reported as a failure without stopping subsequent tests. */
+    const char *panic_src =
+        "extern \"C\" fn fopen(path: [*]u8, mode: [*]u8) -> ?*u8\n"
+        "extern \"C\" fn fclose(fp: *u8) -> i32\n"
+        "fn add_ovf(a: i32, b: i32) -> i32 { return a + b }\n"
+        "fn test_before_panic() -> bool { return true }\n"
+        "fn test_panics() -> i32 { return add_ovf(2147483647, 1) }\n"
+        "fn test_normal_fail() -> bool { return false }\n"
+        "fn test_after_panic() -> bool {\n"
+        "    let p = \"oc_after_panic_ran.txt\"\n"
+        "    let m = \"wb\"\n"
+        "    unsafe {\n"
+        "        if let fp = fopen(p.ptr, m.ptr) {\n"
+        "            let _ = fclose(fp)\n"
+        "            return true\n"
+        "        }\n"
+        "    }\n"
+        "    return false\n"
+        "}\n";
+    const char *ppath = "oc_tool_runner_panic.oct";
+    const char *marker = "oc_after_panic_ran.txt";
+    char oarg0[] = "-O0";
+    char oarg1[] = "-O1";
+    char *opt_flags[2] = { oarg0, oarg1 };
+    for (size_t i = 0; i < 2u; i++) {
+        remove(marker);
+        FILE *pfp = fopen(ppath, "wb");
+        OC_EXPECT(ctx, pfp != NULL);
+        fwrite(panic_src, 1u, strlen(panic_src), pfp);
+        fclose(pfp);
+
+        char parg[] = "oc_tool_runner_panic.oct";
+        char *argv_p[2] = { opt_flags[i], parg };
+        int prc = oc_cmd_test(2, argv_p);
+        OC_EXPECT_EQ_U64(ctx, (uint64_t)prc, 1u);
+
+        FILE *mfp = fopen(marker, "rb");
+        OC_EXPECT(ctx, mfp != NULL);
+        if (mfp != NULL) fclose(mfp);
+        remove(marker);
+        remove(ppath);
+    }
 }
 
 void oc_register_opt_tooling_tests(OcTestCtx *ctx) {

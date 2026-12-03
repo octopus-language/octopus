@@ -9,12 +9,69 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <wchar.h>
+#endif
+
 /* Keep offsets strictly within uint32_t so OcSpan stays compact (8 bytes) */
 #define OC_MAX_SOURCE_SIZE ((size_t)(UINT32_MAX - 1u))
+
+#if defined(_WIN32)
+/* The file's final path as the file system sees it: resolves case differences, junctions
+ * and symbolic links, so every spelling of one file yields the same string. Uses the ANSI
+ * code page, like `fopen`. Returns NULL if the file can't be opened or the path converted. */
+static char *win_final_path(const char *path) {
+    int wlen = MultiByteToWideChar(CP_ACP, 0, path, -1, NULL, 0);
+    if (wlen <= 0) return NULL;
+    wchar_t *wpath = (wchar_t *)malloc((size_t)wlen * sizeof(wchar_t));
+    if (wpath == NULL) return NULL;
+    MultiByteToWideChar(CP_ACP, 0, path, -1, wpath, wlen);
+    HANDLE h = CreateFileW(wpath, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                           OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    free(wpath);
+    if (h == INVALID_HANDLE_VALUE) return NULL;
+
+    char *out = NULL;
+    DWORD n = GetFinalPathNameByHandleW(h, NULL, 0, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    wchar_t *wfinal = n > 0 ? (wchar_t *)malloc(((size_t)n + 1u) * sizeof(wchar_t)) : NULL;
+    if (wfinal != NULL &&
+        GetFinalPathNameByHandleW(h, wfinal, n + 1u, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS) > 0) {
+        /* Strip the `\\?\` prefix; `\\?\UNC\server\share` becomes `\\server\share` */
+        const wchar_t *p = wfinal;
+        bool unc = false;
+        if (wcsncmp(p, L"\\\\?\\UNC\\", 8) == 0) {
+            p += 8;
+            unc = true;
+        } else if (wcsncmp(p, L"\\\\?\\", 4) == 0) {
+            p += 4;
+        }
+        int len = WideCharToMultiByte(CP_ACP, 0, p, -1, NULL, 0, NULL, NULL);
+        if (len > 0) {
+            out = (char *)malloc((size_t)len + (unc ? 2u : 0u));
+            if (out != NULL) {
+                char *dst = out;
+                if (unc) {
+                    *dst++ = '\\';
+                    *dst++ = '\\';
+                }
+                WideCharToMultiByte(CP_ACP, 0, p, -1, dst, len, NULL, NULL);
+            }
+        }
+    }
+    free(wfinal);
+    CloseHandle(h);
+    return out;
+}
+#endif
 
 char *oc_fs_canonical_path(const char *path) {
     if (path == NULL || path[0] == '\0') return NULL;
 #if defined(_WIN32)
+    char *final_path = win_final_path(path);
+    if (final_path != NULL) return final_path;
+    /* Fallback (e.g. a path the ANSI code page can't express): lexical full path */
     char *full = _fullpath(NULL, path, 0);
     if (full == NULL) return NULL;
     FILE *probe = fopen(full, "rb");

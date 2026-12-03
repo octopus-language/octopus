@@ -21,7 +21,14 @@ typedef struct {
 } CtBinding;
 
 typedef struct {
+    const OcSourceFile *last_note_source;
+    OcSpan last_note_span;
+    bool has_note;
+} CtErrorTrace;
+
+typedef struct {
     OcSemaCtx *sema;
+    CtErrorTrace *trace;
     CtBinding *vars;
     size_t var_count;
     size_t var_cap;
@@ -239,6 +246,11 @@ static CtFlow ct_eval_block(CtEnv *env, const OcStmt *blk) {
 static bool ct_eval_call(CtEnv *env, const OcExpr *expr, OcConstVal *out) {
     if (env->call_depth >= CT_MAX_DEPTH) {
         oc_sema_error(env->sema, expr->span, "comptime recursion depth limit (%u) exceeded", CT_MAX_DEPTH);
+        if (env->trace != NULL) {
+            env->trace->has_note = true;
+            env->trace->last_note_source = env->sema->source;
+            env->trace->last_note_span = expr->span;
+        }
         return false;
     }
 
@@ -297,6 +309,7 @@ static bool ct_eval_call(CtEnv *env, const OcExpr *expr, OcConstVal *out) {
     /* Isolate local variable frame for callee */
     CtEnv sub = {
         .sema = env->sema,
+        .trace = env->trace,
         .vars = NULL,
         .var_count = 0,
         .var_cap = 0,
@@ -312,11 +325,53 @@ static bool ct_eval_call(CtEnv *env, const OcExpr *expr, OcConstVal *out) {
     }
     free(arg_vals);
 
+    /* Switch diagnostic source and module scope when evaluating an imported callee */
+    const OcSourceFile *saved_source = env->sema->source;
+    OcScope *saved_mod_scope = env->sema->cur_module_scope;
+    OcScope *saved_scope = env->sema->scope;
+    if (env->sema->prog != NULL) {
+        for (size_t m = 0; m < env->sema->prog->module_count; m++) {
+            const OcLoadedModule *lm = &env->sema->prog->modules[m];
+            bool found = false;
+            for (size_t it = 0; it < lm->ast.item_count; it++) {
+                if (lm->ast.items[it] == fn_item) {
+                    found = true;
+                    break;
+                }
+            }
+            if (found) {
+                env->sema->source = lm->source;
+                if (m < env->sema->res->module_scope_count) {
+                    env->sema->cur_module_scope = env->sema->res->module_scopes[m];
+                    env->sema->scope = env->sema->res->module_scopes[m];
+                }
+                break;
+            }
+        }
+    }
+
     CtFlow flow = ct_eval_block(&sub, fn_item->as.fn_decl.body);
+    env->sema->source = saved_source;
+    env->sema->cur_module_scope = saved_mod_scope;
+    env->sema->scope = saved_scope;
     env->steps = sub.steps;
     free(sub.vars);
 
-    if (flow == CT_ERROR) return false;
+    if (flow == CT_ERROR) {
+        if (env->trace == NULL || !env->trace->has_note ||
+            env->trace->last_note_source != env->sema->source ||
+            env->trace->last_note_span.start != expr->span.start ||
+            env->trace->last_note_span.end != expr->span.end) {
+            oc_sema_note(env->sema, expr->span, "in comptime call to '" OC_STR_FMT "'",
+                         OC_STR_ARG(fn_item->as.fn_decl.name.name));
+            if (env->trace != NULL) {
+                env->trace->has_note = true;
+                env->trace->last_note_source = env->sema->source;
+                env->trace->last_note_span = expr->span;
+            }
+        }
+        return false;
+    }
     if (sub.has_ret) {
         *out = sub.ret_val;
     } else {
@@ -703,9 +758,11 @@ static CtFlow ct_eval_stmt(CtEnv *env, const OcStmt *stmt) {
 
 bool oc_comptime_eval_expr(OcSemaCtx *ctx, const OcExpr *expr, OcConstVal *out_val) {
     OC_ASSERT(ctx != NULL && expr != NULL && out_val != NULL);
+    CtErrorTrace trace = { 0 };
     CtEnv env;
     memset(&env, 0, sizeof(env));
     env.sema = ctx;
+    env.trace = &trace;
     bool ok = ct_eval_expr(&env, expr, out_val);
     free(env.vars);
     return ok;

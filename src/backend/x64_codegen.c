@@ -42,6 +42,10 @@ typedef struct {
     OcDiagEngine *diag;
     bool emit_debug_info;
     uint32_t last_debug_line;
+    /* Distinct source files of the module's functions; `.file` index = position + 1 */
+    const OcSourceFile **debug_files;
+    size_t debug_file_count;
+    uint32_t cur_debug_file;
 
     OcStrPoolEntry *strings;
     size_t string_count;
@@ -1187,14 +1191,22 @@ static void emit_inst(OcX64Ctx *cg, OcBlockId bid, const OcIrInst *inst, OcBlock
 
         case OC_IR_NEG: {
             if (oc_type_is_float(inst->type)) {
-                bool f32 = (inst->type->kind == OC_TY_F32);
-                const char *sfx = f32 ? "ss" : "sd";
-                const char *sz = f32 ? "dword" : "qword";
-                oc_strbuf_push_cstr(cg->out, "    xorpd xmm0, xmm0\n");
-                oc_strbuf_push_fmt(cg->out, "    sub%s xmm0, %s ptr [rbp - %" PRIu32 "]\n",
-                                   sfx, sz, cg->ra.val_locs[inst->op0].stack_off);
-                oc_strbuf_push_fmt(cg->out, "    mov%s %s ptr [rbp - %" PRIu32 "], xmm0\n",
-                                   sfx, sz, cg->ra.val_locs[inst->result].stack_off);
+                /* Flip the IEEE 754 sign bit directly so -(+0.0) == -0.0 and NaN sign flips too */
+                if (inst->type->kind == OC_TY_F32) {
+                    oc_strbuf_push_fmt(cg->out, "    mov eax, dword ptr [rbp - %" PRIu32 "]\n",
+                                       cg->ra.val_locs[inst->op0].stack_off);
+                    emit_load_imm64(cg, OC_REG_R10, UINT64_C(0x80000000));
+                    oc_strbuf_push_cstr(cg->out, "    xor eax, r10d\n");
+                    oc_strbuf_push_fmt(cg->out, "    mov dword ptr [rbp - %" PRIu32 "], eax\n",
+                                       cg->ra.val_locs[inst->result].stack_off);
+                } else {
+                    oc_strbuf_push_fmt(cg->out, "    mov rax, qword ptr [rbp - %" PRIu32 "]\n",
+                                       cg->ra.val_locs[inst->op0].stack_off);
+                    emit_load_imm64(cg, OC_REG_R10, UINT64_C(0x8000000000000000));
+                    oc_strbuf_push_cstr(cg->out, "    xor rax, r10\n");
+                    oc_strbuf_push_fmt(cg->out, "    mov qword ptr [rbp - %" PRIu32 "], rax\n",
+                                       cg->ra.val_locs[inst->result].stack_off);
+                }
                 break;
             }
             /* Checked integer negation: `-MIN` overflows; for unsigned only `-0` is in range */
@@ -1309,13 +1321,30 @@ static void emit_inst(OcX64Ctx *cg, OcBlockId bid, const OcIrInst *inst, OcBlock
         case OC_IR_CMP_GE: {
             const OcType *op_ty = cg->fn->values[inst->op0].type;
             if (oc_type_is_float(op_ty)) {
-                emit_float_cmp_flags(cg, inst->op0, inst->op1, op_ty);
-                const char *sc = (inst->op == OC_IR_CMP_EQ) ? "sete"
-                               : (inst->op == OC_IR_CMP_NE) ? "setne"
-                               : (inst->op == OC_IR_CMP_LT) ? "setb"
-                               : (inst->op == OC_IR_CMP_LE) ? "setbe"
-                               : (inst->op == OC_IR_CMP_GT) ? "seta" : "setae";
-                oc_strbuf_push_fmt(cg->out, "    %s al\n    movzx eax, al\n", sc);
+                /* IEEE 754 NaN-aware comparisons: `ucomis*` sets ZF=PF=CF=1 on NaN.
+                 * Swap operands for `<` / `<=` so `seta`/`setae` return false for NaN,
+                 * and combine with parity for `==` (ZF && !PF) and `!=` (!ZF || PF). */
+                if (inst->op == OC_IR_CMP_EQ) {
+                    emit_float_cmp_flags(cg, inst->op0, inst->op1, op_ty);
+                    oc_strbuf_push_cstr(cg->out,
+                        "    sete al\n    movzx eax, al\n"
+                        "    setnp r10b\n    movzx r10d, r10b\n"
+                        "    and eax, r10d\n");
+                } else if (inst->op == OC_IR_CMP_NE) {
+                    emit_float_cmp_flags(cg, inst->op0, inst->op1, op_ty);
+                    oc_strbuf_push_cstr(cg->out,
+                        "    setne al\n    movzx eax, al\n"
+                        "    setp r10b\n    movzx r10d, r10b\n"
+                        "    or eax, r10d\n");
+                } else if (inst->op == OC_IR_CMP_LT || inst->op == OC_IR_CMP_LE) {
+                    emit_float_cmp_flags(cg, inst->op1, inst->op0, op_ty);
+                    const char *sc = (inst->op == OC_IR_CMP_LT) ? "seta" : "setae";
+                    oc_strbuf_push_fmt(cg->out, "    %s al\n    movzx eax, al\n", sc);
+                } else {
+                    emit_float_cmp_flags(cg, inst->op0, inst->op1, op_ty);
+                    const char *sc = (inst->op == OC_IR_CMP_GT) ? "seta" : "setae";
+                    oc_strbuf_push_fmt(cg->out, "    %s al\n    movzx eax, al\n", sc);
+                }
             } else {
                 emit_int_cmp_flags(cg, inst->op0, inst->op1, op_ty);
                 oc_strbuf_push_fmt(cg->out, "    %s al\n    movzx eax, al\n",
@@ -1355,17 +1384,44 @@ static void emit_inst(OcX64Ctx *cg, OcBlockId bid, const OcIrInst *inst, OcBlock
                 }
                 if (dloc.kind == OC_LOC_STACK) emit_store_reg_to_val(cg, dst, inst->result);
             } else if (svc == OC_VCLASS_INT && dvc == OC_VCLASS_FLOAT) {
+                uint32_t sw = oc_type_scalar_bytes(src_ty);
+                bool is_signed = oc_type_is_signed_int(src_ty);
+                bool to_f32 = (dst_ty->kind == OC_TY_F32);
+                const char *sfx = to_f32 ? "ss" : "sd";
+                const char *sz = to_f32 ? "dword" : "qword";
                 emit_load_val_to_reg(cg, inst->op0, OC_REG_RAX);
-                if (oc_type_scalar_bytes(src_ty) == 4u && oc_type_is_signed_int(src_ty)) {
-                    oc_strbuf_push_cstr(cg->out, "    movsxd rax, eax\n");
-                }
-                if (dst_ty->kind == OC_TY_F32) {
-                    oc_strbuf_push_cstr(cg->out, "    cvtsi2ss xmm0, rax\n");
-                    oc_strbuf_push_fmt(cg->out, "    movss dword ptr [rbp - %" PRIu32 "], xmm0\n", cg->ra.val_locs[inst->result].stack_off);
+                if (is_signed) {
+                    if (sw == 1u) oc_strbuf_push_cstr(cg->out, "    movsx rax, al\n");
+                    else if (sw == 2u) oc_strbuf_push_cstr(cg->out, "    movsx rax, ax\n");
+                    else if (sw == 4u) oc_strbuf_push_cstr(cg->out, "    movsxd rax, eax\n");
+                    oc_strbuf_push_fmt(cg->out, "    cvtsi2%s xmm0, rax\n", sfx);
+                } else if (sw < 8u) {
+                    if (sw == 1u) oc_strbuf_push_cstr(cg->out, "    movzx eax, al\n");
+                    else if (sw == 2u) oc_strbuf_push_cstr(cg->out, "    movzx eax, ax\n");
+                    else oc_strbuf_push_cstr(cg->out, "    mov eax, eax\n");
+                    oc_strbuf_push_fmt(cg->out, "    cvtsi2%s xmm0, rax\n", sfx);
                 } else {
-                    oc_strbuf_push_cstr(cg->out, "    cvtsi2sd xmm0, rax\n");
-                    oc_strbuf_push_fmt(cg->out, "    movsd qword ptr [rbp - %" PRIu32 "], xmm0\n", cg->ra.val_locs[inst->result].stack_off);
+                    /* Exact unsigned 64-bit -> float/double: if MSB is set, halve with sticky bit,
+                     * convert as non-negative signed i64, then double. */
+                    uint32_t lid = cg->edge_label_counter++;
+                    oc_strbuf_push_fmt(cg->out,
+                        "    test rax, rax\n"
+                        "    js .Lf%" PRIu32 "_u2f_hi_%" PRIu32 "\n"
+                        "    cvtsi2%s xmm0, rax\n"
+                        "    jmp .Lf%" PRIu32 "_u2f_dn_%" PRIu32 "\n"
+                        ".Lf%" PRIu32 "_u2f_hi_%" PRIu32 ":\n"
+                        "    mov r10, rax\n"
+                        "    and eax, 1\n"
+                        "    shr r10, 1\n"
+                        "    or r10, rax\n"
+                        "    cvtsi2%s xmm0, r10\n"
+                        "    add%s xmm0, xmm0\n"
+                        ".Lf%" PRIu32 "_u2f_dn_%" PRIu32 ":\n",
+                        cg->fn_idx, lid, sfx, cg->fn_idx, lid,
+                        cg->fn_idx, lid, sfx, sfx, cg->fn_idx, lid);
                 }
+                oc_strbuf_push_fmt(cg->out, "    mov%s %s ptr [rbp - %" PRIu32 "], xmm0\n",
+                                   sfx, sz, cg->ra.val_locs[inst->result].stack_off);
             } else if (svc == OC_VCLASS_FLOAT && dvc == OC_VCLASS_INT) {
                 if (src_ty->kind == OC_TY_F32) {
                     oc_strbuf_push_fmt(cg->out, "    cvttss2si rax, dword ptr [rbp - %" PRIu32 "]\n", cg->ra.val_locs[inst->op0].stack_off);
@@ -1781,9 +1837,18 @@ static void emit_inst(OcX64Ctx *cg, OcBlockId bid, const OcIrInst *inst, OcBlock
                 if (cdef->op >= OC_IR_CMP_EQ && cdef->op <= OC_IR_CMP_GE) {
                     const OcType *op_ty = cg->fn->values[cdef->op0].type;
                     if (oc_type_is_float(op_ty)) {
-                        emit_float_cmp_flags(cg, cdef->op0, cdef->op1, op_ty);
-                        jcc_true = cmp_jcc(cdef->op, cg->mod->types->ty_u64, false);
-                        jcc_false = cmp_jcc(cdef->op, cg->mod->types->ty_u64, true);
+                        if (cdef->op == OC_IR_CMP_LT || cdef->op == OC_IR_CMP_LE) {
+                            emit_float_cmp_flags(cg, cdef->op1, cdef->op0, op_ty);
+                        } else {
+                            emit_float_cmp_flags(cg, cdef->op0, cdef->op1, op_ty);
+                        }
+                        if (cdef->op == OC_IR_CMP_LT || cdef->op == OC_IR_CMP_GT) {
+                            jcc_true = "ja";
+                            jcc_false = "jbe";
+                        } else {
+                            jcc_true = "jae";
+                            jcc_false = "jb";
+                        }
                     } else {
                         emit_int_cmp_flags(cg, cdef->op0, cdef->op1, op_ty);
                         jcc_true = cmp_jcc(cdef->op, op_ty, false);
@@ -1942,7 +2007,12 @@ static void detect_fusable_cmps(OcX64Ctx *cg) {
             term->op0 < nv && uses[term->op0] == 1u) {
             if ((prev->op >= OC_IR_CMP_EQ && prev->op <= OC_IR_CMP_GE) ||
                 prev->op == OC_IR_OPT_IS_SOME) {
-                cg->fused_cmp_val[term->op0] = true;
+                bool float_eq_ne = (prev->op == OC_IR_CMP_EQ || prev->op == OC_IR_CMP_NE) &&
+                                   prev->op0 < fn->val_count &&
+                                   oc_type_is_float(fn->values[prev->op0].type);
+                if (!float_eq_ne) {
+                    cg->fused_cmp_val[term->op0] = true;
+                }
             }
         }
     }
@@ -1957,6 +2027,11 @@ static void emit_function(OcX64Ctx *cg, const OcIrFn *fn, uint32_t fn_idx) {
     cg->fn_idx = fn_idx;
     cg->trap_count = 0u;
     cg->edge_label_counter = 0u;
+    cg->cur_debug_file = 1u;
+    cg->last_debug_line = 0u;
+    for (size_t k = 0; k < cg->debug_file_count; k++) {
+        if (cg->debug_files[k] == fn->source) cg->cur_debug_file = (uint32_t)(k + 1u);
+    }
     oc_regalloc_run(fn, cg->target, &cg->ra);
     detect_fusable_cmps(cg);
 
@@ -2154,7 +2229,8 @@ static void emit_function(OcX64Ctx *cg, const OcIrFn *fn, uint32_t fn_idx) {
             if (cg->emit_debug_info && blk->insts[i].debug_line > 0 &&
                 blk->insts[i].debug_line != cg->last_debug_line) {
                 cg->last_debug_line = blk->insts[i].debug_line;
-                oc_strbuf_push_fmt(cg->out, "    .loc 1 %" PRIu32 " 0\n", cg->last_debug_line);
+                oc_strbuf_push_fmt(cg->out, "    .loc %" PRIu32 " %" PRIu32 " 0\n",
+                                   cg->cur_debug_file, cg->last_debug_line);
             }
             emit_inst(cg, bid, &blk->insts[i], next_bid);
         }
@@ -2184,14 +2260,25 @@ bool oc_x64_emit_module_ex(const OcIrModule *mod, OcTargetKind target_kind,
     cg.emit_debug_info = (opts != NULL && opts->emit_debug_info);
 
     oc_strbuf_push_cstr(out_asm, ".intel_syntax noprefix\n");
-    if (cg.emit_debug_info && mod->source != NULL && mod->source->path != NULL) {
-        oc_strbuf_push_cstr(out_asm, ".file 1 \"");
-        for (const char *p = mod->source->path; *p != '\0'; p++) {
-            if (*p == '\\') oc_strbuf_push_cstr(out_asm, "/");
-            else if (*p == '"') oc_strbuf_push_cstr(out_asm, "\\\"");
-            else oc_strbuf_push_char(out_asm, *p);
+    if (cg.emit_debug_info) {
+        /* One `.file` per distinct source (functions of imported modules keep their file) */
+        cg.debug_files = (const OcSourceFile **)calloc(mod->fn_count + 1u, sizeof(const OcSourceFile *));
+        OC_ASSERT(cg.debug_files != NULL);
+        for (size_t i = 0; i <= mod->fn_count; i++) {
+            const OcSourceFile *src = i < mod->fn_count ? mod->fns[i]->source : mod->source;
+            if (src == NULL || src->path == NULL) continue;
+            bool seen = false;
+            for (size_t k = 0; k < cg.debug_file_count; k++) seen = seen || cg.debug_files[k] == src;
+            if (seen) continue;
+            cg.debug_files[cg.debug_file_count++] = src;
+            oc_strbuf_push_fmt(out_asm, ".file %zu \"", cg.debug_file_count);
+            for (const char *p = src->path; *p != '\0'; p++) {
+                if (*p == '\\') oc_strbuf_push_cstr(out_asm, "/");
+                else if (*p == '"') oc_strbuf_push_cstr(out_asm, "\\\"");
+                else oc_strbuf_push_char(out_asm, *p);
+            }
+            oc_strbuf_push_cstr(out_asm, "\"\n");
         }
-        oc_strbuf_push_cstr(out_asm, "\"\n");
     }
     oc_strbuf_push_cstr(out_asm, ".text\n\n");
 
@@ -2215,6 +2302,7 @@ bool oc_x64_emit_module_ex(const OcIrModule *mod, OcTargetKind target_kind,
         emit_panic_routine(&cg);
     }
     free(cg.traps);
+    free(cg.debug_files);
 
     /* Emit read-only constant pool (strings & floats) */
     if (cg.string_count > 0 || cg.float_count > 0) {

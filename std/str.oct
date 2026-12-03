@@ -64,6 +64,9 @@ pub fn parse_u64(s: str) -> ?u64 {
             return null
         }
         let digit: u64 = (ch - '0') as u64
+        if acc > (18446744073709551615 - digit) / 10 {
+            return null // does not fit in u64
+        }
         acc = acc * 10 + digit
     }
     return acc
@@ -91,11 +94,17 @@ pub fn parse_i64(s: str) -> ?i64 {
             return null
         }
         let digit: u64 = (ch - '0') as u64
+        if acc > (9223372036854775808 - digit) / 10 {
+            return null // magnitude above 2^63 never fits in i64
+        }
         acc = acc * 10 + digit
     }
     if neg {
         let negated: u64 = (0 as u64) -% acc
         return negated as i64
+    }
+    if acc > 9223372036854775807 {
+        return null
     }
     return acc as i64
 }

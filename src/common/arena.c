@@ -3,11 +3,21 @@
 #include <stdalign.h>
 #include <string.h>
 
+/* Strictest fundamental alignment. MSVC's C headers don't provide C11's `max_align_t`,
+ * so use a union of the widest scalar types instead. */
+typedef union {
+    long double ld;
+    long long ll;
+    double d;
+    void *p;
+    void (*fp)(void);
+} OcMaxAlign;
+
 struct OcArenaBlock {
     OcArenaBlock *next;
     size_t capacity;
     size_t used;
-    max_align_t data[];
+    OcMaxAlign data[];
 };
 
 static OcArenaBlock *arena_block_create(size_t capacity) {
@@ -63,7 +73,7 @@ void oc_arena_reset(OcArena *arena) {
 void *oc_arena_alloc_aligned(OcArena *arena, size_t size, size_t align) {
     OC_ASSERT(arena != NULL);
     if (align == 0) {
-        align = _Alignof(max_align_t);
+        align = _Alignof(OcMaxAlign);
     }
     OC_ASSERT(oc_is_power_of_two(align));
 
@@ -78,7 +88,7 @@ void *oc_arena_alloc_aligned(OcArena *arena, size_t size, size_t align) {
         uintptr_t base_addr = (uintptr_t)base;
         size_t current_offset = blk->used;
 
-        /* Align relative to actual address so alignments > max_align_t work too */
+        /* Align relative to actual address so alignments > OcMaxAlign work too */
         size_t misalign = (size_t)((base_addr + current_offset) & (align - 1u));
         size_t padding = (misalign == 0) ? 0 : (align - misalign);
 
@@ -97,8 +107,8 @@ void *oc_arena_alloc_aligned(OcArena *arena, size_t size, size_t align) {
         }
     }
 
-    /* Need a new block  Include alignment slack if align > max_align_t */
-    size_t extra_align = align > _Alignof(max_align_t) ? align : 0;
+    /* Need a new block  Include alignment slack if align > OcMaxAlign */
+    size_t extra_align = align > _Alignof(OcMaxAlign) ? align : 0;
     if (size > SIZE_MAX - extra_align) {
         return NULL;
     }
@@ -130,7 +140,7 @@ void *oc_arena_alloc_aligned(OcArena *arena, size_t size, size_t align) {
 }
 
 void *oc_arena_alloc(OcArena *arena, size_t size) {
-    return oc_arena_alloc_aligned(arena, size, _Alignof(max_align_t));
+    return oc_arena_alloc_aligned(arena, size, _Alignof(OcMaxAlign));
 }
 
 void *oc_arena_alloc_zero(OcArena *arena, size_t size) {

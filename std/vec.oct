@@ -4,6 +4,9 @@ extern "C" fn malloc(size: usize) -> ?[*]mut u8
 extern "C" fn realloc(ptr: ?[*]mut u8, size: usize) -> ?[*]mut u8
 extern "C" fn free(ptr: ?[*]mut u8)
 
+// Largest element count whose byte size (count * 8) fits in usize.
+const MAX_I64_ELEMS: usize = 0x1FFFFFFFFFFFFFFF
+
 pub struct VecI64 {
     data: ?[*]mut i64,
     len: usize,
@@ -14,7 +17,7 @@ pub struct VecI64 {
     }
 
     pub fn with_capacity(cap: usize) -> VecI64 {
-        if cap == 0 {
+        if cap == 0 or cap > MAX_I64_ELEMS {
             return VecI64.new()
         }
         var raw: ?[*]mut u8 = null
@@ -34,12 +37,15 @@ pub struct VecI64 {
         if needed <= self.cap {
             return true
         }
-        var next_cap: usize = self.cap * 2
+        if needed > MAX_I64_ELEMS {
+            return false // the byte size would not fit in usize
+        }
+        var next_cap: usize = needed
+        if self.cap <= MAX_I64_ELEMS / 2 and self.cap * 2 > next_cap {
+            next_cap = self.cap * 2
+        }
         if next_cap < 8 {
             next_cap = 8
-        }
-        if next_cap < needed {
-            next_cap = needed
         }
         let byte_size: usize = next_cap * sizeof(i64)
         var raw: ?[*]mut u8 = null
@@ -176,12 +182,12 @@ pub struct ByteBuf {
         if needed <= self.cap {
             return true
         }
-        var next_cap: usize = self.cap * 2
+        var next_cap: usize = needed
+        if self.cap <= 0x7FFFFFFFFFFFFFFF and self.cap * 2 > next_cap {
+            next_cap = self.cap * 2
+        }
         if next_cap < 32 {
             next_cap = 32
-        }
-        if next_cap < needed {
-            next_cap = needed
         }
         var raw: ?[*]mut u8 = null
         unsafe {

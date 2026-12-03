@@ -18,7 +18,7 @@ Contributions are welcomed and encouraged.
 > [!NOTE]
 > Requires a C11 compiler (GCC, Clang, or MSVC) and CMake 3.20+ (Ninja optional, used automatically when available).
 >
-> Building programs with oc also requires gcc or clang on PATH, which oc invokes to link executables
+> Building programs with oc also requires gcc or clang on PATH, which oc invokes to link executables (oc -c needs neither)
 
 #### CMake
 ---

@@ -602,6 +602,7 @@ static bool encode_instruction(AsmState *st, OcStr mnem, const AsmOp *ops, size_
         static const struct { const char *name; uint8_t cc; } sccs[] = {
             { "sete",  0x94u }, { "setz",  0x94u }, { "setne", 0x95u }, { "setnz", 0x95u },
             { "setb",  0x92u }, { "setae", 0x93u }, { "setbe", 0x96u }, { "seta",  0x97u },
+            { "setp",  0x9Au }, { "setnp", 0x9Bu },
             { "setl",  0x9Cu }, { "setge", 0x9Du }, { "setle", 0x9Eu }, { "setg",  0x9Fu }
         };
         for (size_t i = 0; i < OC_ARRAY_LEN(sccs); i++) {

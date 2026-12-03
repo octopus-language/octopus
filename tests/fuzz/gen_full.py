@@ -1,0 +1,467 @@
+"""Differential fuzzer program generator for Octopus vs C.
+
+Generates paired Octopus (`.oct`) and C (`.c`) programs exercising:
+- One integer type T in {i8, u8, i16, u16, i32, u32, i64, u64} per program
+- One float type F in {f32, f64} per program
+- Checked integer arithmetic (+ - * / % << >> and unary -), wrapping ops (+% -% *%)
+- IEEE 754 float ops (+ - * / unary -, comparisons with NaN/-0.0/Inf, casts)
+- Optionals (orelse), error unions (catch), enums + match, defer, bounds-checked indexing,
+  arrays of structs, and intermediate prints.
+
+The C reference mirrors Octopus runtime semantics: checked helpers flush stdout and exit 101
+on overflow, division by zero, MIN / -1, out-of-range shift, or out-of-bounds index.
+"""
+
+import random
+
+TYPES = {
+    "i8": ("int8_t", 8, True),
+    "u8": ("uint8_t", 8, False),
+    "i16": ("int16_t", 16, True),
+    "u16": ("uint16_t", 16, False),
+    "i32": ("int32_t", 32, True),
+    "u32": ("uint32_t", 32, False),
+    "i64": ("int64_t", 64, True),
+    "u64": ("uint64_t", 64, False),
+}
+FTYPES = {
+    "f32": ("float", "u32", "uint32_t", "0x7fc00000"),
+    "f64": ("double", "u64", "uint64_t", "0x7ff8000000000000"),
+}
+
+
+class G:
+    def __init__(self, seed):
+        self.r = random.Random(seed)
+        self.T = self.r.choice(list(TYPES))
+        self.ct, self.bits, self.sgn = TYPES[self.T]
+        self.F = self.r.choice(list(FTYPES))
+        self.fct, self.fbit_o, self.fbit_c, self.fnan = FTYPES[self.F]
+        self.F_other = "f64" if self.F == "f32" else "f32"
+        self.fct_other = FTYPES[self.F_other][0]
+        self.lo = -(1 << (self.bits - 1)) if self.sgn else 0
+        self.hi = (1 << (self.bits - 1)) - 1 if self.sgn else (1 << self.bits) - 1
+        self.fns = []      # pure integer functions (no prints)
+        self.ffns = []     # pure float functions (no prints)
+        self.all_fns = []  # called from main
+        self.all_ffns = [] # float functions called from main
+        self.pure = False
+        self.uid = 0
+
+    def lit_val(self):
+        pool = [0, 1, 2, 3, 5, 7, 13, 100, self.hi, self.hi - 1, self.hi // 2]
+        if self.sgn:
+            pool += [-1, -2, -5, -100, self.lo, self.lo + 1]
+        pool = [p for p in pool if self.lo <= p <= self.hi]
+        if self.r.random() < 0.6:
+            pool = [p for p in pool if -16 <= p <= 16]
+        return self.r.choice(pool)
+
+    def lit(self, v=None):
+        v = self.lit_val() if v is None else v
+        suf = "LL" if self.sgn else "ULL"
+        if self.sgn and v == -(1 << 63):
+            cv = "((int64_t)(-9223372036854775807LL - 1))"
+        else:
+            cv = f"(({self.ct})({v}{suf}))"
+        return (f"({v} as {self.T})", cv, True)
+
+    def W(self, ac, op, bc):
+        return f"(({self.ct})((uint64_t)({ac}) {op} (uint64_t)({bc})))"
+
+    def flit(self, s=None):
+        if s is None:
+            pool = ["0.0", "-0.0", "1.0", "-1.0", "0.5", "-0.5", "2.0", "3.25", "-7.5",
+                    "0.125", "100.0", "-100.0", "1e20", "1e-20"]
+            s = self.r.choice(pool)
+        suf = "f" if self.F == "f32" else ""
+        if s.startswith("-"):
+            mag = s[1:]
+            return (f"(-({mag} as {self.F}))", f"(-({self.fct})({mag}{suf}))")
+        return (f"({s} as {self.F})", f"(({self.fct})({s}{suf}))")
+
+    def fexpr(self, fvs, ivs=(), d=0):
+        r, F, fct = self.r, self.F, self.fct
+        if d > 3 or r.random() < 0.3:
+            if fvs and r.random() < 0.75:
+                return r.choice(fvs)
+            return self.flit()
+        k = r.randrange(13)
+        a = self.fexpr(fvs, ivs, d + 1)
+        b = self.fexpr(fvs, ivs, d + 1)
+        if k <= 3:
+            op = r.choice(["+", "-", "*", "/"])
+            return (f"({a[0]} {op} {b[0]})", f"(({fct})(({a[1]}) {op} ({b[1]})))")
+        if k == 4:
+            return (f"(-{a[0]})", f"(({fct})(-({a[1]})))")
+        if k == 5:
+            op = r.choice(["<", "<=", ">", ">=", "==", "!="])
+            x = self.fexpr(fvs, ivs, d + 1)
+            y = self.fexpr(fvs, ivs, d + 1)
+            return (f"fif_sel({a[0]} {op} {b[0]}, {x[0]}, {y[0]})",
+                    f"fif_sel(({a[1]}) {op} ({b[1]}), {x[1]}, {y[1]})")
+        if k == 6:
+            op = r.choice(["<", ">", "==", "!="])
+            dflt = self.flit()
+            return (f"(fopt(({a[0]}) {op} ({b[0]}), {a[0]}) orelse {dflt[0]})",
+                    f"fopt_or(({a[1]}) {op} ({b[1]}), {a[1]}, {dflt[1]})")
+        if k == 7:
+            return (f"(({a[0]} as {self.F_other}) as {F})",
+                    f"(({fct})({self.fct_other})({a[1]}))")
+        if k == 8 and ivs:
+            iv = r.choice(ivs)
+            return (f"({iv[0]} as {F})", f"(({fct})({iv[1]}))")
+        if k == 9 and self.ffns and d < 2:
+            name, n = r.choice(self.ffns)
+            args = [self.fexpr(fvs, ivs, d + 2) for _ in range(n)]
+            iarg = r.choice(ivs) if ivs else self.lit()
+            return (f"{name}({', '.join(x[0] for x in args)}, {iarg[0]})",
+                    f"{name}({', '.join(x[1] for x in args)}, {iarg[1]})")
+        if k == 10:
+            z = self.flit("0.0")
+            if r.random() < 0.5:
+                return (f"({z[0]} / {z[0]})", f"(({fct})({z[1]} / {z[1]}))")
+            return (f"({a[0]} / {z[0]})", f"(({fct})({a[1]} / {z[1]}))")
+        return (f"({a[0]} + {b[0]})", f"(({fct})(({a[1]}) + ({b[1]})))")
+
+    def expr(self, vs, d=0):
+        r, T, ct = self.r, self.T, self.ct
+        if d > 3 or r.random() < 0.3:
+            if vs and r.random() < 0.75:
+                o, c = r.choice(vs)
+                return (o, c, False)
+            return self.lit()
+        k = r.randrange(18)
+        a = self.expr(vs, d + 1)
+        b = self.expr(vs, d + 1)
+        both = a[2] and b[2]
+        if k <= 2:
+            op = r.choice(["+", "-", "*"])
+            if both:
+                return (f"({a[0]} {op}% {b[0]})", self.W(a[1], op, b[1]), True)
+            fn = {"+": "chk_add", "-": "chk_sub", "*": "chk_mul"}[op]
+            return (f"({a[0]} {op} {b[0]})", f"{fn}({a[1]}, {b[1]})", False)
+        if k <= 4:
+            op = r.choice(["+", "-", "*"])
+            return (f"({a[0]} {op}% {b[0]})", self.W(a[1], op, b[1]), both)
+        if k == 5:
+            op = r.choice(["/", "%"])
+            if both:
+                return (f"({a[0]} +% {b[0]})", self.W(a[1], "+", b[1]), True)
+            if b[2]:
+                b = self.lit(r.choice([v for v in [1, 2, 3, 7, -1, -3] if self.lo <= v <= self.hi]))
+            fn = "chk_div" if op == "/" else "chk_mod"
+            return (f"({a[0]} {op} {b[0]})", f"{fn}({a[1]}, {b[1]})", False)
+        if k == 6:
+            op = r.choice(["<<", ">>"])
+            if b[2] or a[2]:
+                amt = r.randrange(0, self.bits)
+                b = self.lit(amt)
+                if a[2]:
+                    return (
+                        f"({a[0]} {op} {b[0]})",
+                        f"(({ct})((uint64_t)({a[1]}) << {amt}))"
+                        if op == "<<"
+                        else f"(({ct})(({a[1]}) >> {amt}))",
+                        True,
+                    )
+            fn = "chk_shl" if op == "<<" else "chk_shr"
+            return (f"({a[0]} {op} {b[0]})", f"{fn}({a[1]}, {b[1]})", False)
+        if k == 7:
+            if not self.sgn or a[2]:
+                return (f"(~{a[0]})", f"(({ct})~({a[1]}))", a[2])
+            return (f"(-{a[0]})", f"chk_sub(({ct})0, {a[1]})", False)
+        if k == 8:
+            op = r.choice(["&", "|", "^"])
+            return (f"({a[0]} {op} {b[0]})", f"(({ct})(({a[1]}) {op} ({b[1]})))", both)
+        if k == 9:
+            op = r.choice(["<", "<=", ">", ">=", "==", "!="])
+            x = self.expr(vs, d + 1)
+            y = self.expr(vs, d + 1)
+            return (f"if_sel({a[0]} {op} {b[0]}, {x[0]}, {y[0]})",
+                    f"if_sel(({a[1]}) {op} ({b[1]}), {x[1]}, {y[1]})", False)
+        if k == 10:
+            op = r.choice(["<", ">", "=="])
+            dflt = self.lit()
+            return (f"(opt(({a[0]}) {op} ({b[0]}), {a[0]}) orelse {dflt[0]})",
+                    f"opt_or(({a[1]}) {op} ({b[1]}), {a[1]}, {dflt[1]})", False)
+        if k == 11:
+            dflt = self.lit()
+            return (f"(ediv({a[0]}, {b[0]}) catch {dflt[0]})",
+                    f"ediv_or({a[1]}, {b[1]}, {dflt[1]})", False)
+        if k == 12:
+            v = r.randrange(3)
+            if v == 0:
+                return ("shv(Sh.Nothing)", "shv_none()", False)
+            if v == 1:
+                return (f"shv(Sh.One({a[0]}))", f"shv_one({a[1]})", False)
+            return (f"shv(Sh.Two({a[0]}, {b[0]}))", f"shv_two({a[1]}, {b[1]})", False)
+        if k == 13 and self.fns and d < 2:
+            name, n = r.choice(self.fns)
+            args = [self.expr(vs, d + 2) for _ in range(n)]
+            return (f"{name}({', '.join(x[0] for x in args)})",
+                    f"{name}({', '.join(x[1] for x in args)})", False)
+        if k == 14:
+            return (f"(({a[0]} as u8) as {T})", f"(({ct})(uint8_t)({a[1]}))", a[2])
+        if k == 15:
+            fe = self.fexpr([], vs, d + 2)
+            return (f"(f2i({fe[0]}) as {T})", f"(({ct})f2i({fe[1]}))", False)
+        return (f"({a[0]} +% {b[0]})", self.W(a[1], "+", b[1]), both)
+
+    def idx(self, e, n):
+        if e[2]:
+            i = self.r.randrange(n)
+            return (f"{i}", f"{i}")
+        return (f"((({e[0]}) as u64 % {n + 1}) as usize)", f"((uint64_t)({e[1]}) % {n + 1})")
+
+    def block(self, vs, depth, out, co, ind, top=False):
+        r, T, ct = self.r, self.T, self.ct
+        p = "    " * ind
+        local = list(vs)
+        defers = []
+        muts = lambda: [v for v in local if v[0].startswith("v")]
+        for _ in range(r.randrange(2, 6)):
+            k = r.randrange(12)
+            if k <= 1 or not muts():
+                self.uid += 1
+                name = f"v{self.uid}"
+                e = self.expr(local)
+                out.append(f"{p}var {name}: {T} = {e[0]}")
+                co.append(f"{p}{ct} {name} = {e[1]};")
+                local.append((name, name))
+            elif k == 2:
+                v = r.choice(muts())[0]
+                e = self.expr(local)
+                out.append(f"{p}{v} = {e[0]}")
+                co.append(f"{p}{v} = {e[1]};")
+            elif k == 3 and depth < 3:
+                a, b = self.expr(local), self.expr(local)
+                out.append(f"{p}if {a[0]} > {b[0]} {{")
+                co.append(f"{p}if (({a[1]}) > ({b[1]})) {{")
+                self.block(local, depth + 1, out, co, ind + 1)
+                out.append(f"{p}}} else {{")
+                co.append(f"{p}}} else {{")
+                self.block(local, depth + 1, out, co, ind + 1)
+                out.append(f"{p}}}")
+                co.append(f"{p}}}")
+            elif k == 4 and depth < 3:
+                self.uid += 1
+                it = f"ix{self.uid}"
+                n = r.randrange(1, 10)
+                out.append(f"{p}for {it} in 0..{n} {{")
+                co.append(f"{p}for (uint64_t {it} = 0; {it} < {n}; {it}++) {{")
+                self.block(local + [(f"({it} as {T})", f"(({ct}){it})")], depth + 1, out, co, ind + 1)
+                out.append(f"{p}}}")
+                co.append(f"{p}}}")
+            elif k == 5:
+                v = r.choice(muts())[0]
+                io_, ic = self.idx(self.expr(local), 8)
+                out.append(f"{p}arr[{io_}] = {v}")
+                co.append(f"{p}arr[chk_idx({ic}, 8)] = {v};")
+            elif k == 6:
+                v = r.choice(muts())[0]
+                io_, ic = self.idx(self.expr(local), 8)
+                out.append(f"{p}{v} = {v} +% arr[{io_}]")
+                co.append(f"{p}{v} = " + self.W(v, "+", f"arr[chk_idx({ic}, 8)]") + ";")
+            elif k == 7:
+                v = r.choice(muts())[0]
+                io_, ic = self.idx(self.expr(local), 2)
+                fld = r.choice(["x", "y"])
+                out.append(f"{p}pts[{io_}].{fld} = pts[{io_}].{fld} ^ {v}")
+                co.append(f"{p}{{ uint64_t t_ = chk_idx({ic}, 2); pts[t_].{fld} = ({ct})(pts[t_].{fld} ^ {v}); }}")
+            elif k == 8:
+                v = r.choice(muts())[0]
+                out.append(f"{p}acc = acc *% ({31} as {T}) +% {v}")
+                co.append(f"{p}acc = " + self.W(self.W("acc", "*", "31"), "+", v) + ";")
+            elif k == 9 and not self.pure:
+                e = self.expr(local)
+                out.append(f"{p}show({e[0]})")
+                co.append(f"{p}show({e[1]});")
+            elif k == 10 and not self.pure:
+                v = r.choice(muts())[0]
+                out.append(f"{p}defer show({v})")
+                defers.append(f"{p}show({v});")
+            else:
+                v = r.choice(muts())[0]
+                e = self.expr(local)
+                out.append(f"{p}{v} += {e[0]}" if not e[2] else f"{p}{v} = {v} +% {e[0]}")
+                co.append(f"{p}{v} = chk_add({v}, {e[1]});" if not e[2] else f"{p}{v} = " + self.W(v, "+", e[1]) + ";")
+        if top:
+            return defers
+        co.extend(reversed(defers))
+        return []
+
+    def func(self, idx):
+        T, ct = self.T, self.ct
+        self.pure = self.r.random() < 0.5
+        n = self.r.randrange(1, 4)
+        params = [(f"p{i}", f"p{i}") for i in range(n)]
+        out = [f"fn f{idx}({', '.join(p + ': ' + T for p, _ in params)}) -> {T} {{",
+               f"    var acc: {T} = (17 as {T})",
+               f"    var arr: [8]{T} = [1, 2, 3, 4, 5, 6, 7, 8]",
+               f"    var pts: [2]Pt = [Pt {{ x: (1 as {T}), y: (2 as {T}) }}, Pt {{ x: (3 as {T}), y: (4 as {T}) }}]"]
+        co = [f"static {ct} f{idx}({', '.join(ct + ' ' + p for p, _ in params)}) {{",
+              f"    {ct} acc = 17;", f"    {ct} arr[8] = {{1, 2, 3, 4, 5, 6, 7, 8}};",
+              "    Pt pts[2] = {{1, 2}, {3, 4}};"]
+        defers = self.block(params, 0, out, co, 1, top=True)
+        out.append(f"    return acc ^ pts[1].y ^ arr[3]\n}}")
+        co.append(f"    {ct} r_ = ({ct})(acc ^ pts[1].y ^ arr[3]);")
+        co += list(reversed(defers))
+        co.append("    return r_;\n}")
+        if self.pure:
+            self.fns.append((f"f{idx}", n))
+        self.all_fns.append((f"f{idx}", n))
+        return "\n".join(out), "\n".join(co)
+
+    def fblock(self, fvs, ivs, depth, out, co, ind):
+        r, F, fct = self.r, self.F, self.fct
+        p = "    " * ind
+        local = list(fvs)
+        muts = lambda: [v for v in local if v[0].startswith("fv")]
+        for _ in range(r.randrange(2, 5)):
+            k = r.randrange(9)
+            if k <= 1 or not muts():
+                self.uid += 1
+                name = f"fv{self.uid}"
+                e = self.fexpr(local, ivs)
+                out.append(f"{p}var {name}: {F} = {e[0]}")
+                co.append(f"{p}{fct} {name} = {e[1]};")
+                local.append((name, name))
+            elif k == 2:
+                v = r.choice(muts())[0]
+                e = self.fexpr(local, ivs)
+                out.append(f"{p}{v} = {e[0]}")
+                co.append(f"{p}{v} = {e[1]};")
+            elif k == 3 and depth < 2:
+                op = r.choice(["<", "<=", ">", ">=", "==", "!="])
+                a, b = self.fexpr(local, ivs), self.fexpr(local, ivs)
+                out.append(f"{p}if {a[0]} {op} {b[0]} {{")
+                co.append(f"{p}if (({a[1]}) {op} ({b[1]})) {{")
+                self.fblock(local, ivs, depth + 1, out, co, ind + 1)
+                out.append(f"{p}}} else {{")
+                co.append(f"{p}}} else {{")
+                self.fblock(local, ivs, depth + 1, out, co, ind + 1)
+                out.append(f"{p}}}")
+                co.append(f"{p}}}")
+            elif k == 4:
+                v = r.choice(muts())[0]
+                i = r.randrange(4)
+                out.append(f"{p}farr[{i}] = {v}")
+                co.append(f"{p}farr[{i}] = {v};")
+            elif k == 5:
+                v = r.choice(muts())[0]
+                i = r.randrange(4)
+                out.append(f"{p}{v} = {v} + farr[{i}]")
+                co.append(f"{p}{v} = ({fct})({v} + farr[{i}]);")
+            elif k == 6:
+                v = r.choice(muts())[0]
+                fld = r.choice(["a", "b"])
+                out.append(f"{p}fp.{fld} = -({v})")
+                co.append(f"{p}fp.{fld} = ({fct})(-({v}));")
+            elif k == 7 and not self.pure:
+                e = self.fexpr(local, ivs)
+                out.append(f"{p}fshow({e[0]})")
+                co.append(f"{p}fshow({e[1]});")
+            else:
+                v = r.choice(muts())[0]
+                out.append(f"{p}facc = facc + {v}")
+                co.append(f"{p}facc = ({fct})(facc + {v});")
+
+    def ffunc(self, idx):
+        F, fct = self.F, self.fct
+        self.pure = self.r.random() < 0.5
+        n = self.r.randrange(1, 4)
+        fparams = [(f"fp{i}", f"fp{i}") for i in range(n)]
+        suf = "f" if F == "f32" else ""
+        out = [f"fn ff{idx}({', '.join(p + ': ' + F for p, _ in fparams)}, iv: {self.T}) -> {F} {{",
+               f"    var facc: {F} = (1.5 as {F})",
+               f"    var farr: [4]{F} = [(0.0 as {F}), (-0.0 as {F}), (1.25 as {F}), (-2.5 as {F})]",
+               f"    var fp: FPt = FPt {{ a: (0.5 as {F}), b: (-0.5 as {F}) }}"]
+        co = [f"static {fct} ff{idx}({', '.join(fct + ' ' + p for p, _ in fparams)}, {self.ct} iv) {{",
+              f"    {fct} facc = ({fct})(1.5{suf});",
+              f"    {fct} farr[4] = {{({fct})(0.0{suf}), ({fct})(-0.0{suf}), ({fct})(1.25{suf}), ({fct})(-2.5{suf})}};",
+              f"    FPt fp = {{({fct})(0.5{suf}), ({fct})(-0.5{suf})}};"]
+        self.fblock(fparams, [("iv", "iv")], 0, out, co, 1)
+        out.append(f"    return (facc + fp.a) - (fp.b + farr[2])\n}}")
+        co.append(f"    return ({fct})(({fct})(facc + fp.a) - ({fct})(fp.b + farr[2]));\n}}")
+        if self.pure:
+            self.ffns.append((f"ff{idx}", n))
+        self.all_ffns.append((f"ff{idx}", n))
+        return "\n".join(out), "\n".join(co)
+
+    def program(self):
+        T, ct, bits = self.T, self.ct, self.bits
+        F, fct = self.F, self.fct
+        suf = "f" if F == "f32" else ""
+        pr_o = "io.println_u64(x as u64)" if T == "u64" else "io.println_i64(x as i64)"
+        pr_c = 'printf("%llu\\n", (unsigned long long)x);' if T == "u64" else 'printf("%lld\\n", (long long)x);'
+        mn = "INT64_MIN" if bits == 64 else f"INT{bits}_MIN"
+        po = ["import std.io",
+              f"struct Pt {{ x: {T}, y: {T} }}",
+              f"struct FPt {{ a: {F}, b: {F} }}",
+              "error E { Zero }",
+              f"enum Sh {{\n    Nothing\n    One({T})\n    Two({T}, {T})\n}}",
+              f"fn if_sel(c: bool, a: {T}, b: {T}) -> {T} {{ if c {{ return a }} return b }}",
+              f"fn fif_sel(c: bool, a: {F}, b: {F}) -> {F} {{ if c {{ return a }} return b }}",
+              f"fn opt(c: bool, x: {T}) -> ?{T} {{ if c {{ return x }} return null }}",
+              f"fn fopt(c: bool, x: {F}) -> ?{F} {{ if c {{ return x }} return null }}",
+              f"fn ediv(a: {T}, b: {T}) -> {T} ! E {{\n    if b == (0 as {T}) {{ return E.Zero }}\n    return a / b\n}}",
+              f"fn shv(s: Sh) -> {T} {{\n    match s {{\n        Sh.Nothing => return (7 as {T})\n        Sh.One(a) => return a\n        Sh.Two(a, b) => return a +% b\n    }}\n}}",
+              f"fn f2i(x: {F}) -> i32 {{\n    if x > (-100000.0 as {F}) and x < (100000.0 as {F}) {{ return x as i32 }}\n    return 0\n}}",
+              f"fn show(x: {T}) {{ {pr_o} }}",
+              f"fn fbits(x: {F}) -> u64 {{\n    if x != x {{ return {self.fnan} }}\n    let v: {F} = x\n    unsafe {{\n        let p: *{self.fbit_o} = (&v as *{F}) as *{self.fbit_o}\n        return p.* as u64\n    }}\n}}",
+              f"fn fshow(x: {F}) {{ io.println_u64(fbits(x)) }}"]
+        sgn_checks = (f"if (b == -1) {{ if (a == {mn}) die(); return ({ct})0 - a; }}" if self.sgn else "")
+        mod_checks = ("if (b == -1) return 0;" if self.sgn else "")
+        pc = ["#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>",
+              f"typedef struct {{ {ct} x, y; }} Pt;",
+              f"typedef struct {{ {fct} a, b; }} FPt;",
+              "static void die(void) { fflush(stdout); exit(101); }",
+              f"static {ct} chk_add({ct} a, {ct} b) {{ {ct} r; if (__builtin_add_overflow(a, b, &r)) die(); return r; }}",
+              f"static {ct} chk_sub({ct} a, {ct} b) {{ {ct} r; if (__builtin_sub_overflow(a, b, &r)) die(); return r; }}",
+              f"static {ct} chk_mul({ct} a, {ct} b) {{ {ct} r; if (__builtin_mul_overflow(a, b, &r)) die(); return r; }}",
+              f"static {ct} chk_div({ct} a, {ct} b) {{ if (b == 0) die(); {sgn_checks} return ({ct})(a / b); }}",
+              f"static {ct} chk_mod({ct} a, {ct} b) {{ if (b == 0) die(); {mod_checks} return ({ct})(a % b); }}",
+              f"static {ct} chk_shl({ct} a, {ct} b) {{ if ((uint64_t)(int64_t)b >= {bits}u) die(); return ({ct})((uint64_t)a << b); }}",
+              f"static {ct} chk_shr({ct} a, {ct} b) {{ if ((uint64_t)(int64_t)b >= {bits}u) die(); return ({ct})(a >> b); }}",
+              "static uint64_t chk_idx(uint64_t i, uint64_t n) { if (i >= n) die(); return i; }",
+              f"static {ct} if_sel(int c, {ct} a, {ct} b) {{ return c ? a : b; }}",
+              f"static {fct} fif_sel(int c, {fct} a, {fct} b) {{ return c ? a : b; }}",
+              f"static {ct} opt_or(int c, {ct} x, {ct} d) {{ return c ? x : d; }}",
+              f"static {fct} fopt_or(int c, {fct} x, {fct} d) {{ return c ? x : d; }}",
+              f"static {ct} ediv_or({ct} a, {ct} b, {ct} d) {{ if (b == 0) return d; return chk_div(a, b); }}",
+              f"static {ct} shv_none(void) {{ return 7; }}",
+              f"static {ct} shv_one({ct} a) {{ return a; }}",
+              f"static {ct} shv_two({ct} a, {ct} b) {{ return ({ct})((uint64_t)a + (uint64_t)b); }}",
+              f"static int32_t f2i({fct} x) {{ if (x > ({fct})(-100000.0{suf}) && x < ({fct})(100000.0{suf})) return (int32_t)x; return 0; }}",
+              f"static void show({ct} x) {{ {pr_c} }}",
+              f"static uint64_t fbits({fct} x) {{ if (x != x) return {self.fnan}ULL; {self.fbit_c} b = 0; memcpy(&b, &x, sizeof(b)); return (uint64_t)b; }}",
+              f"static void fshow({fct} x) {{ printf(\"%llu\\n\", (unsigned long long)fbits(x)); }}"]
+        if not self.sgn:
+            pc = [l.replace("(uint64_t)(int64_t)b", "(uint64_t)b") for l in pc]
+        for i in range(self.r.randrange(2, 4)):
+            o, c = self.ffunc(i)
+            po.append(o)
+            pc.append(c)
+        for i in range(self.r.randrange(2, 5)):
+            o, c = self.func(i)
+            po.append(o)
+            pc.append(c)
+        mo = ["fn main() -> i32 {"]
+        mc = ["int main(void) {"]
+        for _ in range(4):
+            name, n = self.r.choice(self.all_ffns)
+            fargs = [self.flit() for _ in range(n)]
+            iarg = self.lit()
+            mo.append(f"    fshow({name}({', '.join(a[0] for a in fargs)}, {iarg[0]}))")
+            mc.append(f"    fshow({name}({', '.join(a[1] for a in fargs)}, {iarg[1]}));")
+        for _ in range(6):
+            name, n = self.r.choice(self.all_fns)
+            args = [self.lit() for _ in range(n)]
+            mo.append(f"    show({name}({', '.join(a[0] for a in args)}))")
+            mc.append(f"    show({name}({', '.join(a[1] for a in args)}));")
+        mo.append("    return 0\n}")
+        mc.append("    return 0;\n}")
+        po.append("\n".join(mo))
+        pc.append("\n".join(mc))
+        return "\n\n".join(po) + "\n", "\n\n".join(pc) + "\n"

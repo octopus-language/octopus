@@ -1,3 +1,7 @@
+#if !defined(_WIN32) && !defined(_XOPEN_SOURCE)
+#define _XOPEN_SOURCE 700 /* symlink() under strict -std=c11 */
+#endif
+
 #include "backend/driver.h"
 #include "backend/target.h"
 #include "backend/x64_codegen.h"
@@ -110,9 +114,9 @@ static bool build_and_run_program(const char *name, const char *entry_path,
     }
 
 #if defined(_WIN32)
-    oc_strbuf_push_fmt(&cmd, ".\\%s > \"%s\"", oc_strbuf_cstr(&exe_path), oc_strbuf_cstr(&out_file));
+    oc_strbuf_push_fmt(&cmd, ".\\%s > \"%s\" 2>&1", oc_strbuf_cstr(&exe_path), oc_strbuf_cstr(&out_file));
 #else
-    oc_strbuf_push_fmt(&cmd, "./%s > \"%s\"", oc_strbuf_cstr(&exe_path), oc_strbuf_cstr(&out_file));
+    oc_strbuf_push_fmt(&cmd, "./%s > \"%s\" 2>&1", oc_strbuf_cstr(&exe_path), oc_strbuf_cstr(&out_file));
 #endif
 
     int raw = system(oc_strbuf_cstr(&cmd));
@@ -579,6 +583,60 @@ static void test_borrows_through_values_and_privacy(OcTestCtx *ctx) {
         "method 'reserve' of struct 'Arena' is private"));
 }
 
+/* A panic inside an imported module names that module's file and line; inclusive ranges
+ * reach the type's maximum; std parsing reports overflow as null instead of panicking. */
+static void test_panic_locations_and_integer_edges(OcTestCtx *ctx) {
+    (void)OC_MKDIR("oc_panicmod");
+    OC_EXPECT(ctx, write_temp_file("oc_panicmod/lib.oct",
+        "// helper module\n"
+        "pub fn bump(x: u8) -> u8 { return x + 1 }\n"));
+    OC_EXPECT(ctx, write_temp_file("oc_panicmod_main.oct",
+        "import oc_panicmod.lib as lib\n"
+        "fn main() -> i32 { return lib.bump(255) as i32 }\n"));
+    OC_EXPECT(ctx, write_temp_file("oc_edges_main.oct",
+        "import std.str as strings\n"
+        "fn main() -> i32 {\n"
+        "    var n: u32 = 0\n"
+        "    for i in (250 as u8)..=(255 as u8) { n = n + (i as u32) }\n"
+        "    if n != 1515 { return 1 }\n"
+        "    var steps: i64 = 0\n"
+        "    for j in (9223372036854775805 as i64)..=(9223372036854775807 as i64) { steps = steps + 1 }\n"
+        "    if steps != 3 { return 2 }\n"
+        "    if strings.parse_u64(\"18446744073709551615\") != 18446744073709551615 { return 3 }\n"
+        "    if strings.parse_u64(\"18446744073709551616\") != null { return 4 }\n"
+        "    if strings.parse_i64(\"-9223372036854775808\") != (-9223372036854775807 - 1) { return 5 }\n"
+        "    if strings.parse_i64(\"9223372036854775808\") != null { return 6 }\n"
+        "    if strings.parse_i64(\"99999999999999999999999\") != null { return 7 }\n"
+        "    return 0\n"
+        "}\n"));
+
+    const char *spaths[1] = { OC_SOURCE_DIR };
+    OcOptLevel levels[] = { OC_OPT_O0, OC_OPT_O1 };
+    for (size_t i = 0; i < OC_ARRAY_LEN(levels); i++) {
+        int exit_code = -1;
+        OcStrBuf out;
+        oc_strbuf_init(&out);
+        OC_EXPECT(ctx, build_and_run_program("panicmod", "oc_panicmod_main.oct", NULL, 0u,
+                                             levels[i], &exit_code, &out));
+        OC_EXPECT_EQ_U64(ctx, (uint64_t)exit_code, 101u);
+        if (strstr(oc_strbuf_cstr(&out), "oc_panicmod/lib.oct:2: panic: integer overflow") == NULL) {
+            fprintf(stderr, "    panic output was '%s'\n", oc_strbuf_cstr(&out));
+            OC_EXPECT(ctx, false);
+        }
+        oc_strbuf_free(&out);
+
+        exit_code = -1;
+        OC_EXPECT(ctx, build_and_run_program("edges", "oc_edges_main.oct", spaths, 1u,
+                                             levels[i], &exit_code, NULL));
+        OC_EXPECT_EQ_U64(ctx, (uint64_t)exit_code, 0u);
+    }
+
+    remove("oc_panicmod_main.oct");
+    remove("oc_edges_main.oct");
+    remove("oc_panicmod/lib.oct");
+    (void)OC_RMDIR("oc_panicmod");
+}
+
 static void test_multi_file_modules_and_visibility(OcTestCtx *ctx) {
     (void)OC_MKDIR("oc_modtest_math");
 
@@ -707,6 +765,121 @@ static void test_module_identity_across_paths(OcTestCtx *ctx) {
     remove("oc_modid/lib/shape.oct");
     (void)OC_RMDIR("oc_modid/lib");
     (void)OC_RMDIR("oc_modid");
+
+#if defined(_WIN32)
+    /* Windows file names are case-insensitive. One file reached under two module names through
+     * two search paths that differ only in letter case must still be ONE module: `a.Box` and
+     * `b.Box` are then the same type. Identity must come from the file system, not the text. */
+    (void)OC_MKDIR("oc_modcase");
+    (void)OC_MKDIR("oc_modcase/shared");
+    (void)OC_MKDIR("oc_modcase/app");
+    OC_EXPECT(ctx, write_temp_file("oc_modcase/shared/shape.oct",
+        "pub struct Box {\n"
+        "    v: i64,\n"
+        "    pub fn new(v: i64) -> Box { return Box { v: v } }\n"
+        "    pub fn get(self) -> i64 { return self.v }\n"
+        "}\n"));
+    OC_EXPECT(ctx, write_temp_file("oc_modcase/app/main.oct",
+        "import shared.shape as a\n"
+        "import shape as b\n"
+        "fn main() -> i32 {\n"
+        "    let x: a.Box = b.Box.new(7)\n"
+        "    return (x.get() - 7) as i32\n"
+        "}\n"));
+    char *root = oc_fs_canonical_path("oc_modcase/shared/shape.oct");
+    OC_EXPECT(ctx, root != NULL);
+    if (root != NULL) {
+        size_t n = strlen(root);
+        while (n > 0 && root[n - 1u] != '\\' && root[n - 1u] != '/') n--;
+        if (n > 0) root[n - 1u] = '\0'; /* .../oc_modcase/shared */
+        char *shared_dir = (char *)malloc(strlen(root) + 1u);
+        OC_EXPECT(ctx, shared_dir != NULL);
+        if (shared_dir != NULL) {
+            /* shared_dir: the `shared` directory with every letter's case swapped */
+            for (size_t i = 0; root[i] != '\0'; i++) {
+                char ch = root[i];
+                if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 'a' + 'A');
+                else if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+                shared_dir[i] = ch;
+            }
+            shared_dir[strlen(root)] = '\0';
+            n = strlen(root);
+            while (n > 0 && root[n - 1u] != '\\' && root[n - 1u] != '/') n--;
+            if (n > 0) root[n - 1u] = '\0'; /* .../oc_modcase */
+            const char *spaths[2] = { root, shared_dir };
+            int exit_code = -1;
+            OC_EXPECT(ctx, build_and_run_program("modcase", "oc_modcase/app/main.oct", spaths, 2u,
+                                                 OC_OPT_O0, &exit_code, NULL));
+            OC_EXPECT_EQ_U64(ctx, (uint64_t)exit_code, 0u);
+            free(shared_dir);
+        }
+        free(root);
+    }
+    remove("oc_modcase/app/main.oct");
+    remove("oc_modcase/shared/shape.oct");
+    (void)OC_RMDIR("oc_modcase/app");
+    (void)OC_RMDIR("oc_modcase/shared");
+    (void)OC_RMDIR("oc_modcase");
+#endif
+
+    /* A file reached both directly and through a directory junction (Windows) or symlink
+     * (POSIX) has two completely different lexical paths (`real/shape.oct` vs `alias/shape.oct`),
+     * so identity must resolve through the filesystem to treat `a.Box` and `b.Box` as one type. */
+    (void)OC_MKDIR("oc_modlink");
+    (void)OC_MKDIR("oc_modlink/real");
+    OC_EXPECT(ctx, write_temp_file("oc_modlink/real/shape.oct",
+        "pub struct Box {\n"
+        "    v: i64,\n"
+        "    pub fn new(v: i64) -> Box { return Box { v: v } }\n"
+        "    pub fn get(self) -> i64 { return self.v }\n"
+        "}\n"));
+    OC_EXPECT(ctx, write_temp_file("oc_modlink/main.oct",
+        "import real.shape as a\n"
+        "import alias.shape as b\n"
+        "fn main() -> i32 {\n"
+        "    let x: a.Box = b.Box.new(7)\n"
+        "    return (x.get() - 7) as i32\n"
+        "}\n"));
+
+    bool link_created = false;
+#if defined(_WIN32)
+    (void)OC_RMDIR("oc_modlink/alias");
+    if (system("cmd /c mklink /J oc_modlink\\alias oc_modlink\\real >NUL 2>&1") == 0) {
+        link_created = true;
+    } else {
+        fprintf(stderr, "    note: skipping junction check (mklink /J denied by filesystem/environment)\n");
+    }
+#else
+    (void)unlink("oc_modlink/alias");
+    link_created = (symlink("real", "oc_modlink/alias") == 0);
+    OC_EXPECT(ctx, link_created);
+#endif
+
+    if (link_created) {
+        char *canon_real = oc_fs_canonical_path("oc_modlink/real/shape.oct");
+        char *canon_alias = oc_fs_canonical_path("oc_modlink/alias/shape.oct");
+        OC_EXPECT(ctx, canon_real != NULL && canon_alias != NULL);
+        if (canon_real != NULL && canon_alias != NULL) {
+            OC_EXPECT_STR_EQ(ctx, canon_alias, canon_real);
+        }
+        free(canon_real);
+        free(canon_alias);
+
+        int exit_code = -1;
+        OC_EXPECT(ctx, build_and_run_program("modlink", "oc_modlink/main.oct", NULL, 0u,
+                                             OC_OPT_O0, &exit_code, NULL));
+        OC_EXPECT_EQ_U64(ctx, (uint64_t)exit_code, 0u);
+#if defined(_WIN32)
+        (void)OC_RMDIR("oc_modlink/alias");
+#else
+        (void)unlink("oc_modlink/alias");
+#endif
+    }
+
+    remove("oc_modlink/main.oct");
+    remove("oc_modlink/real/shape.oct");
+    (void)OC_RMDIR("oc_modlink/real");
+    (void)OC_RMDIR("oc_modlink");
 }
 
 static void test_std_library_e2e(OcTestCtx *ctx) {
@@ -836,6 +1009,7 @@ void oc_register_module_tests(OcTestCtx *ctx) {
     oc_run_test(ctx, "modules.scoped_with_deinit_e2e", test_scoped_with_deinit_e2e);
     oc_run_test(ctx, "modules.c_ffi_e2e", test_c_ffi_e2e);
     oc_run_test(ctx, "modules.multi_file_and_visibility", test_multi_file_modules_and_visibility);
+    oc_run_test(ctx, "modules.panic_locations_and_integer_edges", test_panic_locations_and_integer_edges);
     oc_run_test(ctx, "modules.borrows_through_values_and_privacy", test_borrows_through_values_and_privacy);
     oc_run_test(ctx, "modules.module_identity_across_paths", test_module_identity_across_paths);
     oc_run_test(ctx, "modules.std_library_e2e", test_std_library_e2e);

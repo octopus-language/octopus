@@ -33,6 +33,7 @@ typedef struct {
     const OcTypeTable *types;
     OcScope *cur_module_scope;
     OcStr cur_module_prefix;
+    const OcSourceFile *cur_source; /* file of the module being lowered (lines, panic messages) */
     OcDiagEngine *diag;
     OcIrModule *ir;
 
@@ -1315,9 +1316,17 @@ static void lower_for_stmt(OcLowerCtx *c, const OcStmt *stmt) {
             oc_ir_emit_br(c->fn, c->cur_bb, step_bb, NULL, 0);
         }
 
+        /* The step can't overflow: `a..b` only steps while i < b. `a..=b` would step past
+         * b == MAX, so it leaves the loop at i == b instead of stepping. */
         c->cur_bb = step_bb;
         OcValId step_i = oc_ir_emit_slot_load(c->fn, c->cur_bb, elem_ty, idx_slot);
-        OcValId next_i = oc_ir_emit_binary(c->fn, c->cur_bb, OC_IR_ADD, elem_ty, step_i, one);
+        if (iterable->as.range.inclusive) {
+            OcBlockId incr_bb = oc_ir_block_new(c->fn, OC_STR_LIT("for.incr"));
+            OcValId at_end = oc_ir_emit_binary(c->fn, c->cur_bb, OC_IR_CMP_EQ, c->types->ty_bool, step_i, end_v);
+            oc_ir_emit_br_cond(c->fn, c->cur_bb, at_end, exit_bb, NULL, 0, incr_bb, NULL, 0);
+            c->cur_bb = incr_bb;
+        }
+        OcValId next_i = oc_ir_emit_binary(c->fn, c->cur_bb, OC_IR_WRAP_ADD, elem_ty, step_i, one);
         oc_ir_emit_slot_store(c->fn, c->cur_bb, idx_slot, next_i);
         oc_ir_emit_br(c->fn, c->cur_bb, cond_bb, NULL, 0);
 
@@ -1384,7 +1393,7 @@ static void lower_for_stmt(OcLowerCtx *c, const OcStmt *stmt) {
 
     c->cur_bb = step_bb;
     OcValId step_i = oc_ir_emit_slot_load(c->fn, c->cur_bb, c->types->ty_usize, idx_slot);
-    OcValId next_i = oc_ir_emit_binary(c->fn, c->cur_bb, OC_IR_ADD, c->types->ty_usize, step_i, one);
+    OcValId next_i = oc_ir_emit_binary(c->fn, c->cur_bb, OC_IR_WRAP_ADD, c->types->ty_usize, step_i, one); /* i < len */
     oc_ir_emit_slot_store(c->fn, c->cur_bb, idx_slot, next_i);
     oc_ir_emit_br(c->fn, c->cur_bb, cond_bb, NULL, 0);
 
@@ -1516,9 +1525,10 @@ static void lower_stmt(OcLowerCtx *c, const OcStmt *stmt) {
 
     OcBlockId start_bb = c->cur_bb;
     size_t start_inst = c->fn->blocks[start_bb].inst_count;
+    size_t first_new_block = c->fn->block_count;
     uint32_t stmt_line = 0;
-    if (c->ir != NULL && c->ir->source != NULL) {
-        stmt_line = oc_source_line_col(c->ir->source, stmt->span.start).line;
+    if (c->cur_source != NULL) {
+        stmt_line = oc_source_line_col(c->cur_source, stmt->span.start).line;
     }
 
     switch (stmt->kind) {
@@ -1837,11 +1847,21 @@ static void lower_stmt(OcLowerCtx *c, const OcStmt *stmt) {
             break;
     }
 
+    /* Instructions this statement emitted that no nested statement claimed (loop steps,
+     * match fallbacks, ...) take the statement's line, so every runtime check can name it */
     if (stmt_line > 0 && start_bb < c->fn->block_count) {
         OcIrBlock *blk = &c->fn->blocks[start_bb];
         for (size_t k = start_inst; k < blk->inst_count; k++) {
             if (blk->insts[k].debug_line == 0) {
                 blk->insts[k].debug_line = stmt_line;
+            }
+        }
+        for (size_t b = first_new_block; b < c->fn->block_count; b++) {
+            OcIrBlock *nb = &c->fn->blocks[b];
+            for (size_t k = 0; k < nb->inst_count; k++) {
+                if (nb->insts[k].debug_line == 0) {
+                    nb->insts[k].debug_line = stmt_line;
+                }
             }
         }
     }
@@ -1905,6 +1925,7 @@ static void lower_fn_item(OcLowerCtx *c, const OcItem *item, const OcStructInfo 
                               item->kind == OC_ITEM_EXTERN_FN,
                               item->as.fn_decl.abi);
     free(ptypes);
+    fn->source = c->cur_source;
 
     if (item->kind == OC_ITEM_EXTERN_FN || item->as.fn_decl.body == NULL) {
         return;
@@ -2003,6 +2024,7 @@ bool oc_ir_lower_module(const OcModule *ast_mod, const OcSemaResult *sema,
     ctx.types = &sema->types;
     ctx.diag = diag;
     ctx.ir = out_ir;
+    ctx.cur_source = ast_mod->source;
 
     lower_ast_items(&ctx, ast_mod, sema->module_scope, OC_STR_LIT(""));
 
@@ -2030,6 +2052,7 @@ bool oc_ir_lower_program(const OcProgram *prog, const OcSemaResult *sema,
         OcScope *ms = (sema->module_scopes != NULL && m < sema->module_scope_count)
             ? sema->module_scopes[m]
             : sema->module_scope;
+        ctx.cur_source = prog->modules[m].source;
         lower_ast_items(&ctx, &prog->modules[m].ast, ms,
                         oc_str_from_cstr(prog->modules[m].symbol_prefix));
     }

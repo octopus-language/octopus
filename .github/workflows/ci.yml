@@ -1,0 +1,108 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  linux:
+    name: Linux (${{ matrix.cc }}, ${{ matrix.label }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - cc: gcc
+            label: Debug + ASan/UBSan
+            build_type: Debug
+            sanitize: "ON"
+            fuzz_seeds: 200
+          - cc: gcc
+            label: Release
+            build_type: Release
+            sanitize: "OFF"
+            fuzz_seeds: 300
+          - cc: clang
+            label: Debug + ASan/UBSan
+            build_type: Debug
+            sanitize: "ON"
+            fuzz_seeds: 0
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+
+      - name: Configure
+        env:
+          CC: ${{ matrix.cc }}
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
+            -DOC_WARNINGS_AS_ERRORS=ON \
+            -DOC_SANITIZE=${{ matrix.sanitize }}
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure -j $(nproc)
+
+      - name: Differential fuzzing
+        if: matrix.fuzz_seeds > 0
+        run: |
+          python3 tests/fuzz/drive.py build/oc . 1 ${{ matrix.fuzz_seeds }} --levels=-O0,-O1 --cc gcc
+
+  windows:
+    name: Windows (${{ matrix.label }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: MSVC Release
+            build_type: Release
+            sanitize: "OFF"
+            fuzz_seeds: 150
+          - label: MSVC Debug + ASan
+            build_type: Debug
+            sanitize: "ON"
+            fuzz_seeds: 100
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Ensure gcc linker is on PATH
+        shell: pwsh
+        run: |
+          if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) {
+            if (Test-Path "C:\msys64\mingw64\bin\gcc.exe") {
+              "C:\msys64\mingw64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            }
+          }
+
+      - name: Configure
+        shell: pwsh
+        run: |
+          cmake -S . -B build -G Ninja `
+            -DCMAKE_C_COMPILER=cl `
+            -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} `
+            -DOC_WARNINGS_AS_ERRORS=ON `
+            -DOC_SANITIZE=${{ matrix.sanitize }}
+
+      - name: Build
+        shell: pwsh
+        run: cmake --build build
+
+      - name: Test
+        shell: pwsh
+        run: ctest --test-dir build --output-on-failure -j $env:NUMBER_OF_PROCESSORS
+
+      - name: Differential fuzzing
+        if: matrix.fuzz_seeds > 0
+        shell: pwsh
+        run: |
+          python tests/fuzz/drive.py build/oc.exe . 1 ${{ matrix.fuzz_seeds }} --levels=-O0,-O1 --cc gcc
