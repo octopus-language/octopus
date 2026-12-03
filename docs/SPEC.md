@@ -105,8 +105,27 @@ error IoError {
 ---
 **`let`** | Immutable binding (default).\
 **`var`** | Mutable binding (must be definitely initialized before read).\
-**`const`** | Compile-time constant.\
+**`const`** | Compile-time constant (see Constants).\
 **`pub`** | Exports a declaration from its module (declarations are private by default).
+
+#### Constants
+```octopus
+const HALF: usize = LIMIT / 2        // constants may refer to each other in any order
+const LIMIT: usize = 1 << 12
+const ORIGIN: Vec2 = Vec2 { x: 0.0, y: 0.0 }
+const PRIMES: [5]u32 = [2, 3, 5, 7, 11]
+const NODE_SIZE: usize = sizeof(Vec2)
+```
+
+A constant's initializer must be a compile-time constant: literals, other constants, `sizeof` / `alignof`, `comptime` expressions, casts, operators applied to constants, and struct, array and enum literals built from them. Use `let` for a value computed at run time.
+
+- Top-level constants can be declared in any order and can use types declared later in the module. A constant that depends on its own value is an error.
+- Checked integer arithmetic (`+ - * / % << >>`) in a constant must have operands the compiler can evaluate, which are literals and scalar constants, so that overflow is a compile-time error. A field or element read from an aggregate constant (`ORIGIN.x`, `PRIMES[1]`) can be combined with wrapping, bitwise and comparison operators.
+- A constant used in a type, such as an array length, is evaluated while types are being declared. A `sizeof` in it can name only types declared before the type that uses it.
+- An aggregate constant is a value: reading it copies it, and a slice of it is a slice of a temporary (see Safety Guarantees).
+
+#### Program Entry Point
+The root module of a program defines `fn main() -> i32`, whose result is the process exit status, or `fn main()`, which exits with status 0. `main` takes no parameters and can't be generic or `extern`. `oc -c` compiles an object file without one.
 
 #### Modules & Imports
 ```octopus
@@ -148,6 +167,8 @@ Calling `extern` functions requires an `unsafe` block.
 > [!NOTE]
 > Bitwise ops bind tighter than comparisons (`(flags & MASK) == 0` needs no extra parentheses). Numeric conversions require explicit `as`.
 
+**Comparisons** | `==` and `!=` are defined for numbers, `bool`, `str`, pointers, optionals (including against `null`), function pointers, error sets, and enums without payloads. They are not defined for structs, arrays, slices, or enums with payloads: compare the fields or elements, or use `match`. `<`, `<=`, `>`, `>=` are defined for numbers and `str`.
+
 #### Integer Arithmetic
 Integer arithmetic is exact or it stops the program; it never silently produces a different number.
 
@@ -185,14 +206,23 @@ loop { if done { break } }
 ```
 
 #### Pattern Matching
-`match` is exhaustive over enums, tagged unions, and booleans:
+`match` is exhaustive over enums, tagged unions, booleans, and error sets:
 ```octopus
 match tok {
     Token.Eof => return 0
     Token.Int(n) => total += n
     Token.Ident(name) => handle_ident(name)
 }
+
+let file = open(path) catch |e| {
+    match e {
+        IoError.NotFound => return 1
+        IoError.PermissionDenied => return 2
+    }
+}
 ```
+
+A named error set is closed: a `match` that lists all of its errors is exhaustive. Adding an error to the set makes such a `match` fail to compile until it handles the new error. An error from `!T` (any error) can be propagated or handled as a whole, but not matched against specific errors; use a named error set for that.
 
 #### Errors, `defer` & Scoped `with`
 **`try` / `catch`** | Propagates or handles `T ! E` error unions.\
@@ -256,7 +286,7 @@ fn check_layout() {
 **Bounds-checked slices** | Indexing checks `index < len`; out-of-range access panics.\
 **Checked integers** | Overflow, division by zero and out-of-range shifts panic (see Integer Arithmetic); wrapping is explicit (`+%`, `-%`, `*%`).\
 **Borrows** | A value that may hold a reference into a local borrows that local. This covers slices and pointers, struct values containing them, and the results of calls given borrowed arguments or a borrowed receiver. While the borrow is alive (until the holder's block ends or it is reassigned), the local can't be modified, passed to a `mut self` method, or borrowed mutably. Mutable borrows also exclude shared ones, including within a single call (`buf.push_str(buf.as_str())`).\
-**Escape** | Values borrowing a local can't be returned from its function or stored somewhere that outlives it. This includes references allocated from a `with`-scoped resource.\
+**Escape** | Values borrowing a local can't be returned from its function or stored somewhere that outlives it. This includes references allocated from a `with`-scoped resource, and slices of temporary arrays: an array literal, an array returned by a call, or an aggregate constant (`fn f() -> []u32 { return PRIMES }` is an error; copy the array into storage that outlives the function).\
 **Auditable `unsafe`** | Raw pointer deref/index/arithmetic, unchecked casts, and `extern` calls require `unsafe { ... }` and are listed by `oc --audit-unsafe`.
 
 #### Panics

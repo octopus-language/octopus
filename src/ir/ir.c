@@ -399,6 +399,13 @@ bool oc_ir_block_is_terminated(const OcIrFn *fn, OcBlockId bid) {
     return oc_ir_op_is_terminator(b->insts[b->inst_count - 1u].op);
 }
 
+bool oc_ir_module_has_main(const OcIrModule *mod) {
+    for (size_t i = 0; i < mod->fn_count; i++) {
+        if (!mod->fns[i]->is_extern && oc_str_eq_cstr(mod->fns[i]->name, "main")) return true;
+    }
+    return false;
+}
+
 void oc_ir_fn_reindex_defs(OcIrFn *fn) {
     for (size_t v = 0; v < fn->val_count; v++) {
         fn->values[v].is_dead = true;

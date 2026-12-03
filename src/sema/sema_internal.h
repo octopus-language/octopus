@@ -33,6 +33,11 @@ typedef struct {
     /* Every local this value may borrow from, including through calls, struct fields
      * and other values (in addition to the direct `local` root above) */
     const OcLoan *loans;
+    /* May point into a function-lifetime temporary: an array rvalue or a constant viewed as a
+     * slice. Valid anywhere in the function, but must not be returned or stored through a
+     * pointer. `temp_span` is where the temporary was created. */
+    bool is_temp;
+    OcSpan temp_span;
 } OcRefOrigin;
 
 typedef struct {
@@ -159,6 +164,7 @@ typedef struct {
     OcInstStack *inst_stack;
 
     bool had_error;
+    bool comptime_consts_ready; /* Pass 2 reached constants whose value needs comptime calls */
 } OcSemaCtx;
 
 /* Side-table helpers (sema.c) */
@@ -228,6 +234,12 @@ void oc_sema_report_type_mismatch(OcSemaCtx *ctx, OcSpan span, const char *conte
 bool oc_parse_int_literal(OcStr lex, uint64_t *out_val);
 bool oc_parse_char_literal(OcStr lex, uint32_t *out_codepoint);
 OcType *oc_sema_default_type(OcSemaCtx *ctx, OcType *t);
+/* Reports an error unless `init` (already checked) is a compile-time constant expression:
+ * literals, constants, functions, enum variants, and array / struct / enum-variant literals
+ * built from them, combined only with operations that cannot panic. `name` is the constant. */
+bool oc_sema_check_const_initializer(OcSemaCtx *ctx, const OcExpr *init, OcStr name);
+/* Resolves a top-level constant on first use (forward references, dependency order) */
+void oc_sema_resolve_const_sym(OcSemaCtx *ctx, OcSymbol *sym);
 bool oc_sema_eval_const_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *expected,
                              OcConstVal *out_val, OcType **out_type);
 

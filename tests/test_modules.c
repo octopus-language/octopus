@@ -882,6 +882,273 @@ static void test_module_identity_across_paths(OcTestCtx *ctx) {
     (void)OC_RMDIR("oc_modlink");
 }
 
+/* Drops '\r' so expected output can be written with plain '\n' on every platform */
+static void strip_cr(OcStrBuf *out) {
+    size_t w = 0;
+    for (size_t r = 0; r < out->len; r++) {
+        if (out->data[r] != '\r') out->data[w++] = out->data[r];
+    }
+    out->len = w;
+    if (out->data != NULL) out->data[w] = '\0';
+}
+
+/* Every kind of constant: forward references, struct / enum / error / float / fn-pointer /
+ * array constants, constants of types declared later, cross-module aggregates, local
+ * aggregate constants, and table lookups in a loop. */
+static void test_constants_e2e(OcTestCtx *ctx) {
+    (void)OC_MKDIR("oc_constmod");
+    OC_EXPECT(ctx, write_temp_file("oc_constmod/tbl.oct",
+        "pub struct Pair { pub a: i64, pub b: i64 }\n"
+        "pub const PAIRS: [2]Pair = [Pair { a: 1, b: 2 }, Pair { a: 3, b: 4 }]\n"
+        "pub const NAMES: [3]str = [\"zero\", \"one\", \"two\"]\n"
+        "pub const SCALE: f64 = 2.5\n"));
+    OC_EXPECT(ctx, write_temp_file("oc_const_main.oct",
+        "import std.io\n"
+        "import oc_constmod.tbl as tbl\n"
+        "const FIRST: i64 = SECOND - 1\n"
+        "const SECOND: i64 = 42\n"
+        "const SIZE: usize = sizeof(Vec3)\n"
+        "struct Vec3 { x: f64, y: f64, z: f64 }\n"
+        "const UNIT: Vec3 = Vec3 { x: 1.0, y: 0.5, z: 0.25 }\n"
+        "const TABLE: [8]u64 = [1, 3, 7, 15, 31, 63, 127, 255]\n"
+        "const DOUBLED: [2]i64 = [FIRST * 2, SECOND * 2]\n"
+        "enum Mode { Off, Level(i64) }\n"
+        "const MODE: Mode = Mode.Level(7)\n"
+        "error ParseErr { Empty, Bad }\n"
+        "const ERR: ParseErr = ParseErr.Bad\n"
+        "fn sq(x: i64) -> i64 { return x * x }\n"
+        "const OP: fn(i64) -> i64 = sq\n"
+        "const UX: f64 = UNIT.x\n"
+        "const BIG: bool = UNIT.y > 0.25\n"
+        "const MIX: u64 = TABLE[2] ^ TABLE[5]\n"
+        "fn sum(xs: []u64) -> u64 {\n"
+        "    var t: u64 = 0\n"
+        "    for x in xs { t += x }\n"
+        "    return t\n"
+        "}\n"
+        "fn pick(i: usize) -> u64 { return TABLE[i % 8] }\n"
+        "fn main() -> i32 {\n"
+        "    io.println_i64(FIRST)\n"
+        "    io.println_u64(SIZE as u64)\n"
+        "    io.println_i64((UNIT.x * 100.0 + UNIT.z * 4.0) as i64)\n"
+        "    io.println_u64(sum(TABLE))\n"
+        "    var acc: u64 = 0\n"
+        "    for i in 0..1000 { acc = acc +% pick(i as usize) }\n"
+        "    io.println_u64(acc)\n"
+        "    io.println_i64(DOUBLED[0] + DOUBLED[1])\n"
+        "    match MODE {\n"
+        "        Mode.Off => io.println(\"off\")\n"
+        "        Mode.Level(n) => io.println_i64(n)\n"
+        "    }\n"
+        "    if ERR == ParseErr.Bad { io.println(\"bad\") }\n"
+        "    io.println_i64(OP(9))\n"
+        "    io.println_bool(BIG)\n"
+        "    io.println_i64((UX * 10.0) as i64)\n"
+        "    io.println_i64(tbl.PAIRS[1].a + tbl.PAIRS[0].b)\n"
+        "    io.println(tbl.NAMES[2])\n"
+        "    io.println_i64((tbl.SCALE * 4.0) as i64)\n"
+        "    const LOCAL: [2]i64 = [SECOND, 1]\n"
+        "    io.println_i64(LOCAL[0] + LOCAL[1])\n"
+        "    io.println_u64(MIX)\n"
+        "    return 0\n"
+        "}\n"));
+
+    const char *spaths[1] = { OC_SOURCE_DIR };
+    OcOptLevel levels[] = { OC_OPT_O0, OC_OPT_O1 };
+    for (size_t i = 0; i < OC_ARRAY_LEN(levels); i++) {
+        int exit_code = -1;
+        OcStrBuf out;
+        oc_strbuf_init(&out);
+        OC_EXPECT(ctx, build_and_run_program("consts", "oc_const_main.oct", spaths, 1u,
+                                             levels[i], &exit_code, &out));
+        OC_EXPECT_EQ_U64(ctx, (uint64_t)exit_code, 0u);
+        strip_cr(&out);
+        OC_EXPECT_STR_EQ(ctx, oc_strbuf_cstr(&out),
+                         "41\n24\n101\n502\n62750\n166\n7\nbad\n81\ntrue\n10\n5\ntwo\n10\n43\n56\n");
+        oc_strbuf_free(&out);
+    }
+
+    remove("oc_const_main.oct");
+    remove("oc_constmod/tbl.oct");
+    (void)OC_RMDIR("oc_constmod");
+}
+
+/* Constants must be compile-time constants, and slices of temporary arrays (including
+ * constants, which are copied into the using function) must not outlive the function. */
+static void test_constants_and_temporaries_rejected(OcTestCtx *ctx) {
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "fn f() -> i64 { return 3 }\n"
+        "const X: i64 = f()\n"
+        "fn main() -> i32 { return 0 }\n",
+        "initializer of constant 'X' is not a compile-time constant"));
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "fn f() -> i64 { return 3 }\n"
+        "fn main() -> i32 { const L: i64 = f(); return L as i32 }\n",
+        "initializer of constant 'L' is not a compile-time constant"));
+    /* Checked arithmetic on a value that isn't folded could panic at every use */
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "struct P { x: i64 }\n"
+        "const ORIGIN: P = P { x: 3 }\n"
+        "const X: i64 = ORIGIN.x + 1\n"
+        "fn main() -> i32 { return 0 }\n",
+        "initializer of constant 'X' is not a compile-time constant"));
+    /* An element read needs a constant index, so it can't panic */
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "const T: [2]i64 = [1, 2]\n"
+        "fn idx() -> usize { return 1 }\n"
+        "const B: i64 = T[idx()]\n"
+        "fn main() -> i32 { return 0 }\n",
+        "initializer of constant 'B' is not a compile-time constant"));
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "const A: i64 = B\n"
+        "const B: i64 = A\n"
+        "fn main() -> i32 { return 0 }\n",
+        "depends on its own value"));
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "struct S { buf: [N]u8 }\n"
+        "const N: usize = sizeof(P)\n"
+        "struct P { a: i64 }\n"
+        "fn main() -> i32 { return 0 }\n",
+        "sizeof of 'P' is needed before the members of 'P' are known"));
+
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "fn f() -> []i64 { return [1, 2, 3] }\n"
+        "fn main() -> i32 { return 0 }\n",
+        "reference to a temporary array escapes the function"));
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "const T: [3]i64 = [1, 2, 3]\n"
+        "fn f() -> []i64 { let s: []i64 = T[0..2]; return s }\n"
+        "fn main() -> i32 { return 0 }\n",
+        "reference to a temporary array escapes the function"));
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "const T: [3]i64 = [1, 2, 3]\n"
+        "struct W { s: []i64 }\n"
+        "fn f() -> W { return W { s: T } }\n"
+        "fn main() -> i32 { return 0 }\n",
+        "reference to a temporary array escapes the function"));
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "const T: [3]i64 = [1, 2, 3]\n"
+        "fn f(out: *mut []i64) { out.* = T }\n"
+        "fn main() -> i32 { return 0 }\n",
+        "reference to a temporary array escapes through pointer or slice assignment"));
+    /* Within the function, a slice of a temporary is fine */
+    OC_EXPECT(ctx, expect_sema_ok(
+        "const T: [3]i64 = [4, 5, 6]\n"
+        "fn f() -> i64 { let s: []i64 = T; var t: []i64 = s; return t[0] + T[2] }\n"
+        "fn main() -> i32 { return f() as i32 }\n"));
+}
+
+/* Returns whether lowering `code` (no errors expected) produces a program entry point */
+static bool lowered_has_main(const char *code) {
+    const char *path = "oc_mod_entry.oct";
+    if (!write_temp_file(path, code)) return false;
+    OcDiagEngine diag;
+    oc_diag_init(&diag);
+    OcLoadOptions lopts = { .search_paths = NULL, .search_path_count = 0u };
+    OcProgram prog;
+    bool has_main = false;
+    if (oc_program_load(path, &lopts, &diag, &prog) && !oc_diag_has_errors(&diag)) {
+        OcSemaResult sema;
+        if (oc_sema_analyze_program(&prog, &diag, &sema)) {
+            OcIrModule ir;
+            memset(&ir, 0, sizeof(ir));
+            if (oc_ir_lower_program(&prog, &sema, &diag, &ir)) {
+                has_main = oc_ir_module_has_main(&ir);
+            }
+            oc_ir_module_destroy(&ir);
+        }
+        oc_sema_result_destroy(&sema);
+    }
+    oc_diag_print_all(&diag, stderr);
+    oc_program_destroy(&prog);
+    oc_diag_destroy(&diag);
+    remove(path);
+    return has_main;
+}
+
+/* `main` signatures, `fn main()` exiting with 0, closed error sets in `match`, and
+ * comparison operators on types that don't define them. */
+static void test_entry_point_and_error_sets(OcTestCtx *ctx) {
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "fn main(args: [][]u8) -> i32 { return 0 }\n",
+        "the program entry point 'main' takes no parameters"));
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "fn main() -> i64 { return 0 }\n",
+        "the program entry point 'main' must return 'i32' (the exit status) or nothing, not 'i64'"));
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "extern \"C\" fn main() -> i32\n",
+        "the program entry point 'main' cannot be an 'extern' declaration"));
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "fn main[T]() -> i32 { return 0 }\n",
+        "the program entry point 'main' cannot have generic parameters"));
+    OC_EXPECT(ctx, lowered_has_main("fn main() {}\n"));
+    OC_EXPECT(ctx, !lowered_has_main("fn helper() -> i32 { return 1 }\n"));
+
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "error PE { Empty, Bad, Huge }\n"
+        "fn f(e: PE) -> i32 {\n"
+        "    match e {\n"
+        "        PE.Empty => return 1\n"
+        "    }\n"
+        "    return 0\n"
+        "}\n"
+        "fn main() -> i32 { return f(PE.Bad) }\n",
+        "non-exhaustive match on error set 'PE': missing PE.Bad, PE.Huge"));
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "error PE { Empty }\n"
+        "error QE { Empty }\n"
+        "fn f(e: PE) -> i32 { match e { QE.Empty => return 1 } }\n"
+        "fn main() -> i32 { return f(PE.Empty) }\n",
+        "pattern error set 'QE' does not match subject type 'PE'"));
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "struct P { x: i32 }\n"
+        "fn main() -> i32 { let a = P { x: 1 }; if a == a { return 1 }; return 0 }\n",
+        "operator '==' is not defined for struct 'P'"));
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "fn main() -> i32 { if true < false { return 1 }; return 0 }\n",
+        "operator '<' is not defined for type 'bool'"));
+
+    /* Each arm must match only its own error (arms deliberately out of declaration order),
+     * and a `fn main()` exits with status 0 after running its defers */
+    OC_EXPECT(ctx, write_temp_file("oc_errset_main.oct",
+        "import std.io\n"
+        "error PE { Empty, Bad, Huge }\n"
+        "fn parse(k: i32) -> i64 ! PE {\n"
+        "    if k == 0 { return PE.Empty }\n"
+        "    if k == 1 { return PE.Bad }\n"
+        "    if k == 2 { return PE.Huge }\n"
+        "    return 5\n"
+        "}\n"
+        "fn code(k: i32) -> i64 {\n"
+        "    let v = parse(k) catch |e| {\n"
+        "        match e {\n"
+        "            PE.Huge => return 300\n"
+        "            PE.Bad => return 200\n"
+        "            PE.Empty => return 100\n"
+        "        }\n"
+        "    }\n"
+        "    return v\n"
+        "}\n"
+        "fn main() {\n"
+        "    defer io.println(\"done\")\n"
+        "    for k in 0..4 { io.println_i64(code(k)) }\n"
+        "}\n"));
+    const char *spaths[1] = { OC_SOURCE_DIR };
+    OcOptLevel levels[] = { OC_OPT_O0, OC_OPT_O1 };
+    for (size_t i = 0; i < OC_ARRAY_LEN(levels); i++) {
+        int exit_code = -1;
+        OcStrBuf out;
+        oc_strbuf_init(&out);
+        OC_EXPECT(ctx, build_and_run_program("errset", "oc_errset_main.oct", spaths, 1u,
+                                             levels[i], &exit_code, &out));
+        OC_EXPECT_EQ_U64(ctx, (uint64_t)exit_code, 0u);
+        strip_cr(&out);
+        OC_EXPECT_STR_EQ(ctx, oc_strbuf_cstr(&out), "100\n200\n300\n5\ndone\n");
+        oc_strbuf_free(&out);
+    }
+    remove("oc_errset_main.oct");
+}
+
 static void test_std_library_e2e(OcTestCtx *ctx) {
     const char *src =
         "import std.io as io\n"
@@ -1013,4 +1280,7 @@ void oc_register_module_tests(OcTestCtx *ctx) {
     oc_run_test(ctx, "modules.borrows_through_values_and_privacy", test_borrows_through_values_and_privacy);
     oc_run_test(ctx, "modules.module_identity_across_paths", test_module_identity_across_paths);
     oc_run_test(ctx, "modules.std_library_e2e", test_std_library_e2e);
+    oc_run_test(ctx, "modules.constants_e2e", test_constants_e2e);
+    oc_run_test(ctx, "modules.constants_and_temporaries_rejected", test_constants_and_temporaries_rejected);
+    oc_run_test(ctx, "modules.entry_point_and_error_sets", test_entry_point_and_error_sets);
 }

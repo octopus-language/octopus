@@ -151,6 +151,35 @@ static void record_expr_result(OcSemaCtx *ctx, const OcExpr *expr, const OcExprI
     if (info->sym != NULL) {
         oc_ptrmap_put(&ctx->res->expr_symbols, &ctx->res->arena, expr, info->sym);
     }
+    if (info->is_const && info->const_val.kind != OC_CONST_NONE) {
+        oc_ptrmap_put(&ctx->res->expr_folded, &ctx->res->arena, expr, info->type);
+    }
+}
+
+/* `a == b` / `a < b` on two values of a type the operator is not defined for */
+static void report_operator_not_defined(OcSemaCtx *ctx, OcSpan span, const char *op, const OcType *ty) {
+    const char *ty_s = oc_type_to_cstr(&ctx->res->arena, ty);
+    switch (ty->kind) {
+        case OC_TY_STRUCT:
+            oc_sema_error(ctx, span, "operator '%s' is not defined for struct '%s'", op, ty_s);
+            oc_sema_note(ctx, span, "compare the fields you care about individually");
+            break;
+        case OC_TY_ENUM:
+            oc_sema_error(ctx, span, "operator '%s' is not defined for enum '%s'%s", op, ty_s,
+                          ty->as.enum_info->has_payloads ? ", which has variants with payloads" : "");
+            if (ty->as.enum_info->has_payloads) {
+                oc_sema_note(ctx, span, "use 'match' to compare variants and their payloads");
+            }
+            break;
+        case OC_TY_ARRAY:
+        case OC_TY_SLICE:
+            oc_sema_error(ctx, span, "operator '%s' is not defined for '%s'", op, ty_s);
+            oc_sema_note(ctx, span, "compare the elements in a loop (for byte slices, 'mem.eq_bytes')");
+            break;
+        default:
+            oc_sema_error(ctx, span, "operator '%s' is not defined for type '%s'", op, ty_s);
+            break;
+    }
 }
 
 /* Checks that an untyped integer constant fits `target_type` and reports overflow if not. */
@@ -233,6 +262,10 @@ bool oc_sema_check_coerce(OcSemaCtx *ctx, const OcExpr *expr, OcExprInfo *info,
                 .field_name = info->lvalue_field,
                 .has_field = info->has_lvalue_field
             };
+        } else if (!info->is_lvalue) {
+            /* An array rvalue or constant is copied into a function-lifetime temporary */
+            info->origin.is_temp = true;
+            info->origin.temp_span = span;
         }
     }
 
@@ -1383,7 +1416,9 @@ static OcExprInfo check_binary_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *
             ok = true;
         }
 
-        if (!ok) {
+        if (!ok && oc_type_eq(lt, rt)) {
+            report_operator_not_defined(ctx, expr->span, op == OC_BIN_EQ ? "==" : "!=", lt);
+        } else if (!ok) {
             oc_sema_report_type_mismatch(ctx, expr->span, "comparison", lt, rt);
         }
         OcExprInfo res = make_expr_info(tt->ty_bool);
@@ -1406,8 +1441,11 @@ static OcExprInfo check_binary_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *
 
     /* Ordering comparisons */
     if (op == OC_BIN_LT || op == OC_BIN_LE || op == OC_BIN_GT || op == OC_BIN_GE) {
-        if (!oc_type_eq(lt, rt) || (!oc_type_is_numeric(lt) && lt->kind != OC_TY_STR)) {
+        if (!oc_type_eq(lt, rt)) {
             oc_sema_report_type_mismatch(ctx, expr->span, "comparison", lt, rt);
+        } else if (!oc_type_is_numeric(lt) && lt->kind != OC_TY_STR) {
+            static const char *const ord_ops[] = { "<", "<=", ">", ">=" };
+            report_operator_not_defined(ctx, expr->span, ord_ops[op - OC_BIN_LT], lt);
         }
         return make_expr_info(tt->ty_bool);
     }
@@ -1768,6 +1806,9 @@ static OcExprInfo check_expr_impl(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
                 break;
             }
 
+            if (sym->kind == OC_SYM_CONST && !sym->is_resolved) {
+                oc_sema_resolve_const_sym(ctx, sym);
+            }
             info.sym = sym;
             info.type = sym->is_generic ? tt->ty_void : (sym->type != NULL ? sym->type : tt->ty_error);
 
@@ -2097,6 +2138,10 @@ static OcExprInfo check_expr_impl(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
                         };
                     } else {
                         info.origin = ti.origin;
+                        if (!ti.is_lvalue) {
+                            info.origin.is_temp = true;
+                            info.origin.temp_span = expr->as.index.target->span;
+                        }
                     }
                 } else if (ti.type->kind == OC_TY_STR) {
                     info.type = tt->ty_str;
@@ -2497,6 +2542,20 @@ static OcExprInfo check_expr_impl(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
         case OC_EXPR_ALIGNOF: {
             OcType *ty = oc_sema_resolve_type(ctx, expr->as.type_query.type_arg);
             uint64_t sz = 0, al = 1;
+            OcType *pending = oc_type_is_error(ty) ? NULL : oc_type_pending_member_layout(ty);
+            if (pending != NULL) {
+                oc_sema_error(ctx, expr->span,
+                              "%s of '%s' is needed before the members of '%s' are known",
+                              expr->kind == OC_EXPR_SIZEOF ? "sizeof" : "alignof",
+                              oc_type_to_cstr(&ctx->res->arena, ty),
+                              oc_type_to_cstr(&ctx->res->arena, pending));
+                oc_sema_note(ctx, expr->span,
+                             "a constant used in a type (such as an array length) is evaluated while types "
+                             "are being declared; declare '%s' before the declaration that needs it",
+                             oc_type_to_cstr(&ctx->res->arena, pending));
+                info.type = tt->ty_error;
+                break;
+            }
             if (!oc_type_is_error(ty) && !oc_type_layout(ty, &sz, &al)) {
                 oc_sema_error(ctx, expr->span, "cannot compute %s of unsized or cyclic type '%s'",
                               expr->kind == OC_EXPR_SIZEOF ? "sizeof" : "alignof",
@@ -2551,4 +2610,146 @@ bool oc_sema_eval_const_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *expecte
     }
     if (out_val != NULL) *out_val = info.const_val;
     return true;
+}
+
+/* --- Constant Initializers --- */
+
+static bool expr_is_type_member(const OcSemaCtx *ctx, const OcExpr *expr) {
+    if (expr == NULL || expr->kind != OC_EXPR_FIELD) return false;
+    const OcSymbol *ts = oc_sema_expr_symbol(ctx->res, expr->as.field.target);
+    return ts != NULL && ts->kind == OC_SYM_TYPE;
+}
+
+/* Finds the first subexpression of a checked initializer that is not a compile-time constant.
+ * Folded scalars are constant. Beyond those, constants may combine constants with operations
+ * that can never panic, so that every use of the constant yields the same value. */
+static const OcExpr *find_non_constant(const OcSemaCtx *ctx, const OcExpr *expr) {
+    if (expr == NULL) return NULL;
+    if (oc_ptrmap_get(&ctx->res->expr_folded, expr) != NULL) return NULL;
+    const OcType *ty = oc_sema_expr_type(ctx->res, expr);
+    if (ty == NULL || oc_type_is_error(ty)) return NULL; /* already reported */
+
+    switch (expr->kind) {
+        case OC_EXPR_INT_LIT:
+        case OC_EXPR_FLOAT_LIT:
+        case OC_EXPR_CHAR_LIT:
+        case OC_EXPR_STRING_LIT:
+        case OC_EXPR_BOOL_LIT:
+        case OC_EXPR_NULL_LIT:
+        case OC_EXPR_SIZEOF:
+        case OC_EXPR_ALIGNOF:
+        case OC_EXPR_BUILTIN:
+        case OC_EXPR_COMPTIME:
+            return NULL; /* constant, or its evaluation error is already reported */
+
+        case OC_EXPR_GROUP:
+            return find_non_constant(ctx, expr->as.group.inner);
+
+        case OC_EXPR_IDENT: {
+            const OcSymbol *sym = oc_sema_expr_symbol(ctx->res, expr);
+            if (sym != NULL && (sym->kind == OC_SYM_CONST || sym->kind == OC_SYM_FN)) return NULL;
+            return expr;
+        }
+
+        case OC_EXPR_FIELD: {
+            const OcSymbol *sym = oc_sema_expr_symbol(ctx->res, expr);
+            if (sym != NULL && (sym->kind == OC_SYM_CONST || sym->kind == OC_SYM_FN)) return NULL;
+            if (expr_is_type_member(ctx, expr)) return NULL; /* Enum.Variant / ErrorSet.Variant */
+            /* Field of a constant aggregate */
+            const OcType *tty = oc_sema_expr_type(ctx->res, expr->as.field.target);
+            if (tty != NULL && (tty->kind == OC_TY_STRUCT || tty->kind == OC_TY_SLICE ||
+                                tty->kind == OC_TY_ARRAY || tty->kind == OC_TY_STR)) {
+                return find_non_constant(ctx, expr->as.field.target);
+            }
+            return expr;
+        }
+
+        case OC_EXPR_INDEX: {
+            /* Element of a constant array at a constant index (checked against the length when
+             * the index was folded, so the read can't panic) */
+            const OcType *tty = oc_sema_expr_type(ctx->res, expr->as.index.target);
+            if (tty != NULL && tty->kind == OC_TY_ARRAY &&
+                oc_ptrmap_get(&ctx->res->expr_folded, expr->as.index.index) != NULL) {
+                return find_non_constant(ctx, expr->as.index.target);
+            }
+            return expr;
+        }
+
+        case OC_EXPR_ARRAY_LIT:
+            for (size_t i = 0; i < expr->as.array_lit.elem_count; i++) {
+                const OcExpr *bad = find_non_constant(ctx, expr->as.array_lit.elems[i]);
+                if (bad != NULL) return bad;
+            }
+            return NULL;
+
+        case OC_EXPR_STRUCT_LIT:
+            for (size_t i = 0; i < expr->as.struct_lit.field_count; i++) {
+                const OcExpr *bad = find_non_constant(ctx, expr->as.struct_lit.fields[i].value);
+                if (bad != NULL) return bad;
+            }
+            return NULL;
+
+        case OC_EXPR_CALL:
+            /* Only enum variant construction: Enum.Variant(payload...) */
+            if (!expr_is_type_member(ctx, expr->as.call.callee)) return expr;
+            for (size_t i = 0; i < expr->as.call.arg_count; i++) {
+                const OcExpr *bad = find_non_constant(ctx, expr->as.call.args[i]);
+                if (bad != NULL) return bad;
+            }
+            return NULL;
+
+        case OC_EXPR_CAST:
+            return find_non_constant(ctx, expr->as.cast_expr.expr);
+
+        case OC_EXPR_ORELSE: {
+            const OcExpr *bad = find_non_constant(ctx, expr->as.orelse_expr.lhs);
+            return bad != NULL ? bad : find_non_constant(ctx, expr->as.orelse_expr.fallback);
+        }
+
+        case OC_EXPR_UNARY: {
+            OcUnaryOp op = expr->as.unary.op;
+            bool never_panics = op == OC_UNARY_POS || op == OC_UNARY_BIT_NOT || op == OC_UNARY_LOG_NOT ||
+                                (op == OC_UNARY_NEG && oc_type_is_float(ty));
+            return never_panics ? find_non_constant(ctx, expr->as.unary.operand) : expr;
+        }
+
+        case OC_EXPR_BINARY: {
+            OcBinaryOp op = expr->as.binary.op;
+            const OcType *lt = oc_sema_expr_type(ctx->res, expr->as.binary.lhs);
+            bool float_arith = lt != NULL && oc_type_is_float(lt) &&
+                               (op == OC_BIN_ADD || op == OC_BIN_SUB || op == OC_BIN_MUL || op == OC_BIN_DIV);
+            bool never_panics = float_arith ||
+                                op == OC_BIN_WRAP_ADD || op == OC_BIN_WRAP_SUB || op == OC_BIN_WRAP_MUL ||
+                                op == OC_BIN_BIT_AND || op == OC_BIN_BIT_XOR || op == OC_BIN_BIT_OR ||
+                                op == OC_BIN_EQ || op == OC_BIN_NEQ || op == OC_BIN_LT || op == OC_BIN_LE ||
+                                op == OC_BIN_GT || op == OC_BIN_GE ||
+                                op == OC_BIN_LOG_AND || op == OC_BIN_LOG_OR;
+            if (!never_panics) return expr;
+            const OcExpr *bad = find_non_constant(ctx, expr->as.binary.lhs);
+            return bad != NULL ? bad : find_non_constant(ctx, expr->as.binary.rhs);
+        }
+
+        default:
+            return expr;
+    }
+}
+
+bool oc_sema_check_const_initializer(OcSemaCtx *ctx, const OcExpr *init, OcStr name) {
+    const OcExpr *bad = find_non_constant(ctx, init);
+    if (bad == NULL) return true;
+    oc_sema_error(ctx, bad->span,
+                  "initializer of constant '" OC_STR_FMT "' is not a compile-time constant",
+                  OC_STR_ARG(name));
+    if (bad->kind == OC_EXPR_CALL) {
+        oc_sema_note(ctx, bad->span,
+                     "function calls run at run time; write 'comptime' before the call to evaluate it "
+                     "at compile time, or use 'let' for a value computed at run time");
+    } else if (bad->kind == OC_EXPR_BINARY || bad->kind == OC_EXPR_UNARY) {
+        oc_sema_note(ctx, bad->span,
+                     "checked integer arithmetic in a constant must have constant operands, so that "
+                     "it can be evaluated (and overflow reported) at compile time");
+    } else {
+        oc_sema_note(ctx, bad->span, "use 'let' for a value computed at run time");
+    }
+    return false;
 }

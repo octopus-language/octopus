@@ -495,6 +495,43 @@ static uint64_t align_up_u64(uint64_t val, uint64_t align) {
     return val + (align - rem);
 }
 
+/* A struct or enum stored by value in `t` whose members are not resolved yet, if any.
+ * Bounded depth: a by-value cycle is reported separately as an infinitely sized type. */
+static OcType *pending_member_layout(OcType *t, unsigned depth) {
+    if (t == NULL || depth > 64u) return NULL;
+    switch (t->kind) {
+        case OC_TY_STRUCT:
+            if (!t->as.struct_info->members_ready) return t;
+            for (size_t i = 0; i < t->as.struct_info->field_count; i++) {
+                OcType *p = pending_member_layout(t->as.struct_info->fields[i].type, depth + 1u);
+                if (p != NULL) return p;
+            }
+            return NULL;
+        case OC_TY_ENUM:
+            if (!t->as.enum_info->members_ready) return t;
+            for (size_t i = 0; i < t->as.enum_info->variant_count; i++) {
+                const OcEnumVariantInfo *v = &t->as.enum_info->variants[i];
+                for (size_t k = 0; k < v->payload_count; k++) {
+                    OcType *p = pending_member_layout(v->payload_types[k], depth + 1u);
+                    if (p != NULL) return p;
+                }
+            }
+            return NULL;
+        case OC_TY_ARRAY:
+            return pending_member_layout(t->as.array.elem, depth + 1u);
+        case OC_TY_OPTIONAL:
+            return pending_member_layout(t->as.optional.inner, depth + 1u);
+        case OC_TY_ERROR_UNION:
+            return pending_member_layout(t->as.error_union.ok_type, depth + 1u);
+        default:
+            return NULL;
+    }
+}
+
+OcType *oc_type_pending_member_layout(OcType *t) {
+    return pending_member_layout(t, 0u);
+}
+
 bool oc_type_layout(OcType *t, uint64_t *out_size, uint64_t *out_align) {
     if (t == NULL) return false;
 
@@ -503,6 +540,9 @@ bool oc_type_layout(OcType *t, uint64_t *out_size, uint64_t *out_align) {
 
     switch (t->kind) {
         case OC_TY_ERROR:
+            /* Already reported: lay it out as empty so dependent layouts don't cascade errors */
+            size = 0; align = 1; break;
+
         case OC_TY_UNTYPED_INT:
         case OC_TY_UNTYPED_FLOAT:
         case OC_TY_NULL:
@@ -585,6 +625,9 @@ bool oc_type_layout(OcType *t, uint64_t *out_size, uint64_t *out_align) {
 
         case OC_TY_STRUCT: {
             OcStructInfo *si = t->as.struct_info;
+            if (!si->members_ready) {
+                return false; /* not cached: the layout is computed once the fields exist */
+            }
             if (si->layout_state == OC_LAYOUT_DONE) {
                 size = si->size;
                 align = si->align;
@@ -631,6 +674,9 @@ bool oc_type_layout(OcType *t, uint64_t *out_size, uint64_t *out_align) {
 
         case OC_TY_ENUM: {
             OcEnumInfo *ei = t->as.enum_info;
+            if (!ei->members_ready) {
+                return false;
+            }
             if (ei->layout_state == OC_LAYOUT_DONE) {
                 size = ei->size;
                 align = ei->align;

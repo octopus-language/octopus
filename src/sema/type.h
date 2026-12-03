@@ -102,6 +102,7 @@ typedef struct {
     size_t field_count;
     OcMethodInfo *methods;
     size_t method_count;
+    bool members_ready;      /* Fields resolved; layout is unknown until then */
     OcLayoutState layout_state;
     uint64_t size;
     uint64_t align;
@@ -130,6 +131,7 @@ typedef struct {
     OcEnumVariantInfo *variants;
     size_t variant_count;
     bool has_payloads;
+    bool members_ready;      /* Variants resolved; layout is unknown until then */
     OcLayoutState layout_state;
     uint64_t size;
     uint64_t align;
@@ -278,6 +280,7 @@ OcIntEvalStatus oc_int_eval(const OcType *t, OcIntOp op, uint64_t a, uint64_t b,
 
 /* Computes byte size and alignment (64-bit target). Returns false on cycle or unsized type. */
 bool oc_type_layout(OcType *t, uint64_t *out_size, uint64_t *out_align);
+OcType *oc_type_pending_member_layout(OcType *t);
 
 /* Returns true if type is or transitively contains pointers/slices that could hold stack addresses. */
 bool oc_type_can_hold_ref(const OcType *t);

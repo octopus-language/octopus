@@ -493,7 +493,7 @@ static void test_generics_safety_and_diagnostics(OcTestCtx *ctx) {
         "    let p = max_val(Point { x: 1, y: 2 }, Point { x: 3, y: 4 })\n"
         "    return p.x\n"
         "}\n",
-        "mismatched types in comparison",
+        "operator '>' is not defined for struct 'Point'",
         "in instantiation of 'max_val[Point]' requested here"));
 
     /* Reserved `: Constraint` syntax rejected cleanly in v1 */

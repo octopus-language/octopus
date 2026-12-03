@@ -57,6 +57,17 @@ typedef struct {
     OcLoopTarget *loops;
     size_t loop_count;
     size_t loop_cap;
+
+    /* Top-level constants without a scalar value (arrays, structs, floats, ...) are built once
+     * per function, in a chain of blocks that runs on entry, and then read from their slot */
+    const OcSymbol **const_syms;
+    OcSlotId *const_slots;
+    size_t const_count;
+    size_t const_cap;
+    OcBlockId const_init_head;
+    OcBlockId const_init_tail;
+
+    bool lowering_root; /* Lowering the root module (whose `main` is the program entry) */
 } OcLowerCtx;
 
 /* --- Scope & Variable Table --- */
@@ -148,6 +159,8 @@ static void lower_pop_loop(OcLowerCtx *c) {
 static void lower_stmt(OcLowerCtx *c, const OcStmt *stmt);
 static OcValId lower_expr(OcLowerCtx *c, const OcExpr *expr);
 static OcValId lower_lvalue_addr(OcLowerCtx *c, const OcExpr *expr, const OcType **out_elem_ty);
+static const OcSymbol *aggregate_const_sym(const OcLowerCtx *c, const OcExpr *expr);
+static OcSlotId const_slot(OcLowerCtx *c, const OcSymbol *sym);
 static OcValId emit_call_inst(OcLowerCtx *c, OcStr callee_name, const OcType *ret_ty,
                               const OcValId *args, size_t arg_count);
 
@@ -260,6 +273,14 @@ static OcValId emit_cast_if_needed(OcLowerCtx *c, OcValId val, const OcType *dst
 static OcValId lower_expr_as(OcLowerCtx *c, const OcExpr *expr, const OcType *dst) {
     if (dst != NULL && dst->kind == OC_TY_SLICE && expr != NULL) {
         const OcType *et = expr_type(c, expr);
+        const OcSymbol *csym = et->kind == OC_TY_ARRAY ? aggregate_const_sym(c, expr) : NULL;
+        if (csym != NULL) {
+            const OcType *many_ty = oc_type_many_ptr((OcTypeTable *)c->types,
+                                                     dst->as.ptr.elem, dst->as.ptr.is_mut);
+            OcValId ptr = oc_ir_emit_slot_addr(c->fn, c->cur_bb, many_ty, const_slot(c, csym));
+            OcValId len = oc_ir_emit_const_int(c->fn, c->cur_bb, c->types->ty_usize, et->as.array.len);
+            return oc_ir_emit_binary(c->fn, c->cur_bb, OC_IR_SLICE_MAKE, dst, ptr, len);
+        }
         if (et->kind == OC_TY_ARRAY && expr->kind == OC_EXPR_IDENT) {
             const OcLowerVar *v = lower_find_var(c, expr->as.ident.name);
             if (v != NULL) {
@@ -274,6 +295,122 @@ static OcValId lower_expr_as(OcLowerCtx *c, const OcExpr *expr, const OcType *ds
     }
     OcValId v = lower_expr(c, expr);
     return emit_cast_if_needed(c, v, dst);
+}
+
+/* --- Top-Level Constants --- */
+
+/* The top-level constant without a folded scalar value that `expr` (an identifier or a
+ * module member) names, if any. Local `const` bindings are ordinary local slots. */
+static const OcSymbol *aggregate_const_sym(const OcLowerCtx *c, const OcExpr *expr) {
+    if (expr == NULL || (expr->kind != OC_EXPR_IDENT && expr->kind != OC_EXPR_FIELD)) return NULL;
+    const OcSymbol *sym = oc_sema_expr_symbol(c->sema, expr);
+    if (sym == NULL || sym->kind != OC_SYM_CONST || sym->const_val.kind != OC_CONST_NONE) return NULL;
+    if (sym->item_decl == NULL || sym->item_decl->kind != OC_ITEM_CONST ||
+        sym->item_decl->as.const_decl.value == NULL || sym->type == NULL) {
+        return NULL;
+    }
+    return sym;
+}
+
+/* Slot holding the value of constant `sym` in the current function, built on first use */
+static OcSlotId const_slot(OcLowerCtx *c, const OcSymbol *sym) {
+    for (size_t i = 0; i < c->const_count; i++) {
+        if (c->const_syms[i] == sym) return c->const_slots[i];
+    }
+    if (c->const_count >= c->const_cap) {
+        size_t nc = c->const_cap == 0 ? 8u : c->const_cap * 2u;
+        const OcSymbol **ns = (const OcSymbol **)realloc((void *)c->const_syms, nc * sizeof(*ns));
+        OcSlotId *nsl = (OcSlotId *)realloc(c->const_slots, nc * sizeof(*nsl));
+        OC_ASSERT(ns != NULL && nsl != NULL);
+        c->const_syms = ns;
+        c->const_slots = nsl;
+        c->const_cap = nc;
+    }
+    OcSlotId slot = oc_ir_slot_new(c->fn, sym->name, sym->type);
+
+    if (c->const_init_tail == OC_BLOCK_INVALID) {
+        c->const_init_head = oc_ir_block_new(c->fn, OC_STR_LIT("const.init"));
+        c->const_init_tail = c->const_init_head;
+    }
+    /* Lower the initializer in the init chain. It refers only to constants and functions, so
+     * the function's locals are hidden; a nested constant extends the same chain. */
+    bool nested = (c->cur_bb == c->const_init_tail);
+    OcBlockId saved_bb = c->cur_bb;
+    size_t saved_vars = c->var_count;
+    c->cur_bb = c->const_init_tail;
+    c->var_count = 0;
+    OcValId v = lower_expr_as(c, sym->item_decl->as.const_decl.value, sym->type);
+    if (v != OC_VAL_INVALID) {
+        oc_ir_emit_slot_store(c->fn, c->cur_bb, slot, v);
+    }
+    c->const_init_tail = c->cur_bb;
+    c->var_count = saved_vars;
+    c->cur_bb = nested ? c->const_init_tail : saved_bb;
+
+    c->const_syms[c->const_count] = sym;
+    c->const_slots[c->const_count] = slot;
+    c->const_count++;
+    return slot;
+}
+
+static OcValId load_const(OcLowerCtx *c, const OcSymbol *sym) {
+    OcSlotId slot = const_slot(c, sym);
+    return oc_ir_emit_slot_load(c->fn, c->cur_bb, sym->type, slot);
+}
+
+static OcValId const_addr(OcLowerCtx *c, const OcSymbol *sym) {
+    OcSlotId slot = const_slot(c, sym);
+    const OcType *pty = oc_type_ptr((OcTypeTable *)c->types, (OcType *)sym->type, true);
+    return oc_ir_emit_slot_addr(c->fn, c->cur_bb, pty, slot);
+}
+
+/* Runs the constant-initialization chain (if any) between the entry block's own code
+ * (parameter stores) and the rest of the function: entry -> const.init... -> entry.body */
+static void splice_const_init(OcLowerCtx *c, OcBlockId entry) {
+    if (c->const_init_head == OC_BLOCK_INVALID) return;
+    OcIrFn *fn = c->fn;
+    OcBlockId body = oc_ir_block_new(fn, OC_STR_LIT("entry.body"));
+    OcIrBlock *eb = &fn->blocks[entry];
+    OcIrBlock *bb = &fn->blocks[body];
+    bb->insts = eb->insts;
+    bb->inst_count = eb->inst_count;
+    bb->inst_cap = eb->inst_cap;
+    eb->insts = NULL;
+    eb->inst_count = 0;
+    eb->inst_cap = 0;
+    for (size_t v = 0; v < fn->val_count; v++) {
+        if (fn->values[v].def_kind == OC_VAL_INST && fn->values[v].def_block == entry) {
+            fn->values[v].def_block = body;
+        }
+    }
+    oc_ir_emit_br(fn, entry, c->const_init_head, NULL, 0);
+    oc_ir_emit_br(fn, c->const_init_tail, body, NULL, 0);
+}
+
+/* Error-set variant value: its 1-based index within the set */
+static OcValId emit_error_value(OcLowerCtx *c, const OcType *set_ty, OcStr variant) {
+    uint32_t tag = 0;
+    const OcErrorSetInfo *ei = set_ty->as.error_set_info;
+    for (size_t i = 0; i < ei->variant_count; i++) {
+        if (oc_str_eq(ei->variants[i].name, variant)) {
+            tag = (uint32_t)(i + 1u);
+            break;
+        }
+    }
+    OcValId res = oc_ir_val_new(c->fn, set_ty, OC_VAL_INST, c->cur_bb, 0);
+    OcIrInst inst;
+    memset(&inst, 0, sizeof(inst));
+    inst.op = OC_IR_ERR_FAIL;
+    inst.result = res;
+    inst.type = set_ty;
+    inst.op0 = OC_VAL_INVALID;
+    inst.op1 = OC_VAL_INVALID;
+    inst.slot = OC_SLOT_INVALID;
+    inst.field_idx = tag;
+    inst.br_true.target = OC_BLOCK_INVALID;
+    inst.br_false.target = OC_BLOCK_INVALID;
+    oc_ir_block_append(c->fn, c->cur_bb, inst);
+    return res;
 }
 
 /* --- Lvalue Address Lowering --- */
@@ -293,6 +430,12 @@ static OcValId lower_lvalue_addr(OcLowerCtx *c, const OcExpr *expr, const OcType
         const OcType *pty = oc_type_ptr((OcTypeTable *)c->types, (OcType *)c->cur_self_type, false);
         if (out_elem_ty != NULL) *out_elem_ty = c->cur_self_type;
         return oc_ir_emit_slot_addr(c->fn, c->cur_bb, pty, c->cur_self_slot);
+    }
+
+    const OcSymbol *csym = aggregate_const_sym(c, expr);
+    if (csym != NULL) {
+        if (out_elem_ty != NULL) *out_elem_ty = csym->type;
+        return const_addr(c, csym);
     }
 
     if (expr->kind == OC_EXPR_IDENT) {
@@ -827,6 +970,10 @@ static OcValId lower_expr(OcLowerCtx *c, const OcExpr *expr) {
         }
 
         case OC_EXPR_IDENT: {
+            const OcSymbol *csym = aggregate_const_sym(c, expr);
+            if (csym != NULL) {
+                return load_const(c, csym);
+            }
             const OcLowerVar *lv = lower_find_var(c, expr->as.ident.name);
             if (lv != NULL) {
                 OcValId loaded = oc_ir_emit_slot_load(c->fn, c->cur_bb, lv->type, lv->slot);
@@ -993,6 +1140,10 @@ static OcValId lower_expr(OcLowerCtx *c, const OcExpr *expr) {
 
             if (tsym != NULL && tsym->kind == OC_SYM_IMPORT) {
                 const OcSymbol *msym = oc_sema_expr_symbol(c->sema, expr);
+                const OcSymbol *csym = aggregate_const_sym(c, expr);
+                if (csym != NULL) {
+                    return load_const(c, csym);
+                }
                 if (msym != NULL) {
                     if (msym->kind == OC_SYM_CONST && msym->const_val.kind == OC_CONST_INT) {
                         uint64_t v = msym->const_val.is_negative
@@ -1036,28 +1187,7 @@ static OcValId lower_expr(OcLowerCtx *c, const OcExpr *expr) {
                     return res;
                 }
                 if (tty->kind == OC_TY_ERROR_SET) {
-                    uint32_t tag = 0;
-                    const OcErrorSetInfo *ei = tty->as.error_set_info;
-                    for (size_t i = 0; i < ei->variant_count; i++) {
-                        if (oc_str_eq(ei->variants[i].name, fname)) {
-                            tag = (uint32_t)(i + 1u);
-                            break;
-                        }
-                    }
-                    OcValId res = oc_ir_val_new(c->fn, tty, OC_VAL_INST, c->cur_bb, 0);
-                    OcIrInst inst;
-                    memset(&inst, 0, sizeof(inst));
-                    inst.op = OC_IR_ERR_FAIL;
-                    inst.result = res;
-                    inst.type = tty;
-                    inst.op0 = OC_VAL_INVALID;
-                    inst.op1 = OC_VAL_INVALID;
-                    inst.slot = OC_SLOT_INVALID;
-                    inst.field_idx = tag;
-                    inst.br_true.target = OC_BLOCK_INVALID;
-                    inst.br_false.target = OC_BLOCK_INVALID;
-                    oc_ir_block_append(c->fn, c->cur_bb, inst);
-                    return res;
+                    return emit_error_value(c, tty, fname);
                 }
             }
 
@@ -1549,6 +1679,11 @@ static void lower_match_stmt(OcLowerCtx *c, const OcStmt *stmt) {
                                                             c->types->ty_u32, tag_v);
                 cond = oc_ir_emit_binary(c->fn, c->cur_bb, OC_IR_CMP_EQ,
                                          c->types->ty_bool, tag, expected_tag);
+            } else if (pat->kind == OC_PAT_PATH && sty->kind == OC_TY_ERROR_SET) {
+                OcIdent vname = pat->as.path.segments[pat->as.path.segment_count - 1u];
+                OcValId expected_err = emit_error_value(c, sty, vname.name);
+                cond = oc_ir_emit_binary(c->fn, c->cur_bb, OC_IR_CMP_EQ,
+                                         c->types->ty_bool, subj, expected_err);
             } else {
                 cond = oc_ir_emit_const_bool(c->fn, c->cur_bb, c->types->ty_bool, true);
             }
@@ -1979,7 +2114,14 @@ static void lower_fn_item(OcLowerCtx *c, const OcItem *item, const OcStructInfo 
     if (fty == NULL || fty->kind != OC_TY_FN) return;
 
     OcStr fn_name = item->as.fn_decl.name.name;
-    if (owner_struct != NULL) {
+    /* `fn main()` returns nothing, but the C runtime reads an exit status: lower the body
+     * under another name and add a `main` that calls it and returns 0 */
+    bool void_main = c->lowering_root && owner_struct == NULL && item->kind == OC_ITEM_FN &&
+                     oc_str_eq_cstr(fn_name, "main") && fty->as.fn_type.param_count == 0u &&
+                     fty->as.fn_type.ret_type->kind == OC_TY_VOID;
+    if (void_main) {
+        fn_name = OC_STR_LIT("__oc_main_void");
+    } else if (owner_struct != NULL) {
         fn_name = make_method_symbol_name(&c->ir->arena, owner_struct->module_prefix,
                                           struct_mangled_name(owner_struct), fn_name);
     } else if (item->kind != OC_ITEM_EXTERN_FN) {
@@ -2048,6 +2190,9 @@ static void lower_fn_item(OcLowerCtx *c, const OcItem *item, const OcStructInfo 
     c->defer_count = 0;
     c->loop_count = 0;
     c->scope_depth = 1u;
+    c->const_count = 0;
+    c->const_init_head = OC_BLOCK_INVALID;
+    c->const_init_tail = OC_BLOCK_INVALID;
 
     OcBlockId entry = oc_ir_block_new(fn, OC_STR_LIT("entry"));
     c->cur_bb = entry;
@@ -2093,10 +2238,27 @@ static void lower_fn_item(OcLowerCtx *c, const OcItem *item, const OcStructInfo 
         }
     }
 
+    splice_const_init(c, entry);
+    c->const_count = 0;
+    c->const_init_head = OC_BLOCK_INVALID;
+    c->const_init_tail = OC_BLOCK_INVALID;
+
     c->var_count = 0;
     c->defer_count = 0;
     c->loop_count = 0;
     c->scope_depth = 0;
+
+    if (void_main) {
+        OcIrFn *wrapper = oc_ir_fn_new(c->ir, OC_STR_LIT("main"), NULL, 0u, c->types->ty_i32,
+                                       false, OC_STR_LIT(""));
+        wrapper->source = c->cur_source;
+        OcBlockId wentry = oc_ir_block_new(wrapper, OC_STR_LIT("entry"));
+        c->fn = wrapper;
+        c->cur_bb = wentry;
+        emit_call_inst(c, fn_name, c->types->ty_void, NULL, 0u);
+        oc_ir_emit_ret(wrapper, wentry, oc_ir_emit_const_int(wrapper, wentry, c->types->ty_i32, 0u));
+        c->fn = fn;
+    }
 }
 
 static void lower_ast_items(OcLowerCtx *ctx, const OcModule *ast_mod,
@@ -2147,12 +2309,16 @@ bool oc_ir_lower_module(const OcModule *ast_mod, const OcSemaResult *sema,
     ctx.ir = out_ir;
     ctx.cur_source = ast_mod->source;
 
+    ctx.lowering_root = true;
     lower_ast_items(&ctx, ast_mod, sema->module_scope, OC_STR_LIT(""));
+    ctx.lowering_root = false;
     lower_instantiated_fns(&ctx, sema);
 
     free(ctx.vars);
     free(ctx.defers);
     free(ctx.loops);
+    free((void *)ctx.const_syms);
+    free(ctx.const_slots);
 
     return oc_ir_verify_module(out_ir, diag);
 }
@@ -2175,14 +2341,18 @@ bool oc_ir_lower_program(const OcProgram *prog, const OcSemaResult *sema,
             ? sema->module_scopes[m]
             : sema->module_scope;
         ctx.cur_source = prog->modules[m].source;
+        ctx.lowering_root = (m == prog->root_index);
         lower_ast_items(&ctx, &prog->modules[m].ast, ms,
                         oc_str_from_cstr(prog->modules[m].symbol_prefix));
     }
+    ctx.lowering_root = false;
     lower_instantiated_fns(&ctx, sema);
 
     free(ctx.vars);
     free(ctx.defers);
     free(ctx.loops);
+    free((void *)ctx.const_syms);
+    free(ctx.const_slots);
 
     return oc_ir_verify_module(out_ir, diag);
 }

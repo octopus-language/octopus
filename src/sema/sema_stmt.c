@@ -160,6 +160,10 @@ OcRefOrigin oc_origin_merge(OcSemaCtx *ctx, OcRefOrigin a, OcRefOrigin b) {
     if (a.is_local && a.local != r.local) la = oc_loans_add(ctx, la, a.local, true, true, a.has_field, a.field_name, a.local->span);
     if (b.is_local && b.local != r.local) lb = oc_loans_add(ctx, lb, b.local, true, true, b.has_field, b.field_name, b.local->span);
     r.loans = oc_loans_merge(ctx, la, lb);
+    if (!r.is_temp && (a.is_temp || b.is_temp)) {
+        r.is_temp = true;
+        r.temp_span = a.is_temp ? a.temp_span : b.temp_span;
+    }
     return r;
 }
 
@@ -397,8 +401,20 @@ static bool root_outlives_function(const OcSymbol *root) {
             root->type->kind == OC_TY_MANY_PTR || root->type->kind == OC_TY_STR);
 }
 
+static void report_temp_escape(OcSemaCtx *ctx, OcRefOrigin origin, OcSpan span, const char *how) {
+    oc_sema_error(ctx, span, "reference to a temporary array %s", how);
+    oc_sema_note(ctx, origin.temp_span,
+                 "this array value is stored in a temporary that becomes invalid when function '"
+                 OC_STR_FMT "' returns; copy it into storage that outlives the function",
+                 OC_STR_ARG(ctx->current_fn_name));
+}
+
 void oc_sema_check_escape_return(OcSemaCtx *ctx, OcRefOrigin origin, OcSpan span) {
     if (ctx->unsafe_depth > 0u) return;
+    if (origin.is_temp) {
+        report_temp_escape(ctx, origin, span, "escapes the function");
+        return;
+    }
     if (!origin.is_local || origin.local == NULL) {
         for (const OcLoan *l = origin.loans; l != NULL; l = l->next) {
             const OcSymbol *root = loan_root(ctx, l);
@@ -434,6 +450,10 @@ void oc_sema_check_escape_return(OcSemaCtx *ctx, OcRefOrigin origin, OcSpan span
 void oc_sema_check_escape_assign(OcSemaCtx *ctx, uint32_t target_depth, const OcSymbol *target_sym,
                                  bool target_through_deref, OcRefOrigin rhs_origin, OcSpan span) {
     if (ctx->unsafe_depth > 0u) return;
+    if (target_through_deref && rhs_origin.is_temp) {
+        report_temp_escape(ctx, rhs_origin, span, "escapes through pointer or slice assignment");
+        return;
+    }
     if (!rhs_origin.is_local || rhs_origin.local == NULL) {
         for (const OcLoan *l = rhs_origin.loans; l != NULL; l = l->next) {
             const OcSymbol *root = loan_root(ctx, l);
@@ -738,6 +758,8 @@ static void check_binding_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
     sym->is_resolved = true;
     if (is_const && has_init && init_info.is_const) {
         sym->const_val = init_info.const_val;
+    } else if (is_const && has_init && !oc_type_is_error(final_ty)) {
+        oc_sema_check_const_initializer(ctx, stmt->as.binding.init, name.name);
     }
 
     oc_scope_insert(ctx->scope, sym);
@@ -1214,10 +1236,12 @@ static void check_match_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
     size_t enum_vcount = 0;
     if (!oc_type_is_error(sty) && sty->kind == OC_TY_ENUM) {
         enum_vcount = sty->as.enum_info->variant_count;
-        if (enum_vcount > 0) {
-            enum_covered = (bool *)calloc(enum_vcount, sizeof(bool));
-            OC_ASSERT(enum_covered != NULL);
-        }
+    } else if (!oc_type_is_error(sty) && sty->kind == OC_TY_ERROR_SET) {
+        enum_vcount = sty->as.error_set_info->variant_count; /* named error sets are closed */
+    }
+    if (enum_vcount > 0) {
+        enum_covered = (bool *)calloc(enum_vcount, sizeof(bool));
+        OC_ASSERT(enum_covered != NULL);
     }
 
     bool has_wildcard = false;
@@ -1367,10 +1391,31 @@ static void check_match_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
                     } else if (!oc_type_is_error(sty) && sty->kind == OC_TY_ERROR_SET) {
                         const OcErrorSetInfo *ei = sty->as.error_set_info;
                         OcIdent vname = pat->as.path.segments[sc - 1u];
-                        if (!oc_error_set_has_variant(ei, vname.name)) {
+                        if (sc >= 2u && !oc_str_eq(pat->as.path.segments[sc - 2u].name, ei->name)) {
+                            oc_sema_error(ctx, pat->as.path.segments[sc - 2u].span,
+                                          "pattern error set '" OC_STR_FMT "' does not match subject type '" OC_STR_FMT "'",
+                                          OC_STR_ARG(pat->as.path.segments[sc - 2u].name), OC_STR_ARG(ei->name));
+                        } else if (bc > 0u) {
+                            oc_sema_error(ctx, pat->span, "error set variants carry no payload to bind");
+                        }
+                        size_t vidx = ei->variant_count;
+                        for (size_t k = 0; k < ei->variant_count; k++) {
+                            if (oc_str_eq(ei->variants[k].name, vname.name)) {
+                                vidx = k;
+                                break;
+                            }
+                        }
+                        if (vidx == ei->variant_count) {
                             oc_sema_error(ctx, vname.span,
                                           "error set '" OC_STR_FMT "' has no variant '" OC_STR_FMT "'",
                                           OC_STR_ARG(ei->name), OC_STR_ARG(vname.name));
+                        } else if (enum_covered != NULL) {
+                            if (enum_covered[vidx]) {
+                                oc_sema_warning(ctx, pat->span,
+                                                "duplicate match arm for error '" OC_STR_FMT "." OC_STR_FMT "'",
+                                                OC_STR_ARG(ei->name), OC_STR_ARG(vname.name));
+                            }
+                            enum_covered[vidx] = true;
                         }
                     } else if (sc == 1u && bc == 0u) {
                         /* Catch-all variable binding pattern (e.g. `val => ...`) */
@@ -1441,6 +1486,28 @@ static void check_match_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
             if (miss_count > 0) {
                 oc_sema_error(ctx, stmt->span,
                               "non-exhaustive match on enum '" OC_STR_FMT "': missing %s",
+                              OC_STR_ARG(ei->name), oc_strbuf_cstr(&missing));
+            } else {
+                exhaustive = true;
+            }
+            oc_strbuf_free(&missing);
+        } else if (sty->kind == OC_TY_ERROR_SET && !has_wildcard) {
+            const OcErrorSetInfo *ei = sty->as.error_set_info;
+            OcStrBuf missing;
+            oc_strbuf_init(&missing);
+            size_t miss_count = 0;
+            for (size_t v = 0; v < enum_vcount; v++) {
+                if (!enum_covered[v]) {
+                    if (miss_count > 0) oc_strbuf_push_cstr(&missing, ", ");
+                    oc_strbuf_push_str(&missing, ei->name);
+                    oc_strbuf_push_char(&missing, '.');
+                    oc_strbuf_push_str(&missing, ei->variants[v].name);
+                    miss_count++;
+                }
+            }
+            if (miss_count > 0) {
+                oc_sema_error(ctx, stmt->span,
+                              "non-exhaustive match on error set '" OC_STR_FMT "': missing %s",
                               OC_STR_ARG(ei->name), oc_strbuf_cstr(&missing));
             } else {
                 exhaustive = true;

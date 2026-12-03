@@ -62,6 +62,7 @@ typedef struct {
     OcPtrMap expr_symbols;
     OcPtrMap expr_consts;
     OcPtrMap expr_const_strs;
+    OcPtrMap expr_folded;     /* Expressions folded to a constant value during checking */
     OcPtrMap item_types;
     OcPtrMap stmt_types;
 

@@ -357,6 +357,11 @@ int main(int argc, char **argv) {
             oc_x64_assemble_to_object(oc_strbuf_as_str(&asm_buf), opts.target, out_path, &diag);
             oc_diag_print_all(&diag, stderr);
             oc_strbuf_free(&out_path_buf);
+        } else if (!oc_ir_module_has_main(&ir)) {
+            oc_diag_report(&diag, OC_DIAG_ERROR, NULL, oc_span_make(0, 0),
+                           "no 'main' function in '%s': a program needs 'fn main()' or 'fn main() -> i32' "
+                           "(use -c to emit an object file without one)", opts.input_path);
+            oc_diag_print_all(&diag, stderr);
         } else {
             OcStrBuf out_path_buf;
             oc_strbuf_init(&out_path_buf);

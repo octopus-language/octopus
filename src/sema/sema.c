@@ -921,6 +921,7 @@ void oc_sema_populate_struct_members(OcSemaCtx *ctx, const OcItem *item, OcStruc
             };
         }
     }
+    info->members_ready = true;
 
     size_t mc = item->as.struct_decl.method_count;
     if (mc > 0) {
@@ -1009,47 +1010,105 @@ void oc_sema_populate_enum_variants(OcSemaCtx *ctx, const OcItem *item, OcEnumIn
             };
         }
     }
+    info->members_ready = true;
+}
+
+/* Checks a top-level constant's initializer in its module scope and records its type and value */
+static void resolve_const_item(OcSemaCtx *ctx, OcSymbol *sym) {
+    OcTypeTable *tt = &ctx->res->types;
+    const OcItem *item = sym->item_decl;
+    const OcExpr *value = item->as.const_decl.value;
+    OcScope *saved_scope = ctx->scope;
+    ctx->scope = ctx->cur_module_scope;
+    sym->is_resolving = true;
+
+    OcType *ann_ty = item->as.const_decl.type_ann != NULL
+        ? oc_sema_resolve_type(ctx, item->as.const_decl.type_ann)
+        : NULL;
+    OcExprInfo init_info = oc_sema_check_expr_rvalue(ctx, value, ann_ty);
+    OcType *final_ty = NULL;
+    if (ann_ty != NULL) {
+        oc_sema_check_coerce(ctx, value, &init_info, ann_ty, "constant declaration");
+        final_ty = ann_ty;
+    } else {
+        final_ty = oc_sema_default_type(ctx, init_info.type);
+        if (final_ty->kind == OC_TY_NULL) {
+            oc_sema_error(ctx, value->span,
+                          "cannot infer type of 'null' constant without an explicit optional type");
+            final_ty = tt->ty_error;
+        }
+    }
+
+    if (init_info.is_const) {
+        sym->const_val = init_info.const_val;
+    } else if (!oc_type_is_error(final_ty)) {
+        oc_sema_check_const_initializer(ctx, value, sym->name);
+    }
+    /* A self-referential cycle has already reported and marked the symbol */
+    if (sym->type == NULL || !oc_type_is_error(sym->type)) {
+        sym->type = final_ty;
+    }
+    sym->is_resolving = false;
+    sym->is_resolved = true;
+    oc_ptrmap_put(&ctx->res->item_types, &ctx->res->arena, item, sym->type);
+    ctx->scope = saved_scope;
+}
+
+void oc_sema_resolve_const_sym(OcSemaCtx *ctx, OcSymbol *sym) {
+    if (sym == NULL || sym->kind != OC_SYM_CONST || sym->is_resolved) return;
+    const OcItem *item = sym->item_decl;
+    if (item == NULL || item->kind != OC_ITEM_CONST || item->as.const_decl.value == NULL) return;
+    /* Constants of other modules were resolved when their module was analyzed */
+    if (!oc_str_eq(sym->module_prefix, ctx->cur_module_prefix)) return;
+    if (sym->is_resolving) {
+        oc_sema_error(ctx, item->as.const_decl.name.span,
+                      "constant '" OC_STR_FMT "' depends on its own value", OC_STR_ARG(sym->name));
+        sym->type = ctx->res->types.ty_error;
+        return;
+    }
+    /* `comptime` initializers may call functions, so they wait until signatures are known */
+    if (!ctx->comptime_consts_ready && item->as.const_decl.value->kind == OC_EXPR_COMPTIME) return;
+    resolve_const_item(ctx, sym);
+}
+
+/* The root module's `main` is the program entry point: `fn main()` or `fn main() -> i32` */
+static void check_main_decl(OcSemaCtx *ctx) {
+    if (ctx->prog != NULL && ctx->cur_mod_index != ctx->prog->root_index) return;
+    for (size_t i = 0; i < ctx->mod->item_count; i++) {
+        const OcItem *item = ctx->mod->items[i];
+        if ((item->kind != OC_ITEM_FN && item->kind != OC_ITEM_EXTERN_FN) ||
+            !oc_str_eq_cstr(item->as.fn_decl.name.name, "main")) {
+            continue;
+        }
+        OcSpan span = item->as.fn_decl.name.span;
+        if (item->kind == OC_ITEM_EXTERN_FN) {
+            oc_sema_error(ctx, span, "the program entry point 'main' cannot be an 'extern' declaration");
+            continue;
+        }
+        if (item->as.fn_decl.generic_param_count > 0) {
+            oc_sema_error(ctx, span, "the program entry point 'main' cannot have generic parameters");
+            continue;
+        }
+        if (item->as.fn_decl.param_count > 0) {
+            oc_sema_error(ctx, item->as.fn_decl.params[0].name.span,
+                          "the program entry point 'main' takes no parameters");
+            oc_sema_note(ctx, span, "declare it as 'fn main()' or 'fn main() -> i32'");
+        }
+        const OcType *fty = oc_sema_item_type(ctx->res, item);
+        if (fty == NULL || fty->kind != OC_TY_FN) continue;
+        const OcType *ret = fty->as.fn_type.ret_type;
+        if (ret != NULL && !oc_type_is_error(ret) && ret->kind != OC_TY_VOID && ret->kind != OC_TY_I32) {
+            oc_sema_error(ctx, span,
+                          "the program entry point 'main' must return 'i32' (the exit status) or nothing, not '%s'",
+                          oc_type_to_cstr(&ctx->res->arena, ret));
+        }
+    }
 }
 
 static void pass2_resolve_signatures(OcSemaCtx *ctx) {
     OcArena *arena = &ctx->res->arena;
-    OcTypeTable *tt = &ctx->res->types;
 
-    /* 2a: Resolve non-comptime top-level constants first so array lengths & @align can use them */
-    for (size_t i = 0; i < ctx->mod->item_count; i++) {
-        const OcItem *item = ctx->mod->items[i];
-        if (item->kind != OC_ITEM_CONST) continue;
-        if (item->as.const_decl.value != NULL && item->as.const_decl.value->kind == OC_EXPR_COMPTIME) {
-            continue;
-        }
-        OcSymbol *sym = oc_scope_lookup_local(ctx->cur_module_scope, item->as.const_decl.name.name);
-        if (sym == NULL || sym->item_decl != item) continue;
-
-        OcType *ann_ty = item->as.const_decl.type_ann != NULL
-            ? oc_sema_resolve_type(ctx, item->as.const_decl.type_ann)
-            : NULL;
-
-        OcExprInfo init_info = oc_sema_check_expr_rvalue(ctx, item->as.const_decl.value, ann_ty);
-        if (ann_ty != NULL) {
-            oc_sema_check_coerce(ctx, item->as.const_decl.value, &init_info, ann_ty, "constant declaration");
-            sym->type = ann_ty;
-        } else {
-            sym->type = oc_sema_default_type(ctx, init_info.type);
-            if (sym->type->kind == OC_TY_NULL) {
-                oc_sema_error(ctx, item->as.const_decl.value->span,
-                              "cannot infer type of 'null' constant without an explicit optional type");
-                sym->type = tt->ty_error;
-            }
-        }
-
-        if (init_info.is_const) {
-            sym->const_val = init_info.const_val;
-        }
-        sym->is_resolved = true;
-        oc_ptrmap_put(&ctx->res->item_types, arena, item, sym->type);
-    }
-
-    /* 2b: Resolve type aliases */
+    /* 2a: Resolve type aliases */
     for (size_t i = 0; i < ctx->mod->item_count; i++) {
         const OcItem *item = ctx->mod->items[i];
         if (item->kind != OC_ITEM_TYPE_ALIAS) continue;
@@ -1059,7 +1118,7 @@ static void pass2_resolve_signatures(OcSemaCtx *ctx) {
         oc_ptrmap_put(&ctx->res->item_types, arena, item, resolved);
     }
 
-    /* 2c: Resolve structs (fields + method signatures), enums, and functions */
+    /* 2b: Resolve structs (fields + method signatures), enums, and functions */
     for (size_t i = 0; i < ctx->mod->item_count; i++) {
         const OcItem *item = ctx->mod->items[i];
         switch (item->kind) {
@@ -1097,7 +1156,7 @@ static void pass2_resolve_signatures(OcSemaCtx *ctx) {
         }
     }
 
-    /* 2d: Validate struct/enum layouts (catches infinite recursive value types!) */
+    /* 2c: Validate struct/enum layouts (catches infinite recursive value types!) */
     for (size_t i = 0; i < ctx->mod->item_count; i++) {
         const OcItem *item = ctx->mod->items[i];
         if (item->kind == OC_ITEM_STRUCT && item->as.struct_decl.generic_param_count == 0) {
@@ -1124,31 +1183,20 @@ static void pass2_resolve_signatures(OcSemaCtx *ctx) {
             }
         }
     }
-    /* 2e: Resolve deferred comptime top-level constants (after function & struct signatures are known) */
+    /* 2d: Resolve top-level constants in declaration order, after struct and enum members exist
+     * (so struct, enum and `sizeof` constants work). A constant needed earlier, such as an
+     * array length in a struct field or a constant declared later, is resolved on first use. */
+    ctx->comptime_consts_ready = true;
     for (size_t i = 0; i < ctx->mod->item_count; i++) {
         const OcItem *item = ctx->mod->items[i];
         if (item->kind != OC_ITEM_CONST) continue;
         OcSymbol *sym = oc_scope_lookup_local(ctx->cur_module_scope, item->as.const_decl.name.name);
-        if (sym == NULL || sym->item_decl != item || sym->is_resolved) continue;
-
-        OcType *ann_ty = item->as.const_decl.type_ann != NULL
-            ? oc_sema_resolve_type(ctx, item->as.const_decl.type_ann)
-            : NULL;
-
-        OcExprInfo init_info = oc_sema_check_expr_rvalue(ctx, item->as.const_decl.value, ann_ty);
-        if (ann_ty != NULL) {
-            oc_sema_check_coerce(ctx, item->as.const_decl.value, &init_info, ann_ty, "constant declaration");
-            sym->type = ann_ty;
-        } else {
-            sym->type = oc_sema_default_type(ctx, init_info.type);
-        }
-
-        if (init_info.is_const) {
-            sym->const_val = init_info.const_val;
-        }
-        sym->is_resolved = true;
-        oc_ptrmap_put(&ctx->res->item_types, arena, item, sym->type);
+        if (sym == NULL || sym->item_decl != item) continue;
+        oc_sema_resolve_const_sym(ctx, sym);
     }
+    ctx->comptime_consts_ready = false;
+
+    check_main_decl(ctx);
 }
 
 #define OC_BODY_IN_PROGRESS ((const void *)&oc_body_state_tags[0])
@@ -1235,6 +1283,7 @@ static void init_sema_result_base(OcSemaResult *out_result, const OcModule *root
     oc_ptrmap_init(&out_result->expr_symbols, &out_result->arena, 512u);
     oc_ptrmap_init(&out_result->expr_consts, &out_result->arena, 256u);
     oc_ptrmap_init(&out_result->expr_const_strs, &out_result->arena, 64u);
+    oc_ptrmap_init(&out_result->expr_folded, &out_result->arena, 256u);
     oc_ptrmap_init(&out_result->item_types, &out_result->arena, 128u);
     oc_ptrmap_init(&out_result->stmt_types, &out_result->arena, 256u);
 }

@@ -7,6 +7,8 @@ Generates paired Octopus (`.oct`) and C (`.c`) programs exercising:
 - IEEE 754 float ops (+ - * / unary -, comparisons with NaN/-0.0/Inf, casts)
 - Optionals (orelse), error unions (catch), enums + match, defer, bounds-checked indexing,
   arrays of structs, and intermediate prints.
+- Top-level constants: forward references, aggregates (arrays, structs, enum values) declared
+  before their types, derived constants, slices of constant arrays, and local constant arrays.
 
 The C reference mirrors Octopus runtime semantics: checked helpers flush stdout and exit 101
 on overflow, division by zero, MIN / -1, out-of-range shift, or out-of-bounds index.
@@ -47,6 +49,8 @@ class G:
         self.all_ffns = [] # float functions called from main
         self.pure = False
         self.uid = 0
+        self.kleaves = []  # integer constant reads usable as expression leaves
+        self.fkleaves = [] # float constant reads usable as expression leaves
 
     def lit_val(self):
         pool = [0, 1, 2, 3, 5, 7, 13, 100, self.hi, self.hi - 1, self.hi // 2]
@@ -65,6 +69,49 @@ class G:
         else:
             cv = f"(({self.ct})({v}{suf}))"
         return (f"({v} as {self.T})", cv, True)
+
+    def wrap(self, v):
+        v &= (1 << self.bits) - 1
+        if self.sgn and v >= (1 << (self.bits - 1)):
+            v -= 1 << self.bits
+        return v
+
+    def consts(self):
+        """Top-level constants: (octopus decls, C decls). Octopus decls go before the types they use."""
+        r, T, ct, F, fct = self.r, self.T, self.ct, self.F, self.fct
+        kb = self.lit_val()
+        px, py = self.lit_val(), self.lit_val()
+        kw = self.wrap(px + kb)
+        tv = [self.lit_val() for _ in range(8)]
+        kb_slot = r.randrange(8)
+        tv[kb_slot] = kb
+        ks = (self.lit_val(), self.lit_val())
+        fa, fb = self.flit(), self.flit()
+        fl = [self.flit() for _ in range(4)]
+        L = self.lit
+        tlits = [("KB" if i == kb_slot else L(v)[0]) for i, v in enumerate(tv)]
+        po = [f"const KA: {T} = KB",
+              f"const KW: {T} = KP.x +% KB",
+              f"const KP: Pt = Pt {{ x: {L(px)[0]}, y: {L(py)[0]} }}",
+              f"const KB: {T} = {L(kb)[0]}",
+              f"const KT: [8]{T} = [{', '.join(tlits)}]",
+              f"const KS: Sh = Sh.Two({L(ks[0])[0]}, {L(ks[1])[0]})",
+              f"const KF: FPt = FPt {{ a: {fa[0]}, b: {fb[0]} }}",
+              f"const KFA: [4]{F} = [{', '.join(x[0] for x in fl)}]"]
+        pc = [f"static const {ct} KA = {L(kb)[1]};",
+              f"static const {ct} KW = {L(kw)[1]};",
+              f"static const Pt KP = {{ {L(px)[1]}, {L(py)[1]} }};",
+              f"static const {ct} KB = {L(kb)[1]};",
+              f"static const {ct} KT[8] = {{ {', '.join(L(v)[1] for v in tv)} }};",
+              f"static const {fct} KFA[4] = {{ {', '.join(x[1] for x in fl)} }};",
+              f"static const FPt KF = {{ {fa[1]}, {fb[1]} }};"]
+        # KA and KB fold at compile time, so checked arithmetic on them is checked by the compiler
+        self.kleaves = [("KA", "KA", True), ("KB", "KB", True), ("KW", "KW"), ("KP.x", "KP.x"), ("KP.y", "KP.y"),
+                        ("shv(KS)", f"shv_two({L(ks[0])[1]}, {L(ks[1])[1]})")]
+        self.kleaves += [(f"KT[{i}]", f"KT[{i}]") for i in r.sample(range(8), 2)]
+        self.fkleaves = [("KF.a", "KF.a"), ("KF.b", "KF.b")]
+        self.fkleaves += [(f"KFA[{i}]", f"KFA[{i}]") for i in r.sample(range(4), 2)]
+        return po, pc
 
     def W(self, ac, op, bc):
         return f"(({self.ct})((uint64_t)({ac}) {op} (uint64_t)({bc})))"
@@ -128,8 +175,9 @@ class G:
         r, T, ct = self.r, self.T, self.ct
         if d > 3 or r.random() < 0.3:
             if vs and r.random() < 0.75:
-                o, c = r.choice(vs)
-                return (o, c, False)
+                v = r.choice(vs)
+                # a third element marks a folded constant, which behaves like a literal
+                return (v[0], v[1], len(v) > 2 and v[2])
             return self.lit()
         k = r.randrange(18)
         a = self.expr(vs, d + 1)
@@ -221,7 +269,7 @@ class G:
         defers = []
         muts = lambda: [v for v in local if v[0].startswith("v")]
         for _ in range(r.randrange(2, 6)):
-            k = r.randrange(12)
+            k = r.randrange(13)
             if k <= 1 or not muts():
                 self.uid += 1
                 name = f"v{self.uid}"
@@ -281,6 +329,17 @@ class G:
                 v = r.choice(muts())[0]
                 out.append(f"{p}defer show({v})")
                 defers.append(f"{p}show({v});")
+            elif k == 11:
+                v = r.choice(muts())[0]
+                if r.random() < 0.5:
+                    io_, ic = self.idx(self.expr(local), 8)
+                    out.append(f"{p}{v} = {v} +% KT[{io_}]")
+                    co.append(f"{p}{v} = " + self.W(v, "+", f"KT[chk_idx({ic}, 8)]") + ";")
+                else:
+                    lo = r.randrange(0, 9)
+                    hi = r.randrange(lo, 9)
+                    out.append(f"{p}{v} = {v} ^ sumk(KT[{lo}..{hi}])")
+                    co.append(f"{p}{v} = ({ct})({v} ^ sumk(KT + {lo}, {hi - lo}));")
             else:
                 v = r.choice(muts())[0]
                 e = self.expr(local)
@@ -303,7 +362,13 @@ class G:
         co = [f"static {ct} f{idx}({', '.join(ct + ' ' + p for p, _ in params)}) {{",
               f"    {ct} acc = 17;", f"    {ct} arr[8] = {{1, 2, 3, 4, 5, 6, 7, 8}};",
               "    Pt pts[2] = {{1, 2}, {3, 4}};"]
-        defers = self.block(params, 0, out, co, 1, top=True)
+        leaves = list(self.kleaves)
+        if self.r.random() < 0.4:
+            lk = self.lit()
+            out.append(f"    const LK: [2]{T} = [KB, {lk[0]}]")
+            co.append(f"    const {ct} LK[2] = {{KB, {lk[1]}}};")
+            leaves.append(("LK[1]", "LK[1]"))
+        defers = self.block(params + self.r.sample(leaves, 3), 0, out, co, 1, top=True)
         out.append(f"    return acc ^ pts[1].y ^ arr[3]\n}}")
         co.append(f"    {ct} r_ = ({ct})(acc ^ pts[1].y ^ arr[3]);")
         co += list(reversed(defers))
@@ -381,7 +446,7 @@ class G:
               f"    {fct} facc = ({fct})(1.5{suf});",
               f"    {fct} farr[4] = {{({fct})(0.0{suf}), ({fct})(-0.0{suf}), ({fct})(1.25{suf}), ({fct})(-2.5{suf})}};",
               f"    FPt fp = {{({fct})(0.5{suf}), ({fct})(-0.5{suf})}};"]
-        self.fblock(fparams, [("iv", "iv")], 0, out, co, 1)
+        self.fblock(fparams + self.r.sample(self.fkleaves, 2), [("iv", "iv")], 0, out, co, 1)
         out.append(f"    return (facc + fp.a) - (fp.b + farr[2])\n}}")
         co.append(f"    return ({fct})(({fct})(facc + fp.a) - ({fct})(fp.b + farr[2]));\n}}")
         if self.pure:
@@ -396,7 +461,8 @@ class G:
         pr_o = "io.println_u64(x as u64)" if T == "u64" else "io.println_i64(x as i64)"
         pr_c = 'printf("%llu\\n", (unsigned long long)x);' if T == "u64" else 'printf("%lld\\n", (long long)x);'
         mn = "INT64_MIN" if bits == 64 else f"INT{bits}_MIN"
-        po = ["import std.io",
+        kpo, kpc = self.consts()
+        po = ["import std.io"] + kpo + [
               f"struct Pt {{ x: {T}, y: {T} }}",
               f"struct FPt {{ a: {F}, b: {F} }}",
               "error E { Zero }",
@@ -413,7 +479,8 @@ class G:
               f"fn f2i(x: {F}) -> i32 {{\n    if x > (-100000.0 as {F}) and x < (100000.0 as {F}) {{ return x as i32 }}\n    return 0\n}}",
               f"fn show(x: {T}) {{ {pr_o} }}",
               f"fn fbits(x: {F}) -> u64 {{\n    if x != x {{ return {self.fnan} }}\n    let v: {F} = x\n    unsafe {{\n        let p: *{self.fbit_o} = (&v as *{F}) as *{self.fbit_o}\n        return p.* as u64\n    }}\n}}",
-              f"fn fshow(x: {F}) {{ io.println_u64(fbits(x)) }}"]
+              f"fn fshow(x: {F}) {{ io.println_u64(fbits(x)) }}",
+              f"fn sumk(xs: []{T}) -> {T} {{\n    var t: {T} = (0 as {T})\n    for x in xs {{ t = t +% x }}\n    return t\n}}"]
         sgn_checks = (f"if (b == -1) {{ if (a == {mn}) die(); return ({ct})0 - a; }}" if self.sgn else "")
         mod_checks = ("if (b == -1) return 0;" if self.sgn else "")
         pc = ["#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>",
@@ -439,7 +506,9 @@ class G:
               f"static int32_t f2i({fct} x) {{ if (x > ({fct})(-100000.0{suf}) && x < ({fct})(100000.0{suf})) return (int32_t)x; return 0; }}",
               f"static void show({ct} x) {{ {pr_c} }}",
               f"static uint64_t fbits({fct} x) {{ if (x != x) return {self.fnan}ULL; {self.fbit_c} b = 0; memcpy(&b, &x, sizeof(b)); return (uint64_t)b; }}",
-              f"static void fshow({fct} x) {{ printf(\"%llu\\n\", (unsigned long long)fbits(x)); }}"]
+              f"static void fshow({fct} x) {{ printf(\"%llu\\n\", (unsigned long long)fbits(x)); }}",
+              f"static {ct} sumk(const {ct} *xs, size_t n) {{ {ct} t = 0; for (size_t i = 0; i < n; i++) t = ({ct})((uint64_t)t + (uint64_t)xs[i]); return t; }}"]
+        pc[3:3] = kpc
         if not self.sgn:
             pc = [l.replace("(uint64_t)(int64_t)b", "(uint64_t)b") for l in pc]
         for i in range(self.r.randrange(2, 4)):
@@ -450,8 +519,9 @@ class G:
             o, c = self.func(i)
             po.append(o)
             pc.append(c)
-        mo = ["fn main() -> i32 {"]
-        mc = ["int main(void) {"]
+        mo = ["fn main() -> i32 {", "    show(sumk(KT))", "    show(KA ^ KW)", "    fshow(KF.a + KFA[3])"]
+        mc = ["int main(void) {", "    show(sumk(KT, 8));", f"    show(({ct})(KA ^ KW));",
+              f"    fshow(({fct})(KF.a + KFA[3]));"]
         for _ in range(4):
             name, n = self.r.choice(self.all_ffns)
             fargs = [self.flit() for _ in range(n)]

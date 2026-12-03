@@ -259,6 +259,8 @@ void oc_ir_emit_ret(OcIrFn *fn, OcBlockId bid, OcValId val);
 void oc_ir_emit_unreachable(OcIrFn *fn, OcBlockId bid);
 
 /* Queries */
+/* True if the module defines the program entry point `main` (a linked program needs one) */
+bool oc_ir_module_has_main(const OcIrModule *mod);
 bool oc_ir_op_is_terminator(OcIrOp op);
 bool oc_ir_op_has_side_effects(OcIrOp op);
 const char *oc_ir_op_name(OcIrOp op);
