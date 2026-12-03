@@ -14,8 +14,7 @@ pub fn write_u64(buf: *mut vec.ByteBuf, n: u64) -> bool {
     if n == 0 {
         return buf.push('0')
     }
-    var digits: [24]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                          0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    var digits: [24]u8 = [0; 24]
     var count: usize = 0
     var cur: u64 = n
     while cur > 0 {
@@ -53,7 +52,7 @@ pub fn write_hex(buf: *mut vec.ByteBuf, n: u64) -> bool {
         return buf.push('0')
     }
     let hex_chars: str = "0123456789abcdef"
-    var digits: [16]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    var digits: [16]u8 = [0; 16]
     var count: usize = 0
     var cur: u64 = n
     while cur > 0 {
@@ -73,8 +72,5 @@ pub fn write_hex(buf: *mut vec.ByteBuf, n: u64) -> bool {
 }
 
 pub fn write_bool(buf: *mut vec.ByteBuf, b: bool) -> bool {
-    if b {
-        return buf.push_str("true")
-    }
-    return buf.push_str("false")
+    return buf.push_str(if b { "true" } else { "false" })
 }

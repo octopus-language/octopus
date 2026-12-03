@@ -86,9 +86,25 @@ typedef struct {
     size_t cap;
 } OcNarrowList;
 
+/* Collects the values that an `if` / `match` / block / `loop` used as a value produces:
+ * the final expression of each branch, or each `break value` of a `loop` */
+typedef struct OcYield {
+    OcType *expected;     /* Type the context asks for (a hint; may be NULL) */
+    bool force_expected;  /* Every value must convert to `expected` (`catch` blocks) */
+    const char *what;     /* "'if' expression", "block", ... for diagnostics */
+    uint32_t scope_depth; /* Scope the construct is in: values must not borrow from deeper ones */
+    const OcExpr **exprs;
+    OcExprInfo *infos;
+    size_t count;
+    size_t cap;
+} OcYield;
+
 typedef struct {
     bool has_break;
     OcFlowState break_flow;
+    OcStr label;          /* Loop label, empty if none */
+    bool is_loop;         /* A `loop` (the only kind that can produce a value) */
+    OcYield *yield;       /* The `loop`'s values when it is used as a value, else NULL */
 } OcLoopTrack;
 
 #define OC_MAX_GENERIC_DEPTH 64u
@@ -279,6 +295,19 @@ OcExprInfo oc_sema_check_cond_with_narrowing(OcSemaCtx *ctx, const OcExpr *cond,
 
 /* Statement & function body checking (sema_stmt.c) */
 void oc_sema_check_stmt(OcSemaCtx *ctx, const OcStmt *stmt);
+/* Checks an `if` / `match` / `loop` / block / `unsafe` block used as a value */
+OcExprInfo oc_sema_check_value_stmt(OcSemaCtx *ctx, const OcStmt *stmt, OcType *expected);
+void oc_yield_init(OcYield *y, OcSemaCtx *ctx, OcType *expected, const char *what);
+void oc_yield_free(OcYield *y);
+/* Checks a block's statements in the current scope; with `y`, the last one produces a value */
+void oc_sema_check_block_stmts(OcSemaCtx *ctx, const OcStmt *block, OcYield *y);
+/* Settles the type of the collected values and converts each one to it */
+OcExprInfo oc_yield_finalize(OcSemaCtx *ctx, OcYield *y);
+/* `assert` / `@panic` message: a constant string, recorded for lowering */
+bool oc_sema_check_panic_message(OcSemaCtx *ctx, const OcExpr *msg);
+bool oc_sema_check_field_default_const(OcSemaCtx *ctx, const OcExpr *init, OcStr name);
+/* Struct field defaults (`name: T = value`): checked once the struct's members exist */
+void oc_sema_check_field_defaults(OcSemaCtx *ctx, const OcItem *item, OcStructInfo *info);
 void oc_sema_check_block(OcSemaCtx *ctx, const OcStmt *block, OcScopeKind scope_kind);
 void oc_sema_check_fn_body(OcSemaCtx *ctx, const OcItem *fn_item, OcType *fn_type,
                            OcStructInfo *owner_struct);

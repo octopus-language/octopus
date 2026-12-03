@@ -2107,12 +2107,33 @@ static OcExprInfo check_expr_impl(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
             /* Range slicing: `target[start..end]` */
             if (expr->as.index.index != NULL && expr->as.index.index->kind == OC_EXPR_RANGE) {
                 const OcExpr *rng = expr->as.index.index;
-                OcExprInfo ri = oc_sema_check_expr_rvalue(ctx, rng, NULL);
-                OC_UNUSED(ri);
+                if (rng->as.range.start != NULL && rng->as.range.end != NULL) {
+                    OcExprInfo ri = oc_sema_check_expr_rvalue(ctx, rng, NULL);
+                    OC_UNUSED(ri);
+                } else {
+                    /* `a[..]`, `a[i..]`, `a[..j]`: the missing bound is 0 or the length */
+                    const OcExpr *bounds[2] = { rng->as.range.start, rng->as.range.end };
+                    for (size_t b = 0; b < 2u; b++) {
+                        if (bounds[b] == NULL) continue;
+                        OcExprInfo bi = oc_sema_check_expr_rvalue(ctx, bounds[b], tt->ty_usize);
+                        if (!oc_type_is_error(bi.type) && !oc_type_is_int(bi.type)) {
+                            oc_sema_error(ctx, bounds[b]->span, "slice bounds must be integers, found '%s'",
+                                          oc_type_to_cstr(&ctx->res->arena, bi.type));
+                        } else if (bi.type->kind == OC_TY_UNTYPED_INT) {
+                            oc_sema_check_coerce(ctx, bounds[b], &bi, tt->ty_usize, "slice bound");
+                        }
+                    }
+                }
                 if (rng->as.range.inclusive) {
                     oc_sema_error(ctx, rng->span, "slice syntax requires half-open range 'start..end'");
                 }
                 if (oc_type_is_error(ti.type)) {
+                    info.type = tt->ty_error;
+                    break;
+                }
+                if (ti.type->kind == OC_TY_MANY_PTR && rng->as.range.end == NULL) {
+                    oc_sema_error(ctx, rng->span,
+                                  "a raw pointer has no length: slicing it needs an end, as in 'p[start..end]'");
                     info.type = tt->ty_error;
                     break;
                 }
@@ -2251,6 +2272,11 @@ static OcExprInfo check_expr_impl(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
         }
 
         case OC_EXPR_RANGE: {
+            if (expr->as.range.start == NULL || expr->as.range.end == NULL) {
+                oc_sema_error(ctx, expr->span, "a range needs both ends here; 'a..', '..b' and '..' are only for slicing");
+                info.type = tt->ty_error;
+                break;
+            }
             OcExprInfo si = oc_sema_check_expr_rvalue(ctx, expr->as.range.start, NULL);
             OcType *end_hint = oc_type_is_concrete_int(si.type) ? si.type : NULL;
             OcExprInfo ei = oc_sema_check_expr_rvalue(ctx, expr->as.range.end, end_hint);
@@ -2296,6 +2322,8 @@ static OcExprInfo check_expr_impl(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
                 if (elem_exp == NULL) {
                     oc_sema_error(ctx, expr->span, "cannot infer element type of empty array literal");
                     info.type = tt->ty_error;
+                } else if (expected->kind == OC_TY_SLICE) {
+                    info.type = expected; /* `[]` as a slice: empty, pointing at no storage */
                 } else {
                     info.type = oc_type_array(tt, elem_exp, 0u);
                 }
@@ -2391,7 +2419,7 @@ static OcExprInfo check_expr_impl(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
             }
 
             for (size_t f = 0; f < si->field_count; f++) {
-                if (!seen[f]) {
+                if (!seen[f] && si->fields[f].default_value == NULL) {
                     oc_sema_error(ctx, expr->span,
                                   "missing field '" OC_STR_FMT "' in initializer for struct '" OC_STR_FMT "'",
                                   OC_STR_ARG(si->fields[f].name), OC_STR_ARG(si->name));
@@ -2458,18 +2486,31 @@ static OcExprInfo check_expr_impl(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
 
             OcRefOrigin origin = li.origin;
             if (expr->as.catch_expr.handler_block != NULL) {
-                OcFlowState saved;
-                oc_flow_init(&saved);
-                oc_flow_copy(&saved, &ctx->flow);
+                /* The block runs only on error: its flow merges with the success path. With a
+                 * non-void value it yields the fallback value, like an `if` branch. */
+                OcFlowState ok_flow, merged;
+                oc_flow_init(&ok_flow);
+                oc_flow_init(&merged);
+                oc_flow_copy(&ok_flow, &ctx->flow);
 
-                oc_sema_check_block(ctx, expr->as.catch_expr.handler_block, OC_SCOPE_BLOCK);
-                if (!ctx->flow.terminated && ok_ty->kind != OC_TY_VOID) {
-                    oc_sema_error(ctx, expr->as.catch_expr.handler_block->span,
-                                  "'catch' block for non-void value must diverge (e.g. 'return' or 'break')");
+                if (ok_ty->kind == OC_TY_VOID) {
+                    oc_sema_check_block_stmts(ctx, expr->as.catch_expr.handler_block, NULL);
+                } else {
+                    OcYield y;
+                    oc_yield_init(&y, ctx, ok_ty, "'catch' block");
+                    y.force_expected = true;
+                    y.scope_depth = prev_scope->depth;
+                    oc_sema_check_block_stmts(ctx, expr->as.catch_expr.handler_block, &y);
+                    OcExprInfo hi = oc_yield_finalize(ctx, &y);
+                    oc_yield_free(&y);
+                    origin = oc_origin_merge(ctx, origin, hi.origin);
                 }
+                oc_flow_release_scope_borrows(ctx, ctx->scope->depth);
 
-                oc_flow_copy(&ctx->flow, &saved);
-                oc_flow_free(&saved);
+                oc_flow_merge(ctx, &merged, &ok_flow, &ctx->flow);
+                oc_flow_copy(&ctx->flow, &merged);
+                oc_flow_free(&ok_flow);
+                oc_flow_free(&merged);
             } else if (expr->as.catch_expr.handler_expr != NULL) {
                 OcExprInfo hi = oc_sema_check_expr_rvalue(ctx, expr->as.catch_expr.handler_expr, ok_ty);
                 oc_sema_check_coerce(ctx, expr->as.catch_expr.handler_expr, &hi, ok_ty, "'catch' fallback");
@@ -2511,6 +2552,16 @@ static OcExprInfo check_expr_impl(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
         }
 
         case OC_EXPR_BUILTIN: {
+            if (oc_str_eq_cstr(expr->as.builtin.name.name, "panic")) {
+                if (expr->as.builtin.type_arg != NULL || expr->as.builtin.arg_count != 1u) {
+                    oc_sema_error(ctx, expr->span, "'@panic' takes one argument: the message");
+                } else {
+                    (void)oc_sema_check_panic_message(ctx, expr->as.builtin.args[0]);
+                }
+                info.type = tt->ty_noreturn;
+                ctx->flow.terminated = true;
+                break;
+            }
             OcType *bty = tt->ty_error;
             OcConstVal cv;
             memset(&cv, 0, sizeof(cv));
@@ -2578,10 +2629,76 @@ static OcExprInfo check_expr_impl(OcSemaCtx *ctx, const OcExpr *expr, OcType *ex
             };
             break;
         }
+
+        case OC_EXPR_STMT:
+            info = oc_sema_check_value_stmt(ctx, expr->as.stmt_expr.stmt, expected);
+            break;
+
+        case OC_EXPR_UNREACHABLE:
+            info.type = tt->ty_noreturn;
+            ctx->flow.terminated = true;
+            break;
+
+        case OC_EXPR_ARRAY_REPEAT: {
+            OcType *elem_exp = NULL;
+            if (expected != NULL) {
+                if (expected->kind == OC_TY_ARRAY) elem_exp = expected->as.array.elem;
+                else if (expected->kind == OC_TY_SLICE) elem_exp = expected->as.ptr.elem;
+            }
+            OcExprInfo vi = oc_sema_check_expr_rvalue(ctx, expr->as.array_repeat.value, elem_exp);
+            OcExprInfo ci = oc_sema_check_expr_rvalue(ctx, expr->as.array_repeat.count, tt->ty_usize);
+            bool count_ok = false;
+            uint64_t count = 0;
+            if (!oc_type_is_error(ci.type)) {
+                if (!oc_type_is_int(ci.type) || !ci.is_const || ci.const_val.kind != OC_CONST_INT) {
+                    oc_sema_error(ctx, expr->as.array_repeat.count->span,
+                                  "the length in '[value; length]' must be a constant integer");
+                } else if (ci.const_val.is_negative) {
+                    oc_sema_error(ctx, expr->as.array_repeat.count->span,
+                                  "the length in '[value; length]' must not be negative");
+                } else {
+                    count = ci.const_val.u64_val;
+                    count_ok = true;
+                }
+            }
+            if (!count_ok || oc_type_is_error(vi.type)) {
+                info.type = tt->ty_error;
+                break;
+            }
+            OcType *et = elem_exp;
+            if (et == NULL || !oc_sema_is_assignable(et, vi.type)) {
+                et = oc_sema_default_type(ctx, vi.type);
+            }
+            if (et->kind == OC_TY_VOID || et->kind == OC_TY_NORETURN || et->kind == OC_TY_NULL) {
+                oc_sema_error(ctx, expr->as.array_repeat.value->span, "cannot make an array of '%s'",
+                              oc_type_to_cstr(&ctx->res->arena, et));
+                info.type = tt->ty_error;
+                break;
+            }
+            oc_sema_check_coerce(ctx, expr->as.array_repeat.value, &vi, et, "array literal element");
+            info.type = oc_type_array(tt, et, count);
+            info.origin = vi.origin;
+            break;
+        }
     }
 
     record_expr_result(ctx, expr, &info);
     return info;
+}
+
+bool oc_sema_check_panic_message(OcSemaCtx *ctx, const OcExpr *msg) {
+    OcTypeTable *tt = &ctx->res->types;
+    OcExprInfo mi = oc_sema_check_expr_rvalue(ctx, msg, tt->ty_str);
+    if (oc_type_is_error(mi.type)) return false;
+    if (mi.type->kind != OC_TY_STR || !mi.is_const || mi.const_val.kind != OC_CONST_STR) {
+        oc_sema_error(ctx, msg->span, "a panic message must be a constant string");
+        return false;
+    }
+    OcStr *stored = OC_ARENA_NEW(&ctx->res->arena, OcStr);
+    OC_ASSERT(stored != NULL);
+    *stored = mi.const_val.str_val;
+    oc_ptrmap_put(&ctx->res->expr_const_strs, &ctx->res->arena, msg, stored);
+    return true;
 }
 
 OcExprInfo oc_sema_check_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *expected) {
@@ -2638,9 +2755,14 @@ static const OcExpr *find_non_constant(const OcSemaCtx *ctx, const OcExpr *expr)
         case OC_EXPR_NULL_LIT:
         case OC_EXPR_SIZEOF:
         case OC_EXPR_ALIGNOF:
-        case OC_EXPR_BUILTIN:
         case OC_EXPR_COMPTIME:
             return NULL; /* constant, or its evaluation error is already reported */
+
+        case OC_EXPR_BUILTIN:
+            return oc_str_eq_cstr(expr->as.builtin.name.name, "panic") ? expr : NULL;
+
+        case OC_EXPR_ARRAY_REPEAT:
+            return find_non_constant(ctx, expr->as.array_repeat.value);
 
         case OC_EXPR_GROUP:
             return find_non_constant(ctx, expr->as.group.inner);
@@ -2732,6 +2854,17 @@ static const OcExpr *find_non_constant(const OcSemaCtx *ctx, const OcExpr *expr)
         default:
             return expr;
     }
+}
+
+bool oc_sema_check_field_default_const(OcSemaCtx *ctx, const OcExpr *init, OcStr name) {
+    const OcExpr *bad = find_non_constant(ctx, init);
+    if (bad == NULL) return true;
+    oc_sema_error(ctx, bad->span,
+                  "the default of field '" OC_STR_FMT "' is not a compile-time constant",
+                  OC_STR_ARG(name));
+    oc_sema_note(ctx, bad->span, "field defaults are constants: literals, constants, and "
+                                 "array / struct literals built from them");
+    return false;
 }
 
 bool oc_sema_check_const_initializer(OcSemaCtx *ctx, const OcExpr *init, OcStr name) {

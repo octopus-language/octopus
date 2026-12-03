@@ -257,6 +257,8 @@ void oc_ir_emit_br_cond(OcIrFn *fn, OcBlockId bid, OcValId cond,
                         OcBlockId else_bb, const OcValId *else_args, size_t else_argc);
 void oc_ir_emit_ret(OcIrFn *fn, OcBlockId bid, OcValId val);
 void oc_ir_emit_unreachable(OcIrFn *fn, OcBlockId bid);
+/* `unreachable` that panics with `msg` (string-literal escaped, without quotes) */
+void oc_ir_emit_panic(OcIrFn *fn, OcBlockId bid, OcStr msg);
 
 /* Queries */
 /* True if the module defines the program entry point `main` (a linked program needs one) */

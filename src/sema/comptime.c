@@ -37,7 +37,30 @@ typedef struct {
     uint32_t steps;
     OcConstVal ret_val;
     bool has_ret;
+    /* A `return` / `break` / `continue` reached inside an expression (an `if` used as a value):
+     * the expression fails without an error and the enclosing statement takes this flow */
+    CtFlow pending;
+    OcStr jump_label;      /* Loop a `break` / `continue` leaves; empty for the innermost */
+    OcConstVal break_val;  /* `break value` */
+    bool has_break_val;
 } CtEnv;
+
+/* The flow of a statement whose expression failed: a pending jump, or an error */
+static CtFlow ct_fail(CtEnv *env) {
+    CtFlow f = env->pending;
+    env->pending = CT_OK;
+    return f != CT_OK ? f : CT_ERROR;
+}
+
+/* Whether a `break` / `continue` that reached `loop` is for it (and consumes its label) */
+static bool ct_loop_owns(CtEnv *env, const OcStmt *loop) {
+    if (env->jump_label.len == 0) return true;
+    if (oc_str_eq(env->jump_label, loop->label.name)) {
+        env->jump_label = OC_STR_LIT("");
+        return true;
+    }
+    return false;
+}
 
 static bool ct_step(CtEnv *env, OcSpan span) {
     if (++env->steps > CT_MAX_STEPS) {
@@ -228,6 +251,7 @@ static bool ct_assignop_to_intop(OcAssignOp op, OcIntOp *out) {
 
 static bool ct_eval_expr(CtEnv *env, const OcExpr *expr, OcConstVal *out);
 static CtFlow ct_eval_stmt(CtEnv *env, const OcStmt *stmt);
+static CtFlow ct_eval_value_stmt(CtEnv *env, const OcStmt *stmt, OcConstVal *out);
 
 static CtFlow ct_eval_block(CtEnv *env, const OcStmt *blk) {
     if (blk == NULL || blk->kind != OC_STMT_BLOCK) return CT_OK;
@@ -395,6 +419,17 @@ static bool ct_eval_expr(CtEnv *env, const OcExpr *expr, OcConstVal *out) {
         case OC_EXPR_GROUP:
             return ct_eval_expr(env, expr->as.group.inner, out);
 
+        case OC_EXPR_STMT: {
+            CtFlow f = ct_eval_value_stmt(env, expr->as.stmt_expr.stmt, out);
+            if (f == CT_OK) return true;
+            if (f != CT_ERROR) env->pending = f;
+            return false;
+        }
+
+        case OC_EXPR_UNREACHABLE:
+            oc_sema_error(env->sema, expr->span, "comptime evaluation reached 'unreachable'");
+            return false;
+
         case OC_EXPR_COMPTIME:
             return ct_eval_expr(env, expr->as.comptime_expr.expr, out);
 
@@ -422,6 +457,17 @@ static bool ct_eval_expr(CtEnv *env, const OcExpr *expr, OcConstVal *out) {
             return true;
 
         case OC_EXPR_BUILTIN: {
+            if (oc_str_eq_cstr(expr->as.builtin.name.name, "panic")) {
+                OcStr msg = { NULL, 0u };
+                if (expr->as.builtin.arg_count == 1u &&
+                    oc_sema_expr_const_str(env->sema->res, expr->as.builtin.args[0], &msg)) {
+                    oc_sema_error(env->sema, expr->span, "comptime evaluation panicked: " OC_STR_FMT,
+                                  OC_STR_ARG(msg));
+                } else {
+                    oc_sema_error(env->sema, expr->span, "comptime evaluation panicked");
+                }
+                return false;
+            }
             OcStr cached_s;
             if (oc_sema_expr_const_str(env->sema->res, expr, &cached_s)) {
                 *out = ct_make_str(cached_s);
@@ -678,7 +724,7 @@ static CtFlow ct_eval_stmt(CtEnv *env, const OcStmt *stmt) {
         case OC_STMT_CONST: {
             OcConstVal v = ct_make_i64(0);
             if (stmt->as.binding.init != NULL) {
-                if (!ct_eval_expr(env, stmt->as.binding.init, &v)) return CT_ERROR;
+                if (!ct_eval_expr(env, stmt->as.binding.init, &v)) return ct_fail(env);
             }
             if (!oc_str_eq_cstr(stmt->as.binding.name.name, "_")) {
                 ct_push_var(env, stmt->as.binding.name.name, v);
@@ -698,7 +744,7 @@ static CtFlow ct_eval_stmt(CtEnv *env, const OcStmt *stmt) {
                 return CT_ERROR;
             }
             OcConstVal rv;
-            if (!ct_eval_expr(env, stmt->as.assign.rhs, &rv)) return CT_ERROR;
+            if (!ct_eval_expr(env, stmt->as.assign.rhs, &rv)) return ct_fail(env);
             if (stmt->as.assign.op == OC_ASSIGN_EQ) {
                 b->val = rv;
                 return CT_OK;
@@ -716,7 +762,7 @@ static CtFlow ct_eval_stmt(CtEnv *env, const OcStmt *stmt) {
 
         case OC_STMT_IF: {
             OcConstVal cv;
-            if (!ct_eval_expr(env, stmt->as.if_stmt.cond, &cv)) return CT_ERROR;
+            if (!ct_eval_expr(env, stmt->as.if_stmt.cond, &cv)) return ct_fail(env);
             bool cond = (cv.kind == OC_CONST_BOOL) ? cv.bool_val : (ct_as_i64(&cv) != 0);
             if (cond) {
                 return ct_eval_block(env, stmt->as.if_stmt.then_block);
@@ -727,14 +773,21 @@ static CtFlow ct_eval_stmt(CtEnv *env, const OcStmt *stmt) {
         }
 
         case OC_STMT_WHILE: {
+            if (stmt->as.while_stmt.is_while_let) {
+                oc_sema_error(env->sema, stmt->span, "'while let' is not supported in comptime evaluation");
+                return CT_ERROR;
+            }
             for (;;) {
                 OcConstVal cv;
-                if (!ct_eval_expr(env, stmt->as.while_stmt.cond, &cv)) return CT_ERROR;
+                if (!ct_eval_expr(env, stmt->as.while_stmt.cond, &cv)) return ct_fail(env);
                 bool cond = (cv.kind == OC_CONST_BOOL) ? cv.bool_val : (ct_as_i64(&cv) != 0);
                 if (!cond) break;
                 CtFlow f = ct_eval_block(env, stmt->as.while_stmt.body);
-                if (f == CT_BREAK) break;
-                if (f == CT_CONTINUE) continue;
+                if (f == CT_BREAK || f == CT_CONTINUE) {
+                    if (!ct_loop_owns(env, stmt)) return f;
+                    if (f == CT_BREAK) break;
+                    continue;
+                }
                 if (f != CT_OK) return f;
             }
             return CT_OK;
@@ -747,21 +800,28 @@ static CtFlow ct_eval_stmt(CtEnv *env, const OcStmt *stmt) {
                 return CT_ERROR;
             }
             OcConstVal sv, ev;
-            if (!ct_eval_expr(env, it->as.range.start, &sv)) return CT_ERROR;
-            if (!ct_eval_expr(env, it->as.range.end, &ev)) return CT_ERROR;
+            if (!ct_eval_expr(env, it->as.range.start, &sv)) return ct_fail(env);
+            if (!ct_eval_expr(env, it->as.range.end, &ev)) return ct_fail(env);
             int64_t start = ct_as_i64(&sv);
             int64_t end = ct_as_i64(&ev);
-            for (int64_t i = start; it->as.range.inclusive ? (i <= end) : (i < end); i++) {
+            int64_t count = 0;
+            for (int64_t i = start; it->as.range.inclusive ? (i <= end) : (i < end); i++, count++) {
                 size_t mark = env->var_count;
                 env->scope_depth++;
+                if (stmt->as.for_stmt.has_index && !oc_str_eq_cstr(stmt->as.for_stmt.index_var.name, "_")) {
+                    ct_push_var(env, stmt->as.for_stmt.index_var.name, ct_make_i64(count));
+                }
                 if (!oc_str_eq_cstr(stmt->as.for_stmt.iter_var.name, "_")) {
                     ct_push_var(env, stmt->as.for_stmt.iter_var.name, ct_make_i64(i));
                 }
                 CtFlow f = ct_eval_block(env, stmt->as.for_stmt.body);
                 env->scope_depth--;
                 ct_pop_scope(env, mark);
-                if (f == CT_BREAK) break;
-                if (f == CT_CONTINUE) continue;
+                if (f == CT_BREAK || f == CT_CONTINUE) {
+                    if (!ct_loop_owns(env, stmt)) return f;
+                    if (f == CT_BREAK) break;
+                    continue;
+                }
                 if (f != CT_OK) return f;
             }
             return CT_OK;
@@ -770,8 +830,14 @@ static CtFlow ct_eval_stmt(CtEnv *env, const OcStmt *stmt) {
         case OC_STMT_LOOP: {
             for (;;) {
                 CtFlow f = ct_eval_block(env, stmt->as.loop_stmt.body);
-                if (f == CT_BREAK) break;
-                if (f == CT_CONTINUE) continue;
+                if (f == CT_BREAK || f == CT_CONTINUE) {
+                    if (!ct_loop_owns(env, stmt)) return f;
+                    if (f == CT_BREAK) {
+                        env->has_break_val = false;
+                        break;
+                    }
+                    continue;
+                }
                 if (f != CT_OK) return f;
             }
             return CT_OK;
@@ -779,19 +845,46 @@ static CtFlow ct_eval_stmt(CtEnv *env, const OcStmt *stmt) {
 
         case OC_STMT_RETURN:
             if (stmt->as.ret.value != NULL) {
-                if (!ct_eval_expr(env, stmt->as.ret.value, &env->ret_val)) return CT_ERROR;
+                if (!ct_eval_expr(env, stmt->as.ret.value, &env->ret_val)) return ct_fail(env);
             } else {
                 env->ret_val = ct_make_i64(0);
             }
             env->has_ret = true;
             return CT_RETURN;
 
-        case OC_STMT_BREAK:    return CT_BREAK;
-        case OC_STMT_CONTINUE: return CT_CONTINUE;
+        case OC_STMT_BREAK:
+        case OC_STMT_CONTINUE:
+            if (stmt->kind == OC_STMT_BREAK && stmt->as.jump.value != NULL) {
+                if (!ct_eval_expr(env, stmt->as.jump.value, &env->break_val)) return ct_fail(env);
+                env->has_break_val = true;
+            }
+            env->jump_label = stmt->as.jump.label.name;
+            return stmt->kind == OC_STMT_BREAK ? CT_BREAK : CT_CONTINUE;
+
+        case OC_STMT_ASSERT: {
+            OcConstVal cv;
+            if (!ct_eval_expr(env, stmt->as.assert_stmt.cond, &cv)) return ct_fail(env);
+            bool ok = (cv.kind == OC_CONST_BOOL) ? cv.bool_val : (ct_as_i64(&cv) != 0);
+            if (!ok) {
+                OcStr msg = { NULL, 0u };
+                if (stmt->as.assert_stmt.msg != NULL &&
+                    oc_sema_expr_const_str(env->sema->res, stmt->as.assert_stmt.msg, &msg)) {
+                    oc_sema_error(env->sema, stmt->span, "assertion failed during comptime evaluation: " OC_STR_FMT,
+                                  OC_STR_ARG(msg));
+                } else {
+                    oc_sema_error(env->sema, stmt->span, "assertion failed during comptime evaluation");
+                }
+                return CT_ERROR;
+            }
+            return CT_OK;
+        }
+
+        case OC_STMT_UNSAFE:
+            return ct_eval_block(env, stmt->as.unsafe_stmt.body);
 
         case OC_STMT_EXPR: {
             OcConstVal ignored;
-            if (!ct_eval_expr(env, stmt->as.expr_stmt.expr, &ignored)) return CT_ERROR;
+            if (!ct_eval_expr(env, stmt->as.expr_stmt.expr, &ignored)) return ct_fail(env);
             return CT_OK;
         }
 
@@ -799,6 +892,66 @@ static CtFlow ct_eval_stmt(CtEnv *env, const OcStmt *stmt) {
             oc_sema_error(env->sema, stmt->span, "statement is not allowed in comptime evaluation");
             return CT_ERROR;
     }
+}
+
+static CtFlow ct_eval_value_block(CtEnv *env, const OcStmt *blk, OcConstVal *out) {
+    if (blk == NULL || blk->kind != OC_STMT_BLOCK) return CT_ERROR;
+    size_t mark = env->var_count;
+    env->scope_depth++;
+    CtFlow flow = CT_OK;
+    size_t n = blk->as.block.stmt_count;
+    for (size_t i = 0; i < n; i++) {
+        flow = (i + 1u == n) ? ct_eval_value_stmt(env, blk->as.block.stmts[i], out)
+                             : ct_eval_stmt(env, blk->as.block.stmts[i]);
+        if (flow != CT_OK) break;
+    }
+    if (n == 0u) flow = CT_ERROR;
+    env->scope_depth--;
+    ct_pop_scope(env, mark);
+    return flow;
+}
+
+/* A statement that gives the value of an `if` / block / `loop` used as a value */
+static CtFlow ct_eval_value_stmt(CtEnv *env, const OcStmt *stmt, OcConstVal *out) {
+    if (stmt == NULL) return CT_ERROR;
+    if (!ct_step(env, stmt->span)) return CT_ERROR;
+    switch (stmt->kind) {
+        case OC_STMT_EXPR:
+            if (!ct_eval_expr(env, stmt->as.expr_stmt.expr, out)) return ct_fail(env);
+            return CT_OK;
+        case OC_STMT_BLOCK:
+            return ct_eval_value_block(env, stmt, out);
+        case OC_STMT_UNSAFE:
+            return ct_eval_value_block(env, stmt->as.unsafe_stmt.body, out);
+        case OC_STMT_IF: {
+            if (stmt->as.if_stmt.is_if_let) break;
+            OcConstVal cv;
+            if (!ct_eval_expr(env, stmt->as.if_stmt.cond, &cv)) return ct_fail(env);
+            bool cond = (cv.kind == OC_CONST_BOOL) ? cv.bool_val : (ct_as_i64(&cv) != 0);
+            if (cond) return ct_eval_value_block(env, stmt->as.if_stmt.then_block, out);
+            return ct_eval_value_stmt(env, stmt->as.if_stmt.else_branch, out);
+        }
+        case OC_STMT_LOOP:
+            for (;;) {
+                CtFlow f = ct_eval_block(env, stmt->as.loop_stmt.body);
+                if (f == CT_BREAK || f == CT_CONTINUE) {
+                    if (!ct_loop_owns(env, stmt)) return f;
+                    if (f == CT_CONTINUE) continue;
+                    if (!env->has_break_val) return CT_ERROR;
+                    *out = env->break_val;
+                    env->has_break_val = false;
+                    return CT_OK;
+                }
+                if (f != CT_OK) return f;
+            }
+        default: {
+            CtFlow f = ct_eval_stmt(env, stmt);
+            if (f != CT_OK) return f;
+            break;
+        }
+    }
+    oc_sema_error(env->sema, stmt->span, "this construct is not supported as a value in comptime evaluation");
+    return CT_ERROR;
 }
 
 bool oc_comptime_eval_expr(OcSemaCtx *ctx, const OcExpr *expr, OcConstVal *out_val) {

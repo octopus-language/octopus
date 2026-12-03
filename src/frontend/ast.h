@@ -130,7 +130,10 @@ typedef enum {
     OC_EXPR_ALIGNOF,
     OC_EXPR_COMPTIME,
     OC_EXPR_BUILTIN,
-    OC_EXPR_GROUP
+    OC_EXPR_GROUP,
+    OC_EXPR_STMT,         /* `if` / `match` / `loop` / block / `unsafe` block used as a value */
+    OC_EXPR_UNREACHABLE,  /* `unreachable` */
+    OC_EXPR_ARRAY_REPEAT  /* `[value; count]` */
 } OcExprKind;
 
 typedef enum {
@@ -215,8 +218,8 @@ struct OcExpr {
             OcExpr *target;
         } deref;
         struct {
-            OcExpr *start;
-            OcExpr *end;
+            OcExpr *start;        /* NULL for `..end` (slicing only) */
+            OcExpr *end;          /* NULL for `start..` (slicing only) */
             bool inclusive;
         } range;
         struct {
@@ -254,6 +257,13 @@ struct OcExpr {
             OcExpr **args;
             size_t arg_count;
         } builtin;
+        struct {
+            OcStmt *stmt;         /* OC_STMT_IF / MATCH / LOOP / BLOCK / UNSAFE */
+        } stmt_expr;
+        struct {
+            OcExpr *value;
+            OcExpr *count;
+        } array_repeat;
     } as;
 };
 
@@ -311,7 +321,8 @@ typedef enum {
     OC_STMT_COMPTIME_IF,
     OC_STMT_COMPTIME_ASSERT,
     OC_STMT_ASSIGN,
-    OC_STMT_EXPR
+    OC_STMT_EXPR,
+    OC_STMT_ASSERT
 } OcStmtKind;
 
 typedef enum {
@@ -331,6 +342,7 @@ typedef enum {
 struct OcStmt {
     OcStmtKind kind;
     OcSpan span;
+    OcIdent label;                /* Loop label (`outer: for ...`); empty name if none */
     union {
         struct {
             OcStmt **stmts;
@@ -355,14 +367,26 @@ struct OcStmt {
             OcStmt *else_branch;  /* Optional: OC_STMT_IF or OC_STMT_BLOCK */
         } if_stmt;
         struct {
+            bool is_while_let;
+            OcIdent binding_name; /* Used when is_while_let == true */
             OcExpr *cond;
             OcStmt *body;
         } while_stmt;
         struct {
+            bool has_index;
+            OcIdent index_var;    /* `for i, x in xs`: the index, when has_index */
             OcIdent iter_var;
             OcExpr *iterable;
             OcStmt *body;
         } for_stmt;
+        struct {
+            OcIdent label;        /* Target loop label; empty name for the innermost loop */
+            OcExpr *value;        /* `break value` (break only; NULL if none) */
+        } jump;
+        struct {
+            OcExpr *cond;
+            OcExpr *msg;          /* Optional string literal */
+        } assert_stmt;
         struct {
             OcStmt *body;
         } loop_stmt;
@@ -413,6 +437,7 @@ typedef struct {
 typedef struct {
     OcIdent name;
     OcTypeNode *type;
+    OcExpr *default_value; /* `name: T = value`; NULL if none */
     OcSpan span;
     bool is_pub; /* visible outside the defining module */
 } OcStructField;

@@ -17,7 +17,7 @@ Source files are UTF-8 encoded with the `.oct` extension.
 | Category | Keywords |
 | --- | --- |
 | Declarations | `fn`, `let`, `var`, `const`, `struct`, `enum`, `error`, `type`, `import`, `pub`, `extern` |
-| Control Flow | `if`, `else`, `match`, `for`, `in`, `while`, `loop`, `break`, `continue`, `return`, `defer`, `errdefer`, `with` |
+| Control Flow | `if`, `else`, `match`, `for`, `in`, `while`, `loop`, `break`, `continue`, `return`, `defer`, `errdefer`, `with`, `assert`, `unreachable` |
 | Values & Ops | `true`, `false`, `null`, `self`, `mut`, `as`, `try`, `catch`, `orelse`, `unsafe`, `comptime`, `sizeof`, `alignof` |
 | Logical Words | `and`, `or`, `not` |
 
@@ -28,7 +28,8 @@ Primitive type names (`i8`..`i64`, `u8`..`u64`, `isize`, `usize`, `f32`, `f64`, 
 **Floats** | `3.14`, `1.0e-5`. Default type: `f64`.\
 **Chars** | `'a'`, `'\n'`, `'\x7F'`, `'\u{1F419}'` (`u32`, or `u8` in byte contexts).\
 **Strings** | UTF-8 slices `"hello\n"` of type `str` (`\n`, `\r`, `\t`, `\\`, `\"`, `\'`, `\0`, `\xHH`, `\u{...}`).\
-**Booleans & Null** | `true`, `false`, `null`.
+**Booleans & Null** | `true`, `false`, `null`.\
+**Arrays** | `[1, 2, 3]`, or `[value; N]` for `N` copies of `value` (`N` is a constant integer). `[]` is an empty slice where a slice is expected.
 
 #### Semicolons & Newlines
 Blocks use `{ ... }`. Semicolons are optional: newlines terminate statements except inside `( ... )` / `[ ... ]`, after a trailing continuation operator (`,`, `=`, `:`, `->`, `.`, binary op), or before a leading `.` member access.
@@ -62,12 +63,14 @@ Statically and strongly typed. Local bindings infer types from initializers; fun
 > [!NOTE]
 > `?*T`, `?*mut T`, `?[*]T`, and `?[*]mut T` use null-pointer optimization (8 bytes, directly matching C nullable pointers).
 
+**Implicit conversions** | A pointer to an array converts to a slice of the whole array: `*[N]T` to `[]T`, and `*mut [N]T` to `[]T` or `[]mut T`. So `&arr` and `&mut arr` can be passed where a slice is expected.
+
 #### Structs, Enums & Error Sets
 ```octopus
 @align(16)
 struct Vec2 {
-    x: f64,
-    y: f64,
+    x: f64 = 0.0,
+    y: f64 = 0.0,
 
     pub fn add(self, other: Vec2) -> Vec2 {
         return Vec2 { x: self.x + other.x, y: self.y + other.y }
@@ -99,6 +102,7 @@ error IoError {
 
 **Layout attributes** | `@packed` removes inter-field padding; `@align(N)` enforces power-of-two alignment.\
 **Methods** | Declared inside `struct`. `self` receives by value; `mut self` receives `*mut Self`.\
+**Field defaults** | A field may declare a default (`retries: u32 = 3`); a struct literal can then leave that field out (`Vec2 { y: 1.0 }`). A default must be a compile-time constant.\
 **Member privacy** | Fields and methods are private to the struct's module unless marked `pub` (`pub x: i64`, `pub fn new(...)`). Outside the module, a struct with private fields can't be built with a literal; it must come from a `pub` constructor. Fields of `extern struct` are always public.
 
 ### Declarations, Modules & FFI
@@ -182,7 +186,7 @@ Integer arithmetic is exact or it stops the program; it never silently produces 
 
 The same rules apply in constant expressions and `comptime` evaluation, where a violation is a compile-time error instead of a panic. These semantics are identical at every optimization level.
 
-**Slicing** | `arr[start..end]`, `slice[start..end]`, and `s[start..end]` produce bounds-checked slices/substrings. Slicing `[*]T` requires `unsafe`.\
+**Slicing** | `arr[start..end]`, `slice[start..end]`, and `s[start..end]` produce bounds-checked slices/substrings. Either end may be left out: `a[i..]` runs to the end, `a[..j]` starts at `0`, and `a[..]` is the whole of `a`. Slicing `[*]T` requires `unsafe` and both ends, since a raw pointer has no length.\
 **String/byte casts** | `str as []u8` is safe; `[]u8 as str` requires `unsafe`.
 
 ### Control Flow & Resources
@@ -201,9 +205,59 @@ let v = ptr.value // narrowed from ?*Node to *Node
 
 for i in 0..items.len { total += items[i] }
 for item in items { process(item) }
+for i, item in items { print_row(i, item) } // i: usize, counting from 0
 while n > 0 { n -= 1 }
+while let tok = lexer.next() { handle(tok) } // stops at the first null
 loop { if done { break } }
+
+outer: for row in grid {
+    for cell in row {
+        if cell == 0 { continue outer }
+        if cell < 0 { break outer }
+    }
+}
 ```
+
+**Labels** | A label (`name:`) goes before `for`, `while` or `loop`. `break name` and `continue name` then leave or restart that loop from inside nested loops. A label may not reuse the name of an enclosing loop's label.
+
+#### Blocks & Control Flow as Values
+`if`, `match`, `loop`, `unsafe` blocks and plain `{ ... }` blocks are expressions. A block's value is its last expression:
+```octopus
+let sign = if n < 0 { -1 } else if n == 0 { 0 } else { 1 }
+
+let width: u32 = match kind {
+    Kind.Narrow => 8
+    Kind.Wide => {
+        let base: u32 = 16
+        base * 2
+    }
+}
+
+let checksum: u64 = {
+    var t: u64 = 0
+    for b in bytes { t = t +% (b as u64) }
+    t
+}
+
+let first_neg = loop {
+    if i == xs.len { break -1 }
+    if xs[i] < 0 { break i as i64 }
+    i += 1
+}
+
+let n = parse(text) catch |e| {
+    log_error(e)
+    0
+}
+```
+
+- **One type** | Every branch must produce the same type. An untyped literal takes the type of the other branches, and `null` makes the result optional. When the result has a declared type (`let w: u32 = ...`), each branch converts to it.
+- **Diverging branches** | A branch that ends in `return`, `break`, `continue`, `unreachable`, `@panic` or another `noreturn` call produces no value, and doesn't count toward the type: `let v = if o == null { return 0 } else { o + 1 }`.
+- **`else` is required** | An `if` used as a value needs an `else`. A `match` used as a value must be exhaustive, as every `match` is.
+- **`loop` with `break value`** | A `loop` used as a value ends only through `break value`; a bare `break` is an error there. `for` and `while` don't produce values.
+- **Function bodies** | A function body doesn't produce a value from its last expression; functions use `return`.
+- **Flow** | Narrowing, definite initialization and borrows flow through the branches as they do for statements. A value that leaves a block can't borrow a local declared inside that block.
+- **`catch` blocks** | The block after `catch` produces the value used when the call fails, so it must have the success type or diverge.
 
 #### Pattern Matching
 `match` is exhaustive over enums, tagged unions, booleans, and error sets:
@@ -290,7 +344,17 @@ fn check_layout() {
 **Auditable `unsafe`** | Raw pointer deref/index/arithmetic, unchecked casts, and `extern` calls require `unsafe { ... }` and are listed by `oc --audit-unsafe`.
 
 #### Panics
-A failed runtime check prints `<file>:<line>: panic: <reason>` to standard error, flushes C stdio buffers, and exits with status **101**. The reason is one of `index out of bounds`, `unwrapped a null optional`, `division by zero`, `integer overflow`, `integer overflow in division`, `shift amount out of range`, or `reached unreachable code`. Panics can't be caught. Under `oc test`, each test runs in its own process, so a panicking test is reported as `FAIL (panicked)` without stopping subsequent tests.
+A failed runtime check prints `<file>:<line>: panic: <reason>` to standard error, flushes C stdio buffers, and exits with status **101**. The reason is one of `index out of bounds`, `unwrapped a null optional`, `division by zero`, `integer overflow`, `integer overflow in division`, `shift amount out of range`, `reached unreachable code`, `assertion failed` (followed by `: <message>` when the `assert` has one), or the message given to `@panic`. Panics can't be caught.
+
+A program can panic on purpose:
+
+| Form | Meaning |
+| --- | --- |
+| `assert(cond)` / `assert(cond, "message")` | Panics when `cond` is false. After it, the compiler knows `cond` holds: `assert(p != null)` narrows `p`. |
+| `@panic("message")` | Panics with the message. Its type is `noreturn`. |
+| `unreachable` | Panics with `reached unreachable code`. Its type is `noreturn`. |
+
+Messages must be constant strings. In `comptime` evaluation, each of these is a compile-time error instead. Under `oc test`, each test runs in its own process, so a panicking test is reported as `FAIL (panicked)` without stopping subsequent tests.
 
 ### Generics
 ---
@@ -329,7 +393,7 @@ ParamList      = Param { "," Param } [ "," ] ;
 Param          = [ "mut" ] "self" | Ident ":" Type ;
 
 StructDecl     = [ "extern" ] "struct" Ident [ GenericParams ] "{" { FieldDecl | FnDecl } "}" ;
-FieldDecl      = [ "pub" ] Ident ":" Type [ "," | Term ] ;
+FieldDecl      = [ "pub" ] Ident ":" Type [ "=" Expr ] [ "," | Term ] ;
 EnumDecl       = "enum" Ident [ GenericParams ] "{" { Ident [ "(" TypeList ")" ] [ "," | Term ] } "}" ;
 ErrorDecl      = "error" Ident "{" { Ident [ "," | Term ] } "}" ;
 ConstDecl      = "const" Ident [ ":" Type ] "=" Expr Term ;
@@ -342,21 +406,29 @@ Type           = "?" Type | "!" Type | "*" [ "mut" ] Type | "[*]" [ "mut" ] Type
 
 Block          = "{" { Stmt } "}" ;
 Stmt           = LetStmt | VarStmt | ConstDecl | WithStmt | ComptimeIfStmt
-               | ComptimeAssertStmt | ReturnStmt | DeferStmt
-               | IfStmt | WhileStmt | ForStmt | LoopStmt | MatchStmt
-               | BreakStmt | ContinueStmt | UnsafeBlock | ExprStmt ;
+               | ComptimeAssertStmt | ReturnStmt | DeferStmt | AssertStmt
+               | IfStmt | [ Label ] ( WhileStmt | ForStmt | LoopStmt ) | MatchStmt
+               | BreakStmt | ContinueStmt | UnsafeBlock | Block | ExprStmt ;
 
 LetStmt        = "let" Ident [ ":" Type ] "=" Expr Term ;
 VarStmt        = "var" Ident [ ":" Type ] [ "=" Expr ] Term ;
 WithStmt       = "with" Ident "=" Expr Block ;
 ReturnStmt     = "return" [ Expr ] Term ;
 DeferStmt      = ( "defer" | "errdefer" ) ( Block | Stmt ) ;
+AssertStmt     = "assert" "(" Expr [ "," StringLit ] ")" Term ;
 IfStmt         = "if" ( "let" Ident "=" Expr | Expr ) Block [ "else" ( IfStmt | Block ) ] ;
-WhileStmt      = "while" Expr Block ;
-ForStmt        = "for" Ident "in" Expr Block ;
+Label          = Ident ":" ;
+WhileStmt      = "while" ( "let" Ident "=" Expr | Expr ) Block ;
+ForStmt        = "for" [ Ident "," ] Ident "in" Expr Block ;
 LoopStmt       = "loop" Block ;
+BreakStmt      = "break" [ Ident ] [ Expr ] Term ;
+ContinueStmt   = "continue" [ Ident ] Term ;
 MatchStmt      = "match" Expr "{" { Pattern "=>" ( Block | Expr Term ) } "}" ;
 UnsafeBlock    = "unsafe" Block ;
+(* As expressions, these take the value of their last expression (or of `break value`): *)
+ValueExpr      = IfStmt | MatchStmt | [ Label ] LoopStmt | UnsafeBlock | Block ;
+ArrayLit       = "[" [ Expr { "," Expr } [ "," ] ] "]" | "[" Expr ";" Expr "]" ;
+SliceExpr      = Expr "[" [ Expr ] ".." [ Expr ] "]" ;
 ExprStmt       = Expr [ AssignOp Expr ] Term ;
 Term           = ";" | Newline | (? before "}" or EOF ?) ;
 ```

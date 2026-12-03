@@ -68,6 +68,10 @@ typedef struct {
     OcModule *mod;
     uint32_t depth;
     bool had_error;
+    /* Labels of the loops enclosing the current position, innermost last: `break name`
+     * names a label when `name` is one of these, and is a value otherwise */
+    OcStr labels[64];
+    size_t label_count;
 } OcParser;
 
 /* --- Token Cursor Helpers --- */
@@ -283,6 +287,11 @@ static OcExpr *parse_expr_bp(OcParser *p, uint8_t min_bp, bool allow_struct_lit)
 static OcStmt *parse_block(OcParser *p);
 static OcStmt *parse_stmt(OcParser *p);
 static OcItem *parse_fn_item(OcParser *p, bool is_pub, bool is_extern, OcStr abi, OcSpan start_span);
+static OcStmt *parse_if_stmt(OcParser *p);
+static OcStmt *parse_match_stmt(OcParser *p);
+static OcStmt *parse_loop_stmt(OcParser *p, OcIdent label);
+static OcStmt *alloc_stmt(OcParser *p, OcStmtKind kind, OcSpan span);
+static bool at_stmt_end(const OcParser *p);
 
 static bool is_primitive_value_type_name(OcStr s) {
     return oc_str_eq_cstr(s, "i8") || oc_str_eq_cstr(s, "i16") ||
@@ -927,7 +936,55 @@ static OcExpr *parse_prefix_expr(OcParser *p, bool allow_struct_lit) {
             advance_tok(p);
             return alloc_expr(p, OC_EXPR_SELF, t.span);
 
+        case OC_TOK_KW_IF:
+        case OC_TOK_KW_MATCH:
+        case OC_TOK_KW_LOOP:
+        case OC_TOK_KW_UNSAFE:
+        case OC_TOK_LBRACE: {
+            /* Control flow used as a value. A bare `{` block is not accepted where a `{`
+             * would start the body of an enclosing `if` / `while` / `for` / `match`. */
+            if (t.kind == OC_TOK_LBRACE && !allow_struct_lit) {
+                error_expected(p, "expression");
+                return NULL;
+            }
+            OcStmt *st = NULL;
+            OcIdent no_label = { .name = OC_STR_LIT(""), .span = t.span };
+            if (t.kind == OC_TOK_KW_IF) {
+                st = parse_if_stmt(p);
+            } else if (t.kind == OC_TOK_KW_MATCH) {
+                st = parse_match_stmt(p);
+            } else if (t.kind == OC_TOK_KW_LOOP) {
+                st = parse_loop_stmt(p, no_label);
+            } else if (t.kind == OC_TOK_KW_UNSAFE) {
+                advance_tok(p);
+                OcStmt *body = parse_block(p);
+                st = alloc_stmt(p, OC_STMT_UNSAFE, oc_span_merge(t.span, body != NULL ? body->span : t.span));
+                st->as.unsafe_stmt.body = body;
+            } else {
+                st = parse_block(p);
+            }
+            if (st == NULL) return NULL;
+            OcExpr *e = alloc_expr(p, OC_EXPR_STMT, st->span);
+            e->as.stmt_expr.stmt = st;
+            return e;
+        }
+
+        case OC_TOK_KW_UNREACHABLE:
+            advance_tok(p);
+            return alloc_expr(p, OC_EXPR_UNREACHABLE, t.span);
+
         case OC_TOK_IDENT: {
+            /* Labeled `loop` used as a value: `let x = outer: loop { ... }` */
+            if (peek_at(p, 1u).kind == OC_TOK_COLON && peek_at(p, 2u).kind == OC_TOK_KW_LOOP) {
+                OcIdent label = { .name = tok_text(p, t), .span = t.span };
+                advance_tok(p); /* label */
+                advance_tok(p); /* ':' */
+                OcStmt *st = parse_loop_stmt(p, label);
+                if (st == NULL) return NULL;
+                OcExpr *e = alloc_expr(p, OC_EXPR_STMT, oc_span_merge(t.span, st->span));
+                e->as.stmt_expr.stmt = st;
+                return e;
+            }
             advance_tok(p);
             OcExpr *e = alloc_expr(p, OC_EXPR_IDENT, t.span);
             e->as.ident.name = tok_text(p, t);
@@ -1024,6 +1081,16 @@ static OcExpr *parse_prefix_expr(OcParser *p, bool allow_struct_lit) {
                 } else {
                     break;
                 }
+                if (elems.count == 1u && peek(p).kind == OC_TOK_SEMI) {
+                    advance_tok(p);
+                    OcExpr *count = parse_expr(p);
+                    expect_tok(p, OC_TOK_RBRACKET, "']'");
+                    OcExpr *rep = alloc_expr(p, OC_EXPR_ARRAY_REPEAT, oc_span_merge(t.span, prev_tok(p).span));
+                    rep->as.array_repeat.value = el;
+                    rep->as.array_repeat.count = count;
+                    temp_free(&elems);
+                    return rep;
+                }
                 if (!match_tok(p, OC_TOK_COMMA)) {
                     break;
                 }
@@ -1106,6 +1173,24 @@ static OcExpr *parse_postfix(OcParser *p, OcExpr *lhs, bool allow_struct_lit) {
         if (t.kind == OC_TOK_LBRACKET) {
             advance_tok(p);
             skip_newlines(p);
+            if (peek(p).kind == OC_TOK_DOT_DOT || peek(p).kind == OC_TOK_DOT_DOT_EQ) {
+                /* `a[..]` / `a[..end]` */
+                OcToken dots = advance_tok(p);
+                OcExpr *end = NULL;
+                if (peek(p).kind != OC_TOK_RBRACKET) {
+                    end = parse_expr(p);
+                }
+                expect_tok(p, OC_TOK_RBRACKET, "']'");
+                OcExpr *rng = alloc_expr(p, OC_EXPR_RANGE, oc_span_merge(dots.span, end != NULL ? end->span : dots.span));
+                rng->as.range.start = NULL;
+                rng->as.range.end = end;
+                rng->as.range.inclusive = (dots.kind == OC_TOK_DOT_DOT_EQ);
+                OcExpr *node = alloc_expr(p, OC_EXPR_INDEX, oc_span_merge(lhs->span, prev_tok(p).span));
+                node->as.index.target = lhs;
+                node->as.index.index = rng;
+                lhs = node;
+                continue;
+            }
             OcGenericArg first_arg = parse_generic_arg(p, false);
             skip_newlines(p);
             if (!first_arg.is_type && peek(p).kind == OC_TOK_RBRACKET) {
@@ -1188,7 +1273,10 @@ static OcExpr *parse_expr_bp(OcParser *p, uint8_t min_bp, bool allow_struct_lit)
         }
 
         advance_tok(p);
-        skip_newlines(p);
+        /* `a..` ends at a line break (an open range, valid only in slicing) */
+        bool range_at_end = (op_tok.kind == OC_TOK_DOT_DOT || op_tok.kind == OC_TOK_DOT_DOT_EQ) &&
+                            at_stmt_end(p);
+        if (!range_at_end) skip_newlines(p);
 
         /* Cast: expr as Type */
         if (op_tok.kind == OC_TOK_KW_AS) {
@@ -1201,9 +1289,12 @@ static OcExpr *parse_expr_bp(OcParser *p, uint8_t min_bp, bool allow_struct_lit)
             continue;
         }
 
-        /* Range: start..end or start..=end (non-associative) */
+        /* Range: start..end or start..=end (non-associative); `start..` only in slicing */
         if (op_tok.kind == OC_TOK_DOT_DOT || op_tok.kind == OC_TOK_DOT_DOT_EQ) {
-            OcExpr *rhs = parse_expr_bp(p, (uint8_t)(bp + 1u), allow_struct_lit);
+            OcExpr *rhs = NULL;
+            if (peek(p).kind != OC_TOK_RBRACKET && !at_stmt_end(p)) {
+                rhs = parse_expr_bp(p, (uint8_t)(bp + 1u), allow_struct_lit);
+            }
             OcSpan end_span = rhs != NULL ? rhs->span : op_tok.span;
             OcExpr *node = alloc_expr(p, OC_EXPR_RANGE, oc_span_merge(lhs->span, end_span));
             node->as.range.start = lhs;
@@ -1451,6 +1542,96 @@ static OcStmt *parse_binding_stmt(OcParser *p, OcStmtKind kind) {
     return st;
 }
 
+static bool parser_has_label(const OcParser *p, OcStr name) {
+    for (size_t i = p->label_count; i > 0; i--) {
+        if (oc_str_eq(p->labels[i - 1u], name)) return true;
+    }
+    return false;
+}
+
+/* True when the next token ends a statement (or a match arm / argument list) */
+static bool at_stmt_end(const OcParser *p) {
+    OcTokenKind k = peek(p).kind;
+    return k == OC_TOK_NEWLINE || k == OC_TOK_SEMI || k == OC_TOK_RBRACE || k == OC_TOK_EOF ||
+           k == OC_TOK_COMMA || k == OC_TOK_RPAREN;
+}
+
+/* Parses a loop body with `label` (possibly empty) visible to `break` / `continue` */
+static OcStmt *parse_loop_body(OcParser *p, OcIdent label) {
+    bool pushed = false;
+    if (label.name.len > 0) {
+        if (parser_has_label(p, label.name)) {
+            error_at(p, label.span, "this label shadows an enclosing loop's label");
+        }
+        if (p->label_count < OC_ARRAY_LEN(p->labels)) {
+            p->labels[p->label_count++] = label.name;
+            pushed = true;
+        }
+    }
+    OcStmt *body = parse_block(p);
+    if (pushed) p->label_count--;
+    return body;
+}
+
+static OcStmt *parse_loop_stmt(OcParser *p, OcIdent label) {
+    OcToken kw = advance_tok(p); /* loop */
+    OcStmt *body = parse_loop_body(p, label);
+    OcSpan start = label.name.len > 0 ? label.span : kw.span;
+    OcSpan end_sp = body != NULL ? body->span : prev_tok(p).span;
+    OcStmt *st = alloc_stmt(p, OC_STMT_LOOP, oc_span_merge(start, end_sp));
+    st->label = label;
+    st->as.loop_stmt.body = body;
+    return st;
+}
+
+/* `for` and `while` (with an optional label already consumed) */
+static OcStmt *parse_labeled_loop(OcParser *p, OcIdent label) {
+    OcToken kw = advance_tok(p);
+    OcSpan start = label.name.len > 0 ? label.span : kw.span;
+    if (kw.kind == OC_TOK_KW_WHILE) {
+        bool is_let = false;
+        OcIdent binding = { .name = OC_STR_LIT(""), .span = kw.span };
+        if (match_tok(p, OC_TOK_KW_LET)) {
+            is_let = true;
+            expect_ident(p, &binding);
+            expect_tok(p, OC_TOK_EQ, "'='");
+            skip_newlines(p);
+        }
+        OcExpr *cond = parse_expr_no_struct(p);
+        OcStmt *body = parse_loop_body(p, label);
+        OcSpan end_sp = body != NULL ? body->span : prev_tok(p).span;
+        OcStmt *st = alloc_stmt(p, OC_STMT_WHILE, oc_span_merge(start, end_sp));
+        st->label = label;
+        st->as.while_stmt.is_while_let = is_let;
+        st->as.while_stmt.binding_name = binding;
+        st->as.while_stmt.cond = cond;
+        st->as.while_stmt.body = body;
+        return st;
+    }
+
+    OcIdent first;
+    expect_ident(p, &first);
+    OcIdent index_var = first;
+    OcIdent iter_var = first;
+    bool has_index = false;
+    if (match_tok(p, OC_TOK_COMMA)) {
+        has_index = true;
+        expect_ident(p, &iter_var);
+    }
+    expect_tok(p, OC_TOK_KW_IN, "'in'");
+    OcExpr *iterable = parse_expr_no_struct(p);
+    OcStmt *body = parse_loop_body(p, label);
+    OcSpan end_sp = body != NULL ? body->span : prev_tok(p).span;
+    OcStmt *st = alloc_stmt(p, OC_STMT_FOR, oc_span_merge(start, end_sp));
+    st->label = label;
+    st->as.for_stmt.has_index = has_index;
+    st->as.for_stmt.index_var = index_var;
+    st->as.for_stmt.iter_var = iter_var;
+    st->as.for_stmt.iterable = iterable;
+    st->as.for_stmt.body = body;
+    return st;
+}
+
 static OcStmt *parse_if_stmt(OcParser *p) {
     OcToken kw = advance_tok(p);
     bool is_if_let = false;
@@ -1602,51 +1783,69 @@ static OcStmt *parse_stmt(OcParser *p) {
         }
 
         case OC_TOK_KW_BREAK:
+        case OC_TOK_KW_CONTINUE: {
             advance_tok(p);
+            OcIdent label = { .name = OC_STR_LIT(""), .span = t.span };
+            OcExpr *value = NULL;
+            OcSpan end_sp = t.span;
+            if (peek(p).kind == OC_TOK_IDENT &&
+                (parser_has_label(p, tok_text(p, peek(p))) || t.kind == OC_TOK_KW_CONTINUE)) {
+                OcToken lt = advance_tok(p);
+                label.name = tok_text(p, lt);
+                label.span = lt.span;
+                end_sp = lt.span;
+                if (!parser_has_label(p, label.name)) {
+                    p->had_error = true;
+                    if (p->diag != NULL) {
+                        oc_diag_report(p->diag, OC_DIAG_ERROR, p->source, lt.span,
+                                       "no enclosing loop is labeled '" OC_STR_FMT "'", OC_STR_ARG(label.name));
+                    }
+                }
+            }
+            if (t.kind == OC_TOK_KW_BREAK && !at_stmt_end(p)) {
+                value = parse_expr(p);
+                if (value != NULL) end_sp = value->span;
+            }
             expect_term(p);
-            return alloc_stmt(p, OC_STMT_BREAK, t.span);
+            OcStmt *st = alloc_stmt(p, t.kind == OC_TOK_KW_BREAK ? OC_STMT_BREAK : OC_STMT_CONTINUE,
+                                    oc_span_merge(t.span, end_sp));
+            st->as.jump.label = label;
+            st->as.jump.value = value;
+            return st;
+        }
 
-        case OC_TOK_KW_CONTINUE:
+        case OC_TOK_KW_ASSERT: {
             advance_tok(p);
+            expect_tok(p, OC_TOK_LPAREN, "'('");
+            skip_newlines(p);
+            OcExpr *cond = parse_expr(p);
+            OcExpr *msg = NULL;
+            if (match_tok(p, OC_TOK_COMMA)) {
+                skip_newlines(p);
+                msg = parse_expr(p);
+            }
+            skip_newlines(p);
+            expect_tok(p, OC_TOK_RPAREN, "')'");
+            OcSpan end_sp = prev_tok(p).span;
             expect_term(p);
-            return alloc_stmt(p, OC_STMT_CONTINUE, t.span);
+            OcStmt *st = alloc_stmt(p, OC_STMT_ASSERT, oc_span_merge(t.span, end_sp));
+            st->as.assert_stmt.cond = cond;
+            st->as.assert_stmt.msg = msg;
+            return st;
+        }
 
         case OC_TOK_KW_IF:
             return parse_if_stmt(p);
 
-        case OC_TOK_KW_WHILE: {
-            advance_tok(p);
-            OcExpr *cond = parse_expr_no_struct(p);
-            OcStmt *body = parse_block(p);
-            OcSpan end_sp = body != NULL ? body->span : prev_tok(p).span;
-            OcStmt *st = alloc_stmt(p, OC_STMT_WHILE, oc_span_merge(t.span, end_sp));
-            st->as.while_stmt.cond = cond;
-            st->as.while_stmt.body = body;
-            return st;
-        }
-
+        case OC_TOK_KW_WHILE:
         case OC_TOK_KW_FOR: {
-            advance_tok(p);
-            OcIdent iter_var;
-            expect_ident(p, &iter_var);
-            expect_tok(p, OC_TOK_KW_IN, "'in'");
-            OcExpr *iterable = parse_expr_no_struct(p);
-            OcStmt *body = parse_block(p);
-            OcSpan end_sp = body != NULL ? body->span : prev_tok(p).span;
-            OcStmt *st = alloc_stmt(p, OC_STMT_FOR, oc_span_merge(t.span, end_sp));
-            st->as.for_stmt.iter_var = iter_var;
-            st->as.for_stmt.iterable = iterable;
-            st->as.for_stmt.body = body;
-            return st;
+            OcIdent no_label = { .name = OC_STR_LIT(""), .span = t.span };
+            return parse_labeled_loop(p, no_label);
         }
 
         case OC_TOK_KW_LOOP: {
-            advance_tok(p);
-            OcStmt *body = parse_block(p);
-            OcSpan end_sp = body != NULL ? body->span : prev_tok(p).span;
-            OcStmt *st = alloc_stmt(p, OC_STMT_LOOP, oc_span_merge(t.span, end_sp));
-            st->as.loop_stmt.body = body;
-            return st;
+            OcIdent no_label = { .name = OC_STR_LIT(""), .span = t.span };
+            return parse_loop_stmt(p, no_label);
         }
 
         case OC_TOK_KW_MATCH:
@@ -1700,7 +1899,7 @@ static OcStmt *parse_stmt(OcParser *p) {
                 st->as.comptime_if.else_branch = else_br;
                 return st;
             }
-            if (next.kind == OC_TOK_IDENT && oc_str_eq_cstr(tok_text(p, next), "assert")) {
+            if (next.kind == OC_TOK_KW_ASSERT) {
                 advance_tok(p); /* comptime */
                 advance_tok(p); /* assert */
                 expect_tok(p, OC_TOK_LPAREN, "'('");
@@ -1729,6 +1928,23 @@ static OcStmt *parse_stmt(OcParser *p) {
 
         case OC_TOK_LBRACE:
             return parse_block(p);
+
+        case OC_TOK_IDENT:
+            if (peek_at(p, 1u).kind == OC_TOK_COLON) {
+                OcTokenKind k2 = peek_at(p, 2u).kind;
+                OcIdent label = { .name = tok_text(p, t), .span = t.span };
+                advance_tok(p); /* label */
+                advance_tok(p); /* ':' */
+                if (k2 == OC_TOK_KW_LOOP) {
+                    return parse_loop_stmt(p, label);
+                }
+                if (k2 == OC_TOK_KW_FOR || k2 == OC_TOK_KW_WHILE) {
+                    return parse_labeled_loop(p, label);
+                }
+                error_at(p, t.span, "a label must be followed by 'for', 'while' or 'loop'");
+                return parse_stmt(p); /* parse what follows the label as usual */
+            }
+            goto parse_default_expr_stmt;
 
         default:
         parse_default_expr_stmt: {
@@ -1928,11 +2144,18 @@ static OcItem *parse_struct_item(OcParser *p, bool is_pub, bool is_extern, OcSpa
             expect_ident(p, &fname);
             expect_tok(p, OC_TOK_COLON, "':'");
             OcTypeNode *ftype = parse_type(p);
+            OcExpr *fdefault = NULL;
+            if (match_tok(p, OC_TOK_EQ)) {
+                skip_newlines(p);
+                fdefault = parse_expr(p);
+            }
+            OcSpan fend = fdefault != NULL ? fdefault->span : (ftype != NULL ? ftype->span : fname.span);
             OcStructField f = {
                 .name = fname,
                 .is_pub = member_pub,
                 .type = ftype,
-                .span = oc_span_merge(fname.span, ftype != NULL ? ftype->span : fname.span)
+                .default_value = fdefault,
+                .span = oc_span_merge(fname.span, fend)
             };
             temp_push(&fields, &f);
             if (!match_tok(p, OC_TOK_COMMA)) {

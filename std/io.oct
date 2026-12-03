@@ -24,8 +24,7 @@ pub fn print_u64(n: u64) {
         putc('0')
         return
     }
-    var digits: [24]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                          0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    var digits: [24]u8 = [0; 24]
     var count: usize = 0
     var cur: u64 = n
     while cur > 0 {
@@ -62,11 +61,7 @@ pub fn println_i64(n: i64) {
 }
 
 pub fn print_bool(b: bool) {
-    if b {
-        print("true")
-    } else {
-        print("false")
-    }
+    print(if b { "true" } else { "false" })
 }
 
 pub fn println_bool(b: bool) {

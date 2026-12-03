@@ -66,6 +66,7 @@ typedef struct {
     OcSpan span;
     OcType *type;
     uint64_t offset;
+    const struct OcExpr *default_value; /* `name: T = value`; NULL if none */
     bool is_pub;
 } OcStructFieldInfo;
 

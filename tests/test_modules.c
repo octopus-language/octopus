@@ -1239,8 +1239,31 @@ static void test_std_library_e2e(OcTestCtx *ctx) {
         "        let _ = fmt.write_hex(&mut buf, 48879)\n"
         "        let _ = fmt.write_str(&mut buf, \" ok=\")\n"
         "        let _ = fmt.write_bool(&mut buf, true)\n"
+        "        let _ = fmt.write_str(&mut buf, \" no=\")\n"
+        "        let _ = fmt.write_bool(&mut buf, false)\n"
         "        io.println(buf.as_str())\n"
         "    }\n"
+        "\n"
+        "    // 5. Edge paths: empty and preallocated vectors, '+' signs, short copies\n"
+        "    with ev = vec.VecI64.new() {\n"
+        "        if ev.as_slice().len != 0 { return 30 }\n"
+        "    }\n"
+        "    with cv = vec.VecI64.with_capacity(3) {\n"
+        "        for i in 0..10 {\n"
+        "            if not cv.push(i as i64) { return 31 }\n"
+        "        }\n"
+        "        if cv.len() != 10 { return 32 }\n"
+        "    }\n"
+        "    if let pv = sstr.parse_i64(\"+42\") {\n"
+        "        if pv != 42 { return 33 }\n"
+        "    } else {\n"
+        "        return 34\n"
+        "    }\n"
+        "    if let _ = sstr.parse_i64(\"+\") { return 35 }\n"
+        "    var dst: [4]u8 = [0; 4]\n"
+        "    let src: [6]u8 = [1, 2, 3, 4, 5, 6]\n"
+        "    if mem.copy_bytes(dst[..], src[..]) != 4 or dst[3] != 4 { return 36 }\n"
+        "    if mem.copy_bytes(dst[..], src[4..]) != 2 or dst[0] != 5 or dst[2] != 3 { return 37 }\n"
         "    return 0\n"
         "}\n";
 
@@ -1263,11 +1286,478 @@ static void test_std_library_e2e(OcTestCtx *ctx) {
             out.len--;
             out.data[out.len] = '\0';
         }
-        OC_EXPECT_STR_EQ(ctx, oc_strbuf_cstr(&out), "sum=289 neg=-42 hex=0xbeef ok=true");
+        OC_EXPECT_STR_EQ(ctx, oc_strbuf_cstr(&out), "sum=289 neg=-42 hex=0xbeef ok=true no=false");
         oc_strbuf_free(&out);
     }
 
     remove(path);
+}
+
+/* `if` / `match` / blocks / `catch` blocks / `loop` used as values */
+static void test_value_expressions_e2e(OcTestCtx *ctx) {
+    OC_EXPECT(ctx, write_temp_file("oc_valexpr_main.oct",
+        "import std.io\n"
+        "enum Tok { Num(i64), Plus, Minus }\n"
+        "error PE { Bad, Empty }\n"
+        "fn parse(s: str) -> i64 ! PE {\n"
+        "    if s.len == 0 { return PE.Empty }\n"
+        "    if s[0] == 120 { return PE.Bad }\n"
+        "    return s.len as i64\n"
+        "}\n"
+        "fn classify(n: i64) -> str {\n"
+        "    return if n < 0 { \"neg\" } else if n == 0 { \"zero\" } else { \"pos\" }\n"
+        "}\n"
+        "fn tokval(t: Tok) -> i64 {\n"
+        "    let v = match t {\n"
+        "        Tok.Num(n) => n * 10,\n"
+        "        Tok.Plus => { let a: i64 = 1; a + 1 },\n"
+        "        Tok.Minus => -1,\n"
+        "    }\n"
+        "    return v\n"
+        "}\n"
+        "fn main() -> i32 {\n"
+        "    let c = true\n"
+        "    let x: i64 = if c { 3 } else { 4 }\n"
+        "    io.println_i64(x)\n"
+        "    let y: i64 = if not c { 100 } else { let t: i64 = 7; t * 2 }\n"
+        "    io.println_i64(y)\n"
+        "    io.println(classify(-5))\n"
+        "    io.println(classify(0))\n"
+        "    io.println(classify(9))\n"
+        "    io.println_i64(tokval(Tok.Num(4)))\n"
+        "    io.println_i64(tokval(Tok.Plus))\n"
+        "    io.println_i64(tokval(Tok.Minus))\n"
+        "    let b = { let p: i64 = 5; let q: i64 = 6; p * q }\n"
+        "    io.println_i64(b)\n"
+        "    let v = parse(\"abc\") catch |e| { io.println(\"err\"); 0 }\n"
+        "    io.println_i64(v)\n"
+        "    let w = parse(\"\") catch |e| {\n"
+        "        let r: i64 = match e { PE.Bad => 1, PE.Empty => 2 }\n"
+        "        r + 40\n"
+        "    }\n"
+        "    io.println_i64(w)\n"
+        "    let o: ?i64 = if c { null } else { 5 }\n"
+        "    io.println_i64(o orelse 77)\n"
+        "    let o2 = if c { 9 as i64 } else { null }\n"
+        "    io.println_i64(o2 orelse 0)\n"
+        "    let z: i64 = 1 + if c { 10 } else { 20 } * 2\n"
+        "    io.println_i64(z)\n"
+        "    return 0\n"
+        "}\n"));
+    (void)OC_MKDIR("oc_valmod");
+    OC_EXPECT(ctx, write_temp_file("oc_valmod/cfg.oct",
+        "pub const LIMIT: i64 = 64\n"
+        "pub struct Opts {\n"
+        "    pub depth: i64 = LIMIT / 2,\n"
+        "    pub tag: str = \"opts\",\n"
+        "    pub weights: [3]i64 = [1, 2, 3],\n"
+        "    pub id: i64\n"
+        "}\n"));
+    OC_EXPECT(ctx, write_temp_file("oc_valmix_main.oct",
+        "import std.io\n"
+        "import oc_valmod.cfg as cfg\n"
+        "const DEF: cfg.Opts = cfg.Opts { id: 5 }\n"
+        "fn clamp(x: i64, lo: i64, hi: i64) -> i64 {\n"
+        "    return if x < lo { lo } else if x > hi { hi } else { x }\n"
+        "}\n"
+        "fn tri(n: i64) -> i64 {\n"
+        "    var i: i64 = 0\n"
+        "    var s: i64 = 0\n"
+        "    return loop {\n"
+        "        if i > n { break s }\n"
+        "        s += i\n"
+        "        i += 1\n"
+        "    }\n"
+        "}\n"
+        "const T10: i64 = comptime tri(10)\n"
+        "const C1: i64 = comptime clamp(500, 0, 100)\n"
+        "fn pick[T](c: bool, a: T, b: T) -> T {\n"
+        "    return if c { a } else { b }\n"
+        "}\n"
+        "fn noisy(n: i64) -> i64 {\n"
+        "    let v = {\n"
+        "        defer io.println(\"defer ran\")\n"
+        "        io.println(\"block body\")\n"
+        "        n * 3\n"
+        "    }\n"
+        "    io.println(\"after block\")\n"
+        "    return v\n"
+        "}\n"
+        "fn first_neg(xs: []i64) -> ?i64 {\n"
+        "    for x in xs {\n"
+        "        if x < 0 { return x }\n"
+        "    }\n"
+        "    return null\n"
+        "}\n"
+        "fn main() -> i32 {\n"
+        "    io.println_i64(clamp(-5, 0, 10))\n"
+        "    io.println_i64(clamp(50, 0, 10))\n"
+        "    io.println_i64(T10)\n"
+        "    io.println_i64(C1)\n"
+        "    io.println_i64(pick[i64](false, 1, 2))\n"
+        "    io.println(pick[str](true, \"yes\", \"no\"))\n"
+        "    io.println_i64(noisy(4))\n"
+        "    let o = cfg.Opts { id: 9, tag: \"custom\" }\n"
+        "    io.println_i64(o.depth + o.id)\n"
+        "    io.println(o.tag)\n"
+        "    io.println_i64(o.weights[2])\n"
+        "    io.println_i64(DEF.depth + DEF.id)\n"
+        "    let xs: [3]i64 = [4, -2, 9]\n"
+        "    let label = if let n = first_neg(xs[..]) { if n < -1 { \"very\" } else { \"slightly\" } } else { \"none\" }\n"
+        "    io.println(label)\n"
+        "    let u = unsafe { 11 as i64 }\n"
+        "    io.println_i64(u)\n"
+        "    let fallback = first_neg(xs[2..]) orelse { io.println(\"no negatives\"); 0 }\n"
+        "    io.println_i64(fallback)\n"
+        "    var hits: i64 = 0\n"
+        "    for i in 0..10 {\n"
+        "        let kind = match i % 3 { 0 => \"a\", 1 => \"b\", _ => \"c\" }\n"
+        "        if kind == \"b\" { hits += 1 }\n"
+        "    }\n"
+        "    io.println_i64(hits)\n"
+        "    return 0\n"
+        "}\n"));
+
+    const char *spaths[1] = { OC_SOURCE_DIR };
+    OcOptLevel levels[] = { OC_OPT_O0, OC_OPT_O1 };
+    for (size_t i = 0; i < OC_ARRAY_LEN(levels); i++) {
+        int exit_code = -1;
+        OcStrBuf out;
+        oc_strbuf_init(&out);
+        OC_EXPECT(ctx, build_and_run_program("valexpr", "oc_valexpr_main.oct", spaths, 1u,
+                                             levels[i], &exit_code, &out));
+        OC_EXPECT_EQ_U64(ctx, (uint64_t)exit_code, 0u);
+        strip_cr(&out);
+        OC_EXPECT_STR_EQ(ctx, oc_strbuf_cstr(&out), "3\n14\nneg\nzero\npos\n40\n2\n-1\n30\n3\n42\n77\n9\n21\n");
+        oc_strbuf_free(&out);
+    }
+
+    for (size_t i = 0; i < OC_ARRAY_LEN(levels); i++) {
+        int exit_code = -1;
+        OcStrBuf out;
+        oc_strbuf_init(&out);
+        OC_EXPECT(ctx, build_and_run_program("valmix", "oc_valmix_main.oct", spaths, 1u,
+                                             levels[i], &exit_code, &out));
+        OC_EXPECT_EQ_U64(ctx, (uint64_t)exit_code, 0u);
+        strip_cr(&out);
+        OC_EXPECT_STR_EQ(ctx, oc_strbuf_cstr(&out), "0\n10\n55\n100\n2\nyes\nblock body\ndefer ran\nafter block\n12\n41\ncustom\n3\n37\nvery\n11\nno negatives\n0\n3\n");
+        oc_strbuf_free(&out);
+    }
+
+    remove("oc_valexpr_main.oct");
+    remove("oc_valmix_main.oct");
+    remove("oc_valmod/cfg.oct");
+    (void)OC_RMDIR("oc_valmod");
+}
+
+/* `for i, x in xs`, `while let`, labeled `break` / `continue`, `break value` */
+static void test_loop_forms_e2e(OcTestCtx *ctx) {
+    OC_EXPECT(ctx, write_temp_file("oc_loops_main.oct",
+        "import std.io\n"
+        "fn find(xs: []i64, target: i64) -> ?usize {\n"
+        "    for i, x in xs {\n"
+        "        if x == target { return i }\n"
+        "    }\n"
+        "    return null\n"
+        "}\n"
+        "fn main() -> i32 {\n"
+        "    var n: i64 = 0\n"
+        "    let first_big = loop {\n"
+        "        n += 1\n"
+        "        if n * n > 50 { break n }\n"
+        "    }\n"
+        "    io.println_i64(first_big)\n"
+        "    var count: i64 = 0\n"
+        "    outer: for i in 0..5 {\n"
+        "        for j in 0..5 {\n"
+        "            if j > i { continue outer }\n"
+        "            if i == 4 { break outer }\n"
+        "            count += 1\n"
+        "        }\n"
+        "    }\n"
+        "    io.println_i64(count)\n"
+        "    let arr: [4]i64 = [5, 6, 7, 8]\n"
+        "    for i, x in arr {\n"
+        "        io.println_i64((i as i64) * 100 + x)\n"
+        "    }\n"
+        "    for k, v in 10..13 {\n"
+        "        io.println_i64((k as i64) * 1000 + (v as i64))\n"
+        "    }\n"
+        "    if let p = find(arr[..], 7) { io.println_u64(p as u64) }\n"
+        "    var stack: [4]?i64 = [1, 2, null, 4]\n"
+        "    var sp: usize = 0\n"
+        "    while let top = stack[sp] {\n"
+        "        io.println_i64(top)\n"
+        "        sp += 1\n"
+        "    }\n"
+        "    let found = outer2: loop {\n"
+        "        var k: i64 = 0\n"
+        "        loop {\n"
+        "            k += 1\n"
+        "            if k == 3 { break outer2 k * 11 }\n"
+        "        }\n"
+        "    }\n"
+        "    io.println_i64(found)\n"
+        "    var total: i64 = 0\n"
+        "    lbl: while total < 100 {\n"
+        "        total += 30\n"
+        "        if total > 50 { break lbl }\n"
+        "    }\n"
+        "    io.println_i64(total)\n"
+        "    return 0\n"
+        "}\n"));
+    const char *spaths[1] = { OC_SOURCE_DIR };
+    OcOptLevel levels[] = { OC_OPT_O0, OC_OPT_O1 };
+    for (size_t i = 0; i < OC_ARRAY_LEN(levels); i++) {
+        int exit_code = -1;
+        OcStrBuf out;
+        oc_strbuf_init(&out);
+        OC_EXPECT(ctx, build_and_run_program("loops", "oc_loops_main.oct", spaths, 1u,
+                                             levels[i], &exit_code, &out));
+        OC_EXPECT_EQ_U64(ctx, (uint64_t)exit_code, 0u);
+        strip_cr(&out);
+        OC_EXPECT_STR_EQ(ctx, oc_strbuf_cstr(&out), "8\n10\n5\n106\n207\n308\n10\n1011\n2012\n2\n1\n2\n33\n60\n");
+        oc_strbuf_free(&out);
+    }
+
+    remove("oc_loops_main.oct");
+}
+
+/* `[v; n]`, open-ended slicing, `*[N]T` as `[]T`, `[]` as an empty slice, field defaults */
+static void test_array_conveniences_and_field_defaults_e2e(OcTestCtx *ctx) {
+    OC_EXPECT(ctx, write_temp_file("oc_arrconv_main.oct",
+        "import std.io\n"
+        "struct Cfg {\n"
+        "    retries: u32 = 3,\n"
+        "    name: str = \"default\",\n"
+        "    verbose: bool = false\n"
+        "    level: i64\n"
+        "}\n"
+        "struct Pair[T] {\n"
+        "    a: T,\n"
+        "    n: i64 = 42\n"
+        "}\n"
+        "fn sum(xs: []i64) -> i64 {\n"
+        "    var s: i64 = 0\n"
+        "    for x in xs { s += x }\n"
+        "    return s\n"
+        "}\n"
+        "fn empty() -> []i64 { return [] }\n"
+        "fn main() -> i32 {\n"
+        "    var buf: [20]i64 = [7; 20]\n"
+        "    io.println_i64(sum(buf[..]))\n"
+        "    buf[3] = 100\n"
+        "    io.println_i64(sum(buf[3..]))\n"
+        "    io.println_i64(sum(buf[..4]))\n"
+        "    io.println_i64(sum(&buf))\n"
+        "    let small = [2 as i64; 3]\n"
+        "    io.println_i64(sum(&small))\n"
+        "    io.println_u64(empty().len as u64)\n"
+        "    let s = \"hello\"\n"
+        "    io.println(s[1..])\n"
+        "    io.println(s[..2])\n"
+        "    let c = Cfg { level: 9 }\n"
+        "    io.println_u64(c.retries as u64)\n"
+        "    io.println(c.name)\n"
+        "    io.println_i64(c.level)\n"
+        "    let d = Cfg { level: 1, retries: 8 }\n"
+        "    io.println_u64(d.retries as u64)\n"
+        "    let p = Pair[i64] { a: 5 }\n"
+        "    io.println_i64(p.a + p.n)\n"
+        "    let z: [0]i64 = [0; 0]\n"
+        "    io.println_u64(z.len as u64)\n"
+        "    return 0\n"
+        "}\n"));
+    const char *spaths[1] = { OC_SOURCE_DIR };
+    OcOptLevel levels[] = { OC_OPT_O0, OC_OPT_O1 };
+    for (size_t i = 0; i < OC_ARRAY_LEN(levels); i++) {
+        int exit_code = -1;
+        OcStrBuf out;
+        oc_strbuf_init(&out);
+        OC_EXPECT(ctx, build_and_run_program("arrconv", "oc_arrconv_main.oct", spaths, 1u,
+                                             levels[i], &exit_code, &out));
+        OC_EXPECT_EQ_U64(ctx, (uint64_t)exit_code, 0u);
+        strip_cr(&out);
+        OC_EXPECT_STR_EQ(ctx, oc_strbuf_cstr(&out), "140\n212\n121\n233\n6\n0\nello\nhe\n3\ndefault\n9\n8\n47\n0\n");
+        oc_strbuf_free(&out);
+    }
+
+    remove("oc_arrconv_main.oct");
+}
+
+/* `assert`, `@panic` and `unreachable` panic with their message and the source line */
+static void test_assert_and_panics_e2e(OcTestCtx *ctx) {
+    OC_EXPECT(ctx, write_temp_file("oc_assert_main.oct",
+        "import std.io\n"
+        "fn check(x: ?i64) {\n"
+        "    assert(x != null)\n"
+        "    io.println_i64(x + 1)\n"
+        "    assert(1 + 1 == 2, \"math works\")\n"
+        "    io.println(\"ok\")\n"
+        "    assert(x == 6, \"x should be six\")\n"
+        "    io.println(\"unreached\")\n"
+        "}\n"
+        "fn main() -> i32 {\n"
+        "    check(5)\n"
+        "    return 0\n"
+        "}\n"));
+    OC_EXPECT(ctx, write_temp_file("oc_panicmsg_main.oct",
+        "import std.io\n"
+        "fn get(n: i64) -> i64 {\n"
+        "    return match n {\n"
+        "        1 => 10,\n"
+        "        2 => 20,\n"
+        "        _ => @panic(\"bad n\"),\n"
+        "    }\n"
+        "}\n"
+        "fn main() -> i32 {\n"
+        "    io.println_i64(get(1))\n"
+        "    io.println_i64(get(3))\n"
+        "    return 0\n"
+        "}\n"));
+    OC_EXPECT(ctx, write_temp_file("oc_unreach_main.oct",
+        "import std.io\n"
+        "fn f(b: bool) -> i64 {\n"
+        "    if b { return 1 }\n"
+        "    unreachable\n"
+        "}\n"
+        "fn main() -> i32 {\n"
+        "    io.println_i64(f(true))\n"
+        "    io.println_i64(f(false))\n"
+        "    return 0\n"
+        "}\n"));
+    const char *spaths[1] = { OC_SOURCE_DIR };
+    OcOptLevel levels[] = { OC_OPT_O0, OC_OPT_O1 };
+    for (size_t i = 0; i < OC_ARRAY_LEN(levels); i++) {
+        int exit_code = -1;
+        OcStrBuf out;
+        oc_strbuf_init(&out);
+        OC_EXPECT(ctx, build_and_run_program("assert", "oc_assert_main.oct", spaths, 1u,
+                                             levels[i], &exit_code, &out));
+        OC_EXPECT_EQ_U64(ctx, (uint64_t)exit_code, 101u);
+        strip_cr(&out);
+        if (strstr(oc_strbuf_cstr(&out), "6\nok\noc_assert_main.oct:7: panic: assertion failed: x should be six") == NULL) {
+            fprintf(stderr, "    output was '%s'\n", oc_strbuf_cstr(&out));
+            OC_EXPECT(ctx, false);
+        }
+        oc_strbuf_free(&out);
+    }
+
+    for (size_t i = 0; i < OC_ARRAY_LEN(levels); i++) {
+        int exit_code = -1;
+        OcStrBuf out;
+        oc_strbuf_init(&out);
+        OC_EXPECT(ctx, build_and_run_program("panicmsg", "oc_panicmsg_main.oct", spaths, 1u,
+                                             levels[i], &exit_code, &out));
+        OC_EXPECT_EQ_U64(ctx, (uint64_t)exit_code, 101u);
+        strip_cr(&out);
+        if (strstr(oc_strbuf_cstr(&out), "10\noc_panicmsg_main.oct:3: panic: bad n") == NULL) {
+            fprintf(stderr, "    output was '%s'\n", oc_strbuf_cstr(&out));
+            OC_EXPECT(ctx, false);
+        }
+        oc_strbuf_free(&out);
+    }
+
+    for (size_t i = 0; i < OC_ARRAY_LEN(levels); i++) {
+        int exit_code = -1;
+        OcStrBuf out;
+        oc_strbuf_init(&out);
+        OC_EXPECT(ctx, build_and_run_program("unreach", "oc_unreach_main.oct", spaths, 1u,
+                                             levels[i], &exit_code, &out));
+        OC_EXPECT_EQ_U64(ctx, (uint64_t)exit_code, 101u);
+        strip_cr(&out);
+        if (strstr(oc_strbuf_cstr(&out), "1\noc_unreach_main.oct:4: panic: reached unreachable code") == NULL) {
+            fprintf(stderr, "    output was '%s'\n", oc_strbuf_cstr(&out));
+            OC_EXPECT(ctx, false);
+        }
+        oc_strbuf_free(&out);
+    }
+
+    remove("oc_assert_main.oct");
+    remove("oc_panicmsg_main.oct");
+    remove("oc_unreach_main.oct");
+}
+
+/* Misuse of the value forms, loop forms, panics, array conveniences and field defaults */
+static void test_value_and_loop_forms_rejected(OcTestCtx *ctx) {
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "fn main() -> i32 { let c = true\n let a: i64 = if c { 1 }\n return 0 }\n",
+        "an 'if' used as a value needs an 'else' branch"));
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "fn main() -> i32 { let c = true\n let a = if c { 1 } else { \"x\" }\n return 0 }\n",
+        "the branches of this 'if' expression have different types"));
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "fn main() -> i32 { let n: i64 = match 3 { 1 => 2, _ => { let q = 1 } }\n return 0 }\n",
+        "the 'match' expression needs a value here"));
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "fn main() -> i32 { let b = {}\n return 0 }\n",
+        "this block is empty"));
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "fn f() {}\nfn main() -> i32 { let c = true\n let v = if c { f() } else { f() }\n return 0 }\n",
+        "this expression has no value"));
+    /* A value leaving a block must not borrow a local of the block */
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "fn main() -> i32 {\n"
+        "    let s: []i64 = { let a: [3]i64 = [1, 2, 3]\n a[..] }\n"
+        "    return s.len as i32\n"
+        "}\n",
+        "this value borrows 'a', which does not live past the end of its block"));
+    /* `break value` only in a `loop` used as a value; such a loop needs one */
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "fn main() -> i32 { for i in 0..3 { break 5 }\n return 0 }\n",
+        "only 'loop' can produce a value with 'break'"));
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "fn main() -> i32 { loop { break 4 }\n return 0 }\n",
+        "'break' has a value, but this 'loop' is not used as a value"));
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "fn main() -> i32 { let v: i64 = loop { break }\n return 0 }\n",
+        "this 'loop' is used as a value, so 'break' needs one"));
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "fn main() -> i32 { var n: i64 = 5\n while let v = n { }\n return 0 }\n",
+        "'while let' expects an optional expression"));
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "fn main() -> i32 { let xs: [2]i64 = [1, 2]\n for i, i in xs { }\n return 0 }\n",
+        "need different names"));
+    /* Panic messages are constant strings */
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "fn main() -> i32 { let m = \"x\"\n assert(true, m)\n return 0 }\n",
+        "a panic message must be a constant string"));
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "fn main() -> i32 { @panic(5) }\n",
+        "a panic message must be a constant string"));
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "fn main() -> i32 { let c = 2\n assert(c)\n return 0 }\n",
+        "'assert' condition"));
+    /* Array conveniences */
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "fn main() -> i32 { let n = 4\n let a = [0; n]\n return 0 }\n",
+        "the length in '[value; length]' must be a constant integer"));
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "fn main() -> i32 { let r = 0..\n return 0 }\n",
+        "a range needs both ends here"));
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "fn f(p: [*]i64) -> []i64 { unsafe { return p[2..] } }\nfn main() -> i32 { return 0 }\n",
+        "a raw pointer has no length"));
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "fn g(p: *[4]i64) -> []mut i64 { return p }\nfn main() -> i32 { return 0 }\n",
+        "mismatched types in return statement"));
+    /* Field defaults are constants; fields without one stay required */
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "fn f() -> i64 { return 3 }\nstruct T { x: i64 = f() }\nfn main() -> i32 { return 0 }\n",
+        "the default of field 'x' is not a compile-time constant"));
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "struct S { a: i64 = 1, b: i64 }\nfn main() -> i32 { let s = S { a: 2 }\n return 0 }\n",
+        "missing field 'b'"));
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "struct S { a: i64 = \"no\" }\nfn main() -> i32 { return 0 }\n",
+        "field default"));
+
+    /* Accepted: narrowing through `assert`, a diverging branch, `orelse` with a block */
+    OC_EXPECT(ctx, expect_sema_ok(
+        "fn f(o: ?i64) -> i64 { assert(o != null)\n return o + 1 }\n"
+        "fn g(o: ?i64) -> i64 { let v = if o == null { return 0 } else { o + 2 }\n return v }\n"
+        "fn h(o: ?i64) -> i64 { let v = o orelse { return 9 }\n return v }\n"
+        "fn main() -> i32 { return (f(1) + g(2) + h(null)) as i32 }\n"));
 }
 
 void oc_register_module_tests(OcTestCtx *ctx) {
@@ -1283,4 +1773,9 @@ void oc_register_module_tests(OcTestCtx *ctx) {
     oc_run_test(ctx, "modules.constants_e2e", test_constants_e2e);
     oc_run_test(ctx, "modules.constants_and_temporaries_rejected", test_constants_and_temporaries_rejected);
     oc_run_test(ctx, "modules.entry_point_and_error_sets", test_entry_point_and_error_sets);
+    oc_run_test(ctx, "modules.value_expressions_e2e", test_value_expressions_e2e);
+    oc_run_test(ctx, "modules.loop_forms_e2e", test_loop_forms_e2e);
+    oc_run_test(ctx, "modules.array_conveniences_and_field_defaults_e2e", test_array_conveniences_and_field_defaults_e2e);
+    oc_run_test(ctx, "modules.assert_and_panics_e2e", test_assert_and_panics_e2e);
+    oc_run_test(ctx, "modules.value_and_loop_forms_rejected", test_value_and_loop_forms_rejected);
 }

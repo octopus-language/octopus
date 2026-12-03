@@ -9,6 +9,8 @@ Generates paired Octopus (`.oct`) and C (`.c`) programs exercising:
   arrays of structs, and intermediate prints.
 - Top-level constants: forward references, aggregates (arrays, structs, enum values) declared
   before their types, derived constants, slices of constant arrays, and local constant arrays.
+- `if` / `match` / blocks used as values (only the taken branch runs, like C's `?:`), `loop` with
+  `break value`, labeled `break` / `continue`, and `for i, x in xs`.
 
 The C reference mirrors Octopus runtime semantics: checked helpers flush stdout and exit 101
 on overflow, division by zero, MIN / -1, out-of-range shift, or out-of-bounds index.
@@ -179,7 +181,7 @@ class G:
                 # a third element marks a folded constant, which behaves like a literal
                 return (v[0], v[1], len(v) > 2 and v[2])
             return self.lit()
-        k = r.randrange(18)
+        k = r.randrange(20)
         a = self.expr(vs, d + 1)
         b = self.expr(vs, d + 1)
         both = a[2] and b[2]
@@ -254,6 +256,23 @@ class G:
         if k == 15:
             fe = self.fexpr([], vs, d + 2)
             return (f"(f2i({fe[0]}) as {T})", f"(({ct})f2i({fe[1]}))", False)
+        if k == 16:
+            # Only the taken branch runs, so a panic in the other one must not happen
+            op = r.choice(["<", "<=", ">", ">=", "==", "!="])
+            x = self.expr(vs, d + 1)
+            y = self.expr(vs, d + 1)
+            return (f"(if {a[0]} {op} {b[0]} {{ {x[0]} }} else {{ {y[0]} }})",
+                    f"((({a[1]}) {op} ({b[1]})) ? ({x[1]}) : ({y[1]}))", False)
+        if k == 17:
+            x = self.expr(vs, d + 1)
+            y = self.expr(vs, d + 1)
+            self.uid += 1
+            t = f"t{self.uid}"
+            key_o = f"(({a[0]}) as u64 % 3)"
+            key_c = f"((uint64_t)({a[1]}) % 3)"
+            return (f"(match {key_o} {{ 0 => {b[0]}, 1 => {{ let {t}: {T} = {x[0]}; {t} +% {y[0]} }}, _ => {y[0]} }})",
+                    f"(({key_c} == 0) ? ({b[1]}) : ({key_c} == 1) ? {self.W(x[1], '+', y[1])} : ({y[1]}))",
+                    False)
         return (f"({a[0]} +% {b[0]})", self.W(a[1], "+", b[1]), both)
 
     def idx(self, e, n):
@@ -269,7 +288,7 @@ class G:
         defers = []
         muts = lambda: [v for v in local if v[0].startswith("v")]
         for _ in range(r.randrange(2, 6)):
-            k = r.randrange(13)
+            k = r.randrange(17)
             if k <= 1 or not muts():
                 self.uid += 1
                 name = f"v{self.uid}"
@@ -340,6 +359,59 @@ class G:
                     hi = r.randrange(lo, 9)
                     out.append(f"{p}{v} = {v} ^ sumk(KT[{lo}..{hi}])")
                     co.append(f"{p}{v} = ({ct})({v} ^ sumk(KT + {lo}, {hi - lo}));")
+            elif k == 13:
+                # a block used as a value
+                self.uid += 1
+                name, t = f"v{self.uid}", f"bt{self.uid}"
+                e1, e2 = self.expr(local), self.expr(local)
+                out.append(f"{p}var {name}: {T} = {{")
+                out.append(f"{p}    let {t}: {T} = {e1[0]}")
+                out.append(f"{p}    {t} +% {e2[0]}")
+                out.append(f"{p}}}")
+                co.append(f"{p}{ct} {name} = " + self.W(e1[1], "+", e2[1]) + ";")
+                local.append((name, name))
+            elif k == 14:
+                # `loop` producing a value with `break value`
+                self.uid += 1
+                name = f"v{self.uid}"
+                a, b = self.expr(local), self.expr(local)
+                x, y = self.expr(local), self.expr(local)
+                out.append(f"{p}var {name}: {T} = loop {{")
+                out.append(f"{p}    if {a[0]} > {b[0]} {{ break {x[0]} }}")
+                out.append(f"{p}    break {y[0]}")
+                out.append(f"{p}}}")
+                co.append(f"{p}{ct} {name} = (({a[1]}) > ({b[1]})) ? ({x[1]}) : ({y[1]});")
+                local.append((name, name))
+            elif k == 15 and depth < 3:
+                # labeled loops: `continue outer` / `break outer` from the inner loop
+                self.uid += 1
+                u = self.uid
+                v = r.choice(muts())[0]
+                n, m = r.randrange(1, 6), r.randrange(1, 6)
+                jump = r.choice(["continue", "break"])
+                out.append(f"{p}lb{u}: for li{u} in 0..{n} {{")
+                out.append(f"{p}    for lj{u} in 0..{m} {{")
+                out.append(f"{p}        if lj{u} > li{u} {{ {jump} lb{u} }}")
+                out.append(f"{p}        {v} = {v} +% (lj{u} as {T})")
+                out.append(f"{p}    }}")
+                out.append(f"{p}}}")
+                target = f"lb{u}_next" if jump == "continue" else f"lb{u}_end"
+                co.append(f"{p}for (uint64_t li{u} = 0; li{u} < {n}; li{u}++) {{")
+                co.append(f"{p}    for (uint64_t lj{u} = 0; lj{u} < {m}; lj{u}++) {{")
+                co.append(f"{p}        if (lj{u} > li{u}) goto {target};")
+                co.append(f"{p}        {v} = " + self.W(v, "+", f"({ct})lj{u}") + ";")
+                co.append(f"{p}    }}")
+                co.append(f"{p}    lb{u}_next: ;")
+                co.append(f"{p}}}")
+                co.append(f"{p}lb{u}_end: ;")
+            elif k == 16:
+                # `for i, x in arr`
+                self.uid += 1
+                u = self.uid
+                v = r.choice(muts())[0]
+                out.append(f"{p}for k{u}, x{u} in arr {{ {v} = {v} +% (x{u} ^ (k{u} as {T})) }}")
+                co.append(f"{p}for (uint64_t k{u} = 0; k{u} < 8; k{u}++) {{ {ct} x{u} = arr[k{u}]; "
+                          f"{v} = " + self.W(v, "+", f"({ct})(x{u} ^ ({ct})k{u})") + "; }")
             else:
                 v = r.choice(muts())[0]
                 e = self.expr(local)

@@ -389,6 +389,18 @@ static void dump_expr(const OcExpr *expr, FILE *out, int depth) {
             fputs("Group\n", out);
             dump_expr(expr->as.group.inner, out, depth + 1);
             break;
+        case OC_EXPR_STMT:
+            fputs("StmtExpr\n", out);
+            dump_stmt(expr->as.stmt_expr.stmt, out, depth + 1);
+            break;
+        case OC_EXPR_UNREACHABLE:
+            fputs("Unreachable\n", out);
+            break;
+        case OC_EXPR_ARRAY_REPEAT:
+            fputs("ArrayRepeat\n", out);
+            dump_expr(expr->as.array_repeat.value, out, depth + 1);
+            dump_expr(expr->as.array_repeat.count, out, depth + 1);
+            break;
     }
 }
 
@@ -437,10 +449,22 @@ static void dump_stmt(const OcStmt *stmt, FILE *out, int depth) {
             dump_stmt(stmt->as.defer_stmt.body, out, depth + 1);
             break;
         case OC_STMT_BREAK:
-            fputs("Break\n", out);
-            break;
         case OC_STMT_CONTINUE:
-            fputs("Continue\n", out);
+            fputs(stmt->kind == OC_STMT_BREAK ? "Break" : "Continue", out);
+            if (stmt->as.jump.label.name.len > 0) {
+                fprintf(out, "(" OC_STR_FMT ")", OC_STR_ARG(stmt->as.jump.label.name));
+            }
+            fputs("\n", out);
+            if (stmt->as.jump.value != NULL) {
+                dump_expr(stmt->as.jump.value, out, depth + 1);
+            }
+            break;
+        case OC_STMT_ASSERT:
+            fputs("Assert\n", out);
+            dump_expr(stmt->as.assert_stmt.cond, out, depth + 1);
+            if (stmt->as.assert_stmt.msg != NULL) {
+                dump_expr(stmt->as.assert_stmt.msg, out, depth + 1);
+            }
             break;
         case OC_STMT_IF:
             if (stmt->as.if_stmt.is_if_let) {
@@ -458,12 +482,23 @@ static void dump_stmt(const OcStmt *stmt, FILE *out, int depth) {
             }
             break;
         case OC_STMT_WHILE:
-            fputs("While\n", out);
+            if (stmt->as.while_stmt.is_while_let) {
+                fprintf(out, "WhileLet(" OC_STR_FMT ")\n",
+                        OC_STR_ARG(stmt->as.while_stmt.binding_name.name));
+            } else {
+                fputs("While\n", out);
+            }
             dump_expr(stmt->as.while_stmt.cond, out, depth + 1);
             dump_stmt(stmt->as.while_stmt.body, out, depth + 1);
             break;
         case OC_STMT_FOR:
-            fprintf(out, "For(" OC_STR_FMT ")\n", OC_STR_ARG(stmt->as.for_stmt.iter_var.name));
+            if (stmt->as.for_stmt.has_index) {
+                fprintf(out, "For(" OC_STR_FMT ", " OC_STR_FMT ")\n",
+                        OC_STR_ARG(stmt->as.for_stmt.index_var.name),
+                        OC_STR_ARG(stmt->as.for_stmt.iter_var.name));
+            } else {
+                fprintf(out, "For(" OC_STR_FMT ")\n", OC_STR_ARG(stmt->as.for_stmt.iter_var.name));
+            }
             dump_expr(stmt->as.for_stmt.iterable, out, depth + 1);
             dump_stmt(stmt->as.for_stmt.body, out, depth + 1);
             break;
@@ -862,6 +897,15 @@ static OcExpr *clone_expr(OcArena *arena, const OcExpr *expr) {
         case OC_EXPR_GROUP:
             c->as.group.inner = clone_expr(arena, expr->as.group.inner);
             break;
+        case OC_EXPR_STMT:
+            c->as.stmt_expr.stmt = clone_stmt(arena, expr->as.stmt_expr.stmt);
+            break;
+        case OC_EXPR_UNREACHABLE:
+            break;
+        case OC_EXPR_ARRAY_REPEAT:
+            c->as.array_repeat.value = clone_expr(arena, expr->as.array_repeat.value);
+            c->as.array_repeat.count = clone_expr(arena, expr->as.array_repeat.count);
+            break;
     }
     return c;
 }
@@ -896,6 +940,11 @@ static OcStmt *clone_stmt(OcArena *arena, const OcStmt *stmt) {
             break;
         case OC_STMT_BREAK:
         case OC_STMT_CONTINUE:
+            c->as.jump.value = clone_expr(arena, stmt->as.jump.value);
+            break;
+        case OC_STMT_ASSERT:
+            c->as.assert_stmt.cond = clone_expr(arena, stmt->as.assert_stmt.cond);
+            c->as.assert_stmt.msg = clone_expr(arena, stmt->as.assert_stmt.msg);
             break;
         case OC_STMT_IF:
             c->as.if_stmt.cond = clone_expr(arena, stmt->as.if_stmt.cond);
@@ -1001,6 +1050,8 @@ OcItem *oc_ast_clone_item(OcArena *arena, const OcItem *item) {
                 for (size_t i = 0; i < item->as.struct_decl.field_count; i++) {
                     c->as.struct_decl.fields[i] = item->as.struct_decl.fields[i];
                     c->as.struct_decl.fields[i].type = clone_type(arena, item->as.struct_decl.fields[i].type);
+                    c->as.struct_decl.fields[i].default_value =
+                        clone_expr(arena, item->as.struct_decl.fields[i].default_value);
                 }
             }
             if (item->as.struct_decl.method_count > 0) {

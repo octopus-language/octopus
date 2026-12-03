@@ -64,6 +64,8 @@ typedef enum {
     OC_TOK_KW_AND,
     OC_TOK_KW_OR,
     OC_TOK_KW_NOT,
+    OC_TOK_KW_ASSERT,
+    OC_TOK_KW_UNREACHABLE,
 
     /* Delimiters */
     OC_TOK_LPAREN,        /* ( */

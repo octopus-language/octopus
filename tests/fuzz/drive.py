@@ -25,7 +25,9 @@ def run_seed(seed, oc_bin, root_dir, workdir, levels, cc_bin, exe_ext, keep_bad)
 
     res = {}
     cexe = os.path.join(workdir, f"s{seed}_c{exe_ext}")
-    cc = subprocess.run([cc_bin, "-O0", "-fwrapv", csrc, "-o", cexe],
+    # -frounding-math stops the C compiler from folding float expressions in ways that drop
+    # the sign of a zero (gcc rewrites `-1 / (-x - -0.0)` and gets +Inf for x == 0)
+    cc = subprocess.run([cc_bin, "-O0", "-fwrapv", "-frounding-math", csrc, "-o", cexe],
                         capture_output=True, text=True)
     if cc.returncode == 0:
         cr = subprocess.run([cexe], capture_output=True, text=True, timeout=20)

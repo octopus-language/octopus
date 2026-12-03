@@ -238,6 +238,13 @@ bool oc_sema_is_assignable(const OcType *dst, const OcType *src) {
         return true;
     }
 
+    /* Pointer to array *[N]T -> []T, *mut [N]T -> []mut T */
+    if (dst->kind == OC_TY_SLICE && src->kind == OC_TY_PTR && src->as.ptr.elem->kind == OC_TY_ARRAY &&
+        oc_type_eq(dst->as.ptr.elem, src->as.ptr.elem->as.array.elem) &&
+        (!dst->as.ptr.is_mut || src->as.ptr.is_mut)) {
+        return true;
+    }
+
     /* Fixed array [N]T -> []T (or []mut T; mutability checked separately by caller) */
     if (dst->kind == OC_TY_SLICE && src->kind == OC_TY_ARRAY &&
         oc_type_eq(dst->as.ptr.elem, src->as.array.elem)) {
@@ -893,6 +900,18 @@ OcType *oc_sema_resolve_fn_signature(OcSemaCtx *ctx, const OcItem *fn_item,
     return oc_type_fn(tt, param_types, sig_param_count, ret_ty);
 }
 
+void oc_sema_check_field_defaults(OcSemaCtx *ctx, const OcItem *item, OcStructInfo *info) {
+    for (size_t f = 0; f < info->field_count && f < item->as.struct_decl.field_count; f++) {
+        const OcExpr *dv = item->as.struct_decl.fields[f].default_value;
+        if (dv == NULL) continue;
+        OcType *fty = info->fields[f].type;
+        OcExprInfo di = oc_sema_check_expr_rvalue(ctx, dv, fty);
+        if (oc_sema_check_coerce(ctx, dv, &di, fty, "field default")) {
+            (void)oc_sema_check_field_default_const(ctx, dv, info->fields[f].name);
+        }
+    }
+}
+
 void oc_sema_populate_struct_members(OcSemaCtx *ctx, const OcItem *item, OcStructInfo *info) {
     OcArena *arena = &ctx->res->arena;
     oc_sema_check_struct_attrs(ctx, item, info);
@@ -916,6 +935,7 @@ void oc_sema_populate_struct_members(OcSemaCtx *ctx, const OcItem *item, OcStruc
                 .span = af->span,
                 .type = oc_sema_resolve_type(ctx, af->type),
                 .offset = 0,
+                .default_value = af->default_value,
                 /* C-layout `extern struct` fields are always public */
                 .is_pub = af->is_pub || item->as.struct_decl.is_extern
             };
@@ -1183,6 +1203,16 @@ static void pass2_resolve_signatures(OcSemaCtx *ctx) {
             }
         }
     }
+    /* 2c': Field defaults are constants of the field's type */
+    for (size_t i = 0; i < ctx->mod->item_count; i++) {
+        const OcItem *item = ctx->mod->items[i];
+        if (item->kind != OC_ITEM_STRUCT || item->as.struct_decl.generic_param_count > 0) continue;
+        OcSymbol *sym = oc_scope_lookup_local(ctx->cur_module_scope, item->as.struct_decl.name.name);
+        if (sym != NULL && sym->item_decl == item && sym->type != NULL && sym->type->kind == OC_TY_STRUCT) {
+            oc_sema_check_field_defaults(ctx, item, sym->type->as.struct_info);
+        }
+    }
+
     /* 2d: Resolve top-level constants in declaration order, after struct and enum members exist
      * (so struct, enum and `sizeof` constants work). A constant needed earlier, such as an
      * array length in a struct field or a constant declared later, is resolved on first use. */

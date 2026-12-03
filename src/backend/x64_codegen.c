@@ -32,6 +32,7 @@ typedef enum {
 typedef struct {
     OcTrapKind kind;
     uint32_t line;
+    OcStr msg; /* Custom reason (`assert`, `@panic`), string-literal escaped; empty if none */
 } OcTrapSite;
 
 typedef struct {
@@ -201,10 +202,12 @@ static const char *trap_reason(OcTrapKind kind) {
     return "runtime check failed";
 }
 
-/* Returns the index of the trap stub for (kind, line) in the current function. */
-static uint32_t trap_site(OcX64Ctx *cg, OcTrapKind kind, uint32_t line) {
+/* Returns the index of the trap stub for (kind, line, msg) in the current function. */
+static uint32_t trap_site_msg(OcX64Ctx *cg, OcTrapKind kind, uint32_t line, OcStr msg) {
     for (size_t i = 0; i < cg->trap_count; i++) {
-        if (cg->traps[i].kind == kind && cg->traps[i].line == line) return (uint32_t)i;
+        if (cg->traps[i].kind == kind && cg->traps[i].line == line && oc_str_eq(cg->traps[i].msg, msg)) {
+            return (uint32_t)i;
+        }
     }
     if (cg->trap_count >= cg->trap_cap) {
         size_t nc = cg->trap_cap == 0 ? 8u : cg->trap_cap * 2u;
@@ -212,8 +215,12 @@ static uint32_t trap_site(OcX64Ctx *cg, OcTrapKind kind, uint32_t line) {
         OC_ASSERT(cg->traps != NULL);
         cg->trap_cap = nc;
     }
-    cg->traps[cg->trap_count] = (OcTrapSite){ .kind = kind, .line = line };
+    cg->traps[cg->trap_count] = (OcTrapSite){ .kind = kind, .line = line, .msg = msg };
     return (uint32_t)cg->trap_count++;
+}
+
+static uint32_t trap_site(OcX64Ctx *cg, OcTrapKind kind, uint32_t line) {
+    return trap_site_msg(cg, kind, line, OC_STR_LIT(""));
 }
 
 /* Builds the panic message as a quoted, escaped string lexeme for the string pool. */
@@ -230,7 +237,13 @@ static void build_panic_lexeme(const OcX64Ctx *cg, const OcTrapSite *site, OcStr
     if (site->line > 0u) {
         oc_strbuf_push_fmt(out, ":%" PRIu32, site->line);
     }
-    oc_strbuf_push_fmt(out, ": panic: %s\\n\"", trap_reason(site->kind));
+    if (site->msg.len > 0) {
+        oc_strbuf_push_cstr(out, ": panic: ");
+        oc_strbuf_push_str(out, site->msg);
+        oc_strbuf_push_cstr(out, "\\n\"");
+    } else {
+        oc_strbuf_push_fmt(out, ": panic: %s\\n\"", trap_reason(site->kind));
+    }
 }
 
 static void emit_trap_stubs(OcX64Ctx *cg) {
@@ -1944,7 +1957,7 @@ static void emit_inst(OcX64Ctx *cg, OcBlockId bid, const OcIrInst *inst, OcBlock
         }
 
         case OC_IR_UNREACHABLE: {
-            uint32_t trap = trap_site(cg, OC_TRAP_UNREACHABLE, inst->debug_line);
+            uint32_t trap = trap_site_msg(cg, OC_TRAP_UNREACHABLE, inst->debug_line, inst->str_val);
             oc_strbuf_push_fmt(cg->out, "    jmp .Lf%" PRIu32 "_trap%" PRIu32 "\n", cg->fn_idx, trap);
             break;
         }

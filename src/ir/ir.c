@@ -368,6 +368,12 @@ void oc_ir_emit_unreachable(OcIrFn *fn, OcBlockId bid) {
     oc_ir_block_append(fn, bid, inst);
 }
 
+void oc_ir_emit_panic(OcIrFn *fn, OcBlockId bid, OcStr msg) {
+    OcIrInst inst = make_base_inst(OC_IR_UNREACHABLE, OC_VAL_INVALID, NULL);
+    inst.str_val = msg;
+    oc_ir_block_append(fn, bid, inst);
+}
+
 bool oc_ir_op_is_terminator(OcIrOp op) {
     return op == OC_IR_BR || op == OC_IR_BR_COND ||
            op == OC_IR_RET || op == OC_IR_UNREACHABLE;
@@ -601,6 +607,9 @@ static void format_inst(const OcIrInst *inst, OcStrBuf *out) {
             }
             break;
         case OC_IR_UNREACHABLE:
+            if (inst->str_val.len > 0) {
+                oc_strbuf_push_fmt(out, " \"" OC_STR_FMT "\"", OC_STR_ARG(inst->str_val));
+            }
             break;
         default:
             if (inst->op0 != OC_VAL_INVALID) {

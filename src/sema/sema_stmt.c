@@ -664,7 +664,7 @@ OcExprInfo oc_sema_check_cond_with_narrowing(OcSemaCtx *ctx, const OcExpr *cond,
 
 /* --- Loop Stack Helpers --- */
 
-static void push_loop_track(OcSemaCtx *ctx) {
+static void push_loop_track(OcSemaCtx *ctx, OcStr label, bool is_loop, OcYield *yield) {
     if (ctx->loop_stack_count >= ctx->loop_stack_cap) {
         size_t new_cap = ctx->loop_stack_cap == 0 ? 8u : ctx->loop_stack_cap * 2u;
         OcLoopTrack *next = (OcLoopTrack *)realloc(ctx->loop_stack, new_cap * sizeof(OcLoopTrack));
@@ -675,7 +675,265 @@ static void push_loop_track(OcSemaCtx *ctx) {
     OcLoopTrack *tr = &ctx->loop_stack[ctx->loop_stack_count++];
     tr->has_break = false;
     oc_flow_init(&tr->break_flow);
+    tr->label = label;
+    tr->is_loop = is_loop;
+    tr->yield = yield;
     ctx->loop_depth++;
+}
+
+/* The loop a `break` / `continue` leaves: the innermost one, or the one with `label` */
+static OcLoopTrack *find_loop_track(OcSemaCtx *ctx, OcIdent label) {
+    if (ctx->loop_stack_count == 0u) return NULL;
+    if (label.name.len == 0u) return &ctx->loop_stack[ctx->loop_stack_count - 1u];
+    for (size_t i = ctx->loop_stack_count; i > 0; i--) {
+        if (oc_str_eq(ctx->loop_stack[i - 1u].label, label.name)) return &ctx->loop_stack[i - 1u];
+    }
+    oc_sema_error(ctx, label.span, "no enclosing loop is labeled '" OC_STR_FMT "'", OC_STR_ARG(label.name));
+    return NULL;
+}
+
+/* --- Values of `if` / `match` / blocks / `loop` --- */
+
+static void check_stmt_impl(OcSemaCtx *ctx, const OcStmt *stmt, OcYield *y);
+
+void oc_yield_init(OcYield *y, OcSemaCtx *ctx, OcType *expected, const char *what) {
+    memset(y, 0, sizeof(*y));
+    y->expected = expected;
+    y->what = what;
+    y->scope_depth = ctx->scope != NULL ? ctx->scope->depth : 0u;
+}
+
+void oc_yield_free(OcYield *y) {
+    free((void *)y->exprs);
+    free(y->infos);
+    y->exprs = NULL;
+    y->infos = NULL;
+    y->count = 0;
+    y->cap = 0;
+}
+
+static void yield_push(OcYield *y, const OcExpr *e, OcExprInfo info) {
+    if (y->count >= y->cap) {
+        size_t nc = y->cap == 0 ? 4u : y->cap * 2u;
+        const OcExpr **ne = (const OcExpr **)realloc((void *)y->exprs, nc * sizeof(*ne));
+        OcExprInfo *ni = (OcExprInfo *)realloc(y->infos, nc * sizeof(*ni));
+        OC_ASSERT(ne != NULL && ni != NULL);
+        y->exprs = ne;
+        y->infos = ni;
+        y->cap = nc;
+    }
+    y->exprs[y->count] = e;
+    y->infos[y->count] = info;
+    y->count++;
+}
+
+/* A value leaving its block must not borrow a local declared inside the construct */
+static void check_yield_escape(OcSemaCtx *ctx, const OcYield *y, OcRefOrigin o, OcSpan span) {
+    if (ctx->unsafe_depth > 0u) return;
+    const OcSymbol *root = NULL;
+    OcSpan borrow_span = span;
+    bool declared_note = false;
+    if (o.is_local && o.local != NULL) {
+        if (o.scope_depth > y->scope_depth) {
+            root = o.local;
+            borrow_span = o.local->span;
+            declared_note = true;
+        }
+    } else {
+        for (const OcLoan *l = o.loans; l != NULL; l = l->next) {
+            const OcSymbol *r = loan_root(ctx, l);
+            if (r != NULL && r->scope_depth > y->scope_depth) {
+                root = r;
+                borrow_span = l->span;
+                break;
+            }
+        }
+    }
+    if (root == NULL) return;
+    oc_sema_error(ctx, span, "this value borrows '" OC_STR_FMT "', which does not live past the end of its block",
+                  OC_STR_ARG(root->name));
+    oc_sema_note(ctx, borrow_span, declared_note ? "'" OC_STR_FMT "' is declared here, inside the block"
+                                                 : "'" OC_STR_FMT "' is borrowed here",
+                 OC_STR_ARG(root->name));
+}
+
+/* The type hint for the next value: the context's type, else the first concrete value's type */
+static OcType *yield_hint(const OcYield *y) {
+    if (y->expected != NULL) return y->expected;
+    for (size_t i = 0; i < y->count; i++) {
+        OcType *t = y->infos[i].type;
+        if (oc_type_is_error(t)) continue;
+        if (t->kind == OC_TY_NORETURN || t->kind == OC_TY_NULL ||
+            t->kind == OC_TY_UNTYPED_INT || t->kind == OC_TY_UNTYPED_FLOAT) continue;
+        return t;
+    }
+    return NULL;
+}
+
+static void yield_expr(OcSemaCtx *ctx, OcYield *y, const OcExpr *e) {
+    if (e == NULL) return;
+    OcExprInfo info = oc_sema_check_expr_rvalue(ctx, e, yield_hint(y));
+    if (!oc_type_is_error(info.type) && info.type->kind == OC_TY_VOID) {
+        oc_sema_error(ctx, e->span, "this expression has no value, but the %s needs one here", y->what);
+        info.type = ctx->res->types.ty_error;
+    }
+    if (!oc_type_is_error(info.type) && oc_type_can_hold_ref(info.type)) {
+        check_yield_escape(ctx, y, info.origin, e->span);
+    }
+    yield_push(y, e, info);
+}
+
+/* The common type of two values from different branches, or NULL if there is none */
+static OcType *join_yield_types(OcSemaCtx *ctx, OcType *a, OcType *b) {
+    OcTypeTable *tt = &ctx->res->types;
+    if (oc_type_eq(a, b)) return a;
+    if (a->kind == OC_TY_UNTYPED_INT && oc_type_is_int(b)) return b;
+    if (b->kind == OC_TY_UNTYPED_INT && oc_type_is_int(a)) return a;
+    if (a->kind == OC_TY_UNTYPED_FLOAT && oc_type_is_float(b)) return b;
+    if (b->kind == OC_TY_UNTYPED_FLOAT && oc_type_is_float(a)) return a;
+    if (a->kind == OC_TY_NULL || b->kind == OC_TY_NULL) {
+        OcType *other = a->kind == OC_TY_NULL ? b : a;
+        if (other->kind == OC_TY_OPTIONAL) return other;
+        if (other->kind == OC_TY_VOID) return NULL;
+        return oc_type_optional(tt, oc_sema_default_type(ctx, other));
+    }
+    if (oc_sema_is_assignable(a, b)) return a;
+    if (oc_sema_is_assignable(b, a)) return b;
+    return NULL;
+}
+
+OcExprInfo oc_yield_finalize(OcSemaCtx *ctx, OcYield *y) {
+    OcTypeTable *tt = &ctx->res->types;
+    OcExprInfo res;
+    memset(&res, 0, sizeof(res));
+    res.type = tt->ty_error;
+    res.origin = oc_origin_none();
+
+    size_t live = 0;
+    for (size_t i = 0; i < y->count; i++) {
+        if (oc_type_is_error(y->infos[i].type)) return res;
+        if (y->infos[i].type->kind != OC_TY_NORETURN) live++;
+    }
+    if (live == 0u) {
+        /* Every branch diverges (or one without a value was already reported) */
+        if (ctx->flow.terminated) res.type = tt->ty_noreturn;
+        return res;
+    }
+
+    OcType *target = NULL;
+    if (y->expected != NULL && !oc_type_is_error(y->expected)) {
+        bool all = true;
+        for (size_t i = 0; i < y->count; i++) {
+            OcType *t = y->infos[i].type;
+            if (t->kind != OC_TY_NORETURN && !oc_sema_is_assignable(y->expected, t)) all = false;
+        }
+        if (all || y->force_expected) target = y->expected;
+    }
+    if (target == NULL) {
+        size_t first = 0;
+        while (y->infos[first].type->kind == OC_TY_NORETURN) first++;
+        target = y->infos[first].type;
+        for (size_t i = first + 1u; i < y->count; i++) {
+            OcType *t = y->infos[i].type;
+            if (t->kind == OC_TY_NORETURN) continue;
+            OcType *j = join_yield_types(ctx, target, t);
+            if (j == NULL) {
+                oc_sema_error(ctx, y->exprs[i]->span,
+                              "the branches of this %s have different types: '%s' and '%s'",
+                              y->what, oc_type_to_cstr(&ctx->res->arena, target),
+                              oc_type_to_cstr(&ctx->res->arena, t));
+                oc_sema_note(ctx, y->exprs[first]->span, "the first value has type '%s'",
+                             oc_type_to_cstr(&ctx->res->arena, target));
+                return res;
+            }
+            target = j;
+        }
+        target = oc_sema_default_type(ctx, target);
+    }
+
+    bool ok = true;
+    for (size_t i = 0; i < y->count; i++) {
+        if (y->infos[i].type->kind == OC_TY_NORETURN) continue;
+        if (!oc_sema_check_coerce(ctx, y->exprs[i], &y->infos[i], target, y->what)) {
+            ok = false;
+            continue;
+        }
+        res.origin = oc_origin_merge(ctx, res.origin, y->infos[i].origin);
+    }
+    if (ok) res.type = target;
+    return res;
+}
+
+/* A statement in value position: an expression, or a construct whose branches give the value */
+static void check_value_stmt(OcSemaCtx *ctx, const OcStmt *stmt, OcYield *y) {
+    if (stmt == NULL) return;
+    switch (stmt->kind) {
+        case OC_STMT_EXPR:
+            if (ctx->flow.terminated && !ctx->flow.warned_unreachable) {
+                oc_sema_warning(ctx, stmt->span, "unreachable statement");
+                ctx->flow.warned_unreachable = true;
+            }
+            yield_expr(ctx, y, stmt->as.expr_stmt.expr);
+            return;
+        case OC_STMT_BLOCK:
+        case OC_STMT_IF:
+        case OC_STMT_MATCH:
+        case OC_STMT_LOOP:
+        case OC_STMT_UNSAFE:
+            check_stmt_impl(ctx, stmt, y);
+            return;
+        default:
+            oc_sema_check_stmt(ctx, stmt);
+            if (!ctx->flow.terminated) {
+                oc_sema_error(ctx, stmt->span,
+                              "the %s needs a value here: end the block with an expression", y->what);
+            }
+            return;
+    }
+}
+
+void oc_sema_check_block_stmts(OcSemaCtx *ctx, const OcStmt *blk, OcYield *y) {
+    if (blk == NULL || blk->kind != OC_STMT_BLOCK) return;
+    size_t n = blk->as.block.stmt_count;
+    for (size_t i = 0; i < n; i++) {
+        const OcStmt *s = blk->as.block.stmts[i];
+        if (y != NULL && i + 1u == n) {
+            check_value_stmt(ctx, s, y);
+        } else {
+            oc_sema_check_stmt(ctx, s);
+        }
+    }
+    if (y != NULL && n == 0u && !ctx->flow.terminated) {
+        oc_sema_error(ctx, blk->span, "this block is empty, but the %s needs a value here", y->what);
+    }
+}
+
+/* A block with its own scope; with `y`, its last statement gives the value */
+static void check_scoped_block(OcSemaCtx *ctx, const OcStmt *block, OcScopeKind scope_kind, OcYield *y) {
+    if (block == NULL || block->kind != OC_STMT_BLOCK) return;
+    OcScope *prev_scope = ctx->scope;
+    ctx->scope = oc_scope_new(&ctx->res->arena, prev_scope, scope_kind);
+    uint32_t my_depth = ctx->scope->depth;
+    oc_sema_check_block_stmts(ctx, block, y);
+    oc_flow_release_scope_borrows(ctx, my_depth);
+    ctx->scope = prev_scope;
+}
+
+OcExprInfo oc_sema_check_value_stmt(OcSemaCtx *ctx, const OcStmt *stmt, OcType *expected) {
+    const char *what = "block";
+    switch (stmt->kind) {
+        case OC_STMT_IF:     what = "'if' expression"; break;
+        case OC_STMT_MATCH:  what = "'match' expression"; break;
+        case OC_STMT_LOOP:   what = "'loop' expression"; break;
+        case OC_STMT_UNSAFE: what = "'unsafe' block"; break;
+        default: break;
+    }
+    OcYield y;
+    oc_yield_init(&y, ctx, expected, what);
+    check_stmt_impl(ctx, stmt, &y);
+    OcExprInfo info = oc_yield_finalize(ctx, &y);
+    oc_yield_free(&y);
+    return info;
 }
 
 static OcLoopTrack pop_loop_track(OcSemaCtx *ctx) {
@@ -985,8 +1243,11 @@ static void check_return_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
     OC_UNUSED(tt);
 }
 
-static void check_if_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
+static void check_if_stmt(OcSemaCtx *ctx, const OcStmt *stmt, OcYield *y) {
     OcTypeTable *tt = &ctx->res->types;
+    if (y != NULL && stmt->as.if_stmt.else_branch == NULL) {
+        oc_sema_error(ctx, stmt->span, "an 'if' used as a value needs an 'else' branch");
+    }
 
     if (stmt->as.if_stmt.is_if_let) {
         OcExprInfo ci = oc_sema_check_expr_rvalue(ctx, stmt->as.if_stmt.cond, NULL);
@@ -1021,12 +1282,7 @@ static void check_if_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
             uint32_t bid = oc_sema_register_local(ctx, sym, OC_INIT_INIT);
             oc_flow_set_origin(ctx, bid, ci.origin, stmt->span);
         }
-        if (stmt->as.if_stmt.then_block != NULL) {
-            const OcStmt *blk = stmt->as.if_stmt.then_block;
-            for (size_t i = 0; i < blk->as.block.stmt_count; i++) {
-                oc_sema_check_stmt(ctx, blk->as.block.stmts[i]);
-            }
-        }
+        oc_sema_check_block_stmts(ctx, stmt->as.if_stmt.then_block, y);
         oc_flow_release_scope_borrows(ctx, block_depth);
         ctx->scope = prev_scope;
         oc_flow_copy(&then_flow, &ctx->flow);
@@ -1034,7 +1290,8 @@ static void check_if_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
         /* Else branch */
         oc_flow_copy(&ctx->flow, &base_flow);
         if (stmt->as.if_stmt.else_branch != NULL) {
-            oc_sema_check_stmt(ctx, stmt->as.if_stmt.else_branch);
+            if (y != NULL) check_value_stmt(ctx, stmt->as.if_stmt.else_branch, y);
+            else oc_sema_check_stmt(ctx, stmt->as.if_stmt.else_branch);
         }
         oc_flow_copy(&else_flow, &ctx->flow);
 
@@ -1061,16 +1318,15 @@ static void check_if_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
 
     /* Then branch */
     oc_sema_apply_narrowing(ctx, &t_facts);
-    if (stmt->as.if_stmt.then_block != NULL) {
-        oc_sema_check_block(ctx, stmt->as.if_stmt.then_block, OC_SCOPE_BLOCK);
-    }
+    check_scoped_block(ctx, stmt->as.if_stmt.then_block, OC_SCOPE_BLOCK, y);
     oc_flow_copy(&then_flow, &ctx->flow);
 
     /* Else branch (or implicit fallthrough if absent) */
     oc_flow_copy(&ctx->flow, &base_flow);
     oc_sema_apply_narrowing(ctx, &f_facts);
     if (stmt->as.if_stmt.else_branch != NULL) {
-        oc_sema_check_stmt(ctx, stmt->as.if_stmt.else_branch);
+        if (y != NULL) check_value_stmt(ctx, stmt->as.if_stmt.else_branch, y);
+        else oc_sema_check_stmt(ctx, stmt->as.if_stmt.else_branch);
     }
     oc_flow_copy(&else_flow, &ctx->flow);
 
@@ -1086,10 +1342,21 @@ static void check_if_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
 static void check_while_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
     OcTypeTable *tt = &ctx->res->types;
     OcNarrowList t_facts = { 0 }, f_facts = { 0 };
-    OcExprInfo ci = oc_sema_check_cond_with_narrowing(ctx, stmt->as.while_stmt.cond, &t_facts, &f_facts);
-    if (!oc_type_is_error(ci.type) && ci.type->kind != OC_TY_BOOL) {
-        oc_sema_report_type_mismatch(ctx, stmt->as.while_stmt.cond->span, "'while' condition",
-                                     tt->ty_bool, ci.type);
+    OcExprInfo ci;
+    if (stmt->as.while_stmt.is_while_let) {
+        ci = oc_sema_check_expr_rvalue(ctx, stmt->as.while_stmt.cond, NULL);
+        if (!oc_type_is_error(ci.type) && ci.type->kind != OC_TY_OPTIONAL) {
+            oc_sema_error(ctx, stmt->as.while_stmt.cond->span,
+                          "'while let' expects an optional expression, found '%s'",
+                          oc_type_to_cstr(&ctx->res->arena, ci.type));
+            ci.type = tt->ty_error;
+        }
+    } else {
+        ci = oc_sema_check_cond_with_narrowing(ctx, stmt->as.while_stmt.cond, &t_facts, &f_facts);
+        if (!oc_type_is_error(ci.type) && ci.type->kind != OC_TY_BOOL) {
+            oc_sema_report_type_mismatch(ctx, stmt->as.while_stmt.cond->span, "'while' condition",
+                                         tt->ty_bool, ci.type);
+        }
     }
 
     OcFlowState base_flow, body_flow;
@@ -1098,8 +1365,24 @@ static void check_while_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
     oc_flow_copy(&base_flow, &ctx->flow);
 
     oc_sema_apply_narrowing(ctx, &t_facts);
-    push_loop_track(ctx);
-    if (stmt->as.while_stmt.body != NULL) {
+    push_loop_track(ctx, stmt->label.name, false, NULL);
+    if (stmt->as.while_stmt.is_while_let) {
+        OcScope *prev_scope = ctx->scope;
+        ctx->scope = oc_scope_new(&ctx->res->arena, prev_scope, OC_SCOPE_LOOP);
+        uint32_t loop_depth = ctx->scope->depth;
+        OcIdent bname = stmt->as.while_stmt.binding_name;
+        if (!oc_str_eq_cstr(bname.name, "_")) {
+            OcSymbol *sym = oc_sema_alloc_symbol(ctx, OC_SYM_VAR, bname.name, bname.span);
+            sym->type = oc_type_is_error(ci.type) ? tt->ty_error : ci.type->as.optional.inner;
+            sym->is_mut = false;
+            oc_scope_insert(ctx->scope, sym);
+            uint32_t bid = oc_sema_register_local(ctx, sym, OC_INIT_INIT);
+            oc_flow_set_origin(ctx, bid, ci.origin, stmt->span);
+        }
+        oc_sema_check_block_stmts(ctx, stmt->as.while_stmt.body, NULL);
+        oc_flow_release_scope_borrows(ctx, loop_depth);
+        ctx->scope = prev_scope;
+    } else if (stmt->as.while_stmt.body != NULL) {
         oc_sema_check_block(ctx, stmt->as.while_stmt.body, OC_SCOPE_LOOP);
     }
     OcLoopTrack track = pop_loop_track(ctx);
@@ -1163,11 +1446,26 @@ static void check_for_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
     ctx->scope = oc_scope_new(&ctx->res->arena, prev_scope, OC_SCOPE_LOOP);
     uint32_t loop_scope_depth = ctx->scope->depth;
 
+    if (stmt->as.for_stmt.has_index) {
+        OcIdent ix = stmt->as.for_stmt.index_var;
+        if (!oc_str_eq_cstr(ix.name, "_")) {
+            OcSymbol *isym = oc_sema_alloc_symbol(ctx, OC_SYM_VAR, ix.name, ix.span);
+            isym->type = tt->ty_usize;
+            isym->is_mut = false;
+            oc_scope_insert(ctx->scope, isym);
+            (void)oc_sema_register_local(ctx, isym, OC_INIT_INIT);
+        }
+    }
+
     OcIdent iv = stmt->as.for_stmt.iter_var;
     if (!oc_str_eq_cstr(iv.name, "_")) {
         OcSymbol *sym = oc_sema_alloc_symbol(ctx, OC_SYM_VAR, iv.name, iv.span);
         sym->type = elem_ty;
         sym->is_mut = false;
+        if (stmt->as.for_stmt.has_index &&
+            oc_str_eq(iv.name, stmt->as.for_stmt.index_var.name)) {
+            oc_sema_error(ctx, iv.span, "the index and the element of a 'for' loop need different names");
+        }
         oc_scope_insert(ctx->scope, sym);
         uint32_t id = oc_sema_register_local(ctx, sym, OC_INIT_INIT);
         if (oc_type_can_hold_ref(elem_ty)) {
@@ -1175,13 +1473,8 @@ static void check_for_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
         }
     }
 
-    push_loop_track(ctx);
-    if (stmt->as.for_stmt.body != NULL) {
-        const OcStmt *blk = stmt->as.for_stmt.body;
-        for (size_t i = 0; i < blk->as.block.stmt_count; i++) {
-            oc_sema_check_stmt(ctx, blk->as.block.stmts[i]);
-        }
-    }
+    push_loop_track(ctx, stmt->label.name, false, NULL);
+    oc_sema_check_block_stmts(ctx, stmt->as.for_stmt.body, NULL);
     OcLoopTrack track = pop_loop_track(ctx);
     oc_flow_release_scope_borrows(ctx, loop_scope_depth);
     ctx->scope = prev_scope;
@@ -1199,8 +1492,8 @@ static void check_for_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
     oc_flow_free(&base_flow);
 }
 
-static void check_loop_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
-    push_loop_track(ctx);
+static void check_loop_stmt(OcSemaCtx *ctx, const OcStmt *stmt, OcYield *y) {
+    push_loop_track(ctx, stmt->label.name, true, y);
     if (stmt->as.loop_stmt.body != NULL) {
         oc_sema_check_block(ctx, stmt->as.loop_stmt.body, OC_SCOPE_LOOP);
     }
@@ -1216,7 +1509,7 @@ static void check_loop_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
     oc_flow_free(&track.break_flow);
 }
 
-static void check_match_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
+static void check_match_stmt(OcSemaCtx *ctx, const OcStmt *stmt, OcYield *y) {
     OcExprInfo subj = oc_sema_check_expr_rvalue(ctx, stmt->as.match_stmt.subject, NULL);
     OcType *sty = subj.type;
     size_t arm_count = stmt->as.match_stmt.arm_count;
@@ -1441,14 +1734,18 @@ static void check_match_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
         }
 
         if (arm->body_block != NULL) {
-            const OcStmt *blk = arm->body_block;
-            for (size_t s = 0; s < blk->as.block.stmt_count; s++) {
-                oc_sema_check_stmt(ctx, blk->as.block.stmts[s]);
-            }
+            oc_sema_check_block_stmts(ctx, arm->body_block, y);
         } else if (arm->body_stmt != NULL) {
             oc_sema_check_stmt(ctx, arm->body_stmt);
         } else if (arm->body_expr != NULL) {
-            oc_sema_check_expr_rvalue(ctx, arm->body_expr, NULL);
+            if (y != NULL) {
+                yield_expr(ctx, y, arm->body_expr);
+            } else if (arm->body_expr->kind == OC_EXPR_STMT) {
+                /* `X => if c { ... }` in a statement `match` is just a statement */
+                oc_sema_check_stmt(ctx, arm->body_expr->as.stmt_expr.stmt);
+            } else {
+                oc_sema_check_expr_rvalue(ctx, arm->body_expr, NULL);
+            }
         }
 
         oc_flow_release_scope_borrows(ctx, arm_depth);
@@ -1548,21 +1845,15 @@ static void check_match_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
 }
 
 void oc_sema_check_block(OcSemaCtx *ctx, const OcStmt *block, OcScopeKind scope_kind) {
-    if (block == NULL || block->kind != OC_STMT_BLOCK) return;
-
-    OcScope *prev_scope = ctx->scope;
-    ctx->scope = oc_scope_new(&ctx->res->arena, prev_scope, scope_kind);
-    uint32_t my_depth = ctx->scope->depth;
-
-    for (size_t i = 0; i < block->as.block.stmt_count; i++) {
-        oc_sema_check_stmt(ctx, block->as.block.stmts[i]);
-    }
-
-    oc_flow_release_scope_borrows(ctx, my_depth);
-    ctx->scope = prev_scope;
+    check_scoped_block(ctx, block, scope_kind, NULL);
 }
 
 void oc_sema_check_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
+    check_stmt_impl(ctx, stmt, NULL);
+}
+
+/* `y` is non-NULL when the statement is used as a value (see check_value_stmt) */
+static void check_stmt_impl(OcSemaCtx *ctx, const OcStmt *stmt, OcYield *y) {
     if (stmt == NULL) return;
 
     if (ctx->flow.terminated && !ctx->flow.warned_unreachable) {
@@ -1572,7 +1863,7 @@ void oc_sema_check_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
 
     switch (stmt->kind) {
         case OC_STMT_BLOCK:
-            oc_sema_check_block(ctx, stmt, OC_SCOPE_BLOCK);
+            check_scoped_block(ctx, stmt, OC_SCOPE_BLOCK, y);
             break;
 
         case OC_STMT_LET:
@@ -1604,13 +1895,34 @@ void oc_sema_check_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
             break;
         }
 
-        case OC_STMT_BREAK:
+        case OC_STMT_BREAK: {
+            OcLoopTrack *tr = NULL;
             if (ctx->defer_depth > 0u) {
                 oc_sema_error(ctx, stmt->span, "'break' is not allowed inside 'defer' or 'errdefer'");
             } else if (ctx->loop_depth == 0u) {
                 oc_sema_error(ctx, stmt->span, "'break' outside of loop");
             } else {
-                OcLoopTrack *tr = &ctx->loop_stack[ctx->loop_stack_count - 1u];
+                tr = find_loop_track(ctx, stmt->as.jump.label);
+            }
+            const OcExpr *bval = stmt->as.jump.value;
+            if (bval != NULL) {
+                if (tr != NULL && tr->yield != NULL) {
+                    yield_expr(ctx, tr->yield, bval);
+                } else {
+                    if (tr != NULL && !tr->is_loop) {
+                        oc_sema_error(ctx, bval->span,
+                                      "only 'loop' can produce a value with 'break', not 'for' or 'while'");
+                    } else if (tr != NULL) {
+                        oc_sema_error(ctx, bval->span,
+                                      "'break' has a value, but this 'loop' is not used as a value");
+                    }
+                    oc_sema_check_expr_rvalue(ctx, bval, NULL);
+                }
+            } else if (tr != NULL && tr->yield != NULL) {
+                oc_sema_error(ctx, stmt->span,
+                              "this 'loop' is used as a value, so 'break' needs one: 'break <value>'");
+            }
+            if (tr != NULL) {
                 if (!tr->has_break) {
                     oc_flow_copy(&tr->break_flow, &ctx->flow);
                     tr->break_flow.terminated = false;
@@ -1630,18 +1942,41 @@ void oc_sema_check_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
             }
             ctx->flow.terminated = true;
             break;
+        }
 
         case OC_STMT_CONTINUE:
             if (ctx->defer_depth > 0u) {
                 oc_sema_error(ctx, stmt->span, "'continue' is not allowed inside 'defer' or 'errdefer'");
             } else if (ctx->loop_depth == 0u) {
                 oc_sema_error(ctx, stmt->span, "'continue' outside of loop");
+            } else {
+                (void)find_loop_track(ctx, stmt->as.jump.label);
             }
             ctx->flow.terminated = true;
             break;
 
+        case OC_STMT_ASSERT: {
+            OcNarrowList t_facts = { 0 }, f_facts = { 0 };
+            OcExprInfo ci = oc_sema_check_cond_with_narrowing(ctx, stmt->as.assert_stmt.cond, &t_facts, &f_facts);
+            if (!oc_type_is_error(ci.type) && ci.type->kind != OC_TY_BOOL) {
+                oc_sema_report_type_mismatch(ctx, stmt->as.assert_stmt.cond->span, "'assert' condition",
+                                             ctx->res->types.ty_bool, ci.type);
+            }
+            if (stmt->as.assert_stmt.msg != NULL) {
+                (void)oc_sema_check_panic_message(ctx, stmt->as.assert_stmt.msg);
+            }
+            if (ci.is_const && ci.const_val.kind == OC_CONST_BOOL && !ci.const_val.bool_val) {
+                ctx->flow.terminated = true; /* `assert(false)` always panics */
+            } else {
+                oc_sema_apply_narrowing(ctx, &t_facts); /* After `assert(x != null)`, `x` is not null */
+            }
+            oc_narrow_list_free(&t_facts);
+            oc_narrow_list_free(&f_facts);
+            break;
+        }
+
         case OC_STMT_IF:
-            check_if_stmt(ctx, stmt);
+            check_if_stmt(ctx, stmt, y);
             break;
 
         case OC_STMT_WHILE:
@@ -1653,11 +1988,11 @@ void oc_sema_check_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
             break;
 
         case OC_STMT_LOOP:
-            check_loop_stmt(ctx, stmt);
+            check_loop_stmt(ctx, stmt, y);
             break;
 
         case OC_STMT_MATCH:
-            check_match_stmt(ctx, stmt);
+            check_match_stmt(ctx, stmt, y);
             break;
 
         case OC_STMT_UNSAFE: {
@@ -1669,7 +2004,7 @@ void oc_sema_check_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
             ctx->has_active_unsafe_entry = true;
             ctx->unsafe_depth++;
 
-            oc_sema_check_block(ctx, stmt->as.unsafe_stmt.body, OC_SCOPE_BLOCK);
+            check_scoped_block(ctx, stmt->as.unsafe_stmt.body, OC_SCOPE_BLOCK, y);
 
             ctx->unsafe_depth--;
             ctx->active_unsafe_entry_idx = prev_idx;

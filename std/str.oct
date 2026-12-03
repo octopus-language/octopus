@@ -76,14 +76,8 @@ pub fn parse_i64(s: str) -> ?i64 {
     if s.len == 0 {
         return null
     }
-    var neg: bool = false
-    var start: usize = 0
-    if s[0] == '-' {
-        neg = true
-        start = 1
-    } else if s[0] == '+' {
-        start = 1
-    }
+    let neg: bool = s[0] == '-'
+    let start: usize = if neg or s[0] == '+' { 1 } else { 0 }
     if start >= s.len {
         return null
     }

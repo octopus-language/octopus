@@ -4,10 +4,7 @@ extern "C" fn malloc(size: usize) -> ?[*]mut u8
 extern "C" fn free(ptr: ?[*]mut u8)
 
 pub fn copy_bytes(dst: []mut u8, src: []u8) -> usize {
-    var n: usize = dst.len
-    if src.len < n {
-        n = src.len
-    }
+    let n: usize = if src.len < dst.len { src.len } else { dst.len }
     for i in 0..n {
         dst[i] = src[i]
     }
@@ -47,10 +44,7 @@ pub struct Arena {
         if capacity > 0xFFFFFFFFFFFFFFF0 {
             return Arena { block: null, capacity: 0 }
         }
-        var raw: ?[*]mut u8 = null
-        unsafe {
-            raw = malloc(capacity + 8)
-        }
+        let raw = unsafe { malloc(capacity + 8) }
         if let b = raw {
             unsafe {
                 let header: [*]mut usize = b as [*]mut usize

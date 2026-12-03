@@ -79,8 +79,13 @@ OcTokenKind oc_keyword_lookup(const char *s, size_t len) {
                     if (memcmp(s + 1, "truct", 5u) == 0) return OC_TOK_KW_STRUCT;
                     break;
                 case 'u': if (memcmp(s + 1, "nsafe", 5u) == 0) return OC_TOK_KW_UNSAFE; break;
+                case 'a': if (memcmp(s + 1, "ssert", 5u) == 0) return OC_TOK_KW_ASSERT; break;
                 default: break;
             }
+            return OC_TOK_IDENT;
+
+        case 11u:
+            if (memcmp(s, "unreachable", 11u) == 0) return OC_TOK_KW_UNREACHABLE;
             return OC_TOK_IDENT;
 
         case 7u:
@@ -153,6 +158,8 @@ const char *oc_token_kind_name(OcTokenKind kind) {
         case OC_TOK_KW_AND:        return "KW_AND";
         case OC_TOK_KW_OR:         return "KW_OR";
         case OC_TOK_KW_NOT:        return "KW_NOT";
+        case OC_TOK_KW_ASSERT:     return "KW_ASSERT";
+        case OC_TOK_KW_UNREACHABLE: return "KW_UNREACHABLE";
 
         case OC_TOK_LPAREN:        return "LPAREN";
         case OC_TOK_RPAREN:        return "RPAREN";

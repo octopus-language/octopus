@@ -665,6 +665,7 @@ OcType *oc_sema_instantiate_type(OcSemaCtx *ctx, OcSymbol *tmpl_sym,
                           "use a pointer or optional pointer to break the cycle",
                           OC_STR_ARG(disp_name));
         }
+        oc_sema_check_field_defaults(ctx, cloned, info);
     } else if (tmpl->kind == OC_ITEM_ENUM) {
         cloned->as.enum_decl.generic_params = NULL;
         cloned->as.enum_decl.generic_param_count = 0;

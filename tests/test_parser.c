@@ -290,6 +290,95 @@ static void test_parser_control_flow_and_errors(OcTestCtx *ctx) {
     free_fixture(&pf);
 }
 
+/* Control flow used as a value, loop labels and forms, panics, array conveniences */
+static void test_parser_value_exprs_and_loops(OcTestCtx *ctx) {
+    const char *code =
+        "struct Cfg { retries: u32 = 3, name: str }\n"
+        "fn run(xs: []i64, o: ?i64) -> i64 {\n"
+        "    let a = if xs.len > 0 { xs[0] } else { 0 }\n"
+        "    let b = match a { 0 => 1, _ => { let t = a; t * 2 } }\n"
+        "    let c = { let q = 4; q + 1 }\n"
+        "    let d = loop { break 7 }\n"
+        "    outer: for i, x in xs {\n"
+        "        inner: while let v = o {\n"
+        "            if v > x { continue outer }\n"
+        "            break inner\n"
+        "        }\n"
+        "    }\n"
+        "    assert(a >= 0, \"negative\")\n"
+        "    let buf = [0; 64]\n"
+        "    let tail = xs[1..]\n"
+        "    let head = xs[..2]\n"
+        "    let all = xs[..]\n"
+        "    if a < 0 { unreachable }\n"
+        "    return @panic(\"done\")\n"
+        "}\n";
+
+    ParsedFixture pf;
+    OC_EXPECT(ctx, parse_fixture(code, &pf));
+    OC_EXPECT_EQ_U64(ctx, pf.diag.error_count, 0u);
+    OC_EXPECT_EQ_U64(ctx, pf.mod.item_count, 2u);
+
+    const OcStructField *f0 = &pf.mod.items[0]->as.struct_decl.fields[0];
+    OC_EXPECT(ctx, f0->default_value != NULL);
+    OC_EXPECT(ctx, pf.mod.items[0]->as.struct_decl.fields[1].default_value == NULL);
+
+    const OcStmt *body = pf.mod.items[1]->as.fn_decl.body;
+    OC_EXPECT_EQ_U64(ctx, body->as.block.stmt_count, 12u);
+    const OcExpr *ife = body->as.block.stmts[0]->as.binding.init;
+    OC_EXPECT_EQ_U64(ctx, (uint64_t)ife->kind, (uint64_t)OC_EXPR_STMT);
+    OC_EXPECT_EQ_U64(ctx, (uint64_t)ife->as.stmt_expr.stmt->kind, (uint64_t)OC_STMT_IF);
+    OC_EXPECT_EQ_U64(ctx, (uint64_t)body->as.block.stmts[1]->as.binding.init->as.stmt_expr.stmt->kind,
+                     (uint64_t)OC_STMT_MATCH);
+    OC_EXPECT_EQ_U64(ctx, (uint64_t)body->as.block.stmts[2]->as.binding.init->as.stmt_expr.stmt->kind,
+                     (uint64_t)OC_STMT_BLOCK);
+    const OcStmt *lp = body->as.block.stmts[3]->as.binding.init->as.stmt_expr.stmt;
+    OC_EXPECT_EQ_U64(ctx, (uint64_t)lp->kind, (uint64_t)OC_STMT_LOOP);
+    const OcStmt *brk = lp->as.loop_stmt.body->as.block.stmts[0];
+    OC_EXPECT_EQ_U64(ctx, (uint64_t)brk->kind, (uint64_t)OC_STMT_BREAK);
+    OC_EXPECT(ctx, brk->as.jump.value != NULL);
+
+    const OcStmt *outer = body->as.block.stmts[4];
+    OC_EXPECT_EQ_U64(ctx, (uint64_t)outer->kind, (uint64_t)OC_STMT_FOR);
+    OC_EXPECT(ctx, oc_str_eq_cstr(outer->label.name, "outer"));
+    OC_EXPECT(ctx, outer->as.for_stmt.has_index);
+    OC_EXPECT(ctx, oc_str_eq_cstr(outer->as.for_stmt.index_var.name, "i"));
+    OC_EXPECT(ctx, oc_str_eq_cstr(outer->as.for_stmt.iter_var.name, "x"));
+    const OcStmt *inner = outer->as.for_stmt.body->as.block.stmts[0];
+    OC_EXPECT(ctx, inner->as.while_stmt.is_while_let);
+    OC_EXPECT(ctx, oc_str_eq_cstr(inner->label.name, "inner"));
+    const OcStmt *cont = inner->as.while_stmt.body->as.block.stmts[0]->as.if_stmt.then_block->as.block.stmts[0];
+    OC_EXPECT_EQ_U64(ctx, (uint64_t)cont->kind, (uint64_t)OC_STMT_CONTINUE);
+    OC_EXPECT(ctx, oc_str_eq_cstr(cont->as.jump.label.name, "outer"));
+    const OcStmt *brk2 = inner->as.while_stmt.body->as.block.stmts[1];
+    OC_EXPECT(ctx, oc_str_eq_cstr(brk2->as.jump.label.name, "inner"));
+    OC_EXPECT(ctx, brk2->as.jump.value == NULL);
+
+    OC_EXPECT_EQ_U64(ctx, (uint64_t)body->as.block.stmts[5]->kind, (uint64_t)OC_STMT_ASSERT);
+    OC_EXPECT(ctx, body->as.block.stmts[5]->as.assert_stmt.msg != NULL);
+    OC_EXPECT_EQ_U64(ctx, (uint64_t)body->as.block.stmts[6]->as.binding.init->kind,
+                     (uint64_t)OC_EXPR_ARRAY_REPEAT);
+    const OcExpr *tail = body->as.block.stmts[7]->as.binding.init->as.index.index;
+    OC_EXPECT(ctx, tail->as.range.start != NULL && tail->as.range.end == NULL);
+    const OcExpr *head = body->as.block.stmts[8]->as.binding.init->as.index.index;
+    OC_EXPECT(ctx, head->as.range.start == NULL && head->as.range.end != NULL);
+    const OcExpr *all = body->as.block.stmts[9]->as.binding.init->as.index.index;
+    OC_EXPECT(ctx, all->as.range.start == NULL && all->as.range.end == NULL);
+    const OcStmt *unr = body->as.block.stmts[10]->as.if_stmt.then_block->as.block.stmts[0];
+    OC_EXPECT_EQ_U64(ctx, (uint64_t)unr->as.expr_stmt.expr->kind, (uint64_t)OC_EXPR_UNREACHABLE);
+    OC_EXPECT_EQ_U64(ctx, (uint64_t)body->as.block.stmts[11]->as.ret.value->kind, (uint64_t)OC_EXPR_BUILTIN);
+    free_fixture(&pf);
+
+    /* `break name` with no such label is a value; `continue name` must name a loop */
+    ParsedFixture bad;
+    OC_EXPECT(ctx, !parse_fixture("fn f() { loop { continue nope } }\n", &bad) || bad.diag.error_count > 0u);
+    free_fixture(&bad);
+    /* A label only goes on a loop */
+    ParsedFixture bad2;
+    OC_EXPECT(ctx, !parse_fixture("fn f() { lbl: if true { } }\n", &bad2) || bad2.diag.error_count > 0u);
+    free_fixture(&bad2);
+}
+
 static void test_parser_struct_lit_and_multiline(OcTestCtx *ctx) {
     const char *code =
         "fn make() {\n"
@@ -360,6 +449,7 @@ void oc_register_parser_tests(OcTestCtx *ctx) {
     oc_run_test(ctx, "parser_types", test_parser_types);
     oc_run_test(ctx, "parser_items_and_attrs", test_parser_items_and_attrs);
     oc_run_test(ctx, "parser_control_flow_and_errors", test_parser_control_flow_and_errors);
+    oc_run_test(ctx, "parser_value_exprs_and_loops", test_parser_value_exprs_and_loops);
     oc_run_test(ctx, "parser_struct_lit_and_multiline", test_parser_struct_lit_and_multiline);
     oc_run_test(ctx, "parser_error_recovery", test_parser_error_recovery);
 }
