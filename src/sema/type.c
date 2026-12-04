@@ -176,14 +176,22 @@ OcType *oc_type_error_union(OcTypeTable *tt, OcType *ok_type, OcType *err_type) 
 }
 
 OcType *oc_type_fn(OcTypeTable *tt, OcType *const *params, size_t param_count, OcType *ret_type) {
+    return oc_type_fn_ex(tt, params, param_count, ret_type, false, false);
+}
+
+OcType *oc_type_fn_ex(OcTypeTable *tt, OcType *const *params, size_t param_count, OcType *ret_type,
+                      bool is_c_abi, bool is_variadic) {
     OcType probe;
     memset(&probe, 0, sizeof(probe));
     probe.kind = OC_TY_FN;
     probe.as.fn_type.params = (OcType **)params;
     probe.as.fn_type.param_count = param_count;
     probe.as.fn_type.ret_type = ret_type != NULL ? ret_type : tt->ty_void;
+    probe.as.fn_type.is_c_abi = is_c_abi;
+    probe.as.fn_type.is_variadic = is_variadic;
     uint64_t h = hash_combine(hash_u64((uint64_t)OC_TY_FN), hash_ptr(probe.as.fn_type.ret_type));
     h = hash_combine(h, (uint64_t)param_count);
+    h = hash_combine(h, (is_c_abi ? 2u : 0u) | (is_variadic ? 1u : 0u));
     for (size_t i = 0; i < param_count; i++) {
         h = hash_combine(h, hash_ptr(params[i]));
     }
@@ -265,6 +273,10 @@ bool oc_type_eq(const OcType *a, const OcType *b) {
             return oc_type_eq(a->as.error_union.ok_type, b->as.error_union.ok_type) &&
                    oc_type_eq(a->as.error_union.err_type, b->as.error_union.err_type);
         case OC_TY_FN:
+            if (a->as.fn_type.is_c_abi != b->as.fn_type.is_c_abi ||
+                a->as.fn_type.is_variadic != b->as.fn_type.is_variadic) {
+                return false;
+            }
             if (a->as.fn_type.param_count != b->as.fn_type.param_count) {
                 return false;
             }
@@ -526,6 +538,12 @@ static uint64_t align_up_u64(uint64_t val, uint64_t align) {
     return val + (align - rem);
 }
 
+/* A value padded to whole 8-byte words, at least one */
+static uint64_t word_padded_u64(uint64_t size) {
+    uint64_t w = align_up_u64(size, 8u);
+    return w < 8u ? 8u : w;
+}
+
 /* A struct or enum stored by value in `t` whose members are not resolved yet, if any.
  * Bounded depth: a by-value cycle is reported separately as an infinitely sized type. */
 static OcType *pending_member_layout(OcType *t, unsigned depth) {
@@ -635,24 +653,26 @@ bool oc_type_layout(OcType *t, uint64_t *out_size, uint64_t *out_align) {
                 align = OC_TARGET_PTR_ALIGN;
                 break;
             }
+            /* The payload, padded to whole 8-byte words, then an 8-byte presence word: the same
+             * image as the value's register pair / stack home, so loads and stores copy it whole */
             uint64_t is = 0, ia = 1;
             if (!oc_type_layout(inner, &is, &ia)) {
                 return false;
             }
-            align = ia;
-            size = align_up_u64(is + 1u, align);
+            align = ia > 8u ? ia : 8u;
+            size = align_up_u64(word_padded_u64(is) + 8u, align);
             break;
         }
 
         case OC_TY_ERROR_UNION: {
+            /* The ok payload (padded to whole 8-byte words), then an 8-byte word holding 0 for ok
+             * or the error code; an error is stored in the payload's first word */
             uint64_t ok_s = 0, ok_a = 1;
             if (!oc_type_layout(t->as.error_union.ok_type, &ok_s, &ok_a)) {
                 return false;
             }
-            uint64_t tag_a = 4u;
-            align = ok_a > tag_a ? ok_a : tag_a;
-            uint64_t payload_off = align_up_u64(4u, ok_a);
-            size = align_up_u64(payload_off + ok_s, align);
+            align = ok_a > 8u ? ok_a : 8u;
+            size = align_up_u64(word_padded_u64(ok_s) + 8u, align);
             break;
         }
 
@@ -679,7 +699,11 @@ bool oc_type_layout(OcType *t, uint64_t *out_size, uint64_t *out_align) {
                     si->layout_state = OC_LAYOUT_ERROR;
                     return false;
                 }
-                if (si->is_packed) {
+                if (si->is_union) {
+                    si->fields[i].offset = 0;
+                    if (fs > offset) offset = fs;
+                    if (fa > max_align) max_align = fa;
+                } else if (si->is_packed) {
                     si->fields[i].offset = offset;
                     offset += fs;
                 } else {
@@ -720,34 +744,29 @@ bool oc_type_layout(OcType *t, uint64_t *out_size, uint64_t *out_align) {
                 return false;
             }
             ei->layout_state = OC_LAYOUT_COMPUTING;
-            uint64_t max_payload_size = 0;
-            uint64_t max_payload_align = 1;
+            /* A tag word, then each payload value in whole 8-byte words (the stack-home image) */
+            uint64_t max_payload_size = 8u;
+            uint64_t max_payload_align = 8u;
             for (size_t i = 0; i < ei->variant_count; i++) {
                 uint64_t v_off = 0;
-                uint64_t v_align = 1;
                 for (size_t j = 0; j < ei->variants[i].payload_count; j++) {
                     uint64_t ps = 0, pa = 1;
                     if (!oc_type_layout(ei->variants[i].payload_types[j], &ps, &pa)) {
                         ei->layout_state = OC_LAYOUT_ERROR;
                         return false;
                     }
-                    v_off = align_up_u64(v_off, pa) + ps;
-                    if (pa > v_align) v_align = pa;
+                    v_off += word_padded_u64(ps);
+                    if (pa > max_payload_align) max_payload_align = pa;
                 }
-                v_off = align_up_u64(v_off, v_align);
                 if (v_off > max_payload_size) max_payload_size = v_off;
-                if (v_align > max_payload_align) max_payload_align = v_align;
             }
-            uint64_t tag_size = 4u;
-            uint64_t tag_align = 4u;
             if (!ei->has_payloads) {
+                uint64_t tag_size = ei->tag_size != 0u ? ei->tag_size : 4u;
                 ei->size = tag_size;
-                ei->align = tag_align;
+                ei->align = tag_size;
             } else {
-                uint64_t total_align = tag_align > max_payload_align ? tag_align : max_payload_align;
-                uint64_t payload_start = align_up_u64(tag_size, max_payload_align);
-                ei->align = total_align;
-                ei->size = align_up_u64(payload_start + max_payload_size, total_align);
+                ei->align = max_payload_align;
+                ei->size = align_up_u64(8u + max_payload_size, max_payload_align);
             }
             ei->layout_state = OC_LAYOUT_DONE;
             size = ei->size;
@@ -905,11 +924,12 @@ void oc_type_format(const OcType *t, OcStrBuf *out) {
             }
             break;
         case OC_TY_FN:
-            oc_strbuf_push_cstr(out, "fn(");
+            oc_strbuf_push_cstr(out, t->as.fn_type.is_c_abi ? "extern \"C\" fn(" : "fn(");
             for (size_t i = 0; i < t->as.fn_type.param_count; i++) {
                 if (i > 0) oc_strbuf_push_cstr(out, ", ");
                 oc_type_format(t->as.fn_type.params[i], out);
             }
+            if (t->as.fn_type.is_variadic) oc_strbuf_push_cstr(out, t->as.fn_type.param_count > 0 ? ", ..." : "...");
             oc_strbuf_push_char(out, ')');
             if (t->as.fn_type.ret_type != NULL && t->as.fn_type.ret_type->kind != OC_TY_VOID) {
                 oc_strbuf_push_cstr(out, " -> ");
@@ -981,6 +1001,14 @@ const OcEnumVariantInfo *oc_enum_find_variant(const OcEnumInfo *info, OcStr name
         }
     }
     return NULL;
+}
+
+uint32_t oc_error_code(const OcErrorSetInfo *info, OcStr name) {
+    if (info == NULL) return 0u;
+    for (size_t i = 0; i < info->variant_count; i++) {
+        if (oc_str_eq(info->variants[i].name, name)) return info->first_code + (uint32_t)i;
+    }
+    return 0u;
 }
 
 bool oc_error_set_has_variant(const OcErrorSetInfo *info, OcStr name) {

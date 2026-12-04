@@ -1,0 +1,111 @@
+// Test assertion helpers for `oc test`. Failures write a message to standard error and panic
+// (exit code 101), which `oc test` reports as a failing test without stopping sibling tests.
+
+import std.fmt as fmt
+import std.io as io
+
+pub fn fail(msg: str) -> noreturn {
+    @panic(msg)
+}
+
+pub fn expect(cond: bool) {
+    if not cond {
+        @panic("expectation failed")
+    }
+}
+
+pub fn expect_msg(cond: bool, msg: str) {
+    if not cond {
+        @panic(msg)
+    }
+}
+
+pub fn expect_true(cond: bool) {
+    if not cond {
+        @panic("expected true, got false")
+    }
+}
+
+pub fn expect_false(cond: bool) {
+    if cond {
+        @panic("expected false, got true")
+    }
+}
+
+pub fn expect_eq[T: Eq](actual: T, expected: T) {
+    if not actual.eq(&expected) {
+        comptime if @needs_deinit(T) {
+            actual.deinit()
+            expected.deinit()
+        }
+        @panic("expect_eq failed: values differ")
+    }
+    comptime if @needs_deinit(T) {
+        actual.deinit()
+        expected.deinit()
+    }
+}
+
+pub fn expect_ne[T: Eq](actual: T, unexpected: T) {
+    if actual.eq(&unexpected) {
+        comptime if @needs_deinit(T) {
+            actual.deinit()
+            unexpected.deinit()
+        }
+        @panic("expect_ne failed: values are equal")
+    }
+    comptime if @needs_deinit(T) {
+        actual.deinit()
+        unexpected.deinit()
+    }
+}
+
+pub fn expect_eq_fmt[T: Eq + fmt.Format](actual: T, expected: T) {
+    if not actual.eq(&expected) {
+        fmt.eprint("expect_eq failed: actual = {}, expected = {}\n", (actual, expected))
+        @panic("expect_eq_fmt failed")
+    }
+}
+
+pub fn expect_str_eq(actual: str, expected: str) {
+    if actual != expected {
+        io.eprint("expect_str_eq failed: actual = \"")
+        io.eprint(actual)
+        io.eprint("\", expected = \"")
+        io.eprint(expected)
+        io.eprintln("\"")
+        @panic("expect_str_eq failed")
+    }
+}
+
+pub fn expect_null[T](val: ?T) {
+    if let v = val {
+        comptime if @needs_deinit(T) {
+            v.deinit()
+        }
+        @panic("expect_null failed: value is present")
+    }
+}
+
+pub fn expect_some[T](val: ?T) -> T {
+    if let v = val {
+        return v
+    }
+    @panic("expect_some failed: value is null")
+}
+
+pub fn expect_ok[T](val: !T) -> T {
+    return val catch |e| {
+        io.eprint("expect_ok failed: error = ")
+        io.eprintln(@error_name(e))
+        @panic(@error_name(e))
+    }
+}
+
+pub fn expect_err[T](val: !T) -> anyerror {
+    let ok = val catch |e| { return e }
+    comptime if @needs_deinit(T) {
+        ok.deinit()
+    }
+    @panic("expect_err failed: value was ok")
+}

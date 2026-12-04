@@ -330,6 +330,7 @@ bool oc_ir_verify_fn(const OcIrFn *fn, OcDiagEngine *diag) {
                 case OC_IR_CONST_NULL:
                 case OC_IR_CONST_STR:
                 case OC_IR_CONST_FN:
+                case OC_IR_GLOBAL_ADDR:
                 case OC_IR_UNREACHABLE:
                 case OC_IR_ERR_FAIL:
                     break;

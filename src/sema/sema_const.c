@@ -302,6 +302,7 @@ static const OcExpr *find_non_constant(const OcSemaCtx *ctx, const OcExpr *expr)
             return expr;
         }
 
+        case OC_EXPR_TUPLE:
         case OC_EXPR_ARRAY_LIT:
             for (size_t i = 0; i < expr->as.array_lit.elem_count; i++) {
                 const OcExpr *bad = find_non_constant(ctx, expr->as.array_lit.elems[i]);
@@ -343,6 +344,14 @@ static const OcExpr *find_non_constant(const OcSemaCtx *ctx, const OcExpr *expr)
         case OC_EXPR_BINARY: {
             OcBinaryOp op = expr->as.binary.op;
             const OcType *lt = oc_sema_expr_type(ctx->env->res, expr->as.binary.lhs);
+            /* `==` / `<` through an `Eq` / `Ord` impl, or on strings, would run code */
+            if (oc_sema_op_call(ctx->env->res, expr) != NULL) return expr;
+            if (op >= OC_BIN_EQ && op <= OC_BIN_GE && lt != NULL && !oc_type_is_int(lt) &&
+                !oc_type_is_float(lt) && lt->kind != OC_TY_BOOL && lt->kind != OC_TY_UNTYPED_INT &&
+                lt->kind != OC_TY_UNTYPED_FLOAT && lt->kind != OC_TY_ERROR_SET &&
+                !(lt->kind == OC_TY_ENUM && !lt->as.enum_info->has_payloads)) {
+                return expr;
+            }
             bool float_arith = lt != NULL && oc_type_is_float(lt) &&
                                (op == OC_BIN_ADD || op == OC_BIN_SUB || op == OC_BIN_MUL || op == OC_BIN_DIV);
             bool never_panics = float_arith ||
@@ -372,12 +381,33 @@ bool oc_sema_check_field_default_const(OcSemaCtx *ctx, const OcExpr *init, OcStr
     return false;
 }
 
+bool oc_sema_const_val_fits(const OcType *ty, OcConstVal val) {
+    if (ty == NULL) return false;
+    switch (val.kind) {
+        case OC_CONST_INT: return oc_type_is_int(ty) || ty->kind == OC_TY_UNTYPED_INT;
+        case OC_CONST_BOOL: return ty->kind == OC_TY_BOOL;
+        case OC_CONST_STR: return ty->kind == OC_TY_STR;
+        case OC_CONST_NONE: break;
+    }
+    return false;
+}
+
 bool oc_sema_check_const_initializer(OcSemaCtx *ctx, const OcExpr *init, OcStr name) {
+    return oc_sema_check_static_initializer(ctx, init, name, false);
+}
+
+bool oc_sema_check_static_initializer(OcSemaCtx *ctx, const OcExpr *init, OcStr name, bool is_global_var) {
     const OcExpr *bad = find_non_constant(ctx, init);
     if (bad == NULL) return true;
     oc_sema_error(ctx, bad->span,
-                  "initializer of constant '" OC_STR_FMT "' is not a compile-time constant",
-                  OC_STR_ARG(name));
+                  "initializer of %s '" OC_STR_FMT "' is not a compile-time constant",
+                  is_global_var ? "global variable" : "constant", OC_STR_ARG(name));
+    if (is_global_var) {
+        oc_sema_note(ctx, bad->span,
+                     "globals are laid out before the program starts; initialize it with a constant "
+                     "and assign the computed value at run time (for example at the start of 'main')");
+        return false;
+    }
     if (bad->kind == OC_EXPR_CALL) {
         oc_sema_note(ctx, bad->span,
                      "function calls run at run time; write 'comptime' before the call to evaluate it "

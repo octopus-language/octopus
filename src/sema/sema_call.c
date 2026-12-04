@@ -25,6 +25,32 @@ static void record_call_meta(OcSemaCtx *ctx, const OcExpr *call_expr,
     er->call_eval_callee = eval_callee;
 }
 
+/* A C variadic argument: untyped literals become `i32` / `f64` (C's `int` / `double`), and
+ * only scalars and pointers can be passed (the lowering applies C's default promotions) */
+static void check_variadic_arg(OcSemaCtx *ctx, const OcExpr *arg, OcExprInfo *ai) {
+    OcTypeTable *tt = &ctx->env->res->types;
+    const OcType *t = ai->type;
+    if (oc_type_is_error(t)) return;
+    if (t->kind == OC_TY_UNTYPED_INT) {
+        oc_sema_check_coerce(ctx, arg, ai, tt->ty_i32, "variadic argument");
+        return;
+    }
+    if (t->kind == OC_TY_UNTYPED_FLOAT) {
+        oc_sema_check_coerce(ctx, arg, ai, tt->ty_f64, "variadic argument");
+        return;
+    }
+    bool ok = oc_type_is_int(t) || oc_type_is_float(t) || t->kind == OC_TY_BOOL ||
+              oc_type_is_pointer_like(t) || t->kind == OC_TY_FN ||
+              (t->kind == OC_TY_OPTIONAL && (oc_type_is_pointer_like(t->as.optional.inner) ||
+                                             t->as.optional.inner->kind == OC_TY_FN));
+    if (!ok) {
+        const char *hint = (t->kind == OC_TY_STR || t->kind == OC_TY_SLICE)
+            ? "; pass a pointer such as its '.ptr' (C strings must end in a NUL byte)" : "";
+        oc_sema_error(ctx, arg->span, "cannot pass a value of type '%s' as a C variadic argument%s",
+                      oc_type_to_cstr(&ctx->env->res->arena, t), hint);
+    }
+}
+
 static void check_inferred_call_args(OcSemaCtx *ctx, const OcExpr *expr, const OcType *fty,
                                      const char *arg_ctx, OcExprInfo *arg_infos,
                                      const bool *arg_checked) {
@@ -41,8 +67,16 @@ static void check_inferred_call_args(OcSemaCtx *ctx, const OcExpr *expr, const O
         }
         if (pt != NULL) {
             oc_sema_check_coerce(ctx, expr->as.call.args[i], &ai, pt, arg_ctx);
+        } else if (fty->as.fn_type.is_variadic) {
+            check_variadic_arg(ctx, expr->as.call.args[i], &ai);
         }
     }
+}
+
+/* Whether `argc` arguments suit `fty`: exactly its parameters, or at least them when variadic */
+static bool call_arity_ok(const OcType *fty, size_t argc) {
+    size_t pc = fty->as.fn_type.param_count;
+    return fty->as.fn_type.is_variadic ? argc >= pc : argc == pc;
 }
 
 /* Shared helper for both `target.method(...)` and `target.method[T](...)` calls. */
@@ -358,6 +392,7 @@ OcExprInfo oc_sema_check_call_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *e
     ctx->call_expected = expected;
     OcExprInfo info = check_call_expr_impl(ctx, expr);
     ctx->call_expected = saved;
+    if (!oc_type_is_error(info.type)) oc_sema_check_format_call(ctx, expr);
     return info;
 }
 
@@ -464,10 +499,11 @@ static OcExprInfo check_call_expr_impl(OcSemaCtx *ctx, const OcExpr *expr) {
                 return oc_sema_make_expr_info(tt->ty_error);
             }
             size_t pc = msym->type->as.fn_type.param_count;
-            if (argc != pc) {
+            if (!call_arity_ok(msym->type, argc)) {
                 oc_sema_error(ctx, expr->span,
-                              "function '" OC_STR_FMT "." OC_STR_FMT "' expects %zu argument%s, got %zu",
+                              "function '" OC_STR_FMT "." OC_STR_FMT "' expects %s%zu argument%s, got %zu",
                               OC_STR_ARG(tinfo.sym->name), OC_STR_ARG(member.name),
+                              msym->type->as.fn_type.is_variadic ? "at least " : "",
                               pc, pc == 1u ? "" : "s", argc);
             }
             check_inferred_call_args(ctx, expr, msym->type, "function argument", arg_infos, arg_checked);
@@ -605,11 +641,17 @@ static OcExprInfo check_call_expr_impl(OcSemaCtx *ctx, const OcExpr *expr) {
     }
 
     size_t pc = cinfo.type->as.fn_type.param_count;
-    if (argc != pc) {
+    if (cinfo.type->as.fn_type.is_c_abi && (cinfo.sym == NULL || cinfo.sym->kind != OC_SYM_FN)) {
+        oc_sema_record_unsafe_op(ctx, OC_UNSAFE_OP_EXTERN_CALL, expr->span,
+                                 "calling through an 'extern \"C\"' function pointer");
+    }
+    if (!call_arity_ok(cinfo.type, argc)) {
         if (cinfo.sym != NULL) {
             oc_sema_error(ctx, expr->span,
-                          "function '" OC_STR_FMT "' expects %zu argument%s, got %zu",
-                          OC_STR_ARG(cinfo.sym->name), pc, pc == 1u ? "" : "s", argc);
+                          "function '" OC_STR_FMT "' expects %s%zu argument%s, got %zu",
+                          OC_STR_ARG(cinfo.sym->name),
+                          cinfo.type->as.fn_type.is_variadic ? "at least " : "",
+                          pc, pc == 1u ? "" : "s", argc);
         } else {
             oc_sema_error(ctx, expr->span,
                           "expected %zu argument%s, got %zu",

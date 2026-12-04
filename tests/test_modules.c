@@ -1027,20 +1027,18 @@ static void test_constants_and_temporaries_rejected(OcTestCtx *ctx) {
         "fn f() -> []i64 { return [1, 2, 3] }\n"
         "fn main() -> i32 { return 0 }\n",
         "reference to a temporary array escapes the function"));
+    /* (Slices of top-level constants point into static data and may escape: systems tests) */
     OC_EXPECT(ctx, expect_sema_error_contains(
-        "const T: [3]i64 = [1, 2, 3]\n"
-        "fn f() -> []i64 { let s: []i64 = T[0..2]; return s }\n"
+        "fn f() -> []i64 { let t: [3]i64 = [1, 2, 3]; let s: []i64 = t[0..2]; return s }\n"
         "fn main() -> i32 { return 0 }\n",
-        "reference to a temporary array escapes the function"));
+        "escapes"));
     OC_EXPECT(ctx, expect_sema_error_contains(
-        "const T: [3]i64 = [1, 2, 3]\n"
         "struct W { s: []i64 }\n"
-        "fn f() -> W { return W { s: T } }\n"
+        "fn f() -> W { return W { s: [1, 2, 3] } }\n"
         "fn main() -> i32 { return 0 }\n",
         "reference to a temporary array escapes the function"));
     OC_EXPECT(ctx, expect_sema_error_contains(
-        "const T: [3]i64 = [1, 2, 3]\n"
-        "fn f(out: *mut []i64) { out.* = T }\n"
+        "fn f(out: *mut []i64) { out.* = [1, 2, 3] }\n"
         "fn main() -> i32 { return 0 }\n",
         "reference to a temporary array escapes through pointer or slice assignment"));
     /* Within the function, a slice of a temporary is fine */
@@ -1083,10 +1081,13 @@ static bool lowered_has_main(const char *code) {
 static void test_entry_point_and_error_sets(OcTestCtx *ctx) {
     OC_EXPECT(ctx, expect_sema_error_contains(
         "fn main(args: [][]u8) -> i32 { return 0 }\n",
-        "the program entry point 'main' takes no parameters"));
+        "the parameter of the program entry point 'main' must have type '[]str', not '[][]u8'"));
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "fn main(a: []str, b: i32) -> i32 { return 0 }\n",
+        "takes at most one parameter"));
     OC_EXPECT(ctx, expect_sema_error_contains(
         "fn main() -> i64 { return 0 }\n",
-        "the program entry point 'main' must return 'i32' (the exit status) or nothing, not 'i64'"));
+        "the program entry point 'main' must return 'i32' (the exit status), nothing, or an error union of those, not 'i64'"));
     OC_EXPECT(ctx, expect_sema_error_contains(
         "extern \"C\" fn main() -> i32\n",
         "the program entry point 'main' cannot be an 'extern' declaration"));
@@ -1736,7 +1737,7 @@ static void test_value_and_loop_forms_rejected(OcTestCtx *ctx) {
         "a panic message must be a constant string"));
     OC_EXPECT(ctx, expect_sema_error_contains(
         "fn main() -> i32 { @panic(5) }\n",
-        "a panic message must be a constant string"));
+        "mismatched types in panic message: expected 'str'"));
     OC_EXPECT(ctx, expect_sema_error_contains(
         "fn main() -> i32 { let c = 2\n assert(c)\n return 0 }\n",
         "'assert' condition"));

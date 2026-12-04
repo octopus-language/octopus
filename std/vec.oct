@@ -1,6 +1,8 @@
-// Standard growable dynamic containers for Octopus.
+// Growable containers: `Vec[T]` and the byte buffer `ByteBuf`. Each allocates from the C heap,
+// or from an allocator passed to `new_in` (which the container then borrows).
 
 import std.io as io
+import std.mem as mem
 
 extern "C" fn malloc(size: usize) -> ?[*]mut u8
 extern "C" fn realloc(ptr: ?[*]mut u8, size: usize) -> ?[*]mut u8
@@ -12,9 +14,47 @@ pub struct Vec[T] {
     data: ?[*]mut T,
     len: usize,
     cap: usize,
+    alloc: ?*dyn mem.Allocator, // null: the C heap
 
     pub fn new() -> Vec[T] {
-        return Vec[T] { data: null, len: 0, cap: 0 }
+        return Vec[T] { data: null, len: 0, cap: 0, alloc: null }
+    }
+
+    // An empty vector whose memory comes from `al` (an `Arena`, a `FixedBuffer`, ...). The
+    // vector borrows `al`, so it cannot outlive it.
+    pub fn new_in(al: *dyn mem.Allocator) -> Vec[T] {
+        return Vec[T] { data: null, len: 0, cap: 0, alloc: al }
+    }
+
+    fn raw_alloc(self, bytes: usize) -> ?[*]mut u8 {
+        if let a = self.alloc {
+            if let blk = a.alloc(bytes) {
+                return blk.ptr
+            }
+            return null
+        }
+        return unsafe { malloc(bytes) }
+    }
+
+    fn raw_resize(self, old: [*]mut u8, old_bytes: usize, new_bytes: usize) -> ?[*]mut u8 {
+        if let a = self.alloc {
+            let blk: []mut u8 = unsafe { old[0..old_bytes] }
+            if let grown = a.resize(blk, new_bytes) {
+                return grown.ptr
+            }
+            return null
+        }
+        return unsafe { realloc(old, new_bytes) }
+    }
+
+    fn raw_free(self, old: [*]mut u8, bytes: usize) {
+        if let a = self.alloc {
+            a.free(unsafe { old[0..bytes] })
+            return
+        }
+        unsafe {
+            free(old)
+        }
     }
 
     // The most elements whose total byte size fits in usize
@@ -34,10 +74,18 @@ pub struct Vec[T] {
         if let p = raw {
             unsafe {
                 let typed: [*]mut T = p as [*]mut T
-                return Vec[T] { data: typed, len: 0, cap: cap }
+                return Vec[T] { data: typed, len: 0, cap: cap, alloc: null }
             }
         }
         return Vec[T].new()
+    }
+
+    pub fn with_capacity_in(cap: usize, al: *dyn mem.Allocator) -> Vec[T] {
+        var v = Vec[T].new_in(al)
+        if cap > 0 {
+            let _ = v.reserve(cap)
+        }
+        return v
     }
 
     pub fn reserve(mut self, needed: usize) -> bool {
@@ -52,9 +100,9 @@ pub struct Vec[T] {
         let next_cap: usize = if doubled < 8 { 8 } else { doubled }
         let byte_size: usize = next_cap * sizeof(T)
         let raw = if let old_data = self.data {
-            unsafe { realloc(old_data as [*]mut u8, byte_size) }
+            unsafe { self.raw_resize(old_data as [*]mut u8, self.cap * sizeof(T), byte_size) }
         } else {
-            unsafe { malloc(byte_size) }
+            self.raw_alloc(byte_size)
         }
         if let p = raw {
             unsafe {
@@ -199,10 +247,8 @@ pub struct Vec[T] {
                     }
                 }
             }
-            unsafe {
-                let raw: [*]mut u8 = ptr as [*]mut u8
-                free(raw)
-            }
+            let raw: [*]mut u8 = unsafe { ptr as [*]mut u8 }
+            self.raw_free(raw, self.cap * sizeof(T))
         }
     }
 }
@@ -239,6 +285,11 @@ pub struct ByteBuf {
 
     pub fn with_capacity(cap: usize) -> ByteBuf {
         return ByteBuf { buf: Vec[u8].with_capacity(cap) }
+    }
+
+    // An empty buffer whose memory comes from `al`, which it borrows
+    pub fn new_in(al: *dyn mem.Allocator) -> ByteBuf {
+        return ByteBuf { buf: Vec[u8].new_in(al) }
     }
 
     pub fn reserve(mut self, needed: usize) -> bool {

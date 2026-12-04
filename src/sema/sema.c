@@ -1,6 +1,8 @@
 #include "sema/sema_internal.h"
+#include "sema/comptime.h"
 
 #include <inttypes.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* --- Context Lifecycle --- */
@@ -153,7 +155,8 @@ static void predeclare_primitives(OcSemaCtx *ctx) {
         { "u64",      tt->ty_u64 },
         { "usize",    tt->ty_usize },
         { "f32",      tt->ty_f32 },
-        { "f64",      tt->ty_f64 }
+        { "f64",      tt->ty_f64 },
+        { "anyerror", tt->ty_any_error }
     };
 
     for (size_t i = 0; i < OC_ARRAY_LEN(prims); i++) {
@@ -203,6 +206,62 @@ void oc_sema_collect_interface(OcSemaCtx *ctx, const OcItem *item) {
         oc_sema_item_res_mut(ctx->env->res, item)->type = sym->type;
     }
     insert_top_symbol(ctx, sym);
+}
+
+/* Numbers a new error set's variants after every code given so far: codes are unique in the
+ * program (modules are analyzed together), so errors of different sets stay distinct in `!T` */
+static void register_error_set(OcSemaResult *res, OcErrorSetInfo *info) {
+    info->first_code = res->error_code_count + 1u;
+    res->error_code_count += (uint32_t)info->variant_count;
+    if (res->error_set_count >= res->error_set_cap) {
+        size_t nc = res->error_set_cap == 0 ? 16u : res->error_set_cap * 2u;
+        const OcErrorSetInfo **next = (const OcErrorSetInfo **)realloc((void *)res->error_sets,
+                                                                        nc * sizeof(*next));
+        OC_ASSERT(next != NULL);
+        res->error_sets = next;
+        res->error_set_cap = nc;
+    }
+    res->error_sets[res->error_set_count++] = info;
+}
+
+/* `@link("m")` on an extern declaration links the C library `m` (`-lm`) */
+static bool link_name_ok(OcStr name) {
+    if (name.len == 0 || name.len > 64u || name.data[0] == '-') return false;
+    for (size_t i = 0; i < name.len; i++) {
+        char ch = name.data[i];
+        bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+                  ch == '_' || ch == '-' || ch == '.' || ch == '+';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+static void check_fn_attrs(OcSemaCtx *ctx, const OcItem *item) {
+    for (size_t a = 0; a < item->attr_count; a++) {
+        const OcAttr *attr = &item->attrs[a];
+        if (oc_str_eq_cstr(attr->name.name, "format") || oc_str_eq_cstr(attr->name.name, "test")) {
+            continue; /* `@format`: calls have their format string checked; `@test`: `oc test` */
+        }
+        if (!oc_str_eq_cstr(attr->name.name, "link")) {
+            oc_sema_warning(ctx, attr->span, "unknown attribute '@" OC_STR_FMT "'",
+                            OC_STR_ARG(attr->name.name));
+            continue;
+        }
+        if (item->kind != OC_ITEM_EXTERN_FN) {
+            oc_sema_error(ctx, attr->span, "'@link' belongs on an 'extern' declaration");
+            continue;
+        }
+        if (attr->arg_count != 1 || attr->args[0]->kind != OC_EXPR_STRING_LIT) {
+            oc_sema_error(ctx, attr->span, "'@link' takes one string: the library name, as in '@link(\"m\")'");
+            continue;
+        }
+        OcStr lib = oc_comptime_decode_str_lit(&ctx->env->res->arena, attr->args[0]->as.lit_text);
+        if (!link_name_ok(lib)) {
+            oc_sema_error(ctx, attr->args[0]->span,
+                          "invalid library name '" OC_STR_FMT "' (letters, digits, '_', '-', '.' and '+')",
+                          OC_STR_ARG(lib));
+        }
+    }
 }
 
 static void pass1_collect_decls(OcSemaCtx *ctx) {
@@ -261,6 +320,7 @@ static void pass1_collect_decls(OcSemaCtx *ctx) {
                 info->def_module_scope = ctx->mod.scope;
                 info->type_scope = ctx->mod.scope;
                 info->is_extern = item->as.struct_decl.is_extern;
+                info->is_union = item->as.struct_decl.is_union;
 
                 OcType *ty = oc_type_new_struct(tt, info);
                 info->self_type = ty;
@@ -325,6 +385,7 @@ static void pass1_collect_decls(OcSemaCtx *ctx) {
                 info->item = item;
                 info->variants = item->as.error_decl.variants;
                 info->variant_count = item->as.error_decl.variant_count;
+                register_error_set(ctx->env->res, info);
 
                 /* Check duplicate error variants */
                 for (size_t a = 0; a < info->variant_count; a++) {
@@ -376,6 +437,18 @@ static void pass1_collect_decls(OcSemaCtx *ctx) {
                 break;
             }
 
+            case OC_ITEM_VAR: {
+                /* A global variable: a mutable place with static storage (local_id stays unset) */
+                OcSymbol *sym = oc_sema_alloc_symbol(ctx, OC_SYM_VAR,
+                                                     item->as.const_decl.name.name,
+                                                     item->as.const_decl.name.span);
+                sym->is_pub = item->is_pub;
+                sym->is_mut = true;
+                sym->item_decl = item;
+                insert_top_symbol(ctx, sym);
+                break;
+            }
+
             case OC_ITEM_FN:
             case OC_ITEM_EXTERN_FN: {
                 if (item->as.fn_decl.generic_param_count > 0) {
@@ -388,9 +461,19 @@ static void pass1_collect_decls(OcSemaCtx *ctx) {
                                                      item->as.fn_decl.name.span);
                 sym->is_pub = item->is_pub;
                 sym->is_extern = (item->kind == OC_ITEM_EXTERN_FN);
+                sym->is_export = item->as.fn_decl.is_export;
                 sym->is_generic = (item->as.fn_decl.generic_param_count > 0);
                 sym->item_decl = item;
                 insert_top_symbol(ctx, sym);
+                check_fn_attrs(ctx, item);
+                if (sym->is_export && sym->is_generic) {
+                    oc_sema_error(ctx, item->as.fn_decl.name.span,
+                                  "an 'export fn' cannot have generic parameters");
+                }
+                if (sym->is_export && oc_str_eq_cstr(sym->name, "main")) {
+                    oc_sema_error(ctx, item->as.fn_decl.name.span,
+                                  "'main' is the program entry point and cannot be an 'export fn'");
+                }
 
                 if (sym->is_extern) {
                     OcStrBuf det;
@@ -459,9 +542,9 @@ static void resolve_const_item(OcSemaCtx *ctx, OcSymbol *sym) {
                       "constant '" OC_STR_FMT "' cannot have owning type '%s'",
                       OC_STR_ARG(sym->name),
                       oc_type_to_cstr(&ctx->env->res->arena, final_ty));
-    } else if (init_info.is_const) {
+    } else if (init_info.is_const && oc_sema_const_val_fits(final_ty, init_info.const_val)) {
         sym->const_val = init_info.const_val;
-    } else if (!oc_type_is_error(final_ty)) {
+    } else if (!oc_type_is_error(final_ty) && !init_info.is_const) {
         oc_sema_check_const_initializer(ctx, value, sym->name);
     }
     /* A self-referential cycle has already reported and marked the symbol */
@@ -469,6 +552,47 @@ static void resolve_const_item(OcSemaCtx *ctx, OcSymbol *sym) {
         sym->type = final_ty;
     }
     sym->is_resolving = false;
+    sym->is_resolved = true;
+    oc_sema_item_res_mut(ctx->env->res, item)->type = sym->type;
+    ctx->scope = saved_scope;
+}
+
+/* Checks a global `var`'s type and initializer, which must be a compile-time constant: globals
+ * are laid out in the program's data before it starts */
+static void resolve_global_var(OcSemaCtx *ctx, OcSymbol *sym) {
+    OcTypeTable *tt = &ctx->env->res->types;
+    const OcItem *item = sym->item_decl;
+    const OcExpr *value = item->as.const_decl.value;
+    OcScope *saved_scope = ctx->scope;
+    ctx->scope = ctx->mod.scope;
+
+    OcType *ann_ty = item->as.const_decl.type_ann != NULL
+        ? oc_sema_resolve_type(ctx, item->as.const_decl.type_ann)
+        : NULL;
+    OcExprInfo init_info = oc_sema_check_expr_rvalue(ctx, value, ann_ty);
+    OcType *final_ty = NULL;
+    if (ann_ty != NULL) {
+        oc_sema_check_coerce(ctx, value, &init_info, ann_ty, "global variable declaration");
+        final_ty = ann_ty;
+    } else {
+        final_ty = oc_sema_default_type(ctx, init_info.type);
+        if (final_ty->kind == OC_TY_NULL) {
+            oc_sema_error(ctx, value->span,
+                          "cannot infer type of 'null' global without an explicit optional type");
+            final_ty = tt->ty_error;
+        }
+    }
+    if (!oc_type_is_error(final_ty) && oc_type_is_owning(final_ty)) {
+        oc_sema_error(ctx, item->as.const_decl.name.span,
+                      "global variable '" OC_STR_FMT "' cannot have owning type '%s'",
+                      OC_STR_ARG(sym->name), oc_type_to_cstr(&ctx->env->res->arena, final_ty));
+        oc_sema_note(ctx, item->as.const_decl.name.span,
+                     "a global is never destroyed, so nothing would call its 'deinit'; keep the "
+                     "resource in 'main' and pass it down, or store a pointer to it");
+    } else if (!oc_type_is_error(final_ty) && !init_info.is_const) {
+        oc_sema_check_static_initializer(ctx, value, sym->name, true);
+    }
+    sym->type = final_ty;
     sym->is_resolved = true;
     oc_sema_item_res_mut(ctx->env->res, item)->type = sym->type;
     ctx->scope = saved_scope;
@@ -491,7 +615,18 @@ void oc_sema_resolve_const_sym(OcSemaCtx *ctx, OcSymbol *sym) {
     resolve_const_item(ctx, sym);
 }
 
-/* The root module's `main` is the program entry point: `fn main()` or `fn main() -> i32` */
+/* Whether the program loaded `std.os`, which the entry needs for `args` and error reports */
+static bool program_has_os_module(const OcSemaCtx *ctx) {
+    const OcProgram *prog = ctx->env->prog;
+    for (size_t m = 0; prog != NULL && m < prog->module_count; m++) {
+        if (strcmp(prog->modules[m].module_name, "std.os") == 0) return true;
+    }
+    return false;
+}
+
+/* The root module's `main` is the program entry point: `fn main()` or `fn main(args: []str)`,
+ * returning nothing, an `i32` exit status, or an error union of either (an error prints
+ * "error: Name" and exits with status 1) */
 static void check_main_decl(OcSemaCtx *ctx) {
     if (ctx->env->prog != NULL && ctx->mod.index != ctx->env->prog->root_index) return;
     for (size_t i = 0; i < ctx->mod.ast->item_count; i++) {
@@ -509,18 +644,40 @@ static void check_main_decl(OcSemaCtx *ctx) {
             oc_sema_error(ctx, span, "the program entry point 'main' cannot have generic parameters");
             continue;
         }
-        if (item->as.fn_decl.param_count > 0) {
-            oc_sema_error(ctx, item->as.fn_decl.params[0].name.span,
-                          "the program entry point 'main' takes no parameters");
-            oc_sema_note(ctx, span, "declare it as 'fn main()' or 'fn main() -> i32'");
-        }
         const OcType *fty = oc_sema_item_type(ctx->env->res, item);
         if (fty == NULL || fty->kind != OC_TY_FN) continue;
+        OcArena *ar = &ctx->env->res->arena;
+        bool needs_os = false;
+        if (item->as.fn_decl.param_count > 1u) {
+            oc_sema_error(ctx, item->as.fn_decl.params[1].name.span,
+                          "the program entry point 'main' takes at most one parameter, 'args: []str'");
+        } else if (item->as.fn_decl.param_count == 1u) {
+            const OcType *pt = fty->as.fn_type.params[0];
+            bool ok = pt != NULL && (oc_type_is_error(pt) ||
+                                     (pt->kind == OC_TY_SLICE && !pt->as.ptr.is_mut &&
+                                      pt->as.ptr.elem->kind == OC_TY_STR));
+            if (!ok) {
+                oc_sema_error(ctx, item->as.fn_decl.params[0].name.span,
+                              "the parameter of the program entry point 'main' must have type '[]str', not '%s'",
+                              oc_type_to_cstr(ar, pt));
+            }
+            needs_os = true;
+        }
         const OcType *ret = fty->as.fn_type.ret_type;
-        if (ret != NULL && !oc_type_is_error(ret) && ret->kind != OC_TY_VOID && ret->kind != OC_TY_I32) {
+        const OcType *base = ret;
+        if (ret != NULL && ret->kind == OC_TY_ERROR_UNION) {
+            base = ret->as.error_union.ok_type;
+            needs_os = true;
+        }
+        if (base != NULL && !oc_type_is_error(base) && base->kind != OC_TY_VOID && base->kind != OC_TY_I32) {
             oc_sema_error(ctx, span,
-                          "the program entry point 'main' must return 'i32' (the exit status) or nothing, not '%s'",
-                          oc_type_to_cstr(&ctx->env->res->arena, ret));
+                          "the program entry point 'main' must return 'i32' (the exit status), nothing, or an "
+                          "error union of those, not '%s'",
+                          oc_type_to_cstr(ar, ret));
+        }
+        if (needs_os && !program_has_os_module(ctx)) {
+            oc_sema_error(ctx, span, "this form of 'main' needs the standard library module 'std.os', "
+                          "which was not found on the import path");
         }
     }
 }
@@ -629,6 +786,15 @@ static void pass2_resolve_signatures(OcSemaCtx *ctx) {
         oc_sema_resolve_const_sym(ctx, sym);
     }
     ctx->mod.comptime_consts_ready = false;
+
+    /* 2e: Global variables, whose initializers may use the constants */
+    for (size_t i = 0; i < ctx->mod.ast->item_count; i++) {
+        const OcItem *item = ctx->mod.ast->items[i];
+        if (item->kind != OC_ITEM_VAR) continue;
+        OcSymbol *sym = oc_scope_lookup_local(ctx->mod.scope, item->as.const_decl.name.name);
+        if (sym == NULL || sym->item_decl != item) continue;
+        resolve_global_var(ctx, sym);
+    }
 
     check_main_decl(ctx);
 }
@@ -742,6 +908,7 @@ static void init_sema_result_base(OcSemaResult *out_result, const OcModule *root
     oc_ptrmap_init(&out_result->stmts, &out_result->arena, 256u);
     oc_ptrmap_init(&out_result->items, &out_result->arena, 128u);
     oc_ptrmap_init(&out_result->derive_origins, &out_result->arena, 32u);
+    oc_ptrmap_init(&out_result->pattern_error_sets, &out_result->arena, 16u);
 }
 
 bool oc_sema_analyze(const OcModule *mod, OcDiagEngine *diag, OcSemaResult *out_result) {
@@ -846,6 +1013,8 @@ void oc_sema_result_destroy(OcSemaResult *res) {
         free(gm);
     }
     free(res->gen_modules);
+    free((void *)res->error_sets);
+    free((void *)res->tuple_types);
     oc_arena_destroy(&res->arena);
     memset(res, 0, sizeof(*res));
 }

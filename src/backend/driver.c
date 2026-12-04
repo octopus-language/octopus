@@ -58,9 +58,26 @@ static int run_tool_cmd(const char *cmd) {
     return system(cmd);
 }
 
+bool oc_link_lib_name_ok(const char *name) {
+    if (name == NULL || name[0] == '\0' || name[0] == '-') return false;
+    for (const char *p = name; *p != '\0'; p++) {
+        char c = *p;
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                  c == '_' || c == '-' || c == '.' || c == '+';
+        if (!ok) return false;
+    }
+    return true;
+}
+
 bool oc_backend_emit_and_link(const OcMachModule *mach, OcTargetKind target,
                               const char *output_path, bool keep_temps,
                               OcDiagEngine *diag) {
+    return oc_backend_emit_and_link_ex(mach, target, output_path, keep_temps, NULL, diag);
+}
+
+bool oc_backend_emit_and_link_ex(const OcMachModule *mach, OcTargetKind target,
+                                 const char *output_path, bool keep_temps,
+                                 const OcLinkOptions *link, OcDiagEngine *diag) {
     OC_ASSERT(mach != NULL && output_path != NULL);
 
     if (has_unsafe_shell_chars(output_path)) {
@@ -86,7 +103,21 @@ bool oc_backend_emit_and_link(const OcMachModule *mach, OcTargetKind target,
     }
 
     /* Step 2: Link into native executable (try gcc, fallback to clang) */
-    const char *extra_flags = (target == OC_TARGET_SYSV) ? " -pthread" : "";
+    OcStrBuf extra;
+    oc_strbuf_init(&extra);
+    if (target == OC_TARGET_SYSV) oc_strbuf_push_cstr(&extra, " -pthread");
+    for (size_t i = 0; link != NULL && i < link->lib_count; i++) {
+        if (!oc_link_lib_name_ok(link->libs[i])) {
+            if (diag != NULL) {
+                oc_diag_report(diag, OC_DIAG_ERROR, NULL, oc_span_make(0, 0),
+                               "invalid library name '%s'", link->libs[i]);
+            }
+            oc_strbuf_free(&extra);
+            goto cleanup;
+        }
+        oc_strbuf_push_fmt(&extra, " -l%s", link->libs[i]);
+    }
+    const char *extra_flags = oc_strbuf_cstr(&extra);
     oc_strbuf_clear(&cmd);
     oc_strbuf_push_fmt(&cmd, "gcc \"%s\" -o \"%s\"%s",
                        oc_strbuf_cstr(&obj_path), output_path, extra_flags);
@@ -100,9 +131,11 @@ bool oc_backend_emit_and_link(const OcMachModule *mach, OcTargetKind target,
                                "linker failed while producing '%s' (tried 'gcc' and 'clang')",
                                output_path);
             }
+            oc_strbuf_free(&extra);
             goto cleanup;
         }
     }
+    oc_strbuf_free(&extra);
 
     ok = true;
 
@@ -118,11 +151,17 @@ cleanup:
 bool oc_backend_assemble_and_link(OcStr asm_text, OcTargetKind target,
                                   const char *output_path, bool keep_temps,
                                   OcDiagEngine *diag) {
+    return oc_backend_assemble_and_link_ex(asm_text, target, output_path, keep_temps, NULL, diag);
+}
+
+bool oc_backend_assemble_and_link_ex(OcStr asm_text, OcTargetKind target,
+                                     const char *output_path, bool keep_temps,
+                                     const OcLinkOptions *link, OcDiagEngine *diag) {
     OC_ASSERT(output_path != NULL);
     OcMachModule mach;
     bool ok = oc_x64_mach_parse_asm(asm_text, target, &mach, diag);
     if (ok) {
-        ok = oc_backend_emit_and_link(&mach, target, output_path, keep_temps, diag);
+        ok = oc_backend_emit_and_link_ex(&mach, target, output_path, keep_temps, link, diag);
     }
     oc_mach_module_destroy(&mach);
     return ok;

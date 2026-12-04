@@ -53,6 +53,7 @@ typedef struct OcSymbol {
     bool is_self;
     OcSelfKind self_kind;   /* Receiver kind for `self` symbols and generic method symbols */
     bool is_extern;
+    bool is_export;         /* `export fn`: C ABI, unmangled symbol */
     bool is_pub;
     bool is_generic;        /* true for uninstantiated generic fn / struct / enum templates */
     bool is_resolving;      /* Cycle guard for type aliases and consts */

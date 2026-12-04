@@ -1,0 +1,253 @@
+// Files: open, create, read, write and close, and whole-file helpers. Every operation that
+// can fail returns an error union with `FsError`.
+//
+//     let text = try fs.read_file("config.txt")   // a `vec.ByteBuf` holding the whole file
+//     with f = try fs.File.create("out.txt") {
+//         try f.write_all("hello\n" as []u8)
+//     }
+
+import std.io as io
+import std.vec as vec
+
+extern "C" fn fopen(path: [*]u8, mode: [*]u8) -> ?[*]mut u8
+extern "C" fn fclose(f: [*]mut u8) -> i32
+extern "C" fn fread(buf: [*]mut u8, size: usize, n: usize, f: [*]mut u8) -> usize
+extern "C" fn fwrite(buf: [*]u8, size: usize, n: usize, f: [*]mut u8) -> usize
+extern "C" fn ferror(f: [*]mut u8) -> i32
+extern "C" fn fflush(f: ?[*]mut u8) -> i32
+extern "C" fn remove(path: [*]u8) -> i32
+extern "C" fn _errno() -> [*]i32
+extern "C" fn __errno_location() -> [*]i32
+
+pub error FsError {
+    NotFound,
+    PermissionDenied,
+    AlreadyExists,
+    InvalidPath,
+    ReadFailed,
+    WriteFailed,
+    OutOfMemory,
+    Failed,
+}
+
+// The longest path, in bytes, these functions accept
+pub const MAX_PATH: usize = 4095
+
+// The text of a C string held in `bytes`: everything before the first NUL byte (all of
+// `bytes` if there is none). The length is bounded by the slice, so this is safe; making the
+// slice from a raw `[*]u8` and a size is the `unsafe` step: `unsafe { p[0..max] }`.
+pub fn cstr_bytes(bytes: []u8) -> []u8 {
+    for i in 0..bytes.len {
+        if bytes[i] == 0 {
+            return bytes[0..i]
+        }
+    }
+    return bytes
+}
+
+// Copies `s` into `buf` followed by a NUL byte, for a C function. Null when `s` does not fit
+// or contains a NUL byte (C would see a shorter string).
+pub fn to_cstr(s: str, buf: []mut u8) -> ?[]u8 {
+    if s.len >= buf.len {
+        return null
+    }
+    for i in 0..s.len {
+        if s[i] == 0 {
+            return null
+        }
+        buf[i] = s[i]
+    }
+    buf[s.len] = 0
+    return buf[0..s.len + 1]
+}
+
+fn last_error() -> FsError {
+    var code: i32 = 0
+    unsafe {
+        comptime if @target_os() == "windows" {
+            code = _errno()[0]
+        } else {
+            code = __errno_location()[0]
+        }
+    }
+    if code == 2 {
+        return FsError.NotFound
+    }
+    if code == 13 or code == 1 {
+        return FsError.PermissionDenied
+    }
+    if code == 17 {
+        return FsError.AlreadyExists
+    }
+    if code == 12 {
+        return FsError.OutOfMemory
+    }
+    return FsError.Failed
+}
+
+fn open_mode(path: str, mode: str) -> File ! FsError {
+    var pbuf: [4096]u8 = [0; 4096]
+    let cpath = to_cstr(path, &mut pbuf) orelse { return FsError.InvalidPath }
+    if path.len == 0 {
+        return FsError.InvalidPath
+    }
+    let h = unsafe { fopen(cpath.ptr, (mode as []u8).ptr) }
+    if h == null {
+        return last_error()
+    }
+    return File { handle: h }
+}
+
+// An open file. It closes itself when it goes out of scope (`with`, or an explicit
+// `close()` to see the error).
+pub struct File {
+    handle: ?[*]mut u8, // C `FILE *`
+
+    // Opens an existing file for reading
+    pub fn open(path: str) -> File ! FsError {
+        return open_mode(path, "rb\0")
+    }
+
+    // Creates a file for writing, or empties an existing one
+    pub fn create(path: str) -> File ! FsError {
+        return open_mode(path, "wb\0")
+    }
+
+    // Opens a file for writing at its end, creating it if needed
+    pub fn append(path: str) -> File ! FsError {
+        return open_mode(path, "ab\0")
+    }
+
+    // Reads up to `buf.len` bytes; 0 means the end of the file
+    pub fn read_some(mut self, buf: []mut u8) -> usize ! FsError {
+        if let h = self.handle {
+            if buf.len == 0 {
+                return 0
+            }
+            let n = unsafe { fread(buf.ptr, 1, buf.len, h) }
+            if n == 0 and unsafe { ferror(h) } != 0 {
+                return FsError.ReadFailed
+            }
+            return n
+        }
+        return FsError.ReadFailed
+    }
+
+    // Writes all of `bytes`
+    pub fn write_all(mut self, bytes: []u8) -> void ! FsError {
+        if let h = self.handle {
+            if bytes.len == 0 {
+                return
+            }
+            let n = unsafe { fwrite(bytes.ptr, 1, bytes.len, h) }
+            if n != bytes.len {
+                return FsError.WriteFailed
+            }
+            return
+        }
+        return FsError.WriteFailed
+    }
+
+    // Appends the rest of the file to `out`; returns how many bytes it read
+    pub fn read_to_end(mut self, out: *mut vec.ByteBuf) -> usize ! FsError {
+        var chunk: [4096]u8 = [0; 4096]
+        var total: usize = 0
+        loop {
+            let n = try self.read_some(&mut chunk)
+            if n == 0 {
+                return total
+            }
+            if not out.push_bytes(chunk[0..n]) {
+                return FsError.OutOfMemory
+            }
+            total += n
+        }
+    }
+
+    // Writes out what C buffers for the file
+    pub fn flush(mut self) -> void ! FsError {
+        if let h = self.handle {
+            if unsafe { fflush(h) } != 0 {
+                return FsError.WriteFailed
+            }
+        }
+    }
+
+    // Closes the file, reporting a failure to write out its buffered data
+    pub fn close(take self) -> void ! FsError {
+        var rc: i32 = 0
+        if let h = self.handle {
+            rc = unsafe { fclose(h) }
+        }
+        var gone = self
+        gone.handle = null
+        gone.deinit()
+        if rc != 0 {
+            return FsError.WriteFailed
+        }
+    }
+
+    pub fn deinit(take self) {
+        if let h = self.handle {
+            unsafe {
+                let _ = fclose(h)
+            }
+        }
+    }
+}
+
+impl io.Writer for File {
+    fn write(mut self, bytes: []u8) -> usize ! io.IoError {
+        self.write_all(bytes) catch |_| { return io.IoError.WriteFailed }
+        return bytes.len
+    }
+}
+
+impl io.Reader for File {
+    fn read(mut self, buf: []mut u8) -> usize ! io.IoError {
+        let n = self.read_some(buf) catch |_| { return io.IoError.ReadFailed }
+        return n
+    }
+}
+
+// The whole contents of the file at `path`
+pub fn read_file(path: str) -> vec.ByteBuf ! FsError {
+    var out = vec.ByteBuf.new()
+    var f = File.open(path) catch |e| {
+        out.deinit()
+        return e
+    }
+    let _ = f.read_to_end(&mut out) catch |e| {
+        f.deinit()
+        out.deinit()
+        return e
+    }
+    f.deinit()
+    return out
+}
+
+// Replaces the file at `path` with `bytes`
+pub fn write_file(path: str, bytes: []u8) -> void ! FsError {
+    var f = try File.create(path)
+    f.write_all(bytes) catch |e| {
+        f.deinit()
+        return e
+    }
+    try f.close()
+}
+
+// Deletes the file at `path`
+pub fn remove_file(path: str) -> void ! FsError {
+    var pbuf: [4096]u8 = [0; 4096]
+    let cpath = to_cstr(path, &mut pbuf) orelse { return FsError.InvalidPath }
+    if unsafe { remove(cpath.ptr) } != 0 {
+        return last_error()
+    }
+}
+
+// Whether a file at `path` can be opened for reading
+pub fn exists(path: str) -> bool {
+    let f = File.open(path) catch |_| { return false }
+    f.deinit()
+    return true
+}

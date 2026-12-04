@@ -64,6 +64,7 @@ typedef struct {
     size_t trap_cap;
     OcHashIndex trap_index;
     bool used_panic; /* Module needs the shared `__oc_panic` routine */
+    bool used_eprint; /* ... and `__oc_eprint` (run-time panic messages) */
 
     /* Per-function state */
     const OcIrFn *fn;
@@ -263,7 +264,7 @@ static uint32_t trap_site(OcX64Ctx *cg, OcTrapKind kind, uint32_t line) {
     return trap_site_msg(cg, kind, line, OC_STR_LIT(""));
 }
 
-static void build_panic_lexeme(const OcX64Ctx *cg, const OcTrapSite *site, OcStrBuf *out) {
+static void push_panic_location(const OcX64Ctx *cg, uint32_t line, OcStrBuf *out) {
     const char *path = (cg->fn->source != NULL && cg->fn->source->path != NULL) ? cg->fn->source->path
                      : (cg->mod->source != NULL && cg->mod->source->path != NULL) ? cg->mod->source->path
                      : "<unknown>";
@@ -273,9 +274,13 @@ static void build_panic_lexeme(const OcX64Ctx *cg, const OcTrapSite *site, OcStr
         else if (*p == '"') oc_strbuf_push_cstr(out, "\\\"");
         else oc_strbuf_push_char(out, *p);
     }
-    if (site->line > 0u) {
-        oc_strbuf_push_fmt(out, ":%" PRIu32, site->line);
+    if (line > 0u) {
+        oc_strbuf_push_fmt(out, ":%" PRIu32, line);
     }
+}
+
+static void build_panic_lexeme(const OcX64Ctx *cg, const OcTrapSite *site, OcStrBuf *out) {
+    push_panic_location(cg, site->line, out);
     if (site->msg.len > 0) {
         oc_strbuf_push_cstr(out, ": panic: ");
         oc_strbuf_push_str(out, site->msg);
@@ -308,6 +313,71 @@ static void emit_trap_stubs(OcX64Ctx *cg) {
         oc_mach_emit1(cg->mach, OC_M_CALL, oc_mop_sym(panic_sym));
     }
     cg->used_panic = true;
+}
+
+/* `__oc_eprint(ptr, len)`: flushes C stdio, writes the bytes to standard error, returns */
+static void emit_eprint_routine(OcX64Ctx *cg) {
+    bool win64 = (cg->target->kind == OC_TARGET_WIN64);
+    uint32_t s_fflush = oc_mach_intern_sym_cstr(cg->mach, "fflush");
+    uint32_t s_write  = oc_mach_intern_sym_cstr(cg->mach, win64 ? "_write" : "write");
+    uint32_t s_eprint = oc_mach_intern_sym_cstr(cg->mach, "__oc_eprint");
+    OcX64Reg a0 = win64 ? OC_REG_RCX : OC_REG_RDI;
+    OcX64Reg a1 = win64 ? OC_REG_RDX : OC_REG_RSI;
+    OcX64Reg a2 = win64 ? OC_REG_R8 : OC_REG_RDX;
+
+    oc_mach_emit_label(cg->mach, s_eprint);
+    oc_mach_emit1(cg->mach, OC_M_PUSH, oc_mop_r64(OC_REG_RBP));
+    oc_mach_emit2(cg->mach, OC_M_MOV, oc_mop_r64(OC_REG_RBP), oc_mop_r64(OC_REG_RSP));
+    oc_mach_emit2(cg->mach, OC_M_AND, oc_mop_r64(OC_REG_RSP), oc_mop_imm(-16));
+    oc_mach_emit2(cg->mach, OC_M_SUB, oc_mop_r64(OC_REG_RSP), oc_mop_imm(48));
+    oc_mach_emit2(cg->mach, OC_M_MOV, rbp_mem(8u, 8u), oc_mop_r64(a0));
+    oc_mach_emit2(cg->mach, OC_M_MOV, rbp_mem(8u, 16u), oc_mop_r64(a1));
+    oc_mach_emit2(cg->mach, OC_M_XOR, oc_mop_r32(a0), oc_mop_r32(a0));
+    oc_mach_emit1(cg->mach, OC_M_CALL, oc_mop_sym(s_fflush));
+    oc_mach_emit2(cg->mach, OC_M_MOV, oc_mop_r32(a0), oc_mop_imm(2));
+    oc_mach_emit2(cg->mach, OC_M_MOV, oc_mop_r64(a1), rbp_mem(8u, 8u));
+    oc_mach_emit2(cg->mach, OC_M_MOV, oc_mop_r64(a2), rbp_mem(8u, 16u));
+    oc_mach_emit1(cg->mach, OC_M_CALL, oc_mop_sym(s_write));
+    oc_mach_emit2(cg->mach, OC_M_MOV, oc_mop_r64(OC_REG_RSP), oc_mop_r64(OC_REG_RBP));
+    oc_mach_emit1(cg->mach, OC_M_POP, oc_mop_r64(OC_REG_RBP));
+    oc_mach_emit0(cg->mach, OC_M_RET);
+}
+
+/* `@panic(msg)` with a run-time message: "file:line: panic: " msg "\n", then exit 101 */
+static void emit_runtime_panic(OcX64Ctx *cg, const OcIrInst *inst) {
+    bool win64 = (cg->target->kind == OC_TARGET_WIN64);
+    OcX64Reg a0 = win64 ? OC_REG_RCX : OC_REG_RDI;
+    OcX64Reg a1 = win64 ? OC_REG_RDX : OC_REG_RSI;
+    uint32_t s_eprint = oc_mach_intern_sym_cstr(cg->mach, "__oc_eprint");
+    uint32_t s_panic = oc_mach_intern_sym_cstr(cg->mach, "__oc_panic");
+
+    OcStrBuf lex;
+    oc_strbuf_init(&lex);
+    push_panic_location(cg, inst->debug_line, &lex);
+    oc_strbuf_push_cstr(&lex, ": panic: \"");
+    size_t prefix_len = 0;
+    uint32_t prefix_id = intern_string_lit(cg, oc_strbuf_as_str(&lex), &prefix_len);
+    oc_strbuf_free(&lex);
+    size_t nl_len = 0;
+    uint32_t nl_id = intern_string_lit(cg, OC_STR_LIT("\"\\n\""), &nl_len);
+
+    oc_mach_emit2(cg->mach, OC_M_LEA, oc_mop_r64(a0),
+                  oc_mop_mem_rip(0u, oc_mach_intern_sym_fmt(cg->mach, ".Lstr_%" PRIu32, prefix_id), 0));
+    oc_mach_emit2(cg->mach, OC_M_MOV, oc_mop_r32(a1), oc_mop_imm((int64_t)prefix_len));
+    oc_mach_emit1(cg->mach, OC_M_CALL, oc_mop_sym(s_eprint));
+
+    const OcValLoc *mloc = &cg->ra.val_locs[inst->op0];
+    OC_ASSERT(mloc->kind == OC_LOC_STACK);
+    oc_mach_emit2(cg->mach, OC_M_MOV, oc_mop_r64(a0), rbp_mem(8u, mloc->stack_off));
+    oc_mach_emit2(cg->mach, OC_M_MOV, oc_mop_r64(a1), rbp_mem(8u, mloc->stack_off - 8u));
+    oc_mach_emit1(cg->mach, OC_M_CALL, oc_mop_sym(s_eprint));
+
+    oc_mach_emit2(cg->mach, OC_M_LEA, oc_mop_r64(a0),
+                  oc_mop_mem_rip(0u, oc_mach_intern_sym_fmt(cg->mach, ".Lstr_%" PRIu32, nl_id), 0));
+    oc_mach_emit2(cg->mach, OC_M_MOV, oc_mop_r32(a1), oc_mop_imm((int64_t)nl_len));
+    oc_mach_emit1(cg->mach, OC_M_CALL, oc_mop_sym(s_panic));
+    cg->used_panic = true;
+    cg->used_eprint = true;
 }
 
 static void emit_panic_routine(OcX64Ctx *cg) {
@@ -413,6 +483,38 @@ static void emit_mem_copy_words(OcX64Ctx *cg, OcX64Reg dst_ptr, uint32_t dst_dis
         oc_mach_emit2(cg->mach, OC_M_MOV, oc_mop_r64(OC_REG_RAX), sm);
         oc_mach_emit2(cg->mach, OC_M_MOV, dm, oc_mop_r64(OC_REG_RAX));
     }
+}
+
+/* Copies exactly `bytes` bytes (8-byte words, then a 4/2/1-byte tail), so a store of an
+ * aggregate whose size is not a multiple of 8 doesn't write past it (into the next field or
+ * array element) and a load doesn't read past it */
+static void emit_mem_copy_exact(OcX64Ctx *cg, OcX64Reg dst_ptr, uint32_t dst_disp,
+                                OcX64Reg src_ptr, uint32_t src_disp, uint32_t bytes,
+                                bool dst_neg_rbp, bool src_neg_rbp) {
+    uint32_t words = bytes & ~7u;
+    emit_mem_copy_words(cg, dst_ptr, dst_disp, src_ptr, src_disp, words, dst_neg_rbp, src_neg_rbp);
+    uint32_t off = words;
+    static const uint8_t widths[3] = { 4u, 2u, 1u };
+    for (size_t k = 0; k < 3u; k++) {
+        uint8_t w = widths[k];
+        if (bytes - off < w) continue;
+        OcMachOp sm = src_neg_rbp
+            ? rbp_mem(w, src_disp - off)
+            : oc_mop_mem(w, src_ptr, (int32_t)(src_disp + off));
+        OcMachOp dm = dst_neg_rbp
+            ? rbp_mem(w, dst_disp - off)
+            : oc_mop_mem(w, dst_ptr, (int32_t)(dst_disp + off));
+        oc_mach_emit2(cg->mach, OC_M_MOV, oc_mop_gpr(OC_REG_RAX, w), sm);
+        oc_mach_emit2(cg->mach, OC_M_MOV, dm, oc_mop_gpr(OC_REG_RAX, w));
+        off += w;
+    }
+}
+
+/* Bytes a value of type `t` occupies in memory (its layout size), capped at its stack home */
+static uint32_t mem_image_bytes(const OcType *t, uint32_t home_size) {
+    uint64_t sz = 0, al = 1;
+    if (!oc_type_layout((OcType *)t, &sz, &al) || sz > home_size) return home_size;
+    return (uint32_t)sz;
 }
 
 /* --- Parallel Copy Resolver --- */
@@ -673,6 +775,9 @@ static void emit_call(OcX64Ctx *cg, const OcIrInst *inst) {
     uint32_t gpr_idx = 0;
     uint32_t xmm_idx = 0;
     uint32_t stack_slot = 0;
+    /* A C variadic callee: Win64 reads float arguments from the integer registers too, and
+     * SysV expects the number of vector registers used in AL */
+    bool variadic = (inst->op == OC_IR_CALL || inst->op == OC_IR_CALL_INDIRECT) && inst->imm_bool;
 
     bool uses_sret = (inst->result != OC_VAL_INVALID && type_uses_sret(inst->type));
     if (uses_sret) {
@@ -695,6 +800,12 @@ static void emit_call(OcX64Ctx *cg, const OcIrInst *inst) {
                     oc_mach_emit2(cg->mach, OC_M_MOVSS, oc_mop_xmm((uint8_t)slot_idx), rbp_mem(4u, aloc->stack_off));
                 } else {
                     oc_mach_emit2(cg->mach, OC_M_MOVSD, oc_mop_xmm((uint8_t)slot_idx), rbp_mem(8u, aloc->stack_off));
+                }
+                if (variadic && t->kind == OC_TARGET_WIN64) {
+                    OcValLoc d = { .kind = OC_LOC_REG, .reg = t->arg_gprs[gpr_idx], .size = 8u };
+                    OcValLoc s = { .kind = OC_LOC_STACK, .stack_off = aloc->stack_off, .size = 8u };
+                    OC_ASSERT(reg_copy_count < OC_ARRAY_LEN(reg_copies));
+                    reg_copies[reg_copy_count++] = (OcCopyOp){ .dst = d, .src = s, .done = false };
                 }
                 if (t->kind == OC_TARGET_WIN64) gpr_idx++;
                 xmm_idx++;
@@ -765,6 +876,10 @@ static void emit_call(OcX64Ctx *cg, const OcIrInst *inst) {
     emit_parallel_copies(cg, reg_copies, reg_copy_count);
     for (size_t i = 0; i < post_lea_count; i++) {
         oc_mach_emit2(cg->mach, OC_M_LEA, oc_mop_r64(post_leas[i].reg), rbp_mem(0u, post_leas[i].rbp_off));
+    }
+
+    if (variadic && t->kind != OC_TARGET_WIN64) {
+        oc_mach_emit2(cg->mach, OC_M_MOV, oc_mop_r32(OC_REG_RAX), oc_mop_imm((int64_t)(xmm_idx < 8u ? xmm_idx : 8u)));
     }
 
     if (inst->op == OC_IR_CALL) {
@@ -884,7 +999,8 @@ static void emit_inst(OcX64Ctx *cg, OcBlockId bid, const OcIrInst *inst, OcBlock
             break;
         }
 
-        case OC_IR_CONST_FN: {
+        case OC_IR_CONST_FN:
+        case OC_IR_GLOBAL_ADDR: {
             OcValLoc loc = cg->ra.val_locs[inst->result];
             OcX64Reg dst = loc.kind == OC_LOC_REG ? loc.reg : OC_REG_RAX;
             uint32_t fn_sym = oc_mach_intern_mangled_sym(cg->mach, inst->str_val);
@@ -1529,7 +1645,8 @@ static void emit_inst(OcX64Ctx *cg, OcBlockId bid, const OcIrInst *inst, OcBlock
                     oc_mach_emit2(cg->mach, OC_M_MOVSD, rbp_mem(8u, dloc.stack_off), oc_mop_xmm(0u));
                 }
             } else {
-                emit_mem_copy_words(cg, OC_REG_RBP, dloc.stack_off, ptr, 0u, dloc.size, true, false);
+                emit_mem_copy_exact(cg, OC_REG_RBP, dloc.stack_off, ptr, 0u,
+                                    mem_image_bytes(inst->type, dloc.size), true, false);
             }
             break;
         }
@@ -1554,7 +1671,8 @@ static void emit_inst(OcX64Ctx *cg, OcBlockId bid, const OcIrInst *inst, OcBlock
                 }
             } else {
                 const OcValLoc *vloc = &cg->ra.val_locs[inst->op1];
-                emit_mem_copy_words(cg, ptr, 0u, OC_REG_RBP, vloc->stack_off, vloc->size, false, true);
+                emit_mem_copy_exact(cg, ptr, 0u, OC_REG_RBP, vloc->stack_off,
+                                    mem_image_bytes(vt, vloc->size), false, true);
             }
             break;
         }
@@ -1891,6 +2009,10 @@ static void emit_inst(OcX64Ctx *cg, OcBlockId bid, const OcIrInst *inst, OcBlock
         }
 
         case OC_IR_UNREACHABLE: {
+            if (inst->op0 != OC_VAL_INVALID) {
+                emit_runtime_panic(cg, inst);
+                break;
+            }
             uint32_t trap = trap_site_msg(cg, OC_TRAP_UNREACHABLE, inst->debug_line, inst->str_val);
             oc_mach_emit1(cg->mach, OC_M_JMP, oc_mop_sym(trap_sym(cg, trap)));
             break;
@@ -2163,6 +2285,66 @@ static void emit_function(OcX64Ctx *cg, const OcIrFn *fn, uint32_t fn_idx) {
     oc_regalloc_free(&cg->ra);
 }
 
+/* --- Static Data --- */
+
+/* Emits bytes [from, to) of an initializer image, with long runs of zeros as `.zero` */
+static void emit_image_bytes(OcMachModule *m, const uint8_t *bytes, uint64_t from, uint64_t to) {
+    uint64_t pos = from;
+    while (pos < to) {
+        uint64_t z = pos;
+        while (z < to && bytes[z] == 0u) z++;
+        if (z - pos >= 16u || z == to) {
+            if (z > pos) oc_mach_emit_data_zero(m, z - pos);
+            pos = z;
+            continue;
+        }
+        uint64_t e = pos;
+        while (e < to) {
+            if (bytes[e] != 0u) {
+                e++;
+                continue;
+            }
+            uint64_t zz = e;
+            while (zz < to && bytes[zz] == 0u) zz++;
+            if (zz - e >= 16u) break;
+            e = zz;
+        }
+        oc_mach_emit_data_bytes(m, bytes + pos, (size_t)(e - pos), false);
+        pos = e;
+    }
+}
+
+/* Globals: mutable ones in .data (or .bss when all zero), read-only ones in .rodata (or the
+ * relocated read-only section when they hold addresses) */
+static void emit_globals(const OcIrModule *mod, OcMachModule *m) {
+    for (size_t i = 0; i < mod->global_count; i++) {
+        const OcIrGlobal *g = &mod->globals[i];
+        bool zero = g->reloc_count == 0u;
+        for (uint64_t k = 0; zero && k < g->size; k++) zero = g->bytes[k] == 0u;
+        OcMachOpcode sec = g->is_mut ? (zero ? OC_M_SECTION_BSS : OC_M_SECTION_DATA)
+                                     : (g->reloc_count > 0u ? OC_M_SECTION_RELRO : OC_M_SECTION_RODATA);
+        oc_mach_emit_section_op(m, sec);
+        oc_mach_emit_balign(m, g->align > 8u ? g->align : 8u);
+        oc_mach_emit_label(m, oc_mach_intern_mangled_sym(m, g->name));
+        if (g->size == 0u) {
+            oc_mach_emit_data_zero(m, 1u);
+            continue;
+        }
+        if (sec == OC_M_SECTION_BSS) {
+            oc_mach_emit_data_zero(m, g->size);
+            continue;
+        }
+        uint64_t pos = 0;
+        for (size_t r = 0; r < g->reloc_count; r++) {
+            const OcIrDataReloc *rel = &g->relocs[r];
+            emit_image_bytes(m, g->bytes, pos, rel->offset);
+            oc_mach_emit_data_addr64(m, oc_mach_intern_mangled_sym(m, rel->sym), rel->addend);
+            pos = rel->offset + 8u;
+        }
+        emit_image_bytes(m, g->bytes, pos, g->size);
+    }
+}
+
 /* --- Public Entry Points --- */
 
 bool oc_x64_codegen_module(const OcIrModule *mod, OcTargetKind target_kind,
@@ -2212,6 +2394,9 @@ bool oc_x64_codegen_module(const OcIrModule *mod, OcTargetKind target_kind,
     if (cg.used_panic) {
         emit_panic_routine(&cg);
     }
+    if (cg.used_eprint) {
+        emit_eprint_routine(&cg);
+    }
 
     /* Vtables: entry `i` is the 8-byte thunk at `label + 8*i`, which jumps to the method */
     for (size_t i = 0; i < mod->vtable_count; i++) {
@@ -2225,6 +2410,8 @@ bool oc_x64_codegen_module(const OcIrModule *mod, OcTargetKind target_kind,
             oc_mach_emit_balign(out_mach, 8u);
         }
     }
+
+    emit_globals(mod, out_mach);
 
     /* Read-only constant pool (strings & floats) */
     if (cg.string_count > 0u || cg.float_count > 0u) {

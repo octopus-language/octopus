@@ -1,6 +1,8 @@
 #include "sema/sema_internal.h"
 
 #include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* --- Type Node Resolution --- */
@@ -31,6 +33,65 @@ static OcType *resolve_type_inner(OcSemaCtx *ctx, const OcTypeNode *node);
 
 /* An interface names a set of types, not a type: it is only valid as a bound, in an `impl`
  * header (oc_sema_resolve_iface_ref) and behind `*dyn` */
+OcType *oc_sema_tuple_type(OcSemaCtx *ctx, OcType *const *elems, size_t count) {
+    OcSemaResult *res = ctx->env->res;
+    for (size_t i = 0; i < res->tuple_type_count; i++) {
+        const OcStructInfo *si = res->tuple_types[i]->as.struct_info;
+        if (si->field_count != count) continue;
+        bool same = true;
+        for (size_t k = 0; k < count && same; k++) same = si->fields[k].type == elems[k];
+        if (same) return res->tuple_types[i];
+    }
+    OcArena *ar = &res->arena;
+    OcStructInfo *si = OC_ARENA_NEW(ar, OcStructInfo);
+    OC_ASSERT(si != NULL);
+    memset(si, 0, sizeof(*si));
+    OcStrBuf name, mangled;
+#define TUP_DUP(sv) oc_str_from_parts(oc_arena_strdup_n(ar, (sv).data, (sv).len), (sv).len)
+    oc_strbuf_init(&name);
+    oc_strbuf_init(&mangled);
+    oc_strbuf_push_char(&name, '(');
+    oc_strbuf_push_fmt(&mangled, "tup%zu", count);
+    si->fields = count > 0 ? OC_ARENA_NEW_ARRAY(ar, OcStructFieldInfo, count) : NULL;
+    for (size_t k = 0; k < count; k++) {
+        if (k > 0) oc_strbuf_push_cstr(&name, ", ");
+        oc_strbuf_push_cstr(&name, oc_type_to_cstr(ar, elems[k]));
+        oc_strbuf_push_char(&mangled, '_');
+        oc_sema_mangle_type(elems[k], &mangled);
+        char idx[24];
+        snprintf(idx, sizeof(idx), "%zu", k);
+        OcStructFieldInfo *f = &si->fields[k];
+        memset(f, 0, sizeof(*f));
+        f->name = TUP_DUP(oc_str_from_cstr(idx));
+        f->type = elems[k];
+        f->is_pub = true;
+    }
+    oc_strbuf_push_cstr(&name, count == 1u ? ",)" : ")");
+    oc_strbuf_push_cstr(&mangled, "_T");
+    si->name = TUP_DUP(oc_strbuf_as_str(&name));
+    si->base_name = si->name;
+    si->mangled_name = TUP_DUP(oc_strbuf_as_str(&mangled));
+#undef TUP_DUP
+    si->field_count = count;
+    si->is_tuple = true;
+    si->members_ready = true;
+    oc_strbuf_free(&name);
+    oc_strbuf_free(&mangled);
+    OcType *t = oc_type_new_struct(&res->types, si);
+    si->self_type = t;
+    uint64_t sz = 0, al = 0;
+    (void)oc_type_layout(t, &sz, &al); /* fixes the field offsets now (elements are complete types) */
+    if (res->tuple_type_count >= res->tuple_type_cap) {
+        size_t nc = res->tuple_type_cap == 0u ? 8u : res->tuple_type_cap * 2u;
+        OcType **nt = (OcType **)realloc((void *)res->tuple_types, nc * sizeof(*nt));
+        OC_ASSERT(nt != NULL);
+        res->tuple_types = nt;
+        res->tuple_type_cap = nc;
+    }
+    res->tuple_types[res->tuple_type_count++] = t;
+    return t;
+}
+
 OcType *oc_sema_resolve_type(OcSemaCtx *ctx, const OcTypeNode *node) {
     bool allow_iface = ctx->allow_iface_type;
     ctx->allow_iface_type = false;
@@ -200,6 +261,27 @@ static OcType *resolve_type_inner(OcSemaCtx *ctx, const OcTypeNode *node) {
                           "use '*dyn' or '*mut dyn'");
             return tt->ty_error;
 
+        case OC_TYPE_TUPLE: {
+            size_t n = node->as.tuple.count;
+            if (n == 0u) return oc_sema_tuple_type(ctx, NULL, 0u);
+            OcType **elems = (OcType **)malloc(n * sizeof(OcType *));
+            OC_ASSERT(elems != NULL);
+            bool bad = false;
+            for (size_t i = 0; i < n; i++) {
+                elems[i] = oc_sema_resolve_type(ctx, node->as.tuple.elems[i]);
+                if (oc_type_is_error(elems[i])) bad = true;
+                else if (elems[i]->kind == OC_TY_VOID || elems[i]->kind == OC_TY_NORETURN) {
+                    oc_sema_error(ctx, node->as.tuple.elems[i]->span,
+                                  "a tuple element cannot have type '%s'",
+                                  oc_type_to_cstr(&ctx->env->res->arena, elems[i]));
+                    bad = true;
+                }
+            }
+            OcType *t = bad ? tt->ty_error : oc_sema_tuple_type(ctx, elems, n);
+            free(elems);
+            return t;
+        }
+
         case OC_TYPE_MANY_PTR: {
             OcType *elem = oc_sema_resolve_type(ctx, node->as.ptr.elem);
             if (oc_type_is_error(elem)) return tt->ty_error;
@@ -266,7 +348,7 @@ static OcType *resolve_type_inner(OcSemaCtx *ctx, const OcTypeNode *node) {
             OcType *ret = node->as.fn_type.ret_type != NULL
                 ? oc_sema_resolve_type(ctx, node->as.fn_type.ret_type)
                 : tt->ty_void;
-            return oc_type_fn(tt, params, pc, ret);
+            return oc_type_fn_ex(tt, params, pc, ret, node->as.fn_type.is_c_abi, false);
         }
     }
 
@@ -361,7 +443,10 @@ OcType *oc_sema_resolve_fn_signature(OcSemaCtx *ctx, const OcItem *fn_item,
         ? oc_sema_resolve_type(ctx, fn_item->as.fn_decl.ret_type)
         : tt->ty_void;
 
-    return oc_type_fn(tt, param_types, sig_param_count, ret_ty);
+    /* An `extern "C"` declaration has a C function type: calling it, even through a pointer,
+     * is unsafe. An `export fn` is an ordinary Octopus function whose symbol C can call. */
+    return oc_type_fn_ex(tt, param_types, sig_param_count, ret_ty,
+                         fn_item->kind == OC_ITEM_EXTERN_FN, fn_item->as.fn_decl.is_variadic);
 }
 
 void oc_sema_check_field_defaults(OcSemaCtx *ctx, const OcItem *item, OcStructInfo *info) {
@@ -484,6 +569,85 @@ void oc_sema_populate_struct_members(OcSemaCtx *ctx, const OcItem *item, OcStruc
     }
 }
 
+/* `enum E: u8 { A = 1, B, C = 10 }`: the tag's integer type and each variant's value (one
+ * more than the previous variant's when not written). The tag is stored as the value's bit
+ * pattern in the backing type's width. */
+static void resolve_enum_tags(OcSemaCtx *ctx, const OcItem *item, OcEnumInfo *info) {
+    OcTypeTable *tt = &ctx->env->res->types;
+    bool any_value = false;
+    for (size_t v = 0; v < item->as.enum_decl.variant_count; v++) {
+        if (item->as.enum_decl.variants[v].value != NULL) any_value = true;
+    }
+    OcType *backing = NULL;
+    if (item->as.enum_decl.backing_type != NULL) {
+        backing = oc_sema_resolve_type(ctx, item->as.enum_decl.backing_type);
+        if (oc_type_is_error(backing)) return;
+        uint64_t bs = 0, ba = 0;
+        if (!oc_type_is_int(backing) || !oc_type_layout(backing, &bs, &ba) || bs > 4u) {
+            oc_sema_error(ctx, item->as.enum_decl.backing_type->span,
+                          "an enum's backing type must be an integer type of at most 32 bits, not '%s'",
+                          oc_type_to_cstr(&ctx->env->res->arena, backing));
+            return;
+        }
+        info->tag_size = (uint32_t)bs;
+    }
+    if (info->has_payloads && (backing != NULL || any_value)) {
+        oc_sema_error(ctx, item->as.enum_decl.name.span,
+                      "an enum with payloads cannot have a backing type or explicit variant values");
+        info->tag_size = 0;
+        return;
+    }
+    if (backing == NULL && !any_value) return;
+    info->backing_type = backing != NULL ? backing : tt->ty_u32;
+    OcType *bt = info->backing_type;
+    bool is_signed = oc_type_is_signed_int(bt);
+    uint64_t bytes = info->tag_size != 0u ? info->tag_size : 4u;
+    uint64_t mask = bytes >= 8u ? UINT64_MAX : ((1ull << (bytes * 8u)) - 1u);
+
+    int64_t next = 0; /* as a signed number; the previous value + 1 */
+    bool have_next = true;
+    for (size_t v = 0; v < item->as.enum_decl.variant_count; v++) {
+        const OcEnumVariant *av = &item->as.enum_decl.variants[v];
+        int64_t val = next;
+        if (av->value != NULL) {
+            OcConstVal cv;
+            OcType *cty = NULL;
+            if (!oc_sema_eval_const_expr(ctx, av->value, bt, &cv, &cty) || cv.kind != OC_CONST_INT) {
+                oc_sema_error(ctx, av->value->span, "an enum variant's value must be a constant integer");
+                have_next = false;
+                continue;
+            }
+            if (!oc_sema_check_int_const_range(ctx, av->value->span, &cv, bt)) {
+                have_next = false;
+                continue;
+            }
+            val = cv.is_negative ? -(int64_t)cv.u64_val : (int64_t)cv.u64_val;
+        } else if (!have_next) {
+            continue;
+        } else {
+            /* the implicit value must still fit */
+            OcConstVal cv = { .kind = OC_CONST_INT, .is_negative = val < 0,
+                              .u64_val = val < 0 ? (uint64_t)(-val) : (uint64_t)val };
+            if (!oc_sema_check_int_const_range(ctx, av->name.span, &cv, bt)) {
+                have_next = false;
+                continue;
+            }
+        }
+        (void)is_signed;
+        info->variants[v].tag_value = (uint32_t)((uint64_t)val & mask);
+        for (size_t prev = 0; prev < v; prev++) {
+            if (info->variants[prev].tag_value == info->variants[v].tag_value) {
+                oc_sema_error(ctx, av->span,
+                              "variant '" OC_STR_FMT "' has the same value as '" OC_STR_FMT "'",
+                              OC_STR_ARG(av->name.name), OC_STR_ARG(info->variants[prev].name));
+                break;
+            }
+        }
+        next = val + 1;
+        have_next = true;
+    }
+}
+
 void oc_sema_populate_enum_variants(OcSemaCtx *ctx, const OcItem *item, OcEnumInfo *info) {
     OcArena *arena = &ctx->env->res->arena;
     size_t vc = item->as.enum_decl.variant_count;
@@ -518,6 +682,7 @@ void oc_sema_populate_enum_variants(OcSemaCtx *ctx, const OcItem *item, OcEnumIn
             };
         }
     }
+    resolve_enum_tags(ctx, item, info);
     info->members_ready = true;
 }
 

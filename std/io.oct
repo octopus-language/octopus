@@ -1,6 +1,16 @@
-// Standard I/O module for Octopus.
+// Console input and output, and the `Writer` / `Reader` interfaces.
+//
+// Standard output goes through the C library's buffered `stdout`: it is flushed when the
+// program exits (also through `std.os.exit`), before a panic message, before anything is
+// written to standard error or read from standard input, and by `flush()`.
 
 extern "C" fn putchar(c: i32) -> i32
+extern "C" fn printf(fmt: [*]u8, ...) -> i32
+extern "C" fn fflush(stream: ?[*]mut u8) -> i32
+extern "C" fn write(fd: i32, buf: [*]u8, n: usize) -> isize
+extern "C" fn read(fd: i32, buf: [*]mut u8, n: usize) -> isize
+extern "C" fn _write(fd: i32, buf: [*]u8, n: u32) -> i32
+extern "C" fn _read(fd: i32, buf: [*]mut u8, n: u32) -> i32
 
 pub fn putc(b: u8) {
     unsafe {
@@ -8,10 +18,92 @@ pub fn putc(b: u8) {
     }
 }
 
-pub fn print(s: str) {
-    for i in 0..s.len {
-        putc(s[i])
+// Appends `bytes` to the standard output buffer
+pub fn write_stdout(bytes: []u8) {
+    var start: usize = 0
+    while start < bytes.len {
+        // `%.*s` stops at a NUL byte, and its length is an `int`: write NULs one by one and
+        // keep each run under 1 GiB
+        var end: usize = start
+        while end < bytes.len and bytes[end] != 0 and end - start < 0x40000000 {
+            end += 1
+        }
+        if end > start {
+            unsafe {
+                let _ = printf("%.*s\0".ptr, (end - start) as i32, bytes.ptr + start)
+            }
+        }
+        if end < bytes.len and bytes[end] == 0 {
+            putc(0)
+            end += 1
+        }
+        start = end
     }
+}
+
+// Writes `bytes` to standard error, unbuffered (after flushing standard output). Returns
+// false if the write fails.
+pub fn write_stderr(bytes: []u8) -> bool {
+    flush()
+    var rest: []u8 = bytes
+    while rest.len > 0 {
+        let chunk: usize = if rest.len > 0x40000000 { 0x40000000 } else { rest.len }
+        var got: i64 = 0
+        unsafe {
+            comptime if @target_os() == "windows" {
+                got = _write(2, rest.ptr, chunk as u32) as i64
+            } else {
+                got = write(2, rest.ptr, chunk) as i64
+            }
+        }
+        if got <= 0 {
+            return false
+        }
+        rest = rest[got as usize..]
+    }
+    return true
+}
+
+// Reads up to `buf.len` bytes of standard input (after flushing standard output); returns
+// the count, 0 at end of input, or null on an error.
+pub fn read_stdin(buf: []mut u8) -> ?usize {
+    flush()
+    if buf.len == 0 {
+        return 0
+    }
+    let want: usize = if buf.len > 0x40000000 { 0x40000000 } else { buf.len }
+    var got: i64 = 0
+    unsafe {
+        comptime if @target_os() == "windows" {
+            got = _read(0, buf.ptr, want as u32) as i64
+        } else {
+            got = read(0, buf.ptr, want) as i64
+        }
+    }
+    if got < 0 {
+        return null
+    }
+    return got as usize
+}
+
+// Writes out everything buffered for standard output
+pub fn flush() {
+    unsafe {
+        let _ = fflush(null)
+    }
+}
+
+pub fn print(s: str) {
+    write_stdout(s as []u8)
+}
+
+pub fn eprint(s: str) {
+    let _ = write_stderr(s as []u8)
+}
+
+pub fn eprintln(s: str) {
+    let _ = write_stderr(s as []u8)
+    let _ = write_stderr("\n" as []u8)
 }
 
 pub fn println(s: str) {
@@ -71,6 +163,7 @@ pub fn println_bool(b: bool) {
 
 pub error IoError {
     WriteFailed,
+    ReadFailed,
     OutOfMemory,
 }
 
@@ -88,9 +181,45 @@ pub struct Stdout {
 
 impl Writer for Stdout {
     fn write(mut self, bytes: []u8) -> usize ! IoError {
-        for b in bytes {
-            putc(b)
+        write_stdout(bytes)
+        return bytes.len
+    }
+}
+
+// Writes to the process's standard error, unbuffered.
+pub struct Stderr {
+    pub fn new() -> Stderr {
+        return Stderr {}
+    }
+}
+
+impl Writer for Stderr {
+    fn write(mut self, bytes: []u8) -> usize ! IoError {
+        if not write_stderr(bytes) {
+            return IoError.WriteFailed
         }
         return bytes.len
+    }
+}
+
+// A byte source. `read` fills a prefix of `buf` and returns how many bytes it wrote; 0 means
+// the end of the input.
+pub interface Reader {
+    fn read(mut self, buf: []mut u8) -> usize ! IoError
+}
+
+// Reads the process's standard input.
+pub struct Stdin {
+    pub fn new() -> Stdin {
+        return Stdin {}
+    }
+}
+
+impl Reader for Stdin {
+    fn read(mut self, buf: []mut u8) -> usize ! IoError {
+        if let n = read_stdin(buf) {
+            return n
+        }
+        return IoError.ReadFailed
     }
 }

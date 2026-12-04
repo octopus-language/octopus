@@ -30,7 +30,18 @@ static bool item_is_test_fn(const OcItem *item) {
     return oc_str_starts_with(item->as.fn_decl.name.name, OC_STR_LIT("test_"));
 }
 
-static void collect_test_fns(const OcIrModule *ir, const OcModule *root_ast,
+/* `-k <filter>`: run only the tests whose name contains `filter` */
+static bool name_matches_filter(OcStr name, const char *filter) {
+    if (filter == NULL || filter[0] == '\0') return true;
+    size_t fl = strlen(filter);
+    if (fl > name.len) return false;
+    for (size_t i = 0; i + fl <= name.len; i++) {
+        if (memcmp(name.data + i, filter, fl) == 0) return true;
+    }
+    return false;
+}
+
+static void collect_test_fns(const OcIrModule *ir, const OcModule *root_ast, const char *filter,
                              const OcIrFn ***out_fns, size_t *out_count) {
     const OcIrFn **fns = NULL;
     size_t count = 0;
@@ -38,6 +49,7 @@ static void collect_test_fns(const OcIrModule *ir, const OcModule *root_ast,
     for (size_t i = 0; i < root_ast->item_count; i++) {
         const OcItem *item = root_ast->items[i];
         if (!item_is_test_fn(item)) continue;
+        if (!name_matches_filter(item->as.fn_decl.name.name, filter)) continue;
         for (size_t f = 0; f < ir->fn_count; f++) {
             if (!ir->fns[f]->is_extern && oc_str_eq(ir->fns[f]->name, item->as.fn_decl.name.name)) {
                 if (count >= cap) {
@@ -163,6 +175,11 @@ static void synthesize_test_main(OcIrModule *ir, const OcIrFn *const *tests, siz
         OcValId passed = OC_VAL_INVALID;
         if (tfn->ret_type->kind == OC_TY_BOOL) {
             passed = rv;
+        } else if (tfn->ret_type->kind == OC_TY_ERROR_UNION) {
+            /* A test returning `!void` fails when it returns an error */
+            OcValId is_err = oc_ir_emit_unary(main_fn, run_bb, OC_IR_ERR_IS_ERR, tt->ty_bool, rv);
+            OcValId f = oc_ir_emit_const_bool(main_fn, run_bb, tt->ty_bool, false);
+            passed = oc_ir_emit_binary(main_fn, run_bb, OC_IR_CMP_EQ, tt->ty_bool, is_err, f);
         } else if (oc_type_is_int(tfn->ret_type)) {
             OcValId zt = oc_ir_emit_const_int(main_fn, run_bb, tfn->ret_type, 0u);
             passed = oc_ir_emit_binary(main_fn, run_bb, OC_IR_CMP_EQ, tt->ty_bool, rv, zt);
@@ -205,6 +222,7 @@ int oc_cmd_test(int argc, char **argv) {
     const char *search_paths[32];
     size_t search_count = 0;
     OcOptLevel opt = OC_OPT_O0;
+    const char *filter = NULL;
 
     for (int i = 0; i < argc; i++) {
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
@@ -215,8 +233,15 @@ int oc_cmd_test(int argc, char **argv) {
                     "\n"
                     "Options:\n"
                     "  -I <dir>        Add a module search directory\n"
+                    "  -k <filter>     Run only the tests whose name contains <filter>\n"
                     "  -O0, -O1        Set optimization level (default: -O0)\n");
             return 0;
+        } else if (strcmp(argv[i], "-k") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "oc test: missing filter after '-k'\n");
+                return 1;
+            }
+            filter = argv[++i];
         } else if ((strcmp(argv[i], "-I") == 0 && i + 1 < argc) ||
                    (strncmp(argv[i], "-I", 2u) == 0 && argv[i][2] != '\0')) {
             if (search_count >= OC_ARRAY_LEN(search_paths)) {
@@ -264,7 +289,7 @@ int oc_cmd_test(int argc, char **argv) {
     if (ran_sema && !oc_diag_has_errors(&diag)) {
         if (oc_ir_lower_program(&prog, &sema, &diag, &ir)) {
             const OcModule *root_ast = &prog.modules[prog.root_index].ast;
-            collect_test_fns(&ir, root_ast, &tests, &test_count);
+            collect_test_fns(&ir, root_ast, filter, &tests, &test_count);
             synthesize_test_main(&ir, tests, test_count);
             oc_ir_optimize_module(&ir, opt, NULL, &diag);
         }
@@ -281,7 +306,9 @@ int oc_cmd_test(int argc, char **argv) {
 
         oc_strbuf_push_fmt(&exe_path, "oc_test_runner_tmp%s", tinfo->exe_ext);
         if (oc_x64_codegen_module(&ir, host, NULL, &mach, NULL, &diag) &&
-            oc_backend_emit_and_link(&mach, host, oc_strbuf_cstr(&exe_path), false, &diag)) {
+            oc_backend_emit_and_link_ex(&mach, host, oc_strbuf_cstr(&exe_path), false,
+                                        &(OcLinkOptions){ .libs = ir.link_libs, .lib_count = ir.link_lib_count },
+                                        &diag)) {
             printf("Running Octopus tests in '%s'...\n", input_path);
             fflush(stdout);
             size_t failed = 0;

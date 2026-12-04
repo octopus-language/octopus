@@ -235,6 +235,17 @@ static size_t find_node_by_norm(const LoaderCtx *lc, const char *norm_path) {
     return SIZE_MAX;
 }
 
+/* `fn main(args: []str)` or `fn main() -> ... ! E`: the program entry calls into std.os */
+static bool root_main_needs_os(const OcModule *ast) {
+    for (size_t i = 0; i < ast->item_count; i++) {
+        const OcItem *it = ast->items[i];
+        if (it->kind != OC_ITEM_FN || !oc_str_eq_cstr(it->as.fn_decl.name.name, "main")) continue;
+        const OcTypeNode *rt = it->as.fn_decl.ret_type;
+        return it->as.fn_decl.param_count > 0u || (rt != NULL && rt->kind == OC_TYPE_ERROR_UNION);
+    }
+    return false;
+}
+
 static size_t load_module_dfs(LoaderCtx *lc, const char *file_path,
                               const char *mod_name, const char *sym_prefix,
                               bool is_root, const OcSourceFile *importer_src, OcSpan import_span) {
@@ -342,6 +353,22 @@ static size_t load_module_dfs(LoaderCtx *lc, const char *file_path,
         oc_strbuf_free(&resolved_path);
         oc_strbuf_free(&mname);
         oc_strbuf_free(&prefix);
+    }
+
+    /* The entry needs std.os when `main` takes `args` or returns an error union */
+    if (is_root && root_main_needs_os(&lc->nodes[nid].mod.ast)) {
+        OcIdent segs[2] = { { OC_STR_LIT("std"), oc_span_make(0, 0) },
+                            { OC_STR_LIT("os"), oc_span_make(0, 0) } };
+        OcStrBuf resolved_path;
+        oc_strbuf_init(&resolved_path);
+        const OcSourceFile *cur_src = lc->nodes[nid].mod.source;
+        char *cur_path = dup_cstr(cur_src->path);
+        if (resolve_import_path(cur_path, lc->root_dir, lc->opts, segs, 2u, &resolved_path)) {
+            (void)load_module_dfs(lc, oc_strbuf_cstr(&resolved_path), "std.os", "std__os__",
+                                  false, cur_src, oc_span_make(0, 0));
+        }
+        free(cur_path);
+        oc_strbuf_free(&resolved_path);
     }
 
 finish_node:

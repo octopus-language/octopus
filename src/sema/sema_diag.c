@@ -114,6 +114,23 @@ bool oc_sema_is_assignable(const OcType *dst, const OcType *src) {
         }
     }
 
+    /* fn(A) -> R  ->  extern "C" fn(A) -> R: Octopus functions use the C calling convention */
+    if (dst->kind == OC_TY_FN && src->kind == OC_TY_FN && dst->as.fn_type.is_c_abi &&
+        !src->as.fn_type.is_c_abi && !src->as.fn_type.is_variadic && !dst->as.fn_type.is_variadic &&
+        dst->as.fn_type.param_count == src->as.fn_type.param_count &&
+        oc_type_eq(dst->as.fn_type.ret_type, src->as.fn_type.ret_type)) {
+        bool same = true;
+        for (size_t i = 0; i < dst->as.fn_type.param_count; i++) {
+            if (!oc_type_eq(dst->as.fn_type.params[i], src->as.fn_type.params[i])) same = false;
+        }
+        if (same) return true;
+    }
+
+    /* E -> anyerror: error codes are program-wide, so any set's value is a valid `anyerror` */
+    if (dst->kind == OC_TY_ANY_ERROR && src->kind == OC_TY_ERROR_SET) {
+        return true;
+    }
+
     /* T -> T ! E / !T, and E -> T ! E / !T */
     if (dst->kind == OC_TY_ERROR_UNION) {
         if (oc_sema_is_assignable(dst->as.error_union.ok_type, src)) {
@@ -250,7 +267,8 @@ static void format_unsafe_ops(uint32_t flags, OcStrBuf *out) {
         { OC_UNSAFE_OP_RAW_DEREF,   "raw-ptr-deref" },
         { OC_UNSAFE_OP_RAW_INDEX,   "raw-ptr-index" },
         { OC_UNSAFE_OP_PTR_ARITH,   "ptr-arith" },
-        { OC_UNSAFE_OP_PTR_CAST,    "unchecked-cast" }
+        { OC_UNSAFE_OP_PTR_CAST,    "unchecked-cast" },
+        { OC_UNSAFE_OP_UNION_READ,  "union-read" }
     };
     for (size_t i = 0; i < OC_ARRAY_LEN(ops); i++) {
         if ((flags & ops[i].bit) != 0u) {

@@ -190,6 +190,13 @@ void oc_mach_emit_section(OcMachModule *m, bool is_rodata) {
     (void)oc_mach_push_raw(m, is_rodata ? OC_M_SECTION_RODATA : OC_M_SECTION_TEXT);
 }
 
+void oc_mach_emit_section_op(OcMachModule *m, OcMachOpcode section) {
+    OC_ASSERT(section == OC_M_SECTION_TEXT || section == OC_M_SECTION_RODATA ||
+              section == OC_M_SECTION_DATA || section == OC_M_SECTION_RELRO ||
+              section == OC_M_SECTION_BSS);
+    (void)oc_mach_push_raw(m, section);
+}
+
 void oc_mach_emit_globl(OcMachModule *m, uint32_t sym_id) {
     OcMachInst *inst = oc_mach_push_raw(m, OC_M_GLOBL);
     inst->sym_id = sym_id;
@@ -237,6 +244,17 @@ void oc_mach_emit_data_u32(OcMachModule *m, uint32_t val) {
 void oc_mach_emit_data_u64(OcMachModule *m, uint64_t val) {
     OcMachInst *inst = oc_mach_push_raw(m, OC_M_DATA_U64);
     inst->aux_u64 = val;
+}
+
+void oc_mach_emit_data_zero(OcMachModule *m, uint64_t count) {
+    OcMachInst *inst = oc_mach_push_raw(m, OC_M_DATA_ZERO);
+    inst->aux_u64 = count;
+}
+
+void oc_mach_emit_data_addr64(OcMachModule *m, uint32_t sym_id, int64_t addend) {
+    OcMachInst *inst = oc_mach_push_raw(m, OC_M_DATA_ADDR64);
+    inst->sym_id = sym_id;
+    inst->aux_u64 = (uint64_t)addend;
 }
 
 void oc_mach_emit_debug_file(OcMachModule *m, uint32_t file_id, const char *path) {
@@ -441,6 +459,29 @@ void oc_x64_mach_format_body(const OcMachModule *m, OcStrBuf *out) {
             case OC_M_SECTION_RODATA:
                 oc_strbuf_push_fmt(out, "%s\n", t->rodata_section);
                 break;
+            case OC_M_SECTION_DATA:
+                oc_strbuf_push_cstr(out, ".data\n");
+                break;
+            case OC_M_SECTION_RELRO:
+                oc_strbuf_push_cstr(out, m->target == OC_TARGET_WIN64
+                                             ? ".section .rdata,\"dr\"\n"
+                                             : ".section .data.rel.ro,\"aw\"\n");
+                break;
+            case OC_M_SECTION_BSS:
+                oc_strbuf_push_cstr(out, ".bss\n");
+                break;
+            case OC_M_DATA_ZERO:
+                oc_strbuf_push_fmt(out, "    .zero %" PRIu64 "\n", inst->aux_u64);
+                break;
+            case OC_M_DATA_ADDR64: {
+                int64_t add = (int64_t)inst->aux_u64;
+                oc_strbuf_push_cstr(out, "    .quad ");
+                oc_strbuf_push_str(out, m->syms[inst->sym_id]);
+                if (add > 0) oc_strbuf_push_fmt(out, " + %" PRId64, add);
+                else if (add < 0) oc_strbuf_push_fmt(out, " - %" PRIu64, (uint64_t)0u - (uint64_t)add);
+                oc_strbuf_push_char(out, '\n');
+                break;
+            }
             case OC_M_GLOBL:
                 oc_strbuf_push_cstr(out, ".globl ");
                 oc_strbuf_push_str(out, m->syms[inst->sym_id]);
@@ -861,11 +902,30 @@ static bool parse_line(OcMachModule *m, OcStr line, OcDiagEngine *diag) {
             oc_mach_emit_section(m, false);
             return true;
         }
+        if (oc_str_eq_cstr(line, ".data")) {
+            oc_mach_emit_section_op(m, OC_M_SECTION_DATA);
+            return true;
+        }
+        if (oc_str_eq_cstr(line, ".bss")) {
+            oc_mach_emit_section_op(m, OC_M_SECTION_BSS);
+            return true;
+        }
+        if (oc_str_starts_with(line, OC_STR_LIT(".zero "))) {
+            int64_t n = 0;
+            if (parse_int64(trim_s(oc_str_slice(line, 6u, line.len)), &n, NULL) && n >= 0) {
+                oc_mach_emit_data_zero(m, (uint64_t)n);
+            }
+            return true;
+        }
         if (oc_str_starts_with(line, OC_STR_LIT(".section"))) {
             /* Check within `line` bounds (line is not guaranteed null-terminated) */
             OcStr rest = oc_str_slice(line, 8u, line.len);
             bool is_ro = false, is_txt = false;
             for (size_t i = 0; i + 6u <= rest.len; i++) {
+                if (i + 12u <= rest.len && memcmp(rest.data + i, ".data.rel.ro", 12u) == 0) {
+                    oc_mach_emit_section_op(m, OC_M_SECTION_RELRO);
+                    return true;
+                }
                 if (memcmp(rest.data + i, ".rdata", 6u) == 0) { is_ro = true; break; }
                 if (i + 7u <= rest.len && memcmp(rest.data + i, ".rodata", 7u) == 0) { is_ro = true; break; }
                 if (i + 5u <= rest.len && memcmp(rest.data + i, ".text", 5u) == 0) { is_txt = true; break; }
@@ -932,10 +992,25 @@ static bool parse_line(OcMachModule *m, OcStr line, OcDiagEngine *diag) {
             return true;
         }
         if (oc_str_starts_with(line, OC_STR_LIT(".quad "))) {
+            OcStr arg = trim_s(oc_str_slice(line, 6u, line.len));
             int64_t v = 0;
-            if (parse_int64(oc_str_slice(line, 6u, line.len), &v, NULL)) {
+            if (parse_int64(arg, &v, NULL)) {
                 oc_mach_emit_data_u64(m, (uint64_t)v);
+                return true;
             }
+            /* `sym`, `sym + N` or `sym - N`: an absolute address */
+            size_t k = 0;
+            while (k < arg.len && arg.data[k] != ' ' && arg.data[k] != '+' && arg.data[k] != '-') k++;
+            OcStr sym = oc_str_slice(arg, 0u, k);
+            OcStr tail = trim_s(oc_str_slice(arg, k, arg.len));
+            int64_t add = 0;
+            if (tail.len > 1u && (tail.data[0] == '+' || tail.data[0] == '-')) {
+                int64_t mag = 0;
+                if (parse_int64(trim_s(oc_str_slice(tail, 1u, tail.len)), &mag, NULL)) {
+                    add = tail.data[0] == '-' ? -mag : mag;
+                }
+            }
+            oc_mach_emit_data_addr64(m, oc_mach_intern_sym(m, sym), add);
             return true;
         }
         return true;

@@ -111,6 +111,21 @@ static void safety_yield_expr(OcSemaCtx *ctx, OcSafeYield *sy, const OcExpr *e) 
     }
 }
 
+/* Globals and data constants are places with static storage: references to them never dangle,
+ * and they are not tracked by the per-function flow analysis */
+static bool mark_static_place(const OcSymbol *sym, OcExprInfo *info) {
+    if (sym == NULL || sym->item_decl == NULL || sym->local_id != UINT32_MAX) return false;
+    bool is_var = sym->kind == OC_SYM_VAR && sym->item_decl->kind == OC_ITEM_VAR;
+    bool is_data = sym->kind == OC_SYM_CONST && sym->item_decl->kind == OC_ITEM_CONST &&
+                   sym->const_val.kind == OC_CONST_NONE;
+    if (!is_var && !is_data) return false;
+    info->sym = sym;
+    info->is_lvalue = true;
+    info->is_mut_lvalue = is_var;
+    info->lvalue_root = sym;
+    return true;
+}
+
 /* --- Local Activation Helper --- */
 
 static void safety_activate_local(OcSemaCtx *ctx, const OcSymbol *sym, OcInitState init,
@@ -267,7 +282,12 @@ static OcExprInfo safety_check_call(OcSemaCtx *ctx, const OcExpr *expr, const Oc
         info = safety_call_result_info(ret != NULL ? ret : res_ty, arg_loans);
         if (ret != NULL && oc_type_can_hold_ref(ret)) {
             const OcLoan *rl = oc_value_loans(ctx, tinfo.origin, tinfo.type, target->span);
-            if (sk != OC_SELF_TAKE &&
+            /* Through a pointer receiver (`p.method()` with `p: *T` / `*dyn I`) the result
+             * borrows what `p` points to, which `p`'s own loans already describe; the local
+             * holding the pointer is not borrowed */
+            bool recv_is_ptr = tinfo.type != NULL &&
+                               (tinfo.type->kind == OC_TY_PTR || tinfo.type->kind == OC_TY_DYN_PTR);
+            if (sk != OC_SELF_TAKE && !recv_is_ptr &&
                 tinfo.lvalue_root != NULL && tinfo.lvalue_root->local_id != UINT32_MAX) {
                 bool mut_loan = (sk == OC_SELF_MUT_REF);
                 rl = oc_loans_add(ctx, rl, tinfo.lvalue_root, mut_loan, true,
@@ -305,6 +325,9 @@ static OcExprInfo safety_check_call(OcSemaCtx *ctx, const OcExpr *expr, const Oc
     if (ret != NULL && ret->kind == OC_TY_NORETURN) {
         ctx->fn.flow.terminated = true;
     }
+    /* What a C function returns is not tracked: the compiler cannot see what it keeps of its
+     * arguments, and the result is a raw value that only `unsafe` code can use */
+    if (fty->as.fn_type.is_c_abi) arg_loans = NULL;
     return safety_call_result_info(ret != NULL ? ret : res_ty, arg_loans);
 }
 
@@ -356,6 +379,9 @@ static OcExprInfo safety_check_expr(OcSemaCtx *ctx, const OcExpr *expr, bool che
 
         case OC_EXPR_IDENT: {
             const OcSymbol *sym = er != NULL ? er->sym : NULL;
+            if (sym != NULL && sym->local_id == UINT32_MAX && mark_static_place(sym, &info)) {
+                break;
+            }
             if (sym != NULL && sym->kind == OC_SYM_VAR) {
                 info.is_lvalue = true;
                 info.is_mut_lvalue = sym->is_mut;
@@ -513,6 +539,7 @@ static OcExprInfo safety_check_expr(OcSemaCtx *ctx, const OcExpr *expr, bool che
             const OcExprRes *tr = oc_sema_expr_res(ctx->env->res, expr->as.field.target);
             if (tr != NULL && tr->sym != NULL &&
                 (tr->sym->kind == OC_SYM_IMPORT || tr->sym->kind == OC_SYM_TYPE)) {
+                if (tr->sym->kind == OC_SYM_IMPORT && er != NULL) mark_static_place(er->sym, &info);
                 break;
             }
             OcExprInfo tinfo = safety_check_expr(ctx, expr->as.field.target, true);
@@ -661,6 +688,7 @@ static OcExprInfo safety_check_expr(OcSemaCtx *ctx, const OcExpr *expr, bool che
             if (expr->as.range.end != NULL) (void)safety_check_rvalue(ctx, expr->as.range.end);
             break;
 
+        case OC_EXPR_TUPLE:
         case OC_EXPR_ARRAY_LIT: {
             OcRefOrigin merged = oc_origin_none();
             for (size_t i = 0; i < expr->as.array_lit.elem_count; i++) {
@@ -755,8 +783,14 @@ static OcExprInfo safety_check_expr(OcSemaCtx *ctx, const OcExpr *expr, bool che
             break;
 
         case OC_EXPR_BUILTIN:
-            if (oc_str_eq_cstr(expr->as.builtin.name.name, "panic")) {
+            if (oc_str_eq_cstr(expr->as.builtin.name.name, "panic") ||
+                oc_str_eq_cstr(expr->as.builtin.name.name, "trap")) {
                 ctx->fn.flow.terminated = true;
+            }
+            if (oc_sema_is_runtime_builtin(expr->as.builtin.name.name)) {
+                for (size_t i = 0; i < expr->as.builtin.arg_count; i++) {
+                    (void)safety_check_rvalue(ctx, expr->as.builtin.args[i]);
+                }
             }
             break;
 

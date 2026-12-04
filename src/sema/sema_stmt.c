@@ -299,6 +299,18 @@ static void check_binding_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
                       OC_STR_ARG(name.name));
     }
 
+    if (stmt->as.binding.tuple_arity > 0 && final_ty != NULL && !oc_type_is_error(final_ty)) {
+        uint32_t want = stmt->as.binding.tuple_arity;
+        bool is_tuple = final_ty->kind == OC_TY_STRUCT && final_ty->as.struct_info->is_tuple;
+        if (!is_tuple || final_ty->as.struct_info->field_count != want) {
+            oc_sema_error(ctx, stmt->span,
+                          "cannot destructure a value of type '%s' into %u names%s",
+                          oc_type_to_cstr(&ctx->env->res->arena, final_ty), (unsigned)want,
+                          is_tuple ? " (the tuple has a different number of elements)" : " (it is not a tuple)");
+            final_ty = tt->ty_error; /* the names bound from it stay quiet */
+        }
+    }
+
     if (is_discard) {
         return;
     }
@@ -324,9 +336,10 @@ static void check_binding_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
         oc_sema_error(ctx, name.span,
                       "constant '" OC_STR_FMT "' cannot have owning type '%s'",
                       OC_STR_ARG(name.name), oc_type_to_cstr(&ctx->env->res->arena, final_ty));
-    } else if (is_const && has_init && init_info.is_const) {
+    } else if (is_const && has_init && init_info.is_const &&
+               oc_sema_const_val_fits(final_ty, init_info.const_val)) {
         sym->const_val = init_info.const_val;
-    } else if (is_const && has_init && !oc_type_is_error(final_ty)) {
+    } else if (is_const && has_init && !init_info.is_const && !oc_type_is_error(final_ty)) {
         oc_sema_check_const_initializer(ctx, stmt->as.binding.init, name.name);
     }
 
@@ -374,7 +387,10 @@ static void check_assign_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
             expected_rhs = li.type;
         }
     } else {
+        const OcExpr *prev_target = ctx->fn.union_write_target;
+        if (op == OC_ASSIGN_EQ) ctx->fn.union_write_target = lhs_unwrapped;
         li = oc_sema_check_expr_place(ctx, lhs);
+        ctx->fn.union_write_target = prev_target;
         expected_rhs = li.type;
     }
 
@@ -395,6 +411,15 @@ static void check_assign_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
         return;
     }
 
+    if (!li.is_mut_lvalue && li.lvalue_root != NULL && li.lvalue_root->kind == OC_SYM_CONST &&
+        !li.lvalue_through_deref) {
+        oc_sema_error(ctx, lhs->span, "cannot assign to constant '" OC_STR_FMT "'",
+                      OC_STR_ARG(li.lvalue_root->name));
+        oc_sema_note(ctx, li.lvalue_root->span,
+                     "help: declare a mutable global with 'var " OC_STR_FMT " ...'",
+                     OC_STR_ARG(li.lvalue_root->name));
+        return;
+    }
     if (!li.is_mut_lvalue) {
         if (li.lvalue_through_deref) {
             if (lhs_unwrapped != NULL && lhs_unwrapped->kind == OC_EXPR_INDEX) {
@@ -1000,13 +1025,14 @@ static void check_match_stmt(OcSemaCtx *ctx, const OcStmt *stmt, OcYield *y) {
                                               OC_STR_ARG(ei->name), OC_STR_ARG(vname.name));
                             }
                         } else {
-                            if (enum_covered != NULL && v->tag_value < enum_vcount) {
-                                if (enum_covered[v->tag_value]) {
+                            size_t vpos = (size_t)(v - ei->variants);
+                            if (enum_covered != NULL && vpos < enum_vcount) {
+                                if (enum_covered[vpos]) {
                                     oc_sema_warning(ctx, pat->span,
                                                     "duplicate match arm for variant '" OC_STR_FMT "." OC_STR_FMT "'",
                                                     OC_STR_ARG(ei->name), OC_STR_ARG(v->name));
                                 }
-                                enum_covered[v->tag_value] = true;
+                                enum_covered[vpos] = true;
                             }
                             if (bc != v->payload_count) {
                                 oc_sema_error(ctx, pat->span,
@@ -1042,6 +1068,39 @@ static void check_match_stmt(OcSemaCtx *ctx, const OcStmt *stmt, OcYield *y) {
                                     }
                                     arm_syms[arm_sym_count++] = bsym;
                                 }
+                            }
+                        }
+                    } else if (!oc_type_is_error(sty) && sty->kind == OC_TY_ANY_ERROR && sc >= 2u) {
+                        /* Any error: name the set (`IoError.NotFound`, `io.IoError.NotFound`);
+                         * codes are program-wide, so variants of different sets never collide */
+                        OcIdent vname = pat->as.path.segments[sc - 1u];
+                        OcTypeNode set_node;
+                        memset(&set_node, 0, sizeof(set_node));
+                        set_node.kind = OC_TYPE_NAMED;
+                        set_node.span = pat->span;
+                        set_node.as.named.segments = pat->as.path.segments;
+                        set_node.as.named.segment_count = sc - 1u;
+                        OcType *set_ty = oc_sema_resolve_type(ctx, &set_node);
+                        if (oc_type_is_error(set_ty)) {
+                            /* reported */
+                        } else if (set_ty->kind != OC_TY_ERROR_SET) {
+                            oc_sema_error(ctx, pat->span,
+                                          "pattern '%s' is not an error set; a match on 'anyerror' names errors as 'Set.Variant'",
+                                          oc_type_to_cstr(&ctx->env->res->arena, set_ty));
+                        } else if (bc > 0u) {
+                            oc_sema_error(ctx, pat->span, "error set variants carry no payload to bind");
+                        } else {
+                            const OcErrorSetInfo *ei = set_ty->as.error_set_info;
+                            bool found = false;
+                            for (size_t k = 0; k < ei->variant_count && !found; k++) {
+                                found = oc_str_eq(ei->variants[k].name, vname.name);
+                            }
+                            if (!found) {
+                                oc_sema_error(ctx, vname.span,
+                                              "error set '" OC_STR_FMT "' has no variant '" OC_STR_FMT "'",
+                                              OC_STR_ARG(ei->name), OC_STR_ARG(vname.name));
+                            } else {
+                                oc_ptrmap_put(&ctx->env->res->pattern_error_sets, &ctx->env->res->arena, pat, ei);
                             }
                         }
                     } else if (!oc_type_is_error(sty) && sty->kind == OC_TY_ERROR_SET) {

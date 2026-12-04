@@ -43,6 +43,9 @@ typedef enum {
     /* Directives & metadata */
     OC_M_SECTION_TEXT = 0,
     OC_M_SECTION_RODATA,
+    OC_M_SECTION_DATA,   /* Initialized mutable data */
+    OC_M_SECTION_RELRO,  /* Read-only data that holds addresses (ELF: .data.rel.ro; COFF: .rdata) */
+    OC_M_SECTION_BSS,    /* Zero-initialized mutable data */
     OC_M_GLOBL,
     OC_M_EXTERN,
     OC_M_TYPE_FUNC,
@@ -51,6 +54,8 @@ typedef enum {
     OC_M_DATA_BYTES,
     OC_M_DATA_U32,
     OC_M_DATA_U64,
+    OC_M_DATA_ZERO,      /* aux_u64 zero bytes */
+    OC_M_DATA_ADDR64,    /* 8-byte absolute address of sym_id + (int64_t)aux_u64 */
     OC_M_DEBUG_FILE,
     OC_M_DEBUG_LOC,
 
@@ -345,6 +350,8 @@ void oc_mach_emit_jcc(OcMachModule *m, OcMachCC cc, uint32_t sym_id);
 void oc_mach_emit_setcc(OcMachModule *m, OcMachCC cc, OcMachOp dst);
 
 void oc_mach_emit_section(OcMachModule *m, bool is_rodata);
+/* Switches to the section named by a directive opcode (OC_M_SECTION_*) */
+void oc_mach_emit_section_op(OcMachModule *m, OcMachOpcode section);
 void oc_mach_emit_globl(OcMachModule *m, uint32_t sym_id);
 void oc_mach_emit_extern(OcMachModule *m, uint32_t sym_id);
 void oc_mach_emit_type_func(OcMachModule *m, uint32_t sym_id);
@@ -353,6 +360,8 @@ void oc_mach_emit_balign(OcMachModule *m, uint32_t align);
 void oc_mach_emit_data_bytes(OcMachModule *m, const uint8_t *bytes, size_t len, bool null_term);
 void oc_mach_emit_data_u32(OcMachModule *m, uint32_t val);
 void oc_mach_emit_data_u64(OcMachModule *m, uint64_t val);
+void oc_mach_emit_data_zero(OcMachModule *m, uint64_t count);
+void oc_mach_emit_data_addr64(OcMachModule *m, uint32_t sym_id, int64_t addend);
 void oc_mach_emit_debug_file(OcMachModule *m, uint32_t file_id, const char *path);
 void oc_mach_emit_debug_loc(OcMachModule *m, uint32_t file_id, uint32_t line);
 

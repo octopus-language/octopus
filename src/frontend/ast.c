@@ -182,7 +182,7 @@ static void dump_type_inline(const OcTypeNode *ty, FILE *out) {
             }
             break;
         case OC_TYPE_FN:
-            fputs("fn(", out);
+            fputs(ty->as.fn_type.is_c_abi ? "extern \"C\" fn(" : "fn(", out);
             for (size_t i = 0; i < ty->as.fn_type.param_count; i++) {
                 if (i > 0) fputs(", ", out);
                 dump_type_inline(ty->as.fn_type.params[i], out);
@@ -193,6 +193,14 @@ static void dump_type_inline(const OcTypeNode *ty, FILE *out) {
         case OC_TYPE_DYN:
             fputs("dyn ", out);
             dump_type_inline(ty->as.dyn_type.iface, out);
+            break;
+        case OC_TYPE_TUPLE:
+            fputc('(', out);
+            for (size_t i = 0; i < ty->as.tuple.count; i++) {
+                if (i > 0) fputs(", ", out);
+                dump_type_inline(ty->as.tuple.elems[i], out);
+            }
+            fputs(ty->as.tuple.count == 1u ? ",)" : ")", out);
             break;
     }
 }
@@ -405,6 +413,12 @@ static void dump_expr(const OcExpr *expr, FILE *out, int depth) {
             fputs("ArrayRepeat\n", out);
             dump_expr(expr->as.array_repeat.value, out, depth + 1);
             dump_expr(expr->as.array_repeat.count, out, depth + 1);
+            break;
+        case OC_EXPR_TUPLE:
+            fprintf(out, "Tuple(%zu)\n", expr->as.array_lit.elem_count);
+            for (size_t i = 0; i < expr->as.array_lit.elem_count; i++) {
+                dump_expr(expr->as.array_lit.elems[i], out, depth + 1);
+            }
             break;
     }
 }
@@ -673,7 +687,9 @@ static void dump_item(const OcItem *item, FILE *out, int depth) {
             break;
 
         case OC_ITEM_CONST:
-            fprintf(out, "%sConst(" OC_STR_FMT, vis, OC_STR_ARG(item->as.const_decl.name.name));
+        case OC_ITEM_VAR:
+            fprintf(out, "%s%s(" OC_STR_FMT, vis, item->kind == OC_ITEM_VAR ? "GlobalVar" : "Const",
+                    OC_STR_ARG(item->as.const_decl.name.name));
             if (item->as.const_decl.type_ann != NULL) {
                 fputs(": ", out);
                 dump_type_inline(item->as.const_decl.type_ann, out);
@@ -836,6 +852,15 @@ static OcTypeNode *clone_type(OcArena *arena, const OcTypeNode *ty) {
         case OC_TYPE_DYN:
             c->as.dyn_type.iface = clone_type(arena, ty->as.dyn_type.iface);
             break;
+        case OC_TYPE_TUPLE:
+            if (ty->as.tuple.count > 0) {
+                c->as.tuple.elems = OC_ARENA_NEW_ARRAY(arena, OcTypeNode *, ty->as.tuple.count);
+                OC_ASSERT(c->as.tuple.elems != NULL);
+                for (size_t i = 0; i < ty->as.tuple.count; i++) {
+                    c->as.tuple.elems[i] = clone_type(arena, ty->as.tuple.elems[i]);
+                }
+            }
+            break;
     }
     return c;
 }
@@ -956,6 +981,10 @@ static OcExpr *clone_expr(OcArena *arena, const OcExpr *expr) {
         case OC_EXPR_ARRAY_REPEAT:
             c->as.array_repeat.value = clone_expr(arena, expr->as.array_repeat.value);
             c->as.array_repeat.count = clone_expr(arena, expr->as.array_repeat.count);
+            break;
+        case OC_EXPR_TUPLE:
+            c->as.array_lit.elems = clone_expr_array(arena, expr->as.array_lit.elems,
+                                                     expr->as.array_lit.elem_count);
             break;
     }
     return c;
@@ -1140,6 +1169,7 @@ OcItem *oc_ast_clone_item(OcArena *arena, const OcItem *item) {
                                                           item->as.error_decl.variant_count);
             break;
         case OC_ITEM_CONST:
+        case OC_ITEM_VAR:
             c->as.const_decl.type_ann = clone_type(arena, item->as.const_decl.type_ann);
             c->as.const_decl.value = clone_expr(arena, item->as.const_decl.value);
             break;

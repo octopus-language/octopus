@@ -190,7 +190,7 @@ uint32_t oc_type_scalar_bytes(const OcType *t) {
         case OC_TY_ANY_ERROR:
             return 4u;
         case OC_TY_ENUM:
-            return 4u;
+            return t->as.enum_info->tag_size != 0u ? t->as.enum_info->tag_size : 4u;
         default:
             return 8u;
     }

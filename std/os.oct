@@ -1,0 +1,149 @@
+// Operating-system interface: program arguments, environment variables and process exit.
+
+import std.sys
+
+// The C runtime's `argc` / `argv`. The program entry stores them before `main` runs.
+pub var entry_argc: i32 = 0
+pub var entry_argv: ?[*][*]u8 = null
+
+var args_data: ?[*]mut str = null
+var args_count: usize = 0
+var wide_argc: i32 = 0
+
+// The command-line arguments, program name first, as UTF-8 (converted from UTF-16 on
+// Windows). Built on first use; the strings live until the program exits.
+pub fn args() -> []str {
+    if args_data == null {
+        comptime if @target_os() == "windows" {
+            load_args_windows()
+        } else {
+            load_args_posix()
+        }
+    }
+    if let p = args_data {
+        unsafe {
+            return p[0..args_count]
+        }
+    }
+    return []
+}
+
+fn alloc_strs(n: usize) -> ?[*]mut str {
+    if n == 0 {
+        return null
+    }
+    let raw = unsafe { sys.malloc(n * sizeof(str)) }
+    if let p = raw {
+        unsafe {
+            return p as [*]mut str
+        }
+    }
+    return null
+}
+
+fn load_args_posix() {
+    let n: usize = if entry_argc > 0 { entry_argc as usize } else { 0 }
+    if let argv = entry_argv {
+        if let out = alloc_strs(n) {
+            for i in 0..n {
+                unsafe {
+                    let s: [*]u8 = argv[i]
+                    out[i] = s[0..sys.strlen(s)] as str
+                }
+            }
+            args_data = out
+            args_count = n
+        }
+    }
+}
+
+fn load_args_windows() {
+    let wide = unsafe { sys.CommandLineToArgvW(sys.GetCommandLineW(), &mut wide_argc) }
+    if let wargv = wide {
+        let n: usize = if wide_argc > 0 { wide_argc as usize } else { 0 }
+        if let out = alloc_strs(n) {
+            for i in 0..n {
+                unsafe {
+                    out[i] = utf16_to_utf8(wargv[i])
+                }
+            }
+            args_data = out
+            args_count = n
+        }
+    }
+}
+
+// Converts a NUL-terminated UTF-16 string (code page 65001 is UTF-8)
+fn utf16_to_utf8(w: [*]u16) -> str {
+    let need: i32 = unsafe { sys.WideCharToMultiByte(65001, 0, w, -1, null, 0, null, null) }
+    if need <= 1 {
+        return ""
+    }
+    let raw = unsafe { sys.malloc(need as usize) }
+    if let buf = raw {
+        let got: i32 = unsafe { sys.WideCharToMultiByte(65001, 0, w, -1, buf, need, null, null) }
+        if got > 1 {
+            unsafe {
+                return buf[0..(got - 1) as usize] as str
+            }
+        }
+    }
+    return ""
+}
+
+// The value of environment variable `name`, or null when it is unset. Names longer than 255
+// bytes or containing a NUL byte are never set.
+pub fn env(name: str) -> ?str {
+    if name.len >= 256 {
+        return null
+    }
+    var buf: [256]u8 = [0; 256]
+    for i in 0..name.len {
+        if name[i] == 0 {
+            return null
+        }
+        buf[i] = name[i]
+    }
+    let cname: []u8 = &buf
+    let found = unsafe { sys.getenv(cname.ptr) }
+    if let v = found {
+        unsafe {
+            return v[0..sys.strlen(v)] as str
+        }
+    }
+    return null
+}
+
+// Ends the process with exit status `code`, after flushing C stdio buffers.
+pub fn exit(code: i32) -> noreturn {
+    unsafe {
+        let _ = sys.fflush(null)
+        sys.exit(code)
+    }
+    unreachable
+}
+
+// Writes `text` to standard error, unbuffered.
+pub fn write_stderr(text: str) {
+    let bytes: []u8 = text as []u8
+    if bytes.len == 0 {
+        return
+    }
+    unsafe {
+        let _ = sys.fflush(null)
+        comptime if @target_os() == "windows" {
+            let _ = sys._write(2, bytes.ptr, bytes.len as u32)
+        } else {
+            let _ = sys.write(2, bytes.ptr, bytes.len)
+        }
+    }
+}
+
+// How the program entry reports an error returned from `main`: "error: Name" on standard
+// error and exit status 1.
+pub fn report_main_error(e: anyerror) -> i32 {
+    write_stderr("error: ")
+    write_stderr(@error_name(e))
+    write_stderr("\n")
+    return 1
+}

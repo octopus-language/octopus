@@ -126,6 +126,11 @@ static bool type_node_mentions_self(const OcTypeNode *t) {
             return type_node_mentions_self(t->as.fn_type.ret_type);
         case OC_TYPE_DYN:
             return type_node_mentions_self(t->as.dyn_type.iface);
+        case OC_TYPE_TUPLE:
+            for (size_t i = 0; i < t->as.tuple.count; i++) {
+                if (type_node_mentions_self(t->as.tuple.elems[i])) return true;
+            }
+            return false;
     }
     return false;
 }

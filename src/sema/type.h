@@ -100,6 +100,8 @@ typedef struct {
     size_t generic_arg_count;
     bool is_extern;
     bool is_packed;
+    bool is_union;          /* `extern union`: every field at offset 0 */
+    bool is_tuple;           /* An anonymous tuple `(A, B)`: fields are named "0", "1", ... */
     uint64_t explicit_align;
     OcStructFieldInfo *fields;
     size_t field_count;
@@ -135,6 +137,8 @@ typedef struct {
     size_t variant_count;
     bool has_payloads;
     bool members_ready;      /* Variants resolved; layout is unknown until then */
+    OcType *backing_type;    /* `enum E: u8 { ... }`: the tag's integer type (NULL: u32) */
+    uint32_t tag_size;       /* Bytes of a fieldless enum's tag (0 until resolved: 4) */
     OcLayoutState layout_state;
     uint64_t size;
     uint64_t align;
@@ -147,6 +151,7 @@ typedef struct {
     const OcItem *item;
     OcIdent *variants;
     size_t variant_count;
+    uint32_t first_code; /* Program-wide error code of variants[0]; the set's codes are consecutive */
 } OcErrorSetInfo;
 
 typedef struct OcInterfaceInfo {
@@ -194,6 +199,8 @@ struct OcType {
             OcType **params;
             size_t param_count;
             OcType *ret_type;
+            bool is_c_abi;    /* `extern "C" fn` (extern declarations, `export fn`) */
+            bool is_variadic; /* C `...` after the fixed parameters */
         } fn_type;
         struct {
             OcType *elem;
@@ -251,6 +258,8 @@ OcType *oc_type_array(OcTypeTable *tt, OcType *elem, uint64_t len);
 OcType *oc_type_optional(OcTypeTable *tt, OcType *inner);
 OcType *oc_type_error_union(OcTypeTable *tt, OcType *ok_type, OcType *err_type);
 OcType *oc_type_fn(OcTypeTable *tt, OcType *const *params, size_t param_count, OcType *ret_type);
+OcType *oc_type_fn_ex(OcTypeTable *tt, OcType *const *params, size_t param_count, OcType *ret_type,
+                      bool is_c_abi, bool is_variadic);
 OcType *oc_type_range(OcTypeTable *tt, OcType *elem, bool inclusive);
 OcType *oc_type_dyn_ptr(OcTypeTable *tt, OcType *iface, bool is_mut);
 
@@ -328,6 +337,8 @@ const char *oc_type_to_cstr(OcArena *arena, const OcType *t);
 const OcStructFieldInfo *oc_struct_find_field(const OcStructInfo *info, OcStr name);
 const OcMethodInfo *oc_struct_find_method(const OcStructInfo *info, OcStr name);
 const OcEnumVariantInfo *oc_enum_find_variant(const OcEnumInfo *info, OcStr name);
+/* The program-wide code of error `name` in set `info` (0 if it has no such variant) */
+uint32_t oc_error_code(const OcErrorSetInfo *info, OcStr name);
 bool oc_error_set_has_variant(const OcErrorSetInfo *info, OcStr name);
 
 #endif /* OC_SEMA_TYPE_H */

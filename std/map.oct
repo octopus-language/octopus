@@ -1,0 +1,481 @@
+// Generic hash map (`HashMap[K: Hash + Eq, V]`) backed by open addressing with linear
+// probing and cached hashes. Allocates from the C heap by default, or from any
+// `std.mem.Allocator` via `new_in` (which the map borrows).
+
+import std.mem as mem
+
+extern "C" fn malloc(size: usize) -> ?[*]mut u8
+extern "C" fn free(ptr: ?[*]mut u8)
+
+const MAX_USIZE: usize = 0xFFFFFFFFFFFFFFFF
+const SLOT_EMPTY: u8 = 0
+const SLOT_FULL: u8 = 1
+const SLOT_TOMB: u8 = 2
+
+pub struct HashMap[K: Hash + Eq, V] {
+    states: ?[*]mut u8,
+    hashes: ?[*]mut u64,
+    keys: ?[*]mut K,
+    vals: ?[*]mut V,
+    len: usize,
+    tombstones: usize,
+    cap: usize,
+    alloc: ?*dyn mem.Allocator,
+
+    pub fn new() -> HashMap[K, V] {
+        return HashMap[K, V] {
+            states: null,
+            hashes: null,
+            keys: null,
+            vals: null,
+            len: 0,
+            tombstones: 0,
+            cap: 0,
+            alloc: null,
+        }
+    }
+
+    // An empty map whose storage comes from `al` (which the map borrows).
+    pub fn new_in(al: *dyn mem.Allocator) -> HashMap[K, V] {
+        return HashMap[K, V] {
+            states: null,
+            hashes: null,
+            keys: null,
+            vals: null,
+            len: 0,
+            tombstones: 0,
+            cap: 0,
+            alloc: al,
+        }
+    }
+
+    pub fn with_capacity(cap: usize) -> HashMap[K, V] {
+        var m = HashMap[K, V].new()
+        if cap > 0 {
+            let _ = m.reserve(cap)
+        }
+        return m
+    }
+
+    pub fn with_capacity_in(cap: usize, al: *dyn mem.Allocator) -> HashMap[K, V] {
+        var m = HashMap[K, V].new_in(al)
+        if cap > 0 {
+            let _ = m.reserve(cap)
+        }
+        return m
+    }
+
+    fn raw_alloc(self, bytes: usize) -> ?[*]mut u8 {
+        let req: usize = if bytes == 0 { 1 } else { bytes }
+        if let a = self.alloc {
+            if let blk = a.alloc(req) {
+                return blk.ptr
+            }
+            return null
+        }
+        return unsafe { malloc(req) }
+    }
+
+    fn raw_free(self, ptr: [*]mut u8, bytes: usize) {
+        let req: usize = if bytes == 0 { 1 } else { bytes }
+        if let a = self.alloc {
+            a.free(unsafe { ptr[0..req] })
+            return
+        }
+        unsafe {
+            free(ptr)
+        }
+    }
+
+    fn max_cap() -> usize {
+        var lim: usize = MAX_USIZE / 8
+        comptime if sizeof(K) > 0 {
+            let kl: usize = MAX_USIZE / sizeof(K)
+            if kl < lim {
+                lim = kl
+            }
+        }
+        comptime if sizeof(V) > 0 {
+            let vl: usize = MAX_USIZE / sizeof(V)
+            if vl < lim {
+                lim = vl
+            }
+        }
+        return lim
+    }
+
+    fn rehash(mut self, new_cap: usize) -> bool {
+        if new_cap == 0 or new_cap > HashMap[K, V].max_cap() {
+            return false
+        }
+        let st_bytes: usize = new_cap
+        let h_bytes: usize = new_cap * sizeof(u64)
+        let k_bytes: usize = new_cap * sizeof(K)
+        let v_bytes: usize = new_cap * sizeof(V)
+
+        let raw_st = self.raw_alloc(st_bytes) orelse { return false }
+        let raw_h = self.raw_alloc(h_bytes) orelse {
+            self.raw_free(raw_st, st_bytes)
+            return false
+        }
+        let raw_k = self.raw_alloc(k_bytes) orelse {
+            self.raw_free(raw_h, h_bytes)
+            self.raw_free(raw_st, st_bytes)
+            return false
+        }
+        let raw_v = self.raw_alloc(v_bytes) orelse {
+            self.raw_free(raw_k, k_bytes)
+            self.raw_free(raw_h, h_bytes)
+            self.raw_free(raw_st, st_bytes)
+            return false
+        }
+
+        unsafe {
+            for i in 0..new_cap {
+                raw_st[i] = SLOT_EMPTY
+            }
+        }
+        let new_h: [*]mut u64 = unsafe { raw_h as [*]mut u64 }
+        let new_k: [*]mut K = unsafe { raw_k as [*]mut K }
+        let new_v: [*]mut V = unsafe { raw_v as [*]mut V }
+        let mask: usize = new_cap - 1
+
+        if let old_st = self.states {
+            if let old_h = self.hashes {
+                if let old_k = self.keys {
+                    if let old_v = self.vals {
+                        for i in 0..self.cap {
+                            let s: u8 = unsafe { old_st[i] }
+                            if s == SLOT_FULL {
+                                let h: u64 = unsafe { old_h[i] }
+                                var slot: usize = (h as usize) & mask
+                                while unsafe { raw_st[slot] } == SLOT_FULL {
+                                    slot = (slot + 1) & mask
+                                }
+                                unsafe {
+                                    raw_st[slot] = SLOT_FULL
+                                    new_h[slot] = h
+                                    new_k[slot] = old_k[i]
+                                    new_v[slot] = old_v[i]
+                                }
+                            }
+                        }
+                        unsafe {
+                            self.raw_free(old_v as [*]mut u8, self.cap * sizeof(V))
+                            self.raw_free(old_k as [*]mut u8, self.cap * sizeof(K))
+                            self.raw_free(old_h as [*]mut u8, self.cap * sizeof(u64))
+                            self.raw_free(old_st, self.cap)
+                        }
+                    }
+                }
+            }
+        }
+
+        self.states = raw_st
+        self.hashes = new_h
+        self.keys = new_k
+        self.vals = new_v
+        self.cap = new_cap
+        self.tombstones = 0
+        return true
+    }
+
+    pub fn reserve(mut self, additional: usize) -> bool {
+        if additional == 0 {
+            return true
+        }
+        if additional > MAX_USIZE - self.len {
+            return false
+        }
+        let needed: usize = self.len + additional
+        if self.cap > 0 and (needed + self.tombstones) * 10 <= self.cap * 7 {
+            return true
+        }
+        var target: usize = if self.cap < 8 { 8 } else { self.cap }
+        while target * 7 < needed * 10 {
+            if target > HashMap[K, V].max_cap() / 2 {
+                return false
+            }
+            target = target * 2
+        }
+        return self.rehash(target)
+    }
+
+    fn find_slot(self, key: *K, h: u64) -> ?usize {
+        if self.cap == 0 or self.len == 0 {
+            return null
+        }
+        if let st = self.states {
+            if let hs = self.hashes {
+                if let ks = self.keys {
+                    let mask: usize = self.cap - 1
+                    var slot: usize = (h as usize) & mask
+                    for _ in 0..self.cap {
+                        let state: u8 = unsafe { st[slot] }
+                        if state == SLOT_EMPTY {
+                            return null
+                        }
+                        if state == SLOT_FULL and unsafe { hs[slot] } == h {
+                            let kp: *K = unsafe { &ks[slot] }
+                            if kp.eq(key) {
+                                return slot
+                            }
+                        }
+                        slot = (slot + 1) & mask
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    // Inserts `(key, value)` or replaces the existing value for `key`. Returns false only on
+    // allocation failure (in which case any owning `key`/`value` is cleaned up).
+    pub fn insert(mut self, key: K, value: V) -> bool {
+        if self.cap == 0 or (self.len + self.tombstones + 1) * 10 > self.cap * 7 {
+            let next_cap: usize = if self.cap < 8 {
+                8
+            } else if (self.len + 1) * 10 > self.cap * 7 {
+                if self.cap > HashMap[K, V].max_cap() / 2 {
+                    comptime if @needs_deinit(K) { key.deinit() }
+                    comptime if @needs_deinit(V) { value.deinit() }
+                    return false
+                }
+                self.cap * 2
+            } else {
+                self.cap // rehash in place to clear tombstones
+            }
+            if not self.rehash(next_cap) {
+                comptime if @needs_deinit(K) { key.deinit() }
+                comptime if @needs_deinit(V) { value.deinit() }
+                return false
+            }
+        }
+
+        let h: u64 = key.hash()
+        if let st = self.states {
+            if let hs = self.hashes {
+                if let ks = self.keys {
+                    if let vs = self.vals {
+                        let mask: usize = self.cap - 1
+                        var slot: usize = (h as usize) & mask
+                        var first_tomb: ?usize = null
+                        for _ in 0..self.cap {
+                            let state: u8 = unsafe { st[slot] }
+                            if state == SLOT_EMPTY {
+                                let dst: usize = first_tomb orelse slot
+                                if first_tomb != null {
+                                    self.tombstones -= 1
+                                }
+                                unsafe {
+                                    st[dst] = SLOT_FULL
+                                    hs[dst] = h
+                                    ks[dst] = key
+                                    vs[dst] = value
+                                }
+                                self.len += 1
+                                return true
+                            }
+                            if state == SLOT_TOMB {
+                                if first_tomb == null {
+                                    first_tomb = slot
+                                }
+                            } else if unsafe { hs[slot] } == h {
+                                let kp: *K = unsafe { &ks[slot] }
+                                if kp.eq(&key) {
+                                    comptime if @needs_deinit(K) {
+                                        key.deinit()
+                                    }
+                                    comptime if @needs_deinit(V) {
+                                        unsafe {
+                                            let old_v: V = vs[slot]
+                                            old_v.deinit()
+                                        }
+                                    }
+                                    unsafe {
+                                        vs[slot] = value
+                                    }
+                                    return true
+                                }
+                            }
+                            slot = (slot + 1) & mask
+                        }
+                    }
+                }
+            }
+        }
+        comptime if @needs_deinit(K) { key.deinit() }
+        comptime if @needs_deinit(V) { value.deinit() }
+        return false
+    }
+
+    pub fn get(self, key: *K) -> ?*V {
+        let h: u64 = key.hash()
+        if let slot = self.find_slot(key, h) {
+            if let vs = self.vals {
+                unsafe {
+                    return &vs[slot]
+                }
+            }
+        }
+        return null
+    }
+
+    pub fn get_mut(mut self, key: *K) -> ?*mut V {
+        let h: u64 = key.hash()
+        if let slot = self.find_slot(key, h) {
+            if let vs = self.vals {
+                unsafe {
+                    return &mut vs[slot]
+                }
+            }
+        }
+        return null
+    }
+
+    pub fn contains(self, key: *K) -> bool {
+        let h: u64 = key.hash()
+        return self.find_slot(key, h) != null
+    }
+
+    pub fn remove(mut self, key: *K) -> ?V {
+        let h: u64 = key.hash()
+        if let slot = self.find_slot(key, h) {
+            if let st = self.states {
+                if let ks = self.keys {
+                    if let vs = self.vals {
+                        unsafe {
+                            st[slot] = SLOT_TOMB
+                            comptime if @needs_deinit(K) {
+                                let old_k: K = ks[slot]
+                                old_k.deinit()
+                            }
+                            let out: V = vs[slot]
+                            self.len -= 1
+                            self.tombstones += 1
+                            return out
+                        }
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    pub fn len(self) -> usize {
+        return self.len
+    }
+
+    pub fn is_empty(self) -> bool {
+        return self.len == 0
+    }
+
+    pub fn capacity(self) -> usize {
+        return self.cap
+    }
+
+    pub fn clear(mut self) {
+        if let st = self.states {
+            if let ks = self.keys {
+                if let vs = self.vals {
+                    for i in 0..self.cap {
+                        if unsafe { st[i] } == SLOT_FULL {
+                            comptime if @needs_deinit(K) {
+                                unsafe {
+                                    let k: K = ks[i]
+                                    k.deinit()
+                                }
+                            }
+                            comptime if @needs_deinit(V) {
+                                unsafe {
+                                    let v: V = vs[i]
+                                    v.deinit()
+                                }
+                            }
+                        }
+                        unsafe {
+                            st[i] = SLOT_EMPTY
+                        }
+                    }
+                }
+            }
+        }
+        self.len = 0
+        self.tombstones = 0
+    }
+
+    // Walks occupied entries, yielding `(*K, *V)` pairs.
+    pub fn iter(self) -> MapIter[K, V] {
+        return MapIter[K, V] {
+            states: self.states,
+            keys: self.keys,
+            vals: self.vals,
+            cap: self.cap,
+            pos: 0,
+        }
+    }
+
+    pub fn deinit(take self) {
+        if let st = self.states {
+            if let hs = self.hashes {
+                if let ks = self.keys {
+                    if let vs = self.vals {
+                        for i in 0..self.cap {
+                            if unsafe { st[i] } == SLOT_FULL {
+                                comptime if @needs_deinit(K) {
+                                    unsafe {
+                                        let k: K = ks[i]
+                                        k.deinit()
+                                    }
+                                }
+                                comptime if @needs_deinit(V) {
+                                    unsafe {
+                                        let v: V = vs[i]
+                                        v.deinit()
+                                    }
+                                }
+                            }
+                        }
+                        unsafe {
+                            self.raw_free(vs as [*]mut u8, self.cap * sizeof(V))
+                            self.raw_free(ks as [*]mut u8, self.cap * sizeof(K))
+                            self.raw_free(hs as [*]mut u8, self.cap * sizeof(u64))
+                            self.raw_free(st, self.cap)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub struct MapIter[K, V] {
+    states: ?[*]mut u8,
+    keys: ?[*]mut K,
+    vals: ?[*]mut V,
+    cap: usize,
+    pos: usize,
+}
+
+impl[K, V] Iterator[(*K, *V)] for MapIter[K, V] {
+    fn next(mut self) -> ?(*K, *V) {
+        if let st = self.states {
+            if let ks = self.keys {
+                if let vs = self.vals {
+                    while self.pos < self.cap {
+                        let i: usize = self.pos
+                        self.pos += 1
+                        if unsafe { st[i] } == SLOT_FULL {
+                            unsafe {
+                                let kp: *K = &ks[i]
+                                let vp: *V = &vs[i]
+                                return (kp, vp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return null
+    }
+}

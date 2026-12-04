@@ -1188,6 +1188,17 @@ static void unify_type_pattern(OcSemaCtx *ctx, const OcTypeNode *pat, OcType *ac
 
         case OC_TYPE_DYN:
             break;
+
+        case OC_TYPE_TUPLE:
+            if (actual->kind != OC_TY_STRUCT || !actual->as.struct_info->is_tuple ||
+                actual->as.struct_info->field_count != pat->as.tuple.count) {
+                break;
+            }
+            for (size_t i = 0; i < pat->as.tuple.count; i++) {
+                unify_type_pattern(ctx, pat->as.tuple.elems[i], actual->as.struct_info->fields[i].type,
+                                   params, param_count, def_scope, vals, states);
+            }
+            break;
     }
 }
 

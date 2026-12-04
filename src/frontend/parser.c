@@ -1,6 +1,7 @@
 #include "frontend/parser.h"
 
 #include <stdalign.h>
+#include <stdio.h>
 #include <string.h>
 
 #define OC_PARSER_MAX_DEPTH 512u
@@ -72,6 +73,14 @@ typedef struct {
      * names a label when `name` is one of these, and is a value otherwise */
     OcStr labels[64];
     size_t label_count;
+    /* Statements a tuple destructuring adds after itself (see parse_tuple_binding) */
+    OcStmt *pending_stmts[32];
+    size_t pending_count;
+    unsigned tuple_tmp_count;
+    /* Function literals, lifted to hidden module-level functions (see parse_fn_literal) */
+    OcTempBuf lifted_fns;
+    unsigned fn_lit_count;
+    OcStr synth_fn_name; /* set: parse_fn_item takes this name instead of reading one */
 } OcParser;
 
 /* --- Token Cursor Helpers --- */
@@ -269,6 +278,7 @@ static void synchronize_item(OcParser *p) {
             case OC_TOK_KW_ENUM:
             case OC_TOK_KW_ERROR:
             case OC_TOK_KW_CONST:
+            case OC_TOK_KW_VAR:
             case OC_TOK_KW_TYPE:
             case OC_TOK_AT:
             case OC_TOK_DOC_COMMENT:
@@ -308,7 +318,7 @@ static bool is_primitive_type_name(OcStr s) {
     return is_primitive_value_type_name(s) ||
            oc_str_eq_cstr(s, "f32") || oc_str_eq_cstr(s, "f64") ||
            oc_str_eq_cstr(s, "str") || oc_str_eq_cstr(s, "void") ||
-           oc_str_eq_cstr(s, "noreturn");
+           oc_str_eq_cstr(s, "noreturn") || oc_str_eq_cstr(s, "anyerror");
 }
 
 /* Looks ahead without consuming tokens to decide if the next generic argument must be
@@ -317,6 +327,28 @@ static bool looks_like_type_arg(const OcParser *p, bool in_type_pos) {
     OcToken t = peek(p);
     if (t.kind == OC_TOK_STAR || t.kind == OC_TOK_QUESTION || t.kind == OC_TOK_KW_FN) {
         return true;
+    }
+    if (t.kind == OC_TOK_KW_EXTERN && peek_at(p, 1u).kind == OC_TOK_STRING_LIT &&
+        peek_at(p, 2u).kind == OC_TOK_KW_FN) {
+        return true; /* extern "C" fn(...) */
+    }
+    if (t.kind == OC_TOK_LPAREN) {
+        OcTokenKind k1 = peek_at(p, 1u).kind;
+        if (k1 == OC_TOK_RPAREN) {
+            return true; /* `()` unit tuple type */
+        }
+        /* Tuple type `(A, B)` / `(A,)`: top-level comma inside balanced parens */
+        size_t depth = 1u;
+        size_t off = 1u;
+        while (depth > 0u) {
+            OcTokenKind tk = peek_at(p, off).kind;
+            if (tk == OC_TOK_EOF) return false;
+            if (tk == OC_TOK_LPAREN || tk == OC_TOK_LBRACKET) depth++;
+            else if (tk == OC_TOK_RPAREN || tk == OC_TOK_RBRACKET) depth--;
+            else if (tk == OC_TOK_COMMA && depth == 1u) return true;
+            off++;
+        }
+        return false;
     }
     if (t.kind == OC_TOK_LBRACKET) {
         OcTokenKind k1 = peek_at(p, 1u).kind;
@@ -532,6 +564,33 @@ static OcTypeNode *parse_primary_type(OcParser *p) {
         return res;
     }
 
+    /* `(A, B)` is a tuple type, `(A,)` a one-element tuple and `(A)` just `A` */
+    if (t.kind == OC_TOK_LPAREN) {
+        advance_tok(p);
+        OcTempBuf elems;
+        temp_init(&elems, sizeof(OcTypeNode *));
+        bool trailing_comma = false;
+        while (!is_eof(p) && peek(p).kind != OC_TOK_RPAREN) {
+            OcTypeNode *e = parse_type(p);
+            if (e == NULL) break;
+            temp_push(&elems, &e);
+            trailing_comma = match_tok(p, OC_TOK_COMMA);
+            if (!trailing_comma) break;
+        }
+        expect_tok(p, OC_TOK_RPAREN, "')'");
+        if (elems.count == 1u && !trailing_comma) {
+            OcTypeNode *only = *(OcTypeNode **)elems.data;
+            temp_free(&elems);
+            leave_depth(p);
+            return only;
+        }
+        res = alloc_type(p, OC_TYPE_TUPLE, oc_span_merge(t.span, prev_tok(p).span));
+        res->as.tuple.elems = (OcTypeNode **)temp_commit(&elems, &p->mod->arena, _Alignof(OcTypeNode *),
+                                                         &res->as.tuple.count);
+        leave_depth(p);
+        return res;
+    }
+
     if (t.kind == OC_TOK_BANG) {
         advance_tok(p);
         OcTypeNode *ok = parse_type(p);
@@ -594,6 +653,18 @@ static OcTypeNode *parse_primary_type(OcParser *p) {
         return res;
     }
 
+    /* `extern "C" fn(...)`: a pointer to a function with the C calling convention */
+    bool fn_c_abi = false;
+    if (t.kind == OC_TOK_KW_EXTERN && peek_at(p, 1u).kind == OC_TOK_STRING_LIT &&
+        peek_at(p, 2u).kind == OC_TOK_KW_FN) {
+        advance_tok(p);
+        OcToken abi_tok = advance_tok(p);
+        if (!oc_str_eq_cstr(tok_text(p, abi_tok), "\"C\"")) {
+            error_at(p, abi_tok.span, "only the \"C\" ABI is supported for function pointer types");
+        }
+        fn_c_abi = true;
+        t = peek(p);
+    }
     if (t.kind == OC_TOK_KW_FN) {
         advance_tok(p);
         expect_tok(p, OC_TOK_LPAREN, "'('");
@@ -623,6 +694,7 @@ static OcTypeNode *parse_primary_type(OcParser *p) {
         res->as.fn_type.params = (OcTypeNode **)temp_commit(
             &params, &p->mod->arena, _Alignof(OcTypeNode *), &res->as.fn_type.param_count);
         res->as.fn_type.ret_type = ret;
+        res->as.fn_type.is_c_abi = fn_c_abi;
         leave_depth(p);
         return res;
     }
@@ -916,6 +988,38 @@ static OcExpr *parse_struct_lit(OcParser *p, OcExpr *path_expr) {
     return lit;
 }
 
+static OcItem *parse_fn_item(OcParser *p, bool is_pub, bool is_extern, OcStr abi, OcSpan start_span,
+                             bool sig_only);
+/* `fn(x: i32) -> i32 { return x * 2 }`: a function literal. It captures nothing, so it is
+ * lifted to a hidden module-level function and the expression names it. Its body sees the
+ * module's items, not the enclosing function's locals. */
+static OcExpr *parse_fn_literal(OcParser *p) {
+    OcToken t = peek(p);
+    char buf[48];
+    int n = snprintf(buf, sizeof(buf), "__oc_fnlit_%u", p->fn_lit_count++);
+    OC_ASSERT(n > 0 && (size_t)n < sizeof(buf));
+    char *name = oc_arena_strdup_n(&p->mod->arena, buf, (size_t)n);
+    OC_ASSERT(name != NULL);
+    p->synth_fn_name = oc_str_from_parts(name, (size_t)n);
+
+    /* `break` / `continue` labels of enclosing loops do not reach into the literal */
+    size_t saved_labels = p->label_count;
+    p->label_count = 0;
+    OcItem *item = parse_fn_item(p, false, false, OC_STR_LIT(""), t.span, false);
+    p->label_count = saved_labels;
+    p->synth_fn_name = OC_STR_LIT("");
+    if (item == NULL) return NULL;
+    if (item->as.fn_decl.generic_param_count > 0) {
+        error_at(p, item->span, "a function literal cannot have generic parameters");
+    }
+    temp_push(&p->lifted_fns, &item);
+
+    OcExpr *e = alloc_expr(p, OC_EXPR_IDENT, item->span);
+    e->as.ident.name = item->as.fn_decl.name.name;
+    e->as.ident.span = t.span;
+    return e;
+}
+
 static OcExpr *parse_prefix_expr(OcParser *p, bool allow_struct_lit) {
     OcToken t = peek(p);
 
@@ -996,6 +1100,13 @@ static OcExpr *parse_prefix_expr(OcParser *p, bool allow_struct_lit) {
             advance_tok(p);
             return alloc_expr(p, OC_EXPR_UNREACHABLE, t.span);
 
+        case OC_TOK_KW_FN:
+            if (peek_at(p, 1u).kind == OC_TOK_LPAREN || peek_at(p, 1u).kind == OC_TOK_LBRACKET) {
+                return parse_fn_literal(p);
+            }
+            error_expected(p, "an expression ('fn' starts a function literal: 'fn(x: i32) -> i32 { ... }')");
+            return NULL;
+
         case OC_TOK_IDENT: {
             /* Labeled `loop` used as a value: `let x = outer: loop { ... }` */
             if (peek_at(p, 1u).kind == OC_TOK_COLON && peek_at(p, 2u).kind == OC_TOK_KW_LOOP) {
@@ -1054,7 +1165,8 @@ static OcExpr *parse_prefix_expr(OcParser *p, bool allow_struct_lit) {
                 oc_str_eq_cstr(bname.name, "is_enum") ||
                 oc_str_eq_cstr(bname.name, "is_ptr") ||
                 oc_str_eq_cstr(bname.name, "is_slice") ||
-                oc_str_eq_cstr(bname.name, "needs_deinit");
+                oc_str_eq_cstr(bname.name, "needs_deinit") ||
+                oc_str_eq_cstr(bname.name, "bit_cast");
             OcTypeNode *type_arg = NULL;
             OcTempBuf args;
             temp_init(&args, sizeof(OcExpr *));
@@ -1087,7 +1199,36 @@ static OcExpr *parse_prefix_expr(OcParser *p, bool allow_struct_lit) {
 
         case OC_TOK_LPAREN: {
             advance_tok(p);
+            skip_newlines(p);
+            if (peek(p).kind == OC_TOK_RPAREN) {
+                /* `()`: the empty tuple (`fmt.print("hi\n", ())`) */
+                advance_tok(p);
+                OcExpr *tup = alloc_expr(p, OC_EXPR_TUPLE, oc_span_merge(t.span, prev_tok(p).span));
+                tup->as.array_lit.elems = NULL;
+                tup->as.array_lit.elem_count = 0;
+                return tup;
+            }
             OcExpr *inner = parse_expr(p);
+            skip_newlines(p);
+            if (peek(p).kind == OC_TOK_COMMA) {
+                /* A tuple: `(a, b)` or `(a,)` */
+                OcTempBuf elems;
+                temp_init(&elems, sizeof(OcExpr *));
+                if (inner != NULL) temp_push(&elems, &inner);
+                while (match_tok(p, OC_TOK_COMMA)) {
+                    skip_newlines(p);
+                    if (peek(p).kind == OC_TOK_RPAREN) break;
+                    OcExpr *e = parse_expr(p);
+                    if (e == NULL) break;
+                    temp_push(&elems, &e);
+                    skip_newlines(p);
+                }
+                expect_tok(p, OC_TOK_RPAREN, "')'");
+                OcExpr *tup = alloc_expr(p, OC_EXPR_TUPLE, oc_span_merge(t.span, prev_tok(p).span));
+                tup->as.array_lit.elems = (OcExpr **)temp_commit(&elems, &p->mod->arena, _Alignof(OcExpr *),
+                                                                  &tup->as.array_lit.elem_count);
+                return tup;
+            }
             expect_tok(p, OC_TOK_RPAREN, "')'");
             OcExpr *e = alloc_expr(p, OC_EXPR_GROUP, oc_span_merge(t.span, prev_tok(p).span));
             e->as.group.inner = inner;
@@ -1241,6 +1382,35 @@ static OcExpr *parse_postfix(OcParser *p, OcExpr *lhs, bool allow_struct_lit) {
             node->as.generic_inst.args = (OcGenericArg *)temp_commit(
                 &gargs, &p->mod->arena, _Alignof(OcGenericArg), &node->as.generic_inst.arg_count);
             lhs = node;
+            continue;
+        }
+
+        if (t.kind == OC_TOK_DOT &&
+            (peek_at(p, 1u).kind == OC_TOK_INT_LIT || peek_at(p, 1u).kind == OC_TOK_FLOAT_LIT)) {
+            /* Tuple element: `t.0`; `t.0.1` lexes its indices as one float literal */
+            advance_tok(p);
+            OcToken nt = advance_tok(p);
+            OcStr text = tok_text(p, nt);
+            size_t start = 0;
+            for (size_t k = 0; k <= text.len; k++) {
+                if (k < text.len && text.data[k] != '.') continue;
+                OcStr part = oc_str_slice(text, start, k);
+                bool digits = part.len > 0u;
+                for (size_t d = 0; d < part.len; d++) {
+                    if (part.data[d] < '0' || part.data[d] > '9') digits = false;
+                }
+                if (!digits) {
+                    oc_diag_report(p->diag, OC_DIAG_ERROR, p->source, nt.span,
+                                   "expected a tuple element index after '.'");
+                    break;
+                }
+                OcIdent field = { part, nt.span };
+                OcExpr *node = alloc_expr(p, OC_EXPR_FIELD, oc_span_merge(lhs->span, nt.span));
+                node->as.field.target = lhs;
+                node->as.field.field = field;
+                lhs = node;
+                start = k + 1u;
+            }
             continue;
         }
 
@@ -1521,9 +1691,12 @@ static OcStmt *parse_block(OcParser *p) {
     skip_terminators(p);
     while (!is_eof(p) && peek(p).kind != OC_TOK_RBRACE) {
         size_t pos_before = p->pos;
+        p->pending_count = 0;
         OcStmt *st = parse_stmt(p);
         if (st != NULL) {
             temp_push(&stmts, &st);
+            for (size_t k = 0; k < p->pending_count; k++) temp_push(&stmts, &p->pending_stmts[k]);
+            p->pending_count = 0;
         } else if (p->pos == pos_before) {
             synchronize_stmt(p);
         }
@@ -1538,8 +1711,78 @@ static OcStmt *parse_block(OcParser *p) {
     return blk;
 }
 
+/* `let (a, b) = e` binds a hidden temporary and queues `let a = tmp.0` ... for the
+ * enclosing block (parse_block appends `p->pending_stmts` after the statement) */
+static OcStmt *parse_tuple_binding(OcParser *p, OcStmtKind kind, OcToken kw) {
+    OcToken open = advance_tok(p);
+    OcTempBuf names;
+    temp_init(&names, sizeof(OcIdent));
+    while (!is_eof(p) && peek(p).kind != OC_TOK_RPAREN) {
+        OcIdent id;
+        if (!expect_ident(p, &id)) break;
+        temp_push(&names, &id);
+        if (!match_tok(p, OC_TOK_COMMA)) break;
+    }
+    expect_tok(p, OC_TOK_RPAREN, "')'");
+    OcTypeNode *type_ann = NULL;
+    if (match_tok(p, OC_TOK_COLON)) type_ann = parse_type(p);
+    OcExpr *init = NULL;
+    if (expect_tok(p, OC_TOK_EQ, "'=' initializer")) {
+        skip_newlines(p);
+        init = parse_expr(p);
+    }
+    expect_term(p);
+    if (kind == OC_STMT_CONST) {
+        oc_diag_report(p->diag, OC_DIAG_ERROR, p->source, kw.span,
+                       "'const' cannot destructure a tuple; use 'let'");
+    }
+    char tmp_name[48];
+    snprintf(tmp_name, sizeof(tmp_name), "__oc_tuple_%u", p->tuple_tmp_count++);
+    size_t tl = strlen(tmp_name);
+    char *tmp_mem = oc_arena_strdup_n(&p->mod->arena, tmp_name, tl);
+    OC_ASSERT(tmp_mem != NULL);
+    OcIdent tmp = { oc_str_from_parts(tmp_mem, tl), open.span };
+
+    OcSpan whole = oc_span_merge(kw.span, init != NULL ? init->span : open.span);
+    OcStmt *st = alloc_stmt(p, OC_STMT_LET, whole);
+    st->as.binding.name = tmp;
+    st->as.binding.type_ann = type_ann;
+    st->as.binding.init = init;
+    st->as.binding.tuple_arity = (uint32_t)names.count;
+
+    const OcIdent *ids = (const OcIdent *)names.data;
+    for (size_t i = 0; i < names.count; i++) {
+        if (oc_str_eq_cstr(ids[i].name, "_")) continue;
+        if (p->pending_count >= OC_ARRAY_LEN(p->pending_stmts)) {
+            oc_diag_report(p->diag, OC_DIAG_ERROR, p->source, ids[i].span,
+                           "too many names in one tuple destructuring");
+            break;
+        }
+        char idx[24];
+        snprintf(idx, sizeof(idx), "%zu", i);
+        size_t il = strlen(idx);
+        char *idx_mem = oc_arena_strdup_n(&p->mod->arena, idx, il);
+        OC_ASSERT(idx_mem != NULL);
+        OcExpr *base = alloc_expr(p, OC_EXPR_IDENT, ids[i].span);
+        base->as.ident.name = tmp.name;
+        OcExpr *field = alloc_expr(p, OC_EXPR_FIELD, ids[i].span);
+        field->as.field.target = base;
+        field->as.field.field = (OcIdent){ oc_str_from_parts(idx_mem, il), ids[i].span };
+        OcStmt *b = alloc_stmt(p, kind == OC_STMT_VAR ? OC_STMT_VAR : OC_STMT_LET, ids[i].span);
+        b->as.binding.name = ids[i];
+        b->as.binding.type_ann = NULL;
+        b->as.binding.init = field;
+        p->pending_stmts[p->pending_count++] = b;
+    }
+    temp_free(&names);
+    return st;
+}
+
 static OcStmt *parse_binding_stmt(OcParser *p, OcStmtKind kind) {
     OcToken kw = advance_tok(p);
+    if (peek(p).kind == OC_TOK_LPAREN) {
+        return parse_tuple_binding(p, kind, kw);
+    }
     OcIdent name;
     expect_ident(p, &name);
 
@@ -2048,9 +2291,15 @@ static void parse_attr_list(OcParser *p, OcTempBuf *attrs) {
 
 static OcItem *parse_fn_item(OcParser *p, bool is_pub, bool is_extern, OcStr abi, OcSpan start_span,
                              bool sig_only) {
+    OcToken fn_tok = peek(p);
     expect_tok(p, OC_TOK_KW_FN, "'fn'");
     OcIdent name;
-    expect_ident(p, &name);
+    if (p->synth_fn_name.len > 0) {
+        name = (OcIdent){ .name = p->synth_fn_name, .span = fn_tok.span };
+        p->synth_fn_name = OC_STR_LIT("");
+    } else {
+        expect_ident(p, &name);
+    }
 
     OcGenericParam *gparams = NULL;
     size_t gparam_count = 0;
@@ -2059,6 +2308,7 @@ static OcItem *parse_fn_item(OcParser *p, bool is_pub, bool is_extern, OcStr abi
     expect_tok(p, OC_TOK_LPAREN, "'('");
     OcTempBuf params;
     temp_init(&params, sizeof(OcParam));
+    bool is_variadic = false;
 
     while (!is_eof(p) && peek(p).kind != OC_TOK_RPAREN) {
         OcToken pt = peek(p);
@@ -2089,6 +2339,15 @@ static OcItem *parse_fn_item(OcParser *p, bool is_pub, bool is_extern, OcStr abi
             param.self_kind = OC_SELF_TAKE;
             param.name = (OcIdent){ .name = OC_STR_LIT("self"), .span = st.span };
             param.span = oc_span_merge(pt.span, st.span);
+        } else if (pt.kind == OC_TOK_DOT_DOT && peek_at(p, 1u).kind == OC_TOK_DOT) {
+            /* `...`: C variadic arguments (extern "C" declarations only; must be last) */
+            advance_tok(p);
+            advance_tok(p);
+            is_variadic = true;
+            if (peek(p).kind != OC_TOK_RPAREN) {
+                error_at(p, peek(p).span, "'...' must be the last parameter");
+            }
+            break;
         } else {
             if (!expect_ident(p, &param.name)) {
                 break;
@@ -2145,11 +2404,21 @@ static OcItem *parse_fn_item(OcParser *p, bool is_pub, bool is_extern, OcStr abi
     item->as.fn_decl.ret_type = ret_type;
     item->as.fn_decl.body = body;
     item->as.fn_decl.abi = abi;
+    item->as.fn_decl.is_variadic = is_variadic;
+    if (is_variadic && !is_extern) {
+        error_at(p, name.span, "only 'extern \"C\"' declarations can take variadic arguments ('...')");
+    }
     return item;
 }
 
 static OcItem *parse_struct_item(OcParser *p, bool is_pub, bool is_extern, OcSpan start_span) {
-    expect_tok(p, OC_TOK_KW_STRUCT, "'struct'");
+    bool is_union = false;
+    if (peek(p).kind == OC_TOK_IDENT && oc_str_eq_cstr(tok_text(p, peek(p)), "union")) {
+        advance_tok(p);
+        is_union = true;
+    } else {
+        expect_tok(p, OC_TOK_KW_STRUCT, "'struct'");
+    }
     OcIdent name;
     expect_ident(p, &name);
     OcGenericParam *gparams = NULL;
@@ -2229,6 +2498,7 @@ static OcItem *parse_struct_item(OcParser *p, bool is_pub, bool is_extern, OcSpa
         &fields, &p->mod->arena, _Alignof(OcStructField), &item->as.struct_decl.field_count);
     item->as.struct_decl.methods = (OcItem **)temp_commit(
         &methods, &p->mod->arena, _Alignof(OcItem *), &item->as.struct_decl.method_count);
+    item->as.struct_decl.is_union = is_union;
     return item;
 }
 
@@ -2239,6 +2509,10 @@ static OcItem *parse_enum_item(OcParser *p, bool is_pub, OcSpan start_span) {
     OcGenericParam *gparams = NULL;
     size_t gparam_count = 0;
     parse_generic_params(p, &gparams, &gparam_count);
+    OcTypeNode *backing = NULL;
+    if (match_tok(p, OC_TOK_COLON)) {
+        backing = parse_type(p);
+    }
     expect_tok(p, OC_TOK_LBRACE, "'{'");
 
     OcTempBuf variants;
@@ -2272,10 +2546,17 @@ static OcItem *parse_enum_item(OcParser *p, bool is_pub, OcSpan start_span) {
             end_sp = prev_tok(p).span;
         }
 
+        OcExpr *value = NULL;
+        if (match_tok(p, OC_TOK_EQ)) {
+            value = parse_expr(p);
+            if (value != NULL) end_sp = value->span;
+        }
+
         OcEnumVariant v = {
             .name = vname,
             .payload_types = NULL,
             .payload_count = 0,
+            .value = value,
             .span = oc_span_merge(vname.span, end_sp)
         };
         v.payload_types = (OcTypeNode **)temp_commit(
@@ -2293,6 +2574,7 @@ static OcItem *parse_enum_item(OcParser *p, bool is_pub, OcSpan start_span) {
     item->as.enum_decl.generic_param_count = gparam_count;
     item->as.enum_decl.variants = (OcEnumVariant *)temp_commit(
         &variants, &p->mod->arena, _Alignof(OcEnumVariant), &item->as.enum_decl.variant_count);
+    item->as.enum_decl.backing_type = backing;
     return item;
 }
 
@@ -2483,10 +2765,11 @@ static OcItem *parse_top_item(OcParser *p) {
             }
             if (peek(p).kind == OC_TOK_KW_FN) {
                 item = parse_fn_item(p, is_pub, true, abi, start_sp, false);
-            } else if (peek(p).kind == OC_TOK_KW_STRUCT) {
+            } else if (peek(p).kind == OC_TOK_KW_STRUCT ||
+                       (peek(p).kind == OC_TOK_IDENT && oc_str_eq_cstr(tok_text(p, peek(p)), "union"))) {
                 item = parse_struct_item(p, is_pub, true, start_sp);
             } else {
-                error_expected(p, "'fn' or 'struct' after 'extern'");
+                error_expected(p, "'fn', 'struct' or 'union' after 'extern'");
                 synchronize_item(p);
             }
             break;
@@ -2500,7 +2783,9 @@ static OcItem *parse_top_item(OcParser *p) {
         case OC_TOK_KW_ERROR:
             item = parse_error_item(p, is_pub, start_sp);
             break;
-        case OC_TOK_KW_CONST: {
+        case OC_TOK_KW_CONST:
+        case OC_TOK_KW_VAR: {
+            bool is_var = peek(p).kind == OC_TOK_KW_VAR;
             advance_tok(p);
             OcIdent name;
             expect_ident(p, &name);
@@ -2513,7 +2798,8 @@ static OcItem *parse_top_item(OcParser *p) {
             OcExpr *val = parse_expr(p);
             OcSpan end_sp = val != NULL ? val->span : name.span;
             expect_term(p);
-            item = alloc_item(p, OC_ITEM_CONST, is_pub, oc_span_merge(start_sp, end_sp));
+            item = alloc_item(p, is_var ? OC_ITEM_VAR : OC_ITEM_CONST, is_pub,
+                              oc_span_merge(start_sp, end_sp));
             item->as.const_decl.name = name;
             item->as.const_decl.type_ann = ty;
             item->as.const_decl.value = val;
@@ -2535,6 +2821,13 @@ static OcItem *parse_top_item(OcParser *p) {
         case OC_TOK_IDENT: {
             OcStr kw = tok_text(p, peek(p));
             OcTokenKind next = peek_at(p, 1u).kind;
+            if (oc_str_eq_cstr(kw, "export") && next == OC_TOK_KW_FN) {
+                /* `export fn`: an Octopus function callable from C under its own name */
+                advance_tok(p);
+                item = parse_fn_item(p, is_pub, false, OC_STR_LIT("C"), start_sp, false);
+                if (item != NULL) item->as.fn_decl.is_export = true;
+                break;
+            }
             if (oc_str_eq_cstr(kw, "interface") && next == OC_TOK_IDENT) {
                 item = parse_interface_item(p, is_pub, start_sp);
                 break;
@@ -2588,6 +2881,7 @@ bool oc_parse_module(const OcSourceFile *source, const OcTokenList *tokens,
 
     OcTempBuf items;
     temp_init(&items, sizeof(OcItem *));
+    temp_init(&parser.lifted_fns, sizeof(OcItem *));
 
     skip_terminators(&parser);
     while (!is_eof(&parser)) {
@@ -2600,6 +2894,13 @@ bool oc_parse_module(const OcSourceFile *source, const OcTokenList *tokens,
         }
         skip_terminators(&parser);
     }
+
+    /* Function literals come after the items they appear in */
+    for (size_t i = 0; i < parser.lifted_fns.count; i++) {
+        OcItem *it = ((OcItem **)parser.lifted_fns.data)[i];
+        temp_push(&items, &it);
+    }
+    temp_free(&parser.lifted_fns);
 
     out_module->items = (OcItem **)temp_commit(
         &items, &out_module->arena, _Alignof(OcItem *), &out_module->item_count);

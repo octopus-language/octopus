@@ -90,6 +90,7 @@ add_library(oc_core STATIC
     src/sema/sema_borrow.c
     src/sema/sema_narrow.c
     src/sema/sema_safety.c
+    src/sema/sema_builtin.c
     src/sema/sema_const.c
     src/sema/sema_call.c
     src/sema/sema_expr.c
@@ -101,6 +102,7 @@ add_library(oc_core STATIC
     src/ir/ir_verify.c
     src/ir/ir_lower.c
     src/ir/ir_opt.c
+    src/ir/ir_static.c
     src/backend/target.c
     src/backend/regalloc.c
     src/backend/x64_mach.c
@@ -148,6 +150,8 @@ if(BUILD_TESTING)
         tests/test_generics.c
         tests/test_ownership.c
         tests/test_interfaces.c
+        tests/test_systems.c
+        tests/test_std.c
     )
     target_link_libraries(oc_tests PRIVATE oc_core oc_warnings)
     oc_reserve_stack(oc_tests)

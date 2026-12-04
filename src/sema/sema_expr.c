@@ -21,11 +21,24 @@ void oc_sema_record_expr_result(OcSemaCtx *ctx, const OcExpr *expr, const OcExpr
     }
     if (info->is_const && info->const_val.kind != OC_CONST_NONE) {
         r->is_folded = true;
+        r->const_val = info->const_val;
     }
 }
 
 
 /* --- Core Expression Checking --- */
+
+/* A top-level constant that is not a folded scalar lives in read-only static data: it is an
+ * immutable place, so `&TABLE` and slices of it are valid everywhere (they don't dangle) */
+static void mark_data_const_place(OcSymbol *sym, OcExprInfo *info) {
+    if (sym->const_val.kind != OC_CONST_NONE || sym->item_decl == NULL ||
+        sym->item_decl->kind != OC_ITEM_CONST || sym->type == NULL || oc_type_is_error(sym->type)) {
+        return;
+    }
+    info->is_lvalue = true;
+    info->is_mut_lvalue = false;
+    info->lvalue_root = sym;
+}
 
 static OcExprInfo check_field_expr(OcSemaCtx *ctx, const OcExpr *expr) {
     OcTypeTable *tt = &ctx->env->res->types;
@@ -63,6 +76,12 @@ static OcExprInfo check_field_expr(OcSemaCtx *ctx, const OcExpr *expr) {
         if (msym->kind == OC_SYM_CONST && msym->const_val.kind != OC_CONST_NONE) {
             res.is_const = true;
             res.const_val = msym->const_val;
+        }
+        if (msym->kind == OC_SYM_CONST) mark_data_const_place(msym, &res);
+        if (msym->kind == OC_SYM_VAR) {
+            res.is_lvalue = true;
+            res.is_mut_lvalue = true;
+            res.lvalue_root = msym;
         }
         return res;
     }
@@ -187,6 +206,11 @@ static OcExprInfo check_field_expr(OcSemaCtx *ctx, const OcExpr *expr) {
                       "field '" OC_STR_FMT "' of struct '" OC_STR_FMT "' is private to its module",
                       OC_STR_ARG(field.name), OC_STR_ARG(si->name));
         oc_sema_note(ctx, finfo->span, "declared here without 'pub'");
+    }
+
+    if (si->is_union && ctx->fn.union_write_target != expr) {
+        /* Which field a union holds is not tracked: reading one reinterprets its bytes */
+        oc_sema_record_unsafe_op(ctx, OC_UNSAFE_OP_UNION_READ, expr->span, "reading a union field");
     }
 
     OcExprRes *fr = oc_sema_expr_res_mut(ctx->env->res, expr);
@@ -681,6 +705,8 @@ static OcExprInfo check_cast_expr(OcSemaCtx *ctx, const OcExpr *expr) {
         valid = true;
     } else if (src->kind == OC_TY_ENUM && !src->as.enum_info->has_payloads && oc_type_is_int(dst)) {
         valid = true;
+    } else if (src->kind == OC_TY_ERROR_SET && dst->kind == OC_TY_ANY_ERROR) {
+        valid = true;
     } else if (oc_type_is_pointer_like(src) && oc_type_is_pointer_like(dst)) {
         /* Safe pointer casts: *mut T -> *T, [*]mut T -> [*]T, *T -> [*]T, *mut T -> [*]mut T */
         bool same_elem = oc_type_eq(src->as.ptr.elem, dst->as.ptr.elem);
@@ -858,6 +884,11 @@ OcExprInfo oc_sema_check_expr_impl(OcSemaCtx *ctx, const OcExpr *expr, OcType *e
                     oc_sema_error(ctx, expr->span, "use of undeclared identifier '" OC_STR_FMT "'",
                                   OC_STR_ARG(expr->as.ident.name));
                 }
+                if (oc_str_starts_with(ctx->fn.name, OC_STR_LIT("__oc_fnlit_"))) {
+                    oc_sema_note(ctx, expr->span,
+                                 "a function literal cannot capture the enclosing function's locals; "
+                                 "pass the value as a parameter");
+                }
                 info.type = tt->ty_error;
                 break;
             }
@@ -880,6 +911,7 @@ OcExprInfo oc_sema_check_expr_impl(OcSemaCtx *ctx, const OcExpr *expr, OcType *e
             } else if (sym->kind == OC_SYM_CONST) {
                 info.is_const = (sym->const_val.kind != OC_CONST_NONE);
                 info.const_val = sym->const_val;
+                mark_data_const_place(sym, &info);
             }
             break;
         }
@@ -1310,19 +1342,62 @@ OcExprInfo oc_sema_check_expr_impl(OcSemaCtx *ctx, const OcExpr *expr, OcType *e
             break;
         }
 
+        case OC_EXPR_TUPLE: {
+            size_t count = expr->as.array_lit.elem_count;
+            const OcStructInfo *exp_tup = (expected != NULL && expected->kind == OC_TY_STRUCT &&
+                                           expected->as.struct_info->is_tuple &&
+                                           expected->as.struct_info->field_count == count)
+                ? expected->as.struct_info : NULL;
+            OcType **elems = (OcType **)malloc((count > 0 ? count : 1u) * sizeof(OcType *));
+            OC_ASSERT(elems != NULL);
+            bool bad = false;
+            for (size_t i = 0; i < count; i++) {
+                const OcExpr *e = expr->as.array_lit.elems[i];
+                OcType *want = exp_tup != NULL ? exp_tup->fields[i].type : NULL;
+                OcExprInfo ei = oc_sema_check_expr_rvalue(ctx, e, want);
+                if (want != NULL) {
+                    (void)oc_sema_check_coerce(ctx, e, &ei, want, "tuple element");
+                    elems[i] = want;
+                } else {
+                    elems[i] = oc_sema_default_type(ctx, ei.type);
+                    if (elems[i]->kind == OC_TY_NULL) {
+                        oc_sema_error(ctx, e->span, "cannot infer the type of 'null' in a tuple; annotate the tuple type");
+                        bad = true;
+                    } else if (ei.type->kind == OC_TY_UNTYPED_INT || ei.type->kind == OC_TY_UNTYPED_FLOAT) {
+                        (void)oc_sema_check_coerce(ctx, e, &ei, elems[i], "tuple element");
+                    }
+                }
+                if (oc_type_is_error(elems[i])) bad = true;
+                else if (elems[i]->kind == OC_TY_VOID || elems[i]->kind == OC_TY_NORETURN) {
+                    oc_sema_error(ctx, e->span, "a tuple element cannot have type '%s'",
+                                  oc_type_to_cstr(&ctx->env->res->arena, elems[i]));
+                    bad = true;
+                }
+            }
+            info.type = bad ? tt->ty_error : oc_sema_tuple_type(ctx, elems, count);
+            free(elems);
+            break;
+        }
+
         case OC_EXPR_ARRAY_LIT: {
             size_t count = expr->as.array_lit.elem_count;
             OcType *elem_exp = NULL;
-            if (expected != NULL) {
-                if (expected->kind == OC_TY_ARRAY) elem_exp = expected->as.array.elem;
-                else if (expected->kind == OC_TY_SLICE) elem_exp = expected->as.ptr.elem;
+            OcType *eff_exp = expected;
+            if (eff_exp != NULL && eff_exp->kind == OC_TY_OPTIONAL) {
+                eff_exp = eff_exp->as.optional.inner;
+            } else if (eff_exp != NULL && eff_exp->kind == OC_TY_ERROR_UNION) {
+                eff_exp = eff_exp->as.error_union.ok_type;
+            }
+            if (eff_exp != NULL) {
+                if (eff_exp->kind == OC_TY_ARRAY) elem_exp = eff_exp->as.array.elem;
+                else if (eff_exp->kind == OC_TY_SLICE) elem_exp = eff_exp->as.ptr.elem;
             }
             if (count == 0) {
                 if (elem_exp == NULL) {
                     oc_sema_error(ctx, expr->span, "cannot infer element type of empty array literal");
                     info.type = tt->ty_error;
-                } else if (expected->kind == OC_TY_SLICE) {
-                    info.type = expected; /* `[]` as a slice: empty, pointing at no storage */
+                } else if (eff_exp->kind == OC_TY_SLICE) {
+                    info.type = eff_exp; /* `[]` as a slice: empty, pointing at no storage */
                 } else {
                     info.type = oc_type_array(tt, elem_exp, 0u);
                 }
@@ -1412,7 +1487,12 @@ OcExprInfo oc_sema_check_expr_impl(OcSemaCtx *ctx, const OcExpr *expr, OcType *e
                 oc_sema_check_coerce(ctx, fi->value, &vi, ftype, "struct field initializer");
             }
 
-            for (size_t f = 0; f < si->field_count; f++) {
+            if (si->is_union && expr->as.struct_lit.field_count != 1) {
+                oc_sema_error(ctx, expr->span,
+                              "a literal of union '" OC_STR_FMT "' sets exactly one field, not %zu",
+                              OC_STR_ARG(si->name), expr->as.struct_lit.field_count);
+            }
+            for (size_t f = 0; f < si->field_count && !si->is_union; f++) {
                 if (!seen[f] && si->fields[f].default_value == NULL) {
                     oc_sema_error(ctx, expr->span,
                                   "missing field '" OC_STR_FMT "' in initializer for struct '" OC_STR_FMT "'",
@@ -1558,11 +1638,23 @@ OcExprInfo oc_sema_check_expr_impl(OcSemaCtx *ctx, const OcExpr *expr, OcType *e
         }
 
         case OC_EXPR_BUILTIN: {
+            if (oc_sema_check_runtime_builtin(ctx, expr, expected, &info)) break;
             if (oc_str_eq_cstr(expr->as.builtin.name.name, "panic")) {
                 if (expr->as.builtin.type_arg != NULL || expr->as.builtin.arg_count != 1u) {
                     oc_sema_error(ctx, expr->span, "'@panic' takes one argument: the message");
                 } else {
-                    (void)oc_sema_check_panic_message(ctx, expr->as.builtin.args[0]);
+                    /* A constant message is part of the program image; any other `str` is
+                     * written out at run time (`@panic(@error_name(e))`) */
+                    const OcExpr *msg = expr->as.builtin.args[0];
+                    OcExprInfo mi = oc_sema_check_expr_rvalue(ctx, msg, tt->ty_str);
+                    if (!oc_type_is_error(mi.type)) {
+                        oc_sema_check_coerce(ctx, msg, &mi, tt->ty_str, "panic message");
+                        if (mi.is_const && mi.const_val.kind == OC_CONST_STR) {
+                            OcExprRes *mr = oc_sema_expr_res_mut(ctx->env->res, msg);
+                            mr->const_str = mi.const_val.str_val;
+                            mr->has_const_str = true;
+                        }
+                    }
                 }
                 info.type = tt->ty_noreturn;
                 ctx->fn.narrow.terminated = true;

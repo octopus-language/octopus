@@ -83,13 +83,18 @@ static void bb_patch_i32(ByteBuf *b, size_t off, int32_t v) {
 
 typedef enum {
     SEC_NONE = 0,
-    SEC_TEXT = 1,
-    SEC_RODATA = 2
+    SEC_TEXT,
+    SEC_RODATA,
+    SEC_RELRO,   /* read-only data holding addresses */
+    SEC_DATA,
+    SEC_BSS,
+    SEC_COUNT
 } AsmSection;
 
 typedef enum {
     REL_PC32 = 0,  /* RIP-relative data or label reference */
-    REL_PLT32 = 1  /* Direct CALL / JMP to external/global symbol */
+    REL_PLT32 = 1, /* Direct CALL / JMP to external/global symbol */
+    REL_ABS64 = 2  /* 8-byte absolute address in a data section */
 } AsmRelKind;
 
 typedef struct {
@@ -115,6 +120,9 @@ typedef struct {
 typedef struct {
     ByteBuf text;
     ByteBuf rodata;
+    ByteBuf relro;
+    ByteBuf data;
+    uint64_t bss_len;
     AsmSection cur_sec;
 
     ObjSym *syms;
@@ -127,6 +135,20 @@ typedef struct {
     OcDiagEngine *diag;
     bool had_error;
 } ObjState;
+
+/* The byte buffer of an initialized section (BSS has none) */
+static ByteBuf *sec_buf(ObjState *st, AsmSection sec) {
+    switch (sec) {
+        case SEC_RODATA: return &st->rodata;
+        case SEC_RELRO:  return &st->relro;
+        case SEC_DATA:   return &st->data;
+        default:         return &st->text;
+    }
+}
+
+static uint64_t sec_len(ObjState *st, AsmSection sec) {
+    return sec == SEC_BSS ? st->bss_len : (uint64_t)sec_buf(st, sec)->len;
+}
 
 static void add_fixup(ObjState *st, AsmSection sec, uint32_t patch_off,
                       size_t sym_idx, AsmRelKind kind, int32_t addend) {
@@ -331,10 +353,18 @@ static bool encode_mach_inst(ObjState *st, const OcMachInst *inst) {
         case OC_M_SECTION_RODATA:
             st->cur_sec = SEC_RODATA;
             return true;
+        case OC_M_SECTION_RELRO:
+            st->cur_sec = SEC_RELRO;
+            return true;
+        case OC_M_SECTION_DATA:
+            st->cur_sec = SEC_DATA;
+            return true;
+        case OC_M_SECTION_BSS:
+            st->cur_sec = SEC_BSS;
+            return true;
         case OC_M_GLOBL:
             OC_ASSERT(inst->sym_id < st->sym_count);
             st->syms[inst->sym_id].is_global = true;
-            st->syms[inst->sym_id].is_func = true;
             return true;
         case OC_M_EXTERN:
             OC_ASSERT(inst->sym_id < st->sym_count);
@@ -348,30 +378,49 @@ static bool encode_mach_inst(ObjState *st, const OcMachInst *inst) {
             OC_ASSERT(inst->sym_id < st->sym_count);
             st->syms[inst->sym_id].defined = true;
             st->syms[inst->sym_id].section = st->cur_sec;
-            st->syms[inst->sym_id].offset = (uint32_t)(st->cur_sec == SEC_RODATA
-                                                       ? st->rodata.len
-                                                       : st->text.len);
+            st->syms[inst->sym_id].offset = (uint32_t)sec_len(st, st->cur_sec);
+            if (st->cur_sec == SEC_TEXT) st->syms[inst->sym_id].is_func = true;
             return true;
         case OC_M_BALIGN:
             if (inst->aux_u32 > 1u) {
-                ByteBuf *sec = (st->cur_sec == SEC_RODATA) ? &st->rodata : &st->text;
+                if (st->cur_sec == SEC_BSS) {
+                    uint64_t rem = st->bss_len % (uint64_t)inst->aux_u32;
+                    if (rem != 0u) st->bss_len += (uint64_t)inst->aux_u32 - rem;
+                    return true;
+                }
+                ByteBuf *sec = sec_buf(st, st->cur_sec);
                 size_t rem = sec->len % (size_t)inst->aux_u32;
-                if (rem != 0u) bb_zeros(sec, (size_t)inst->aux_u32 - rem);
+                if (rem != 0u) {
+                    bb_zeros(sec, (size_t)inst->aux_u32 - rem);
+                }
             }
             return true;
-        case OC_M_DATA_BYTES: {
-            ByteBuf *sec = (st->cur_sec == SEC_RODATA) ? &st->rodata : &st->text;
-            bb_bytes(sec, inst->data_ptr, inst->data_len);
+        case OC_M_DATA_ZERO:
+            if (st->cur_sec == SEC_BSS) {
+                st->bss_len += inst->aux_u64;
+            } else {
+                bb_zeros(sec_buf(st, st->cur_sec), (size_t)inst->aux_u64);
+            }
             return true;
-        }
-        case OC_M_DATA_U32: {
-            ByteBuf *sec = (st->cur_sec == SEC_RODATA) ? &st->rodata : &st->text;
-            bb_u32(sec, inst->aux_u32);
+        case OC_M_DATA_BYTES:
+            if (st->cur_sec == SEC_BSS) return false;
+            bb_bytes(sec_buf(st, st->cur_sec), inst->data_ptr, inst->data_len);
             return true;
-        }
-        case OC_M_DATA_U64: {
-            ByteBuf *sec = (st->cur_sec == SEC_RODATA) ? &st->rodata : &st->text;
-            bb_u64(sec, inst->aux_u64);
+        case OC_M_DATA_U32:
+            if (st->cur_sec == SEC_BSS) return false;
+            bb_u32(sec_buf(st, st->cur_sec), inst->aux_u32);
+            return true;
+        case OC_M_DATA_U64:
+            if (st->cur_sec == SEC_BSS) return false;
+            bb_u64(sec_buf(st, st->cur_sec), inst->aux_u64);
+            return true;
+        case OC_M_DATA_ADDR64: {
+            if (st->cur_sec == SEC_BSS || st->cur_sec == SEC_TEXT) return false;
+            OC_ASSERT(inst->sym_id < st->sym_count);
+            ByteBuf *sec = sec_buf(st, st->cur_sec);
+            uint32_t patch = (uint32_t)sec->len;
+            bb_u64(sec, 0u);
+            add_fixup(st, st->cur_sec, patch, (size_t)inst->sym_id, REL_ABS64, (int32_t)(int64_t)inst->aux_u64);
             return true;
         }
         case OC_M_DEBUG_FILE:
@@ -780,6 +829,71 @@ static bool encode_mach_inst(ObjState *st, const OcMachInst *inst) {
 }
 
 /* =========================================================================
+ * Fixup Resolution (shared by both writers)
+ * ========================================================================= */
+
+/* A relocation left for the linker: `off` in section `sec` refers to symbol `sym` */
+typedef struct {
+    AsmSection sec;
+    uint32_t off;
+    size_t sym;
+    AsmRelKind kind;
+    int32_t addend;
+} ObjReloc;
+
+typedef struct {
+    ObjReloc *items;
+    size_t count;
+    size_t cap;
+} ObjRelocList;
+
+static void reloc_push(ObjRelocList *l, ObjReloc r) {
+    if (l->count >= l->cap) {
+        size_t nc = l->cap == 0 ? 32u : l->cap * 2u;
+        ObjReloc *next = (ObjReloc *)realloc(l->items, nc * sizeof(ObjReloc));
+        OC_ASSERT(next != NULL);
+        l->items = next;
+        l->cap = nc;
+    }
+    l->items[l->count++] = r;
+}
+
+/* Patches text references that resolve within .text (local labels and direct calls to functions
+ * of this object) and collects the rest as relocations */
+static void resolve_fixups(ObjState *st, ObjRelocList *out) {
+    for (size_t i = 0; i < st->fixup_count; i++) {
+        const ObjFixup *fx = &st->fixups[i];
+        ObjSym *sym = &st->syms[fx->sym_idx];
+        if (fx->section == SEC_TEXT && fx->kind != REL_ABS64 && sym->defined &&
+            sym->section == SEC_TEXT && (!sym->is_global || fx->kind == REL_PLT32)) {
+            int32_t rel = (int32_t)sym->offset - (int32_t)(fx->patch_off + 4u) + fx->addend;
+            bb_patch_i32(&st->text, fx->patch_off, rel);
+            continue;
+        }
+        sym->used_in_reloc = true;
+        reloc_push(out, (ObjReloc){
+            .sec = fx->section, .off = fx->patch_off, .sym = fx->sym_idx,
+            .kind = fx->kind, .addend = fx->addend
+        });
+    }
+}
+
+/* Whether a section must be written: it has bytes or a symbol defined in it */
+static void sections_present(const ObjState *st, bool present[SEC_COUNT]) {
+    for (int k = 0; k < SEC_COUNT; k++) present[k] = false;
+    present[SEC_TEXT] = true;
+    present[SEC_RODATA] = st->rodata.len > 0u;
+    present[SEC_RELRO] = st->relro.len > 0u;
+    present[SEC_DATA] = st->data.len > 0u;
+    present[SEC_BSS] = st->bss_len > 0u;
+    for (size_t i = 0; i < st->sym_count; i++) {
+        if (st->syms[i].defined && st->syms[i].section > SEC_NONE && st->syms[i].section < SEC_COUNT) {
+            present[st->syms[i].section] = true;
+        }
+    }
+}
+
+/* =========================================================================
  * Native PE/COFF x86-64 Writer (.obj for Win64)
  * ========================================================================= */
 
@@ -797,55 +911,50 @@ static void coff_write_sym_name(ByteBuf *out, ByteBuf *strtab, const char *name)
 }
 
 static bool write_coff_x64(ObjState *st, const char *obj_path) {
-    typedef struct { uint32_t va; uint32_t sym; uint16_t type; } CoffReloc;
-    CoffReloc *relocs = NULL;
-    size_t reloc_count = 0, reloc_cap = 0;
+    ObjRelocList rl = { NULL, 0, 0 };
+    resolve_fixups(st, &rl);
 
-    for (size_t i = 0; i < st->fixup_count; i++) {
-        const ObjFixup *fx = &st->fixups[i];
-        ObjSym *sym = &st->syms[fx->sym_idx];
-
-        if (sym->defined && sym->section == SEC_TEXT && !sym->is_global) {
-            int32_t rel = (int32_t)sym->offset - (int32_t)(fx->patch_off + 4u) + fx->addend;
-            bb_patch_i32(&st->text, fx->patch_off, rel);
-            continue;
+    /* COFF keeps implicit addends in the patched field */
+    for (size_t i = 0; i < rl.count; i++) {
+        const ObjReloc *r = &rl.items[i];
+        if (r->kind == REL_ABS64) {
+            ByteBuf *b = sec_buf(st, r->sec);
+            int64_t a = (int64_t)r->addend;
+            for (uint32_t k = 0; k < 8u; k++) {
+                b->data[r->off + k] = (uint8_t)(((uint64_t)a >> (8u * k)) & 0xFFu);
+            }
+        } else if (r->addend != 0) {
+            bb_patch_i32(sec_buf(st, r->sec), r->off, r->addend);
         }
-        if (sym->defined && sym->section == SEC_TEXT && fx->kind == REL_PLT32) {
-            int32_t rel = (int32_t)sym->offset - (int32_t)(fx->patch_off + 4u) + fx->addend;
-            bb_patch_i32(&st->text, fx->patch_off, rel);
-            continue;
-        }
-
-        sym->used_in_reloc = true;
-        if (fx->addend != 0) {
-            bb_patch_i32(&st->text, fx->patch_off, fx->addend);
-        }
-        if (reloc_count >= reloc_cap) {
-            reloc_cap = reloc_cap == 0 ? 32u : reloc_cap * 2u;
-            relocs = (CoffReloc *)realloc(relocs, reloc_cap * sizeof(CoffReloc));
-            OC_ASSERT(relocs != NULL);
-        }
-        relocs[reloc_count++] = (CoffReloc){
-            .va = fx->patch_off,
-            .sym = (uint32_t)fx->sym_idx,
-            .type = 0x0004u /* IMAGE_REL_AMD64_REL32 */
-        };
     }
 
-    bool has_rodata = (st->rodata.len > 0);
-    uint16_t num_sections = has_rodata ? 2u : 1u;
+    static const char *const NAMES[SEC_COUNT] = { "", ".text", ".rdata", ".rdata", ".data", ".bss" };
+    static const uint32_t FLAGS[SEC_COUNT] = {
+        0u,
+        0x60500020u, /* CODE | EXECUTE | READ | ALIGN_16 */
+        0x40500040u, /* INITIALIZED_DATA | READ | ALIGN_16 */
+        0x40500040u,
+        0xC0500040u, /* INITIALIZED_DATA | READ | WRITE | ALIGN_16 */
+        0xC0500080u  /* UNINITIALIZED_DATA | READ | WRITE | ALIGN_16 */
+    };
+    bool present[SEC_COUNT];
+    sections_present(st, present);
+    uint16_t sec_num[SEC_COUNT] = { 0 };
+    uint16_t num_sections = 0;
+    for (int k = SEC_TEXT; k < SEC_COUNT; k++) {
+        if (present[k]) sec_num[k] = ++num_sections;
+    }
 
     ByteBuf symtab, strtab;
     bb_init(&symtab);
     bb_init(&strtab);
     uint32_t num_syms = 0;
 
-    coff_write_sym_name(&symtab, &strtab, ".text");
-    bb_u32(&symtab, 0u); bb_u16(&symtab, 1u); bb_u16(&symtab, 0u); bb_u8(&symtab, 3u); bb_u8(&symtab, 0u);
-    num_syms++;
-    if (has_rodata) {
-        coff_write_sym_name(&symtab, &strtab, ".rdata");
-        bb_u32(&symtab, 0u); bb_u16(&symtab, 2u); bb_u16(&symtab, 0u); bb_u8(&symtab, 3u); bb_u8(&symtab, 0u);
+    for (int k = SEC_TEXT; k < SEC_COUNT; k++) {
+        if (!present[k]) continue;
+        coff_write_sym_name(&symtab, &strtab, NAMES[k]);
+        bb_u32(&symtab, 0u); bb_u16(&symtab, sec_num[k]); bb_u16(&symtab, 0u);
+        bb_u8(&symtab, 3u); bb_u8(&symtab, 0u);
         num_syms++;
     }
 
@@ -855,30 +964,37 @@ static bool write_coff_x64(ObjState *st, const char *obj_path) {
         s->obj_sym_idx = num_syms++;
         coff_write_sym_name(&symtab, &strtab, s->name);
         uint32_t val = s->defined ? s->offset : 0u;
-        uint16_t sec_num = 0u;
-        if (s->defined) sec_num = (s->section == SEC_RODATA) ? 2u : 1u;
+        uint16_t sn = s->defined ? sec_num[s->section] : 0u;
         uint16_t sym_type = s->is_func ? 0x0020u : 0u;
         uint8_t sclass = (s->is_global || !s->defined) ? 2u : 3u;
         bb_u32(&symtab, val);
-        bb_u16(&symtab, sec_num);
+        bb_u16(&symtab, sn);
         bb_u16(&symtab, sym_type);
         bb_u8(&symtab, sclass);
         bb_u8(&symtab, 0u);
     }
 
-    for (size_t i = 0; i < reloc_count; i++) {
-        relocs[i].sym = st->syms[relocs[i].sym].obj_sym_idx;
-    }
-
-    bool reloc_ovfl = (reloc_count >= 0xFFFFu);
-    size_t stored_relocs = reloc_ovfl ? (reloc_count + 1u) : reloc_count;
+    /* File layout: header, section headers, raw data of each section, relocations of each */
     uint32_t hdr_size = 20u + (uint32_t)num_sections * 40u;
-    uint32_t text_off = hdr_size;
-    uint32_t text_sz = (uint32_t)st->text.len;
-    uint32_t rodata_off = text_off + text_sz;
-    uint32_t rodata_sz = (uint32_t)st->rodata.len;
-    uint32_t reloc_off = rodata_off + rodata_sz;
-    uint32_t symtab_off = reloc_off + (uint32_t)(stored_relocs * 10u);
+    uint32_t raw_off[SEC_COUNT] = { 0 };
+    uint32_t raw_size[SEC_COUNT] = { 0 };
+    uint32_t cursor = hdr_size;
+    for (int k = SEC_TEXT; k < SEC_COUNT; k++) {
+        if (!present[k] || k == SEC_BSS) continue;
+        raw_size[k] = (uint32_t)sec_buf(st, (AsmSection)k)->len;
+        raw_off[k] = raw_size[k] > 0u ? cursor : 0u;
+        cursor += raw_size[k];
+    }
+    size_t rel_count[SEC_COUNT] = { 0 };
+    for (size_t i = 0; i < rl.count; i++) rel_count[rl.items[i].sec]++;
+    uint32_t rel_off[SEC_COUNT] = { 0 };
+    for (int k = SEC_TEXT; k < SEC_COUNT; k++) {
+        if (rel_count[k] == 0u) continue;
+        rel_off[k] = cursor;
+        size_t stored = rel_count[k] >= 0xFFFFu ? rel_count[k] + 1u : rel_count[k];
+        cursor += (uint32_t)(stored * 10u);
+    }
+    uint32_t symtab_off = cursor;
 
     ByteBuf out;
     bb_init(&out);
@@ -892,46 +1008,43 @@ static bool write_coff_x64(ObjState *st, const char *obj_path) {
     bb_u16(&out, 0u);
     bb_u16(&out, 0u);
 
-    /* Section 1: .text */
-    bb_bytes(&out, ".text\0\0\0", 8u);
-    bb_u32(&out, 0u);
-    bb_u32(&out, 0u);
-    bb_u32(&out, text_sz);
-    bb_u32(&out, text_sz > 0 ? text_off : 0u);
-    bb_u32(&out, reloc_count > 0 ? reloc_off : 0u);
-    bb_u32(&out, 0u);
-    bb_u16(&out, reloc_ovfl ? 0xFFFFu : (uint16_t)reloc_count);
-    bb_u16(&out, 0u);
-    bb_u32(&out, 0x60500020u | (reloc_ovfl ? 0x01000000u : 0u));
-
-    /* Section 2: .rdata */
-    if (has_rodata) {
-        bb_bytes(&out, ".rdata\0\0", 8u);
+    for (int k = SEC_TEXT; k < SEC_COUNT; k++) {
+        if (!present[k]) continue;
+        char name8[8] = { 0 };
+        memcpy(name8, NAMES[k], strlen(NAMES[k]));
+        bool ovfl = rel_count[k] >= 0xFFFFu;
+        bb_bytes(&out, name8, 8u);
         bb_u32(&out, 0u);
         bb_u32(&out, 0u);
-        bb_u32(&out, rodata_sz);
-        bb_u32(&out, rodata_off);
+        bb_u32(&out, k == SEC_BSS ? (uint32_t)st->bss_len : raw_size[k]);
+        bb_u32(&out, raw_off[k]);
+        bb_u32(&out, rel_off[k]);
         bb_u32(&out, 0u);
-        bb_u32(&out, 0u);
+        bb_u16(&out, ovfl ? 0xFFFFu : (uint16_t)rel_count[k]);
         bb_u16(&out, 0u);
-        bb_u16(&out, 0u);
-        bb_u32(&out, 0x40400040u);
+        bb_u32(&out, FLAGS[k] | (ovfl ? 0x01000000u : 0u));
     }
 
-    bb_bytes(&out, st->text.data, st->text.len);
-    if (has_rodata) {
-        bb_bytes(&out, st->rodata.data, st->rodata.len);
+    for (int k = SEC_TEXT; k < SEC_COUNT; k++) {
+        if (!present[k] || k == SEC_BSS) continue;
+        const ByteBuf *b = sec_buf(st, (AsmSection)k);
+        bb_bytes(&out, b->data, b->len);
     }
 
-    if (reloc_ovfl) {
-        bb_u32(&out, (uint32_t)stored_relocs);
-        bb_u32(&out, 0u);
-        bb_u16(&out, 0u);
-    }
-    for (size_t i = 0; i < reloc_count; i++) {
-        bb_u32(&out, relocs[i].va);
-        bb_u32(&out, relocs[i].sym);
-        bb_u16(&out, relocs[i].type);
+    for (int k = SEC_TEXT; k < SEC_COUNT; k++) {
+        if (rel_count[k] == 0u) continue;
+        if (rel_count[k] >= 0xFFFFu) {
+            bb_u32(&out, (uint32_t)(rel_count[k] + 1u));
+            bb_u32(&out, 0u);
+            bb_u16(&out, 0u);
+        }
+        for (size_t i = 0; i < rl.count; i++) {
+            const ObjReloc *r = &rl.items[i];
+            if ((int)r->sec != k) continue;
+            bb_u32(&out, r->off);
+            bb_u32(&out, st->syms[r->sym].obj_sym_idx);
+            bb_u16(&out, r->kind == REL_ABS64 ? 0x0001u /* ADDR64 */ : 0x0004u /* REL32 */);
+        }
     }
 
     bb_bytes(&out, symtab.data, symtab.len);
@@ -947,7 +1060,7 @@ static bool write_coff_x64(ObjState *st, const char *obj_path) {
                        "failed writing COFF object file '%s'", obj_path);
     }
 
-    free(relocs);
+    free(rl.items);
     bb_free(&symtab);
     bb_free(&strtab);
     bb_free(&out);
@@ -989,63 +1102,65 @@ static void elf_emit_sym(ByteBuf *out, uint32_t name, uint8_t bind, uint8_t type
     bb_u64(out, size);
 }
 
+/* Section header indices: the five content sections keep their AsmSection number */
+enum {
+    ELF_SH_NULL = 0,
+    ELF_SH_TEXT = SEC_TEXT,
+    ELF_SH_RODATA = SEC_RODATA,
+    ELF_SH_RELRO = SEC_RELRO,
+    ELF_SH_DATA = SEC_DATA,
+    ELF_SH_BSS = SEC_BSS,
+    ELF_SH_RELA_TEXT,
+    ELF_SH_RELA_RELRO,
+    ELF_SH_RELA_DATA,
+    ELF_SH_SYMTAB,
+    ELF_SH_STRTAB,
+    ELF_SH_SHSTRTAB,
+    ELF_SH_GNUSTACK,
+    ELF_SH_COUNT
+};
+
 static bool write_elf64_x64(ObjState *st, const char *obj_path) {
-    typedef struct { uint64_t off; size_t sym; uint32_t type; int64_t addend; } ElfRel;
-    ElfRel *rels = NULL;
-    size_t rel_count = 0, rel_cap = 0;
+    ObjRelocList rl = { NULL, 0, 0 };
+    resolve_fixups(st, &rl);
 
-    for (size_t i = 0; i < st->fixup_count; i++) {
-        const ObjFixup *fx = &st->fixups[i];
-        ObjSym *sym = &st->syms[fx->sym_idx];
-
-        if (sym->defined && sym->section == SEC_TEXT && (!sym->is_global || fx->kind == REL_PLT32)) {
-            int32_t rel = (int32_t)sym->offset - (int32_t)(fx->patch_off + 4u) + fx->addend;
-            bb_patch_i32(&st->text, fx->patch_off, rel);
-            continue;
-        }
-        sym->used_in_reloc = true;
-        if (rel_count >= rel_cap) {
-            rel_cap = rel_cap == 0 ? 32u : rel_cap * 2u;
-            rels = (ElfRel *)realloc(rels, rel_cap * sizeof(ElfRel));
-            OC_ASSERT(rels != NULL);
-        }
-        rels[rel_count++] = (ElfRel){
-            .off = fx->patch_off,
-            .sym = fx->sym_idx,
-            .type = (fx->kind == REL_PLT32) ? 4u : 2u,
-            .addend = (int64_t)fx->addend - 4
-        };
-    }
-
-    ByteBuf shstrtab, strtab, symtab, rela;
+    ByteBuf shstrtab, strtab, symtab;
+    ByteBuf rela[SEC_COUNT];
     bb_init(&shstrtab);
     bb_init(&strtab);
     bb_init(&symtab);
-    bb_init(&rela);
+    for (int k = 0; k < SEC_COUNT; k++) bb_init(&rela[k]);
 
     bb_u8(&shstrtab, 0u);
     bb_u8(&strtab, 0u);
 
     uint32_t sh_text = elf_str_add(&shstrtab, ".text");
     uint32_t sh_rodata = elf_str_add(&shstrtab, ".rodata");
-    uint32_t sh_rela = elf_str_add(&shstrtab, ".rela.text");
+    uint32_t sh_relro = elf_str_add(&shstrtab, ".data.rel.ro");
+    uint32_t sh_data = elf_str_add(&shstrtab, ".data");
+    uint32_t sh_bss = elf_str_add(&shstrtab, ".bss");
+    uint32_t sh_rela_text = elf_str_add(&shstrtab, ".rela.text");
+    uint32_t sh_rela_relro = elf_str_add(&shstrtab, ".rela.data.rel.ro");
+    uint32_t sh_rela_data = elf_str_add(&shstrtab, ".rela.data");
     uint32_t sh_symtab = elf_str_add(&shstrtab, ".symtab");
     uint32_t sh_strtab = elf_str_add(&shstrtab, ".strtab");
     uint32_t sh_shstrtab = elf_str_add(&shstrtab, ".shstrtab");
     uint32_t sh_gnustack = elf_str_add(&shstrtab, ".note.GNU-stack");
 
+    /* Null symbol, then one section symbol per content section */
     uint32_t sym_idx = 0;
     elf_emit_sym(&symtab, 0u, 0u, 0u, 0u, 0u, 0u); sym_idx++;
-    elf_emit_sym(&symtab, 0u, 0u, 3u, 1u, 0u, 0u); sym_idx++;
-    elf_emit_sym(&symtab, 0u, 0u, 3u, 2u, 0u, 0u); sym_idx++;
+    for (int k = SEC_TEXT; k < SEC_COUNT; k++) {
+        elf_emit_sym(&symtab, 0u, 0u, 3u, (uint16_t)k, 0u, 0u); sym_idx++;
+    }
 
     for (size_t i = 0; i < st->sym_count; i++) {
         ObjSym *s = &st->syms[i];
         if (!s->defined || s->is_global || !s->used_in_reloc) continue;
         s->obj_sym_idx = sym_idx++;
         uint32_t noff = elf_str_add(&strtab, s->name);
-        uint16_t shndx = (s->section == SEC_RODATA) ? 2u : 1u;
-        elf_emit_sym(&symtab, noff, 0u, 0u, shndx, s->offset, 0u);
+        uint8_t stype = (uint8_t)(s->section == SEC_TEXT ? 0u : 1u); /* NOTYPE / OBJECT */
+        elf_emit_sym(&symtab, noff, 0u, stype, (uint16_t)s->section, s->offset, 0u);
     }
 
     uint32_t first_global = sym_idx;
@@ -1056,33 +1171,42 @@ static bool write_elf64_x64(ObjState *st, const char *obj_path) {
         if (!s->is_global && !s->used_in_reloc) continue;
         s->obj_sym_idx = sym_idx++;
         uint32_t noff = elf_str_add(&strtab, s->name);
-        uint16_t shndx = s->defined ? (s->section == SEC_RODATA ? 2u : 1u) : 0u;
-        uint8_t stype = s->is_func ? 2u : 0u;
+        uint16_t shndx = s->defined ? (uint16_t)s->section : 0u;
+        uint8_t stype = (uint8_t)(s->is_func ? 2u : (s->defined ? 1u : 0u));
         elf_emit_sym(&symtab, noff, 1u, stype, shndx, s->defined ? s->offset : 0u, 0u);
     }
 
-    for (size_t i = 0; i < rel_count; i++) {
-        uint64_t r_info = ((uint64_t)st->syms[rels[i].sym].obj_sym_idx << 32u) | (uint64_t)rels[i].type;
-        bb_u64(&rela, rels[i].off);
-        bb_u64(&rela, r_info);
-        bb_u64(&rela, (uint64_t)rels[i].addend);
+    for (size_t i = 0; i < rl.count; i++) {
+        const ObjReloc *r = &rl.items[i];
+        uint32_t type = r->kind == REL_ABS64 ? 1u   /* R_X86_64_64 */
+                      : r->kind == REL_PLT32 ? 4u   /* R_X86_64_PLT32 */
+                                             : 2u;  /* R_X86_64_PC32 */
+        int64_t addend = r->kind == REL_ABS64 ? (int64_t)r->addend : (int64_t)r->addend - 4;
+        uint64_t r_info = ((uint64_t)st->syms[r->sym].obj_sym_idx << 32u) | (uint64_t)type;
+        bb_u64(&rela[r->sec], r->off);
+        bb_u64(&rela[r->sec], r_info);
+        bb_u64(&rela[r->sec], (uint64_t)addend);
     }
 
     ByteBuf out;
     bb_init(&out);
     bb_zeros(&out, 64u);
 
-    while (out.len % 16u != 0u) bb_u8(&out, 0u);
-    uint64_t off_text = out.len;
-    bb_bytes(&out, st->text.data, st->text.len);
-
-    while (out.len % 8u != 0u) bb_u8(&out, 0u);
-    uint64_t off_rodata = out.len;
-    bb_bytes(&out, st->rodata.data, st->rodata.len);
-
-    while (out.len % 8u != 0u) bb_u8(&out, 0u);
-    uint64_t off_rela = out.len;
-    bb_bytes(&out, rela.data, rela.len);
+    uint64_t off_sec[SEC_COUNT] = { 0 };
+    for (int k = SEC_TEXT; k < SEC_COUNT; k++) {
+        while (out.len % 16u != 0u) bb_u8(&out, 0u);
+        off_sec[k] = out.len;
+        if (k != SEC_BSS) {
+            const ByteBuf *b = sec_buf(st, (AsmSection)k);
+            bb_bytes(&out, b->data, b->len);
+        }
+    }
+    uint64_t off_rela[SEC_COUNT] = { 0 };
+    for (int k = SEC_TEXT; k < SEC_COUNT; k++) {
+        while (out.len % 8u != 0u) bb_u8(&out, 0u);
+        off_rela[k] = out.len;
+        bb_bytes(&out, rela[k].data, rela[k].len);
+    }
 
     while (out.len % 8u != 0u) bb_u8(&out, 0u);
     uint64_t off_symtab = out.len;
@@ -1098,13 +1222,24 @@ static bool write_elf64_x64(ObjState *st, const char *obj_path) {
     uint64_t off_shdrs = out.len;
 
     elf_emit_shdr(&out, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
-    elf_emit_shdr(&out, sh_text, 1u, 6u, off_text, st->text.len, 0u, 0u, 16u, 0u);
-    elf_emit_shdr(&out, sh_rodata, 1u, 2u, off_rodata, st->rodata.len, 0u, 0u, 8u, 0u);
-    elf_emit_shdr(&out, sh_rela, 4u, 0x40u, off_rela, rela.len, 4u, 1u, 8u, 24u);
-    elf_emit_shdr(&out, sh_symtab, 2u, 0u, off_symtab, symtab.len, 5u, first_global, 8u, 24u);
+    elf_emit_shdr(&out, sh_text, 1u, 6u, off_sec[SEC_TEXT], st->text.len, 0u, 0u, 16u, 0u);
+    elf_emit_shdr(&out, sh_rodata, 1u, 2u, off_sec[SEC_RODATA], st->rodata.len, 0u, 0u, 16u, 0u);
+    elf_emit_shdr(&out, sh_relro, 1u, 3u, off_sec[SEC_RELRO], st->relro.len, 0u, 0u, 16u, 0u);
+    elf_emit_shdr(&out, sh_data, 1u, 3u, off_sec[SEC_DATA], st->data.len, 0u, 0u, 16u, 0u);
+    elf_emit_shdr(&out, sh_bss, 8u, 3u, off_sec[SEC_BSS], st->bss_len, 0u, 0u, 16u, 0u);
+    elf_emit_shdr(&out, sh_rela_text, 4u, 0x40u, off_rela[SEC_TEXT], rela[SEC_TEXT].len,
+                  ELF_SH_SYMTAB, ELF_SH_TEXT, 8u, 24u);
+    elf_emit_shdr(&out, sh_rela_relro, 4u, 0x40u, off_rela[SEC_RELRO], rela[SEC_RELRO].len,
+                  ELF_SH_SYMTAB, ELF_SH_RELRO, 8u, 24u);
+    elf_emit_shdr(&out, sh_rela_data, 4u, 0x40u, off_rela[SEC_DATA], rela[SEC_DATA].len,
+                  ELF_SH_SYMTAB, ELF_SH_DATA, 8u, 24u);
+    elf_emit_shdr(&out, sh_symtab, 2u, 0u, off_symtab, symtab.len, ELF_SH_STRTAB, first_global, 8u, 24u);
     elf_emit_shdr(&out, sh_strtab, 3u, 0u, off_strtab, strtab.len, 0u, 0u, 1u, 0u);
     elf_emit_shdr(&out, sh_shstrtab, 3u, 0u, off_shstrtab, shstrtab.len, 0u, 0u, 1u, 0u);
     elf_emit_shdr(&out, sh_gnustack, 1u, 0u, off_shdrs, 0u, 0u, 0u, 1u, 0u);
+
+    /* .rodata must not need dynamic relocations: addresses go in .data.rel.ro instead */
+    OC_ASSERT(rela[SEC_RODATA].len == 0u && rela[SEC_BSS].len == 0u);
 
     ByteBuf ehdr;
     bb_init(&ehdr);
@@ -1124,8 +1259,8 @@ static bool write_elf64_x64(ObjState *st, const char *obj_path) {
     bb_u16(&ehdr, 0u);
     bb_u16(&ehdr, 0u);
     bb_u16(&ehdr, 64u);
-    bb_u16(&ehdr, 8u);
-    bb_u16(&ehdr, 6u);
+    bb_u16(&ehdr, (uint16_t)ELF_SH_COUNT);
+    bb_u16(&ehdr, (uint16_t)ELF_SH_SHSTRTAB);
     memcpy(out.data, ehdr.data, 64u);
 
     FILE *fp = fopen(obj_path, "wb");
@@ -1137,12 +1272,12 @@ static bool write_elf64_x64(ObjState *st, const char *obj_path) {
                        "failed writing ELF64 object file '%s'", obj_path);
     }
 
-    free(rels);
+    free(rl.items);
     bb_free(&ehdr);
     bb_free(&shstrtab);
     bb_free(&strtab);
     bb_free(&symtab);
-    bb_free(&rela);
+    for (int k = 0; k < SEC_COUNT; k++) bb_free(&rela[k]);
     bb_free(&out);
     return ok;
 }
@@ -1159,6 +1294,8 @@ bool oc_x64_emit_object(const OcMachModule *mach, OcTargetKind target,
     memset(&st, 0, sizeof(st));
     bb_init(&st.text);
     bb_init(&st.rodata);
+    bb_init(&st.relro);
+    bb_init(&st.data);
     st.cur_sec = SEC_TEXT;
     st.diag = diag;
 
@@ -1197,6 +1334,8 @@ bool oc_x64_emit_object(const OcMachModule *mach, OcTargetKind target,
     free(st.fixups);
     bb_free(&st.text);
     bb_free(&st.rodata);
+    bb_free(&st.relro);
+    bb_free(&st.data);
     return ok;
 }
 

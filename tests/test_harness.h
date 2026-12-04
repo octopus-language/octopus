@@ -75,6 +75,7 @@ static inline void oc_run_test(OcTestCtx *ctx, const char *name, OcTestFn fn) {
 }
 
 void oc_register_common_tests(OcTestCtx *ctx);
+void oc_register_systems_tests(OcTestCtx *ctx);
 void oc_register_lexer_tests(OcTestCtx *ctx);
 void oc_register_parser_tests(OcTestCtx *ctx);
 void oc_register_sema_tests(OcTestCtx *ctx);
@@ -85,5 +86,6 @@ void oc_register_opt_tooling_tests(OcTestCtx *ctx);
 void oc_register_generics_tests(OcTestCtx *ctx);
 void oc_register_ownership_tests(OcTestCtx *ctx);
 void oc_register_interface_tests(OcTestCtx *ctx);
+void oc_register_std_tests(OcTestCtx *ctx);
 
 #endif /* OC_TEST_HARNESS_H */

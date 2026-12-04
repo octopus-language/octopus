@@ -24,7 +24,8 @@ enum {
     OC_UNSAFE_OP_RAW_DEREF   = 1u << 1u,
     OC_UNSAFE_OP_RAW_INDEX   = 1u << 2u,
     OC_UNSAFE_OP_PTR_ARITH   = 1u << 3u,
-    OC_UNSAFE_OP_PTR_CAST    = 1u << 4u
+    OC_UNSAFE_OP_PTR_CAST    = 1u << 4u,
+    OC_UNSAFE_OP_UNION_READ  = 1u << 5u
 };
 
 typedef struct {
@@ -130,9 +131,13 @@ typedef struct {
     OcStr const_str;
     bool has_const_u64;
     bool has_const_str;
-    bool is_folded;
+    bool is_folded;              /* A compile-time constant; its value is `const_val` */
+    OcConstVal const_val;
     bool coerce_array_slice;
     bool coerce_mut_slice;
+    /* `@format(w, f, args)`: one checked `args.i.format(w)` call per element */
+    const OcExpr *const *format_parts;
+    size_t format_part_count;
 } OcExprRes;
 
 /* Consolidated semantic resolution record for an OcStmt */
@@ -192,6 +197,17 @@ typedef struct {
     struct OcGenModule **gen_modules;
     size_t gen_module_count;
     size_t gen_module_cap;
+    /* Error sets in declaration order; every variant has a program-wide code (1..count) */
+    /* Tuple types, interned by element types (each is an anonymous struct) */
+    OcType **tuple_types;
+    size_t tuple_type_count;
+    size_t tuple_type_cap;
+    /* `match` arms on an `anyerror` subject: const OcPattern * -> the OcErrorSetInfo named */
+    OcPtrMap pattern_error_sets;
+    const OcErrorSetInfo **error_sets;
+    size_t error_set_count;
+    size_t error_set_cap;
+    uint32_t error_code_count;
     OcType *ty_ordering;
     OcInterfaceInfo *iface_eq;
     OcInterfaceInfo *iface_ord;

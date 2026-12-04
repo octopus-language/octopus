@@ -1,0 +1,239 @@
+// Generic Structure-of-Arrays (SoA) containers. Each field lives in its own contiguous
+// slice for cache locality while keeping parallel indices synchronized.
+
+import std.mem as mem
+import std.vec as vec
+
+// Two parallel contiguous arrays of equal length.
+pub struct Soa2[A, B] {
+    a: vec.Vec[A],
+    b: vec.Vec[B],
+
+    pub fn new() -> Soa2[A, B] {
+        return Soa2[A, B] { a: vec.Vec[A].new(), b: vec.Vec[B].new() }
+    }
+
+    pub fn new_in(al: *dyn mem.Allocator) -> Soa2[A, B] {
+        return Soa2[A, B] { a: vec.Vec[A].new_in(al), b: vec.Vec[B].new_in(al) }
+    }
+
+    pub fn with_capacity(cap: usize) -> Soa2[A, B] {
+        return Soa2[A, B] { a: vec.Vec[A].with_capacity(cap), b: vec.Vec[B].with_capacity(cap) }
+    }
+
+    pub fn reserve(mut self, needed: usize) -> bool {
+        return self.a.reserve(needed) and self.b.reserve(needed)
+    }
+
+    pub fn push(mut self, av: A, bv: B) -> bool {
+        if not self.reserve(self.a.len() + 1) {
+            comptime if @needs_deinit(A) { av.deinit() }
+            comptime if @needs_deinit(B) { bv.deinit() }
+            return false
+        }
+        if not self.a.push(av) {
+            comptime if @needs_deinit(B) { bv.deinit() }
+            return false
+        }
+        if not self.b.push(bv) {
+            if let popped = self.a.pop() {
+                comptime if @needs_deinit(A) { popped.deinit() }
+            }
+            return false
+        }
+        return true
+    }
+
+    pub fn pop(mut self) -> ?(A, B) {
+        if self.a.len() == 0 {
+            return null
+        }
+        if let av = self.a.pop() {
+            if let bv = self.b.pop() {
+                return (av, bv)
+            }
+            comptime if @needs_deinit(A) { av.deinit() }
+        }
+        return null
+    }
+
+    pub fn get(self, idx: usize) -> ?(*A, *B) {
+        if let pa = self.a.get(idx) {
+            if let pb = self.b.get(idx) {
+                return (pa, pb)
+            }
+        }
+        return null
+    }
+
+    pub fn len(self) -> usize {
+        return self.a.len()
+    }
+
+    pub fn is_empty(self) -> bool {
+        return self.a.len() == 0
+    }
+
+    pub fn as_a(self) -> []A {
+        return self.a.as_slice()
+    }
+
+    pub fn as_b(self) -> []B {
+        return self.b.as_slice()
+    }
+
+    pub fn as_a_mut(mut self) -> []mut A {
+        return self.a.as_mut_slice()
+    }
+
+    pub fn as_b_mut(mut self) -> []mut B {
+        return self.b.as_mut_slice()
+    }
+
+    pub fn clear(mut self) {
+        self.a.clear()
+        self.b.clear()
+    }
+
+    pub fn deinit(take self) {
+        self.a.deinit()
+        self.b.deinit()
+    }
+}
+
+// Three parallel contiguous arrays of equal length.
+pub struct Soa3[A, B, C] {
+    a: vec.Vec[A],
+    b: vec.Vec[B],
+    c: vec.Vec[C],
+
+    pub fn new() -> Soa3[A, B, C] {
+        return Soa3[A, B, C] {
+            a: vec.Vec[A].new(),
+            b: vec.Vec[B].new(),
+            c: vec.Vec[C].new(),
+        }
+    }
+
+    pub fn new_in(al: *dyn mem.Allocator) -> Soa3[A, B, C] {
+        return Soa3[A, B, C] {
+            a: vec.Vec[A].new_in(al),
+            b: vec.Vec[B].new_in(al),
+            c: vec.Vec[C].new_in(al),
+        }
+    }
+
+    pub fn with_capacity(cap: usize) -> Soa3[A, B, C] {
+        return Soa3[A, B, C] {
+            a: vec.Vec[A].with_capacity(cap),
+            b: vec.Vec[B].with_capacity(cap),
+            c: vec.Vec[C].with_capacity(cap),
+        }
+    }
+
+    pub fn reserve(mut self, needed: usize) -> bool {
+        return self.a.reserve(needed) and self.b.reserve(needed) and self.c.reserve(needed)
+    }
+
+    pub fn push(mut self, av: A, bv: B, cv: C) -> bool {
+        if not self.reserve(self.a.len() + 1) {
+            comptime if @needs_deinit(A) { av.deinit() }
+            comptime if @needs_deinit(B) { bv.deinit() }
+            comptime if @needs_deinit(C) { cv.deinit() }
+            return false
+        }
+        if not self.a.push(av) {
+            comptime if @needs_deinit(B) { bv.deinit() }
+            comptime if @needs_deinit(C) { cv.deinit() }
+            return false
+        }
+        if not self.b.push(bv) {
+            if let pa = self.a.pop() {
+                comptime if @needs_deinit(A) { pa.deinit() }
+            }
+            comptime if @needs_deinit(C) { cv.deinit() }
+            return false
+        }
+        if not self.c.push(cv) {
+            if let pb = self.b.pop() {
+                comptime if @needs_deinit(B) { pb.deinit() }
+            }
+            if let pa = self.a.pop() {
+                comptime if @needs_deinit(A) { pa.deinit() }
+            }
+            return false
+        }
+        return true
+    }
+
+    pub fn pop(mut self) -> ?(A, B, C) {
+        if self.a.len() == 0 {
+            return null
+        }
+        if let av = self.a.pop() {
+            if let bv = self.b.pop() {
+                if let cv = self.c.pop() {
+                    return (av, bv, cv)
+                }
+                comptime if @needs_deinit(B) { bv.deinit() }
+            }
+            comptime if @needs_deinit(A) { av.deinit() }
+        }
+        return null
+    }
+
+    pub fn get(self, idx: usize) -> ?(*A, *B, *C) {
+        if let pa = self.a.get(idx) {
+            if let pb = self.b.get(idx) {
+                if let pc = self.c.get(idx) {
+                    return (pa, pb, pc)
+                }
+            }
+        }
+        return null
+    }
+
+    pub fn len(self) -> usize {
+        return self.a.len()
+    }
+
+    pub fn is_empty(self) -> bool {
+        return self.a.len() == 0
+    }
+
+    pub fn as_a(self) -> []A {
+        return self.a.as_slice()
+    }
+
+    pub fn as_b(self) -> []B {
+        return self.b.as_slice()
+    }
+
+    pub fn as_c(self) -> []C {
+        return self.c.as_slice()
+    }
+
+    pub fn as_a_mut(mut self) -> []mut A {
+        return self.a.as_mut_slice()
+    }
+
+    pub fn as_b_mut(mut self) -> []mut B {
+        return self.b.as_mut_slice()
+    }
+
+    pub fn as_c_mut(mut self) -> []mut C {
+        return self.c.as_mut_slice()
+    }
+
+    pub fn clear(mut self) {
+        self.a.clear()
+        self.b.clear()
+        self.c.clear()
+    }
+
+    pub fn deinit(take self) {
+        self.a.deinit()
+        self.b.deinit()
+        self.c.deinit()
+    }
+}

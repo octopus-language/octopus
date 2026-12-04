@@ -1,7 +1,89 @@
-// Standard formatting helpers. Each writes text to any `std.io.Writer` (such as a
-// `std.vec.ByteBuf` or `std.io.Stdout`) and returns false if the writer fails.
+// Formatting to any `std.io.Writer` (such as a `std.vec.ByteBuf`, `std.io.Stdout` or a
+// `std.fs.File`).
+//
+//     fmt.print("x = {} y = {}\n", (x, y))
+//
+// Each `{}` in the format string takes the next value of the tuple (a single value needs no
+// tuple; no values is `()`); `{{` and `}}` write a literal brace. A value can be formatted when
+// its type implements `Format`: integers, floats, `bool`, `str`, `anyerror` and `Hex` do. A
+// constant format string is checked against the values at compile time.
 
 import std.io as io
+import std.vec as vec
+
+extern "C" fn snprintf(buf: [*]mut u8, n: usize, fmt: [*]u8, ...) -> i32
+extern "C" fn strtod(s: [*]u8, end: ?[*]mut u8) -> f64
+extern "C" fn strtof(s: [*]u8, end: ?[*]mut u8) -> f32
+
+// A type whose values can be written as text. `format` returns false if the writer fails.
+pub interface Format {
+    fn format(self, w: *mut dyn io.Writer) -> bool
+}
+
+// Writes `f` to `w`, replacing each `{}` with the next value of `args`. Returns false if the
+// writer fails.
+@format
+pub fn write[T](w: *mut dyn io.Writer, f: str, args: T) -> bool {
+    return @format(w, f, args)
+}
+
+// Formats to standard output
+@format
+pub fn print[T](f: str, args: T) {
+    var out = io.Stdout.new()
+    let w: *mut dyn io.Writer = &mut out
+    let _ = @format(w, f, args)
+}
+
+// Formats to standard output, then writes a newline
+@format
+pub fn println[T](f: str, args: T) {
+    var out = io.Stdout.new()
+    let w: *mut dyn io.Writer = &mut out
+    let _ = @format(w, f, args)
+    let _ = write_byte(w, '\n')
+}
+
+// Formats to standard error
+@format
+pub fn eprint[T](f: str, args: T) {
+    var out = io.Stderr.new()
+    let w: *mut dyn io.Writer = &mut out
+    let _ = @format(w, f, args)
+}
+
+// Formats into a new buffer (empty if memory runs out)
+@format
+pub fn to_string[T](f: str, args: T) -> vec.ByteBuf {
+    var buf = vec.ByteBuf.new()
+    {
+        let w: *mut dyn io.Writer = &mut buf
+        let _ = @format(w, f, args)
+    }
+    return buf
+}
+
+// Writes `f` from byte `pos` up to its next `{}` and returns the position after it (or `f.len`
+// at the end), turning `{{` and `}}` into single braces. `@format` calls this between values.
+pub fn write_until(w: *mut dyn io.Writer, f: str, pos: usize) -> usize {
+    var start: usize = pos
+    var i: usize = pos
+    while i < f.len {
+        let ch: u8 = f[i]
+        if (ch == '{' or ch == '}') and i + 1 < f.len and f[i + 1] == ch {
+            let _ = write_bytes(w, (f as []u8)[start..i + 1])
+            i += 2
+            start = i
+        } else if ch == '{' and i + 1 < f.len and f[i + 1] == '}' {
+            let _ = write_bytes(w, (f as []u8)[start..i])
+            return i + 2
+        } else {
+            i += 1
+        }
+    }
+    let _ = write_bytes(w, (f as []u8)[start..f.len])
+    return f.len
+}
 
 // Writes all of `bytes`, retrying on short writes.
 pub fn write_bytes(w: *mut dyn io.Writer, bytes: []u8) -> bool {
@@ -75,4 +157,225 @@ pub fn write_hex(w: *mut dyn io.Writer, n: u64) -> bool {
 
 pub fn write_bool(w: *mut dyn io.Writer, b: bool) -> bool {
     return write_str(w, if b { "true" } else { "false" })
+}
+
+// Writes the shortest decimal text that reads back as exactly `x` ("0.1", "1.0", "1e16",
+// "2.5e-7", "-0.0", "inf", "nan")
+pub fn write_f64(w: *mut dyn io.Writer, x: f64) -> bool {
+    var buf: [40]u8 = [0; 40]
+    let n = float_text(x, false, &mut buf)
+    return write_bytes(w, buf[0..n])
+}
+
+// `write_f64` for an `f32`: the shortest text that reads back as the same `f32`
+pub fn write_f32(w: *mut dyn io.Writer, x: f32) -> bool {
+    var buf: [40]u8 = [0; 40]
+    let n = float_text(x as f64, true, &mut buf)
+    return write_bytes(w, buf[0..n])
+}
+
+fn put_str(out: []mut u8, at: usize, s: str) -> usize {
+    for i in 0..s.len {
+        out[at + i] = s[i]
+    }
+    return at + s.len
+}
+
+// The text of `x` into `out` (at least 40 bytes); returns its length. The digits are the
+// fewest (1 to 17) for which C's correctly rounded `%e` reads back as `x`; they are laid out
+// in plain decimal when the exponent is in -5..15 and in scientific notation otherwise.
+fn float_text(x: f64, is_f32: bool, out: []mut u8) -> usize {
+    let bits: u64 = @bit_cast(u64, x)
+    var o: usize = 0
+    if (bits & 0x7FFFFFFFFFFFFFFF) > 0x7FF0000000000000 {
+        return put_str(out, 0, "nan")
+    }
+    if (bits >> 63) != 0 {
+        out[0] = '-'
+        o = 1
+    }
+    let mag_bits: u64 = bits & 0x7FFFFFFFFFFFFFFF
+    if mag_bits == 0x7FF0000000000000 {
+        return put_str(out, o, "inf")
+    }
+    if mag_bits == 0 {
+        return put_str(out, o, "0.0")
+    }
+    let mag: f64 = @bit_cast(f64, mag_bits)
+
+    var tmp: [40]u8 = [0; 40]
+    let tm: []mut u8 = &mut tmp
+    var len: usize = 0
+    var prec: i32 = 0
+    while prec < 17 {
+        let n: i32 = unsafe { snprintf(tm.ptr, 40, "%.*e\0".ptr, prec, mag) }
+        if n <= 0 or n >= 40 {
+            return put_str(out, o, "nan")
+        }
+        len = n as usize
+        var back: f64 = 0.0
+        unsafe {
+            back = if is_f32 { strtof(tm.ptr, null) as f64 } else { strtod(tm.ptr, null) }
+        }
+        if back == mag {
+            break
+        }
+        prec += 1
+    }
+
+    // "d.ddde+XX": the digits, then the exponent of the first digit
+    var digits: [20]u8 = [0; 20]
+    var nd: usize = 0
+    var i: usize = 0
+    while i < len and tm[i] != 'e' {
+        if tm[i] >= '0' and tm[i] <= '9' and nd < 20 {
+            digits[nd] = tm[i]
+            nd += 1
+        }
+        i += 1
+    }
+    var exp: i64 = 0
+    var exp_neg = false
+    if i < len {
+        i += 1
+        if i < len and (tm[i] == '-' or tm[i] == '+') {
+            exp_neg = tm[i] == '-'
+            i += 1
+        }
+        while i < len {
+            exp = exp * 10 + ((tm[i] - '0') as i64)
+            i += 1
+        }
+    }
+    if exp_neg {
+        exp = -exp
+    }
+    while nd > 1 and digits[nd - 1] == '0' {
+        nd -= 1
+    }
+
+    if exp < -5 or exp > 15 {
+        out[o] = digits[0]
+        o += 1
+        if nd > 1 {
+            out[o] = '.'
+            o += 1
+            for k in 1..nd {
+                out[o] = digits[k]
+                o += 1
+            }
+        }
+        out[o] = 'e'
+        o += 1
+        var e: u64 = 0
+        if exp < 0 {
+            out[o] = '-'
+            o += 1
+            e = (-exp) as u64
+        } else {
+            e = exp as u64
+        }
+        var ed: [4]u8 = [0; 4]
+        var ec: usize = 0
+        while e > 0 or ec == 0 {
+            ed[ec] = (48 + e % 10) as u8
+            ec += 1
+            e = e / 10
+        }
+        while ec > 0 {
+            ec -= 1
+            out[o] = ed[ec]
+            o += 1
+        }
+        return o
+    }
+    if exp < 0 {
+        o = put_str(out, o, "0.")
+        let zeros: usize = ((-exp) - 1) as usize
+        for k in 0..zeros {
+            out[o] = '0'
+            o += 1
+        }
+        for k in 0..nd {
+            out[o] = digits[k]
+            o += 1
+        }
+        return o
+    }
+    let whole: usize = (exp + 1) as usize
+    for k in 0..whole {
+        out[o] = if k < nd { digits[k] } else { '0' }
+        o += 1
+    }
+    out[o] = '.'
+    o += 1
+    if nd <= whole {
+        out[o] = '0'
+        return o + 1
+    }
+    for k in whole..nd {
+        out[o] = digits[k]
+        o += 1
+    }
+    return o
+}
+
+// Formats an integer in hexadecimal with a `0x` prefix: `fmt.print("{}", fmt.hex(255))` writes
+// `0xff`.
+pub struct Hex {
+    pub value: u64,
+}
+
+pub fn hex(value: u64) -> Hex {
+    return Hex { value: value }
+}
+
+impl Format for Hex {
+    fn format(self, w: *mut dyn io.Writer) -> bool { return write_hex(w, self.value) }
+}
+
+impl Format for i8 {
+    fn format(self, w: *mut dyn io.Writer) -> bool { return write_i64(w, self as i64) }
+}
+impl Format for i16 {
+    fn format(self, w: *mut dyn io.Writer) -> bool { return write_i64(w, self as i64) }
+}
+impl Format for i32 {
+    fn format(self, w: *mut dyn io.Writer) -> bool { return write_i64(w, self as i64) }
+}
+impl Format for i64 {
+    fn format(self, w: *mut dyn io.Writer) -> bool { return write_i64(w, self) }
+}
+impl Format for isize {
+    fn format(self, w: *mut dyn io.Writer) -> bool { return write_i64(w, self as i64) }
+}
+impl Format for u8 {
+    fn format(self, w: *mut dyn io.Writer) -> bool { return write_u64(w, self as u64) }
+}
+impl Format for u16 {
+    fn format(self, w: *mut dyn io.Writer) -> bool { return write_u64(w, self as u64) }
+}
+impl Format for u32 {
+    fn format(self, w: *mut dyn io.Writer) -> bool { return write_u64(w, self as u64) }
+}
+impl Format for u64 {
+    fn format(self, w: *mut dyn io.Writer) -> bool { return write_u64(w, self) }
+}
+impl Format for usize {
+    fn format(self, w: *mut dyn io.Writer) -> bool { return write_u64(w, self as u64) }
+}
+impl Format for f32 {
+    fn format(self, w: *mut dyn io.Writer) -> bool { return write_f32(w, self) }
+}
+impl Format for f64 {
+    fn format(self, w: *mut dyn io.Writer) -> bool { return write_f64(w, self) }
+}
+impl Format for bool {
+    fn format(self, w: *mut dyn io.Writer) -> bool { return write_bool(w, self) }
+}
+impl Format for str {
+    fn format(self, w: *mut dyn io.Writer) -> bool { return write_str(w, self) }
+}
+impl Format for anyerror {
+    fn format(self, w: *mut dyn io.Writer) -> bool { return write_str(w, @error_name(self)) }
 }

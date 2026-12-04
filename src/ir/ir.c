@@ -49,6 +49,8 @@ void oc_ir_module_destroy(OcIrModule *mod) {
         oc_ir_fn_free_contents(mod->fns[i]);
     }
     free(mod->fns);
+    free(mod->globals);
+    free((void *)mod->link_libs);
     oc_arena_destroy(&mod->arena);
     memset(mod, 0, sizeof(*mod));
 }
@@ -265,6 +267,33 @@ OcValId oc_ir_emit_const_str(OcIrFn *fn, OcBlockId bid, const OcType *str_ty, Oc
     return id;
 }
 
+OcValId oc_ir_emit_global_addr(OcIrFn *fn, OcBlockId bid, const OcType *ptr_ty, OcStr global_name) {
+    OcValId id = oc_ir_val_new(fn, ptr_ty, OC_VAL_INST, bid, (uint32_t)fn->blocks[bid].inst_count);
+    OcIrInst inst = make_base_inst(OC_IR_GLOBAL_ADDR, id, ptr_ty);
+    inst.str_val = global_name;
+    oc_ir_block_append(fn, bid, inst);
+    return id;
+}
+
+size_t oc_ir_global_add(OcIrModule *mod, OcIrGlobal g) {
+    if (mod->global_count >= mod->global_cap) {
+        size_t nc = mod->global_cap == 0 ? 16u : mod->global_cap * 2u;
+        OcIrGlobal *next = (OcIrGlobal *)realloc(mod->globals, nc * sizeof(OcIrGlobal));
+        OC_ASSERT(next != NULL);
+        mod->globals = next;
+        mod->global_cap = nc;
+    }
+    mod->globals[mod->global_count] = g;
+    return mod->global_count++;
+}
+
+const OcIrGlobal *oc_ir_find_global(const OcIrModule *mod, OcStr name) {
+    for (size_t i = 0; i < mod->global_count; i++) {
+        if (oc_str_eq(mod->globals[i].name, name)) return &mod->globals[i];
+    }
+    return NULL;
+}
+
 OcValId oc_ir_emit_const_fn(OcIrFn *fn, OcBlockId bid, const OcType *fn_ty, OcStr fn_name) {
     OcValId id = oc_ir_val_new(fn, fn_ty, OC_VAL_INST, bid, 0);
     OcIrInst inst = make_base_inst(OC_IR_CONST_FN, id, fn_ty);
@@ -374,6 +403,12 @@ void oc_ir_emit_panic(OcIrFn *fn, OcBlockId bid, OcStr msg) {
     oc_ir_block_append(fn, bid, inst);
 }
 
+void oc_ir_emit_panic_value(OcIrFn *fn, OcBlockId bid, OcValId msg) {
+    OcIrInst inst = make_base_inst(OC_IR_UNREACHABLE, OC_VAL_INVALID, NULL);
+    inst.op0 = msg;
+    oc_ir_block_append(fn, bid, inst);
+}
+
 bool oc_ir_op_is_terminator(OcIrOp op) {
     return op == OC_IR_BR || op == OC_IR_BR_COND ||
            op == OC_IR_RET || op == OC_IR_UNREACHABLE;
@@ -448,6 +483,7 @@ const char *oc_ir_op_name(OcIrOp op) {
         case OC_IR_CONST_NULL:     return "const.null";
         case OC_IR_CONST_STR:      return "const.str";
         case OC_IR_CONST_FN:       return "const.fn";
+        case OC_IR_GLOBAL_ADDR:    return "global.addr";
         case OC_IR_COPY:           return "copy";
         case OC_IR_ADD:            return "add";
         case OC_IR_SUB:            return "sub";
@@ -550,6 +586,7 @@ static void format_inst(const OcIrInst *inst, OcStrBuf *out) {
             oc_strbuf_push_fmt(out, " " OC_STR_FMT, OC_STR_ARG(inst->str_val));
             break;
         case OC_IR_CONST_FN:
+        case OC_IR_GLOBAL_ADDR:
             oc_strbuf_push_fmt(out, " @" OC_STR_FMT, OC_STR_ARG(inst->str_val));
             break;
         case OC_IR_SLOT_ADDR:
@@ -607,6 +644,9 @@ static void format_inst(const OcIrInst *inst, OcStrBuf *out) {
             }
             break;
         case OC_IR_UNREACHABLE:
+            if (inst->op0 != OC_VAL_INVALID) {
+                oc_strbuf_push_fmt(out, " v%" PRIu32, inst->op0);
+            }
             if (inst->str_val.len > 0) {
                 oc_strbuf_push_fmt(out, " \"" OC_STR_FMT "\"", OC_STR_ARG(inst->str_val));
             }

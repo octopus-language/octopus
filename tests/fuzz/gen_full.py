@@ -847,6 +847,145 @@ class G:
         ]
         return po, pc
 
+    def sys_decls(self):
+        # Exercises Step 4 features: mutable globals & static slices, tuples & destructuring,
+        # bit/overflow intrinsics, @bit_cast, @memcpy/@memset, enum backing values, extern union,
+        # non-capturing function literals, and program-wide error codes / anyerror match.
+        g_init = self.r.randrange(-50, 50)
+        g_tbl = [self.r.randrange(-100, 100) for _ in range(4)]
+        u32_v = self.r.choice([0, 1, 0x80000000, 0x11223344, self.r.randrange(0, 1 << 32)])
+        u16_v = self.r.choice([0, 1, 0x8000, 0xABCD, self.r.randrange(0, 1 << 16)])
+        u8_v = self.r.choice([0, 1, 0x80, 0xFF, self.r.randrange(0, 256)])
+        u64_v = self.r.choice([0, 1, 0x8000000000000000, 0x0102030405060708,
+                               self.r.randrange(0, 1 << 64)])
+        oa = self.r.choice([-9223372036854775808, -1, 0, 1, 9223372036854775807,
+                            self.r.randrange(-100000, 100000)])
+        ob = self.r.choice([-9223372036854775808, -1, 0, 1, 2, 9223372036854775807,
+                            self.r.randrange(-100000, 100000)])
+        ua = self.r.choice([0, 1, 2, 0xFFFFFFFFFFFFFFFF, self.r.randrange(0, 1 << 64)])
+        ub = self.r.choice([0, 1, 2, 0xFFFFFFFFFFFFFFFF, self.r.randrange(0, 1 << 64)])
+        fval = self.r.choice([0.0, -0.0, 1.0, -2.5, 3.125, 1024.5])
+        err_k = self.r.randrange(0, 5)
+        fn_add = self.r.randrange(1, 30)
+
+        def o_i64(v):
+            if v == -9223372036854775808:
+                return "(-9223372036854775807 - 1)"
+            return str(v)
+
+        def c_i64(v):
+            if v == -9223372036854775808:
+                return "INT64_MIN"
+            return f"{v}LL"
+
+        tbl_o = ", ".join(str(x) for x in g_tbl)
+        tbl_c = ", ".join(f"{x}LL" for x in g_tbl)
+
+        po = [
+            f"const SYS_TBL: [4]i64 = [{tbl_o}]",
+            f"var sys_acc: i64 = {g_init}",
+            "var sys_buf: [4]i64 = [1, 2, 3, 4]",
+            "enum SysTag: i16 { Lo = -5, Mid = 0, Hi = 300 }",
+            "extern union SysBits { f: f64, u: u64, b: [8]u8 }",
+            "error SysE1 { Alpha, Beta }",
+            "error SysE2 { Gamma, Delta }",
+            "fn sys_tbl_slice() -> []i64 { return SYS_TBL }",
+            "fn sys_tup(a: i64, b: i64) -> (i64, i64, bool) { return (a +% b, a -% b, a < b) }",
+            "fn sys_apply(f: fn(i64) -> i64, x: i64) -> i64 { return f(x) }",
+            "fn sys_may_fail(k: i32) -> !i64 {\n"
+            "    if k == 0 { return SysE1.Alpha }\n"
+            "    if k == 1 { return SysE1.Beta }\n"
+            "    if k == 2 { return SysE2.Gamma }\n"
+            "    if k == 3 { return SysE2.Delta }\n"
+            "    return 77\n"
+            "}",
+            f"fn sys_run() -> i64 {{\n"
+            f"    let sl = sys_tbl_slice()\n"
+            f"    sys_acc = sys_acc +% sl[0] +% sl[3]\n"
+            f"    @memset(&mut sys_buf, sl[1])\n"
+            f"    @memcpy(sys_buf[0..2], sl[2..4])\n"
+            f"    let (ta, tb, tc) = sys_tup(sys_acc, sys_buf[0] +% sys_buf[3])\n"
+            f"    let t_mix: i64 = ta +% tb +% (if tc {{ 1 }} else {{ 0 }})\n"
+            f"    let x32: u32 = {u32_v}\n"
+            f"    let x16: u16 = {u16_v}\n"
+            f"    let x8: u8 = {u8_v}\n"
+            f"    let x64: u64 = {u64_v}\n"
+            f"    let bits_h: u64 = ((@popcount(x32) as u64) +% ((@clz(x32) as u64) *% 3) +% ((@ctz(x32) as u64) *% 7)\n"
+            f"        +% ((@clz(x16) as u64) *% 11) +% ((@ctz(x16) as u64) *% 13)\n"
+            f"        +% ((@clz(x8) as u64) *% 17) +% ((@ctz(x8) as u64) *% 19)\n"
+            f"        +% ((@popcount(x64) as u64) *% 23) +% ((@clz(x64) as u64) *% 29) +% ((@ctz(x64) as u64) *% 31)\n"
+            f"        +% (@bswap(x32) as u64) +% (@bswap(x16) as u64) +% @bswap(x64))\n"
+            f"    let oa: i64 = {o_i64(oa)}\n"
+            f"    let ob: i64 = {o_i64(ob)}\n"
+            f"    let (sa, o1) = @add_overflow(oa, ob)\n"
+            f"    let (sb, o2) = @sub_overflow(oa, ob)\n"
+            f"    let (sc, o3) = @mul_overflow(oa, ob)\n"
+            f"    let ua: u64 = {ua}\n"
+            f"    let ub: u64 = {ub}\n"
+            f"    let (usa, uo1) = @add_overflow(ua, ub)\n"
+            f"    let (usb, uo2) = @sub_overflow(ua, ub)\n"
+            f"    let (usc, uo3) = @mul_overflow(ua, ub)\n"
+            f"    let ovf_h: u64 = ((sa as u64) +% (sb as u64) +% (sc as u64) +% usa +% usb +% usc\n"
+            f"        +% (if o1 {{ 1 }} else {{ 0 }}) +% (if o2 {{ 2 }} else {{ 0 }}) +% (if o3 {{ 4 }} else {{ 0 }})\n"
+            f"        +% (if uo1 {{ 8 }} else {{ 0 }}) +% (if uo2 {{ 16 }} else {{ 0 }}) +% (if uo3 {{ 32 }} else {{ 0 }}))\n"
+            f"    var ubits = SysBits {{ f: {fval} }}\n"
+            f"    let fb: u64 = @bit_cast(u64, {fval} as f64)\n"
+            f"    let uu: u64 = unsafe {{ ubits.u }}\n"
+            f"    let ub7: u64 = unsafe {{ ubits.b[7] as u64 }}\n"
+            f"    let tag_h: i64 = (SysTag.Lo as i64) +% (SysTag.Mid as i64) +% (SysTag.Hi as i64)\n"
+            f"    let fn_h: i64 = sys_apply(fn(z: i64) -> i64 {{ return (z *% 3) +% {fn_add} }}, t_mix)\n"
+            f"    let err_h: i64 = sys_may_fail({err_k}) catch |e| match e {{\n"
+            f"        SysE1.Alpha => 100 +% (@error_name(e).len as i64),\n"
+            f"        SysE2.Gamma => 200 +% (@error_name(e).len as i64),\n"
+            f"        _ => 300 +% (@error_name(e).len as i64),\n"
+            f"    }}\n"
+            f"    return (bits_h +% ovf_h +% fb +% uu +% ub7) as i64 +% t_mix +% tag_h +% fn_h +% err_h\n"
+            f"}}",
+        ]
+
+        pc = [
+            f"static const int64_t SYS_TBL[4] = {{{tbl_c}}};\n"
+            f"static int64_t sys_acc = {g_init}LL;\n"
+            "static int64_t sys_buf[4] = {1, 2, 3, 4};\n"
+            "static uint64_t c_pop64(uint64_t x) { return (uint64_t)__builtin_popcountll(x); }\n"
+            "static uint64_t c_clz_w(uint64_t x, int w) { if (!x) return (uint64_t)w; return (uint64_t)(__builtin_clzll(x) - (64 - w)); }\n"
+            "static uint64_t c_ctz_w(uint64_t x, int w) { if (!x) return (uint64_t)w; return (uint64_t)__builtin_ctzll(x); }\n"
+            f"static int64_t sys_run(void) {{\n"
+            f"    sys_acc = (int64_t)((uint64_t)sys_acc + (uint64_t)SYS_TBL[0] + (uint64_t)SYS_TBL[3]);\n"
+            f"    for (int i = 0; i < 4; i++) sys_buf[i] = SYS_TBL[1];\n"
+            f"    sys_buf[0] = SYS_TBL[2]; sys_buf[1] = SYS_TBL[3];\n"
+            f"    uint64_t bval = (uint64_t)sys_buf[0] + (uint64_t)sys_buf[3];\n"
+            f"    uint64_t ta = (uint64_t)sys_acc + bval;\n"
+            f"    uint64_t tb = (uint64_t)sys_acc - bval;\n"
+            f"    int tc = sys_acc < (int64_t)bval;\n"
+            f"    int64_t t_mix = (int64_t)(ta + tb + (uint64_t)(tc ? 1 : 0));\n"
+            f"    uint32_t x32 = {u32_v}u; uint16_t x16 = {u16_v}u; uint8_t x8 = {u8_v}u; uint64_t x64 = {u64_v}ULL;\n"
+            f"    uint64_t bits_h = c_pop64(x32) + c_clz_w(x32, 32) * 3ULL + c_ctz_w(x32, 32) * 7ULL\n"
+            f"        + c_clz_w(x16, 16) * 11ULL + c_ctz_w(x16, 16) * 13ULL\n"
+            f"        + c_clz_w(x8, 8) * 17ULL + c_ctz_w(x8, 8) * 19ULL\n"
+            f"        + c_pop64(x64) * 23ULL + c_clz_w(x64, 64) * 29ULL + c_ctz_w(x64, 64) * 31ULL\n"
+            f"        + (uint64_t)__builtin_bswap32(x32) + (uint64_t)__builtin_bswap16(x16) + __builtin_bswap64(x64);\n"
+            f"    int64_t oa = {c_i64(oa)}, ob = {c_i64(ob)}, sa = 0, sb = 0, sc = 0;\n"
+            f"    int o1 = __builtin_add_overflow(oa, ob, &sa);\n"
+            f"    int o2 = __builtin_sub_overflow(oa, ob, &sb);\n"
+            f"    int o3 = __builtin_mul_overflow(oa, ob, &sc);\n"
+            f"    uint64_t ua = {ua}ULL, ub = {ub}ULL, usa = 0, usb = 0, usc = 0;\n"
+            f"    int uo1 = __builtin_add_overflow(ua, ub, &usa);\n"
+            f"    int uo2 = __builtin_sub_overflow(ua, ub, &usb);\n"
+            f"    int uo3 = __builtin_mul_overflow(ua, ub, &usc);\n"
+            f"    uint64_t ovf_h = (uint64_t)sa + (uint64_t)sb + (uint64_t)sc + usa + usb + usc\n"
+            f"        + (o1 ? 1ULL : 0ULL) + (o2 ? 2ULL : 0ULL) + (o3 ? 4ULL : 0ULL)\n"
+            f"        + (uo1 ? 8ULL : 0ULL) + (uo2 ? 16ULL : 0ULL) + (uo3 ? 32ULL : 0ULL);\n"
+            f"    union {{ double f; uint64_t u; uint8_t b[8]; }} ubits; ubits.f = {fval};\n"
+            f"    uint64_t fb = ubits.u, uu = ubits.u, ub7 = ubits.b[7];\n"
+            f"    int64_t tag_h = -5LL + 0LL + 300LL;\n"
+            f"    int64_t fn_h = (int64_t)((uint64_t)t_mix * 3ULL + {fn_add}ULL);\n"
+            f"    int64_t err_h = ({err_k} == 0 ? 105LL : ({err_k} == 1 ? 304LL : ({err_k} == 2 ? 205LL : ({err_k} == 3 ? 305LL : 77LL))));\n"
+            f"    return (int64_t)(bits_h + ovf_h + fb + uu + ub7 + (uint64_t)t_mix + (uint64_t)tag_h + (uint64_t)fn_h + (uint64_t)err_h);\n"
+            f"}}",
+        ]
+        return po, pc
+
     def program(self):
         T, ct, bits = self.T, self.ct, self.bits
         F, fct = self.F, self.fct
@@ -857,7 +996,8 @@ class G:
         kpo, kpc = self.consts()
         opo, opc = self.own_decls()
         ipo, ipc = self.iface_decls()
-        po = ["import std.io", opo[0], ipo[0]] + kpo + opo[1:] + ipo[1:] + [
+        spo, spc = self.sys_decls()
+        po = ["import std.io", opo[0], ipo[0]] + kpo + opo[1:] + ipo[1:] + spo + [
               f"struct Pt {{ x: {T}, y: {T} }}",
               f"struct FPt {{ a: {F}, b: {F} }}",
               "error E { Zero }",
@@ -903,7 +1043,7 @@ class G:
               f"static uint64_t fbits({fct} x) {{ if (x != x) return {self.fnan}ULL; {self.fbit_c} b = 0; memcpy(&b, &x, sizeof(b)); return (uint64_t)b; }}",
               f"static void fshow({fct} x) {{ printf(\"%llu\\n\", (unsigned long long)fbits(x)); }}",
               f"static {ct} sumk(const {ct} *xs, size_t n) {{ {ct} t = 0; for (size_t i = 0; i < n; i++) t = ({ct})((uint64_t)t + (uint64_t)xs[i]); return t; }}"]
-        pc[3:3] = kpc + opc + ipc
+        pc[3:3] = kpc + opc + ipc + spc
         if not self.sgn:
             pc = [l.replace("(uint64_t)(int64_t)b", "(uint64_t)b") for l in pc]
         for i in range(self.r.randrange(2, 4)):
@@ -945,6 +1085,8 @@ class G:
         mc.append("    printf(\"%lld\\n\", (long long)own_run());")
         mo.append("    io.println_i64(iface_run())")
         mc.append("    printf(\"%lld\\n\", (long long)iface_run());")
+        mo.append("    io.println_i64(sys_run())")
+        mc.append("    printf(\"%lld\\n\", (long long)sys_run());")
         mo.append("    return 0\n}")
         mc.append("    return 0;\n}")
         po.append("\n".join(mo))

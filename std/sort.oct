@@ -30,6 +30,35 @@ pub fn is_sorted[T: Ord](xs: []T) -> bool {
     return true
 }
 
+// First index `i` in `0..=xs.len` where `xs[i] >= target` (for sorted `xs`).
+pub fn lower_bound[T: Ord](xs: []T, target: *T) -> usize {
+    var lo: usize = 0
+    var hi: usize = xs.len
+    while lo < hi {
+        let mid: usize = lo + (hi - lo) / 2
+        match xs[mid].cmp(target) {
+            Ordering.Less => { lo = mid + 1 },
+            _ => { hi = mid },
+        }
+    }
+    return lo
+}
+
+// Index of an element equal to `target` in sorted slice `xs`, or null if absent.
+pub fn binary_search[T: Ord](xs: []T, target: *T) -> ?usize {
+    var lo: usize = 0
+    var hi: usize = xs.len
+    while lo < hi {
+        let mid: usize = lo + (hi - lo) / 2
+        match xs[mid].cmp(target) {
+            Ordering.Less => { lo = mid + 1 },
+            Ordering.Greater => { hi = mid },
+            Ordering.Equal => { return mid },
+        }
+    }
+    return null
+}
+
 fn sift_down[T: Ord](xs: []mut T, root: usize, end: usize) {
     var r: usize = root
     loop {

@@ -1,4 +1,8 @@
-// Standard UTF-8 string slice utilities for Octopus.
+// Standard UTF-8 string slice utilities, iterators, and `StringBuilder`.
+
+import std.vec as vec
+
+pub type StringBuilder = vec.ByteBuf
 
 pub fn eq(a: str, b: str) -> bool {
     if a.len != b.len {
@@ -51,6 +55,308 @@ pub fn contains_byte(s: str, needle: u8) -> bool {
         return true
     }
     return false
+}
+
+// First byte index where `needle` occurs in `s`, or null if absent.
+pub fn find(s: str, needle: str) -> ?usize {
+    if needle.len == 0 {
+        return 0
+    }
+    if needle.len > s.len {
+        return null
+    }
+    let limit: usize = s.len - needle.len + 1
+    for i in 0..limit {
+        var matched: bool = true
+        for j in 0..needle.len {
+            if s[i + j] != needle[j] {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return i
+        }
+    }
+    return null
+}
+
+// Last byte index where `needle` occurs in `s`, or null if absent.
+pub fn rfind(s: str, needle: str) -> ?usize {
+    if needle.len == 0 {
+        return s.len
+    }
+    if needle.len > s.len {
+        return null
+    }
+    var i: usize = s.len - needle.len + 1
+    while i > 0 {
+        i -= 1
+        var matched: bool = true
+        for j in 0..needle.len {
+            if s[i + j] != needle[j] {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return i
+        }
+    }
+    return null
+}
+
+pub fn contains(s: str, needle: str) -> bool {
+    return find(s, needle) != null
+}
+
+fn slice_str(s: str, start: usize, end: usize) -> str {
+    let bytes: []u8 = s as []u8
+    unsafe {
+        return bytes[start..end] as str
+    }
+}
+
+pub fn is_ascii_whitespace(b: u8) -> bool {
+    return b == ' ' or b == '\t' or b == '\n' or b == '\r' or b == 0x0B or b == 0x0C
+}
+
+pub fn trim_start(s: str) -> str {
+    var i: usize = 0
+    while i < s.len and is_ascii_whitespace(s[i]) {
+        i += 1
+    }
+    return slice_str(s, i, s.len)
+}
+
+pub fn trim_end(s: str) -> str {
+    var end: usize = s.len
+    while end > 0 and is_ascii_whitespace(s[end - 1]) {
+        end -= 1
+    }
+    return slice_str(s, 0, end)
+}
+
+pub fn trim(s: str) -> str {
+    return trim_end(trim_start(s))
+}
+
+// Iterator over substrings separated by a delimiter string `sep`.
+pub struct Split {
+    s: str,
+    sep: str,
+    pos: usize,
+    done: bool,
+}
+
+pub fn split(s: str, sep: str) -> Split {
+    return Split { s: s, sep: sep, pos: 0, done: false }
+}
+
+impl Iterator[str] for Split {
+    fn next(mut self) -> ?str {
+        if self.done {
+            return null
+        }
+        if self.sep.len == 0 {
+            if self.pos >= self.s.len {
+                self.done = true
+                return null
+            }
+            let (_, step) = utf8_decode(self.s, self.pos)
+            let n: usize = if step == 0 { 1 } else { step }
+            let out: str = slice_str(self.s, self.pos, self.pos + n)
+            self.pos += n
+            return out
+        }
+        let rest: str = slice_str(self.s, self.pos, self.s.len)
+        if let idx = find(rest, self.sep) {
+            let out: str = slice_str(self.s, self.pos, self.pos + idx)
+            self.pos += idx + self.sep.len
+            return out
+        }
+        self.done = true
+        return rest
+    }
+}
+
+// Iterator over substrings separated by a single byte `sep`.
+pub struct SplitByte {
+    s: str,
+    sep: u8,
+    pos: usize,
+    done: bool,
+}
+
+pub fn split_byte(s: str, sep: u8) -> SplitByte {
+    return SplitByte { s: s, sep: sep, pos: 0, done: false }
+}
+
+impl Iterator[str] for SplitByte {
+    fn next(mut self) -> ?str {
+        if self.done {
+            return null
+        }
+        var i: usize = self.pos
+        while i < self.s.len {
+            if self.s[i] == self.sep {
+                let out: str = slice_str(self.s, self.pos, i)
+                self.pos = i + 1
+                return out
+            }
+            i += 1
+        }
+        self.done = true
+        return slice_str(self.s, self.pos, self.s.len)
+    }
+}
+
+// Iterator over lines in `s`, stripping `\n` and `\r\n`.
+pub struct Lines {
+    s: str,
+    pos: usize,
+}
+
+pub fn lines(s: str) -> Lines {
+    return Lines { s: s, pos: 0 }
+}
+
+impl Iterator[str] for Lines {
+    fn next(mut self) -> ?str {
+        if self.pos >= self.s.len {
+            return null
+        }
+        var i: usize = self.pos
+        while i < self.s.len and self.s[i] != '\n' {
+            i += 1
+        }
+        var end: usize = i
+        if end > self.pos and self.s[end - 1] == '\r' {
+            end -= 1
+        }
+        let out: str = slice_str(self.s, self.pos, end)
+        self.pos = if i < self.s.len { i + 1 } else { self.s.len }
+        return out
+    }
+}
+
+// Decodes one UTF-8 scalar value starting at byte `pos`, returning `(codepoint, byte_len)`.
+// Returns `(0, 0)` at end-of-string and `(0xFFFD, 1)` for an invalid byte sequence.
+pub fn utf8_decode(s: str, pos: usize) -> (u32, usize) {
+    if pos >= s.len {
+        return (0, 0)
+    }
+    let b0: u32 = s[pos] as u32
+    if b0 < 0x80 {
+        return (b0, 1)
+    }
+    if (b0 & 0xE0) == 0xC0 {
+        if pos + 1 < s.len {
+            let b1: u32 = s[pos + 1] as u32
+            if (b1 & 0xC0) == 0x80 {
+                let cp: u32 = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+                if cp >= 0x80 {
+                    return (cp, 2)
+                }
+            }
+        }
+        return (0xFFFD, 1)
+    }
+    if (b0 & 0xF0) == 0xE0 {
+        if pos + 2 < s.len {
+            let b1: u32 = s[pos + 1] as u32
+            let b2: u32 = s[pos + 2] as u32
+            if (b1 & 0xC0) == 0x80 and (b2 & 0xC0) == 0x80 {
+                let cp: u32 = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+                if cp >= 0x800 and (cp < 0xD800 or cp > 0xDFFF) {
+                    return (cp, 3)
+                }
+            }
+        }
+        return (0xFFFD, 1)
+    }
+    if (b0 & 0xF8) == 0xF0 {
+        if pos + 3 < s.len {
+            let b1: u32 = s[pos + 1] as u32
+            let b2: u32 = s[pos + 2] as u32
+            let b3: u32 = s[pos + 3] as u32
+            if (b1 & 0xC0) == 0x80 and (b2 & 0xC0) == 0x80 and (b3 & 0xC0) == 0x80 {
+                let cp: u32 = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+                if cp >= 0x10000 and cp <= 0x10FFFF {
+                    return (cp, 4)
+                }
+            }
+        }
+        return (0xFFFD, 1)
+    }
+    return (0xFFFD, 1)
+}
+
+// True if `bytes` is valid UTF-8.
+pub fn is_valid_utf8(bytes: []u8) -> bool {
+    var i: usize = 0
+    while i < bytes.len {
+        let b0: u32 = bytes[i] as u32
+        if b0 < 0x80 {
+            i += 1
+        } else if (b0 & 0xE0) == 0xC0 {
+            if i + 1 >= bytes.len { return false }
+            let b1: u32 = bytes[i + 1] as u32
+            if (b1 & 0xC0) != 0x80 { return false }
+            let cp: u32 = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+            if cp < 0x80 { return false }
+            i += 2
+        } else if (b0 & 0xF0) == 0xE0 {
+            if i + 2 >= bytes.len { return false }
+            let b1: u32 = bytes[i + 1] as u32
+            let b2: u32 = bytes[i + 2] as u32
+            if (b1 & 0xC0) != 0x80 or (b2 & 0xC0) != 0x80 { return false }
+            let cp: u32 = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+            if cp < 0x800 or (cp >= 0xD800 and cp <= 0xDFFF) { return false }
+            i += 3
+        } else if (b0 & 0xF8) == 0xF0 {
+            if i + 3 >= bytes.len { return false }
+            let b1: u32 = bytes[i + 1] as u32
+            let b2: u32 = bytes[i + 2] as u32
+            let b3: u32 = bytes[i + 3] as u32
+            if (b1 & 0xC0) != 0x80 or (b2 & 0xC0) != 0x80 or (b3 & 0xC0) != 0x80 { return false }
+            let cp: u32 = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+            if cp < 0x10000 or cp > 0x10FFFF { return false }
+            i += 4
+        } else {
+            return false
+        }
+    }
+    return true
+}
+
+// Iterator over Unicode scalar values (as `u32`) in a UTF-8 string.
+pub struct Chars {
+    s: str,
+    pos: usize,
+}
+
+pub fn chars(s: str) -> Chars {
+    return Chars { s: s, pos: 0 }
+}
+
+impl Iterator[u32] for Chars {
+    fn next(mut self) -> ?u32 {
+        if self.pos >= self.s.len {
+            return null
+        }
+        let (cp, step) = utf8_decode(self.s, self.pos)
+        self.pos += if step == 0 { 1 } else { step }
+        return cp
+    }
+}
+
+pub fn char_count(s: str) -> usize {
+    var count: usize = 0
+    for _ in chars(s) {
+        count += 1
+    }
+    return count
 }
 
 pub fn parse_u64(s: str) -> ?u64 {

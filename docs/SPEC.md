@@ -50,6 +50,7 @@ Statically and strongly typed. Local bindings infer types from initializers; fun
 | `f32`, `f64` | IEEE 754 floats |
 | `bool` | Boolean (1 byte) |
 | `str` | Immutable UTF-8 string slice (`ptr` + `len`) |
+| `anyerror` | Program-wide error code (carried by `!T` error unions) |
 | `void`, `noreturn` | Unit and diverging types |
 
 #### Compound & Systems Types
@@ -60,8 +61,10 @@ Statically and strongly typed. Local bindings infer types from initializers; fun
 | `*T` / `*mut T` | Non-null immutable / mutable single-item pointer |
 | `[*]T` / `[*]mut T` | Multi-item pointer (arithmetic/indexing requires `unsafe`) |
 | `?T` | Optional value (`T` or `null`) |
-| `T ! E` / `!T` | Error union (`T` or error set `E` / any error) |
-| `fn(A, B) -> R` | Function pointer |
+| `T ! E` / `!T` | Error union (`T` or error set `E` / `anyerror`) |
+| `(A, B)` / `(A,)` / `()` | Tuple type (indexed via `.0`, `.1`, ...; destructured via `let (a, b) = t`) |
+| `fn(A, B) -> R` | Octopus function pointer |
+| `extern "C" fn(A, B) -> R` | C ABI function pointer (calling requires `unsafe`) |
 | `*dyn I` / `*mut dyn I` | Pointer to a value of any type that implements interface `I` (data pointer + vtable pointer, 16 bytes) |
 
 > [!NOTE]
@@ -92,6 +95,18 @@ extern struct PacketHeader {
     len: u32,
 }
 
+extern union FloatBits {
+    f: f64,
+    u: u64,
+    bytes: [8]u8,
+}
+
+enum Color: u8 {
+    Red = 1,
+    Green,      // 2
+    Blue = 10,
+}
+
 enum Token {
     Eof,
     Int(i64),
@@ -105,6 +120,8 @@ error IoError {
 ```
 
 **Layout attributes** | `@packed` removes inter-field padding; `@align(N)` enforces power-of-two alignment.\
+**`extern union`** | C-layout untagged union where all fields start at offset 0. A literal sets exactly one field; reading any field requires `unsafe`.\
+**Enum backing types** | A payload-free enum may specify an integer backing type up to 32 bits (`enum E: u8 { ... }`) and/or explicit constant variant values (`Red = 1`). Omitted values increment by 1 from the previous variant. Enums with explicit backing types cast to integers with `as`.\
 **Methods** | Declared inside `struct`. `self` borrows immutably (`*Self`); `mut self` borrows mutably (`*mut Self`); `take self` consumes the receiver by value (`Self`).\
 **Field defaults** | A field may declare a default (`retries: u32 = 3`); a struct literal can then leave that field out (`Vec2 { y: 1.0 }`). A default must be a compile-time constant and cannot have an owning type.\
 **Member privacy** | Fields and methods are private to the struct's module unless marked `pub` (`pub x: i64`, `pub fn new(...)`). Outside the module, a struct with private fields can't be built with a literal; it must come from a `pub` constructor. Fields of `extern struct` are always public.
@@ -116,24 +133,33 @@ error IoError {
 **`const`** | Compile-time constant (see Constants).\
 **`pub`** | Exports a declaration from its module (declarations are private by default).
 
-#### Constants
+#### Constants & Globals
 ```octopus
 const HALF: usize = LIMIT / 2        // constants may refer to each other in any order
 const LIMIT: usize = 1 << 12
 const ORIGIN: Vec2 = Vec2 { x: 0.0, y: 0.0 }
 const PRIMES: [5]u32 = [2, 3, 5, 7, 11]
 const NODE_SIZE: usize = sizeof(Vec2)
+
+var counter: i64 = 0                 // mutable global in static data (.data / .bss)
+pub var table: [64]u8 = [0; 64]
 ```
 
-A constant's initializer must be a compile-time constant: literals, other constants, `sizeof` / `alignof`, `comptime` expressions, casts, operators applied to constants, and struct, array and enum literals built from them. Use `let` for a value computed at run time.
+A constant or top-level `var` initializer must be a compile-time constant: literals, other constants, `sizeof` / `alignof`, `comptime` expressions, casts, operators applied to constants, and struct, array, tuple, and enum literals built from them. Globals cannot have owning types. Use local `let` / `var` for values computed at run time.
 
 - Top-level constants can be declared in any order and can use types declared later in the module. A constant that depends on its own value is an error.
+- Aggregate `const`s live in static read-only data (`.rodata` / `.data.rel.ro`), so reading them does not rebuild them on the stack and slices of them (`fn primes() -> []u32 { return PRIMES }`) may escape.
+- Top-level `var`s live in `.data` (or `.bss` when all-zero) and can be read and mutated directly.
 - Checked integer arithmetic (`+ - * / % << >>`) in a constant must have operands the compiler can evaluate, which are literals and scalar constants, so that overflow is a compile-time error. A field or element read from an aggregate constant (`ORIGIN.x`, `PRIMES[1]`) can be combined with wrapping, bitwise and comparison operators.
 - A constant used in a type, such as an array length, is evaluated while types are being declared. A `sizeof` in it can name only types declared before the type that uses it.
-- An aggregate constant is a value: reading it copies it, and a slice of it is a slice of a temporary (see Safety Guarantees).
 
 #### Program Entry Point
-The root module of a program defines `fn main() -> i32`, whose result is the process exit status, or `fn main()`, which exits with status 0. `main` takes no parameters and can't be generic or `extern`. `oc -c` compiles an object file without one.
+The root module of a program defines `main` with one of these signatures:
+- `fn main()` or `fn main(args: []str)` — exits with status 0.
+- `fn main() -> i32` or `fn main(args: []str) -> i32` — returns the process exit status.
+- `fn main() -> !void` / `!i32` (with or without `args: []str`) — on error, prints `error: <Name>` to standard error and exits with status 1.
+
+`main` cannot be generic or `extern`. Command-line arguments are UTF-8 (converted from UTF-16 on Windows) and are also available via `std.os.args()`. `oc -c` compiles an object file without `main`.
 
 #### Modules & Imports
 ```octopus
@@ -146,11 +172,20 @@ Without `as`, an import binds its last path segment (`io`). Imports resolve rela
 
 #### C FFI
 ```octopus
-extern "C" fn malloc(size: usize) -> ?[*]mut u8
-extern "C" fn free(ptr: ?[*]mut u8)
+@link("m")
+extern "C" fn cbrt(x: f64) -> f64
+extern "C" fn printf(fmt: [*]u8, ...) -> i32
+extern "C" fn qsort(base: [*]mut i32, n: usize, size: usize, cmp: extern "C" fn(*i32, *i32) -> i32)
+
+export fn oc_add(a: i32, b: i32) -> i32 {
+    return a + b
+}
 ```
 
-Calling `extern` functions requires an `unsafe` block.
+- Calling `extern "C"` functions or `extern "C" fn(...)` pointers requires an `unsafe` block.
+- `extern "C"` declarations may end with `...` for C variadic arguments (arguments follow C default promotions: integers narrower than `i32` promote to `i32`/`u32`, `f32` promotes to `f64`).
+- `export fn` compiles an Octopus function with the C ABI and its unmangled symbol name so C code can call it directly (`export fn` cannot be generic).
+- `@link("name")` on an `extern` declaration (or `-l <name>` on the `oc` command line) links the C library `-lname`.
 
 ### Expressions & Operators
 ---
@@ -282,7 +317,25 @@ let file = open(path) catch |e| {
 }
 ```
 
-A named error set is closed: a `match` that lists all of its errors is exhaustive. Adding an error to the set makes such a `match` fail to compile until it handles the new error. An error from `!T` (any error) can be propagated or handled as a whole, but not matched against specific errors; use a named error set for that.
+A named error set is closed: a `match` that lists all of its errors is exhaustive. Adding an error to the set makes such a `match` fail to compile until it handles the new error. Every error variant in a program receives a unique program-wide error code, so errors from different sets remain distinct in `!T` / `anyerror`, compare accurately with `==` / `!=`, and can be matched by `Set.Variant` (requiring a `_` fallback arm).
+
+#### Function Literals & Tuples
+- **Tuples**: `(a, b)` constructs a tuple (1-tuples write `(a,)`, the empty unit tuple is `()`). Access elements with `t.0`, `t.1` or destructure with `let (a, b) = expr` (use `_` to discard an element).
+- **Function literals**: Non-capturing anonymous functions `fn(a: i32, b: i32) -> i32 { return a + b }` produce a function pointer usable wherever `fn(...)` or `extern "C" fn(...)` is expected.
+
+#### Runtime Intrinsics
+| Intrinsic | Type / Result | Meaning |
+| --- | --- | --- |
+| `@memcpy(dst, src)` | `void` | Copies `src` (`[]T`) into `dst` (`[]mut T`); panics if lengths differ (non-owning `T`) |
+| `@memset(dst, val)` | `void` | Fills `dst` (`[]mut T`) with `val` (non-owning `T`) |
+| `@popcount(x)` | `u32` | Number of 1-bits in integer `x` |
+| `@clz(x)` / `@ctz(x)` | `u32` | Leading / trailing zero bits in integer `x` (returns bit width for `0`) |
+| `@bswap(x)` | `typeof(x)` | Byte-swaps integer `x` |
+| `@add_overflow(a, b)` / `@sub_overflow(a, b)` / `@mul_overflow(a, b)` | `(T, bool)` | Wrapping result paired with whether overflow occurred |
+| `@bit_cast(T, x)` | `T` | Reinterprets bits between equal-sized integer/float types |
+| `@error_name(e)` | `str` | Variant name of an error set or `anyerror` value |
+| `@trap()` | `noreturn` | Immediately panics with `trap` |
+| `@likely(b)` / `@unlikely(b)` | `bool` | Branch prediction hint returning `b` |
 
 #### Errors, `defer` & Scoped `with`
 **`try` / `catch`** | Propagates or handles `T ! E` error unions.\
@@ -348,8 +401,8 @@ fn check_layout() {
 **Checked integers** | Overflow, division by zero and out-of-range shifts panic (see Integer Arithmetic); wrapping is explicit (`+%`, `-%`, `*%`).\
 **Borrows** | A value that may hold a reference into a local borrows that local. This covers slices and pointers, struct values containing them, and the results of calls given borrowed arguments or a borrowed receiver. While the borrow is alive (until the holder's block ends or it is reassigned), the local can't be modified, moved, passed to a `mut self` or `take self` method, or borrowed mutably. Mutable borrows also exclude shared ones, including within a single call (`buf.push_str(buf.as_str())`).\
 **Ownership & must-consume** | Any `struct` that declares `fn deinit(take self)` — and transitively any `struct`, `enum`, `[N]T`, `?T`, or `T ! E` containing one — is move-only. Bindings (`let b = a`), by-value calls, `take self` methods, returns, container stores, `match`, `if let`, `orelse`, `try`, and `catch` move owning values. Reading, borrowing, mutating, or moving a moved binding is a compile-time error; reassigning a moved `var` revives it. Partial moves out of fields or arrays are rejected (use `std.mem.replace`, `std.mem.take`, or `std.mem.swap`), while a struct's own `take self` methods (such as `deinit`) track field-by-field consumption of `self`. Every live owning binding must be consumed (moved, `deinit`ed, guarded by `defer`/`errdefer`, or bound with `with`) on every exit path (`return`, `break`, `continue`, `try`, or scope fallthrough); the compiler never inserts hidden destructor calls. Raw-pointer bitwise moves of owning values require `unsafe`.\
-**Escape** | Values borrowing a local can't be returned from its function or stored somewhere that outlives it. This includes references allocated from a `with`-scoped resource, and slices of temporary arrays: an array literal, an array returned by a call, or an aggregate constant (`fn f() -> []u32 { return PRIMES }` is an error; copy the array into storage that outlives the function).\
-**Auditable `unsafe`** | Raw pointer deref/index/arithmetic, unchecked casts, and `extern` calls require `unsafe { ... }` and are listed by `oc --audit-unsafe`.
+**Escape** | Values borrowing a local can't be returned from its function or stored somewhere that outlives it. This includes references allocated from a `with`-scoped resource (including allocator-backed containers such as `Vec.new_in(&arena)`), and slices of temporary arrays (array literals or arrays returned by a call). Slices of top-level `const` aggregates live in static read-only data and may escape freely.\
+**Auditable `unsafe`** | Raw pointer deref/index/arithmetic, unchecked casts, `extern union` field reads, and `extern` calls require `unsafe { ... }` and are listed by `oc --audit-unsafe`.
 
 #### Panics
 A failed runtime check prints `<file>:<line>: panic: <reason>` to standard error, flushes C stdio buffers, and exits with status **101**. The reason is one of `index out of bounds`, `unwrapped a null optional`, `division by zero`, `integer overflow`, `integer overflow in division`, `shift amount out of range`, `reached unreachable code`, `assertion failed` (followed by `: <message>` when the `assert` has one), or the message given to `@panic`. Panics can't be caught.

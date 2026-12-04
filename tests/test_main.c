@@ -27,6 +27,8 @@ int main(int argc, char **argv) {
     oc_register_generics_tests(&ctx);
     oc_register_ownership_tests(&ctx);
     oc_register_interface_tests(&ctx);
+    oc_register_systems_tests(&ctx);
+    oc_register_std_tests(&ctx);
 
     if (ctx.list_only) return 0;
     if (ctx.only != NULL && ctx.total == 0) {

@@ -1,6 +1,8 @@
-// Standard memory utilities and bump-allocated scoped Arena for Octopus.
+// Memory utilities and allocators: the `Allocator` interface, the C heap (`Heap`), the bump
+// allocators `Arena` (owns a malloc'd block) and `FixedBuffer` (over a caller's buffer).
 
 extern "C" fn malloc(size: usize) -> ?[*]mut u8
+extern "C" fn realloc(ptr: ?[*]mut u8, size: usize) -> ?[*]mut u8
 extern "C" fn free(ptr: ?[*]mut u8)
 
 pub fn copy_bytes(dst: []mut u8, src: []u8) -> usize {
@@ -52,11 +54,80 @@ pub fn swap[T](a: *mut T, b: *mut T) {
     }
 }
 
-// A source of memory blocks. A block stays valid until the allocator that returned it is
-// reset or destroyed; there is no per-block free.
+// A source of memory blocks. Every method takes `self` (a shared borrow), so any number of
+// containers can allocate from one allocator at once; they borrow it, which keeps them inside
+// the allocator's lifetime. Bump allocators ignore `free` and release everything at `reset` /
+// `deinit`.
 pub interface Allocator {
     // `size` bytes aligned to 8, or null when out of memory
     fn alloc(self, size: usize) -> ?[]mut u8
+    // A block of `new_size` bytes holding the first bytes of `block` (which it may replace),
+    // or null when out of memory (then `block` is unchanged)
+    fn resize(self, block: []mut u8, new_size: usize) -> ?[]mut u8
+    // Gives `block` back (bump allocators keep it until they are reset)
+    fn free(self, block: []mut u8)
+}
+
+// The C heap: `malloc`, `realloc` and `free`. It has no state; `Heap {}` or `Heap.new()`.
+pub struct Heap {
+    pub fn new() -> Heap {
+        return Heap {}
+    }
+}
+
+impl Allocator for Heap {
+    fn alloc(self, size: usize) -> ?[]mut u8 {
+        if size == 0 {
+            return []
+        }
+        let raw = unsafe { malloc(size) }
+        if let p = raw {
+            unsafe {
+                return p[0..size]
+            }
+        }
+        return null
+    }
+
+    fn resize(self, block: []mut u8, new_size: usize) -> ?[]mut u8 {
+        if new_size == 0 {
+            self.free(block)
+            return []
+        }
+        if block.len == 0 {
+            return self.alloc(new_size)
+        }
+        let raw = unsafe { realloc(block.ptr, new_size) }
+        if let p = raw {
+            unsafe {
+                return p[0..new_size]
+            }
+        }
+        return null
+    }
+
+    fn free(self, block: []mut u8) {
+        if block.len > 0 {
+            unsafe {
+                free(block.ptr)
+            }
+        }
+    }
+}
+
+// Copies the first `min(old.len, new_size)` bytes of `old` into a fresh block from `al`: how a
+// bump allocator resizes
+fn grow_by_copy(al: *dyn Allocator, old: []mut u8, new_size: usize) -> ?[]mut u8 {
+    if new_size <= old.len {
+        return old[0..new_size]
+    }
+    if let fresh = al.alloc(new_size) {
+        for i in 0..old.len {
+            fresh[i] = old[i]
+        }
+        return fresh
+    }
+    return null
 }
 
 // A bump allocator. Allocation borrows the arena immutably (`self`), so any number of
@@ -192,4 +263,85 @@ impl Allocator for Arena {
     fn alloc(self, size: usize) -> ?[]mut u8 {
         return self.alloc_bytes(size)
     }
+
+    fn resize(self, block: []mut u8, new_size: usize) -> ?[]mut u8 {
+        return grow_by_copy(&self, block, new_size)
+    }
+
+    fn free(self, block: []mut u8) {}
+}
+
+// A bump allocator over a buffer the caller provides (on the stack, in a global, ...): no heap
+// use at all. The first 8 bytes of the buffer hold the bump offset, which is what lets `self`
+// allocate; the allocator borrows the buffer for as long as it lives.
+pub struct FixedBuffer {
+    buf: []mut u8,
+
+    pub fn new(buf: []mut u8) -> FixedBuffer {
+        if buf.len >= 8 {
+            set_word(buf, 0)
+        }
+        return FixedBuffer { buf: buf }
+    }
+
+    fn offset(self) -> usize {
+        if self.buf.len < 8 {
+            return 0
+        }
+        return get_word(self.buf)
+    }
+
+    pub fn alloc_bytes(self, size: usize) -> ?[]mut u8 {
+        if self.buf.len < 8 {
+            return null
+        }
+        // Align the block's address (not just its offset) to 8
+        let base: usize = unsafe { self.buf.ptr as usize } + 8
+        let at: usize = self.offset()
+        let addr: usize = base + at
+        let pad: usize = (8 - (addr & 7)) & 7
+        let cap: usize = self.buf.len - 8
+        if at > cap or pad > cap - at or size > cap - at - pad {
+            return null
+        }
+        let start: usize = 8 + at + pad
+        set_word(self.buf, at + pad + size)
+        return self.buf[start..start + size]
+    }
+
+    pub fn used(self) -> usize {
+        return self.offset()
+    }
+
+    pub fn reset(mut self) {
+        if self.buf.len >= 8 {
+            set_word(self.buf, 0)
+        }
+    }
+}
+
+fn get_word(b: []mut u8) -> usize {
+    var v: usize = 0
+    for i in 0..8 {
+        v = v | ((b[i] as usize) << (8 * (i as usize)))
+    }
+    return v
+}
+
+fn set_word(b: []mut u8, v: usize) {
+    for i in 0..8 {
+        b[i] = ((v >> (8 * (i as usize))) & 255) as u8
+    }
+}
+
+impl Allocator for FixedBuffer {
+    fn alloc(self, size: usize) -> ?[]mut u8 {
+        return self.alloc_bytes(size)
+    }
+
+    fn resize(self, block: []mut u8, new_size: usize) -> ?[]mut u8 {
+        return grow_by_copy(&self, block, new_size)
+    }
+
+    fn free(self, block: []mut u8) {}
 }

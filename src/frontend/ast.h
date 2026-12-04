@@ -63,7 +63,8 @@ typedef enum {
     OC_TYPE_OPTIONAL,    /* ?T */
     OC_TYPE_ERROR_UNION, /* T ! E or !T (err_type == NULL) */
     OC_TYPE_FN,          /* fn(A, B) -> R */
-    OC_TYPE_DYN          /* dyn Iface (only valid behind `*` / `*mut`) */
+    OC_TYPE_DYN,         /* dyn Iface (only valid behind `*` / `*mut`) */
+    OC_TYPE_TUPLE        /* (A, B, ...) */
 } OcTypeKind;
 
 struct OcTypeNode {
@@ -99,7 +100,12 @@ struct OcTypeNode {
             OcTypeNode **params;
             size_t param_count;
             OcTypeNode *ret_type; /* NULL means void */
+            bool is_c_abi;        /* `extern "C" fn(...)` */
         } fn_type;
+        struct {
+            OcTypeNode **elems;
+            size_t count;
+        } tuple;
         struct {
             OcTypeNode *iface;    /* OC_TYPE_NAMED or OC_TYPE_INSTANCE naming an interface */
         } dyn_type;
@@ -137,7 +143,8 @@ typedef enum {
     OC_EXPR_GROUP,
     OC_EXPR_STMT,         /* `if` / `match` / `loop` / block / `unsafe` block used as a value */
     OC_EXPR_UNREACHABLE,  /* `unreachable` */
-    OC_EXPR_ARRAY_REPEAT  /* `[value; count]` */
+    OC_EXPR_ARRAY_REPEAT, /* `[value; count]` */
+    OC_EXPR_TUPLE         /* `(a, b, ...)`; uses `as.array_lit` */
 } OcExprKind;
 
 typedef enum {
@@ -356,6 +363,7 @@ struct OcStmt {
             OcIdent name;
             OcTypeNode *type_ann; /* Optional (NULL if inferred) */
             OcExpr *init;         /* Optional for `var` */
+            uint32_t tuple_arity; /* `let (a, b) = e`: the hidden temporary for 2 names; else 0 */
         } binding;
         struct {
             OcExpr *value;        /* Optional (NULL for bare `return`) */
@@ -458,6 +466,7 @@ typedef struct {
     OcIdent name;
     OcTypeNode **payload_types;
     size_t payload_count;
+    OcExpr *value;          /* `Red = 1`: explicit tag value; NULL to follow the previous one */
     OcSpan span;
 } OcEnumVariant;
 
@@ -469,6 +478,7 @@ typedef enum {
     OC_ITEM_ENUM,
     OC_ITEM_ERROR,
     OC_ITEM_CONST,
+    OC_ITEM_VAR,         /* top-level `var` (uses as.const_decl) */
     OC_ITEM_TYPE_ALIAS,
     OC_ITEM_INTERFACE,
     OC_ITEM_IMPL
@@ -498,9 +508,12 @@ struct OcItem {
             OcTypeNode *ret_type; /* NULL means void */
             OcStmt *body;         /* NULL for extern fn */
             OcStr abi;            /* For extern "C" fn; empty if unspecified */
+            bool is_variadic;     /* `extern "C" fn printf(fmt: [*]u8, ...)` */
+            bool is_export;       /* `export fn`: C ABI, unmangled name */
         } fn_decl;
         struct {
             bool is_extern;
+            bool is_union;        /* `extern union`: every field at offset 0 */
             OcIdent name;
             OcGenericParam *generic_params;
             size_t generic_param_count;
@@ -515,6 +528,7 @@ struct OcItem {
             size_t generic_param_count;
             OcEnumVariant *variants;
             size_t variant_count;
+            OcTypeNode *backing_type; /* `enum Color: u8 { ... }`; NULL for the default */
         } enum_decl;
         struct {
             OcIdent name;

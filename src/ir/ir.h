@@ -23,6 +23,7 @@ typedef enum {
     OC_IR_CONST_NULL,
     OC_IR_CONST_STR,
     OC_IR_CONST_FN,
+    OC_IR_GLOBAL_ADDR,    /* Address of a module global (str_val: its symbol) */
 
     /* SSA Copy */
     OC_IR_COPY,
@@ -121,8 +122,8 @@ typedef struct {
     /* Extra payloads by opcode */
     uint64_t imm_u64;     /* CONST_INT (bit pattern), FIELD_ADDR offset, ENUM_TAG/PAYLOAD idx */
     double imm_f64;       /* CONST_FLOAT */
-    bool imm_bool;        /* CONST_BOOL */
-    OcStr str_val;        /* CONST_STR, CONST_FN, CALL callee_name */
+    bool imm_bool;        /* CONST_BOOL; CALL / CALL_INDIRECT: the callee is C variadic */
+    OcStr str_val;        /* CONST_STR, CONST_FN, GLOBAL_ADDR, CALL callee_name */
     OcSlotId slot;        /* SLOT_ADDR, SLOT_LOAD, SLOT_STORE */
     uint32_t field_idx;   /* FIELD_ADDR field index, ENUM_MAKE tag, ENUM_PAYLOAD index */
 
@@ -205,6 +206,26 @@ typedef struct {
     size_t entry_count;
 } OcIrVtable;
 
+/* In a global's initializer: the 8 bytes at `offset` hold the address of `sym` + `addend` */
+typedef struct {
+    uint64_t offset;
+    OcStr sym;
+    int64_t addend;
+} OcIrDataReloc;
+
+/* A statically allocated object: a top-level `var` (mutable), an aggregate `const`, a string
+ * or array a constant points into, or a compiler table */
+typedef struct {
+    OcStr name;               /* Symbol */
+    const OcType *type;       /* NULL for raw bytes */
+    bool is_mut;              /* .data / .bss; else read-only */
+    uint8_t *bytes;           /* `size` bytes of initializer image (arena) */
+    uint64_t size;
+    uint32_t align;
+    OcIrDataReloc *relocs;    /* Sorted by offset (arena) */
+    size_t reloc_count;
+} OcIrGlobal;
+
 typedef struct {
     OcArena arena;
     const OcSourceFile *source;
@@ -216,6 +237,15 @@ typedef struct {
 
     OcIrVtable *vtables;
     size_t vtable_count;
+
+    OcIrGlobal *globals;
+    size_t global_count;
+    size_t global_cap;
+
+    /* C libraries named by `@link("name")` on extern declarations, in first-use order */
+    const char **link_libs;
+    size_t link_lib_count;
+    size_t link_lib_cap;
 } OcIrModule;
 
 /* Module & function lifecycle */
@@ -248,6 +278,11 @@ OcValId oc_ir_emit_const_bool(OcIrFn *fn, OcBlockId bid, const OcType *bool_ty, 
 OcValId oc_ir_emit_const_null(OcIrFn *fn, OcBlockId bid, const OcType *opt_ty);
 OcValId oc_ir_emit_const_str(OcIrFn *fn, OcBlockId bid, const OcType *str_ty, OcStr text);
 OcValId oc_ir_emit_const_fn(OcIrFn *fn, OcBlockId bid, const OcType *fn_ty, OcStr fn_name);
+OcValId oc_ir_emit_global_addr(OcIrFn *fn, OcBlockId bid, const OcType *ptr_ty, OcStr global_name);
+
+/* Appends a global to the module and returns its index */
+size_t oc_ir_global_add(OcIrModule *mod, OcIrGlobal g);
+const OcIrGlobal *oc_ir_find_global(const OcIrModule *mod, OcStr name);
 
 OcValId oc_ir_emit_unary(OcIrFn *fn, OcBlockId bid, OcIrOp op, const OcType *type, OcValId op0);
 OcValId oc_ir_emit_binary(OcIrFn *fn, OcBlockId bid, OcIrOp op, const OcType *type,
@@ -269,6 +304,8 @@ void oc_ir_emit_ret(OcIrFn *fn, OcBlockId bid, OcValId val);
 void oc_ir_emit_unreachable(OcIrFn *fn, OcBlockId bid);
 /* `unreachable` that panics with `msg` (string-literal escaped, without quotes) */
 void oc_ir_emit_panic(OcIrFn *fn, OcBlockId bid, OcStr msg);
+/* Panics with the run-time `str` value `msg` (a terminator) */
+void oc_ir_emit_panic_value(OcIrFn *fn, OcBlockId bid, OcValId msg);
 
 /* Queries */
 /* True if the module defines the program entry point `main` (a linked program needs one) */

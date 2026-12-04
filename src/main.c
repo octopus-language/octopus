@@ -25,6 +25,8 @@ typedef struct {
     const char *output_path;
     const char *search_paths[32];
     size_t search_path_count;
+    const char *link_libs[32];
+    size_t link_lib_count;
     bool dump_tokens;
     bool dump_ast;
     bool dump_ir;
@@ -50,6 +52,7 @@ static void print_usage(FILE *stream) {
             "Options:\n"
             "  -o <path>           Write output binary, object (-c), or assembly (-S) to <path>\n"
             "  -I <dir>            Add a module import search directory (repeatable)\n"
+            "  -l <name>           Link the C library <name> (repeatable; also '@link(\"name\")')\n"
             "  -O0, -O1            Set optimization level (default: -O0)\n"
             "  -c                  Emit native object file (.obj / .o) without linking\n"
             "  -S                  Emit x86-64 assembly (.s) instead of linking a binary\n"
@@ -162,6 +165,22 @@ static bool parse_args(int argc, char **argv, OcCliOptions *opts, OcDiagEngine *
                 return false;
             }
             opts->search_paths[opts->search_path_count++] = argv[++i];
+            continue;
+        }
+        if (strncmp(arg, "-l", 2u) == 0) {
+            const char *lib = arg[2] != '\0' ? arg + 2 : (i + 1 < argc ? argv[++i] : NULL);
+            if (lib == NULL || !oc_link_lib_name_ok(lib)) {
+                oc_diag_report(diag, OC_DIAG_ERROR, NULL, oc_span_make(0, 0),
+                               lib == NULL ? "missing library name after '-l'"
+                                           : "invalid library name after '-l' (letters, digits, '_', '-', '.' and '+')");
+                return false;
+            }
+            if (opts->link_lib_count >= OC_ARRAY_LEN(opts->link_libs)) {
+                oc_diag_report(diag, OC_DIAG_ERROR, NULL, oc_span_make(0, 0),
+                               "too many '-l' libraries (maximum 32)");
+                return false;
+            }
+            opts->link_libs[opts->link_lib_count++] = lib;
             continue;
         }
         if (strncmp(arg, "-I", 2u) == 0 && arg[2] != '\0') {
@@ -376,7 +395,17 @@ int main(int argc, char **argv) {
                 oc_backend_default_output_path(opts.input_path, opts.target, &out_path_buf);
                 out_path = oc_strbuf_cstr(&out_path_buf);
             }
-            oc_backend_emit_and_link(&mach, opts.target, out_path, false, &diag);
+            /* `-l` libraries, then the program's `@link` ones */
+            const char *libs[96];
+            size_t lib_count = 0;
+            for (size_t i = 0; i < opts.link_lib_count && lib_count < OC_ARRAY_LEN(libs); i++) {
+                libs[lib_count++] = opts.link_libs[i];
+            }
+            for (size_t i = 0; i < ir.link_lib_count && lib_count < OC_ARRAY_LEN(libs); i++) {
+                libs[lib_count++] = ir.link_libs[i];
+            }
+            OcLinkOptions link = { .libs = libs, .lib_count = lib_count };
+            oc_backend_emit_and_link_ex(&mach, opts.target, out_path, false, &link, &diag);
             oc_diag_print_all(&diag, stderr);
             oc_strbuf_free(&out_path_buf);
         }

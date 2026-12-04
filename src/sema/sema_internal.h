@@ -268,6 +268,9 @@ typedef struct {
     OcLoopTrack *loop_stack;
     size_t loop_stack_count;
     size_t loop_stack_cap;
+
+    /* The left side of the plain `=` being checked: writing a union field is safe */
+    const OcExpr *union_write_target;
 } OcFnCtx;
 
 /* Active semantic checker context passed through sema routines */
@@ -480,6 +483,21 @@ bool oc_sema_eval_const_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *expecte
 /* Reports an error unless `init` (already checked) is a compile-time constant expression:
  * literals, constants, functions, enum variants, and array / struct / enum-variant literals
  * built from them, combined only with operations that cannot panic. `name` is the constant. */
+/* The tuple type `(elems...)`, an interned anonymous struct with fields "0", "1", ... */
+OcType *oc_sema_tuple_type(OcSemaCtx *ctx, OcType *const *elems, size_t count);
+/* After a call is checked: a call to an `@format` function has its format string checked */
+void oc_sema_check_format_call(OcSemaCtx *ctx, const OcExpr *call);
+
+/* Runtime builtins (sema_builtin.c): `@error_name`, `@memcpy`, `@popcount`, ... */
+bool oc_sema_is_runtime_builtin(OcStr name);
+bool oc_sema_check_runtime_builtin(OcSemaCtx *ctx, const OcExpr *expr, OcType *expected,
+                                   OcExprInfo *out);
+
+/* Whether a folded value `val` can stand for a constant of type `ty` (the type is the scalar
+ * itself, not e.g. an optional or error union wrapping it, which live in static data) */
+bool oc_sema_const_val_fits(const OcType *ty, OcConstVal val);
+/* Like oc_sema_check_const_initializer, worded for a global `var` when `is_global_var` */
+bool oc_sema_check_static_initializer(OcSemaCtx *ctx, const OcExpr *init, OcStr name, bool is_global_var);
 bool oc_sema_check_const_initializer(OcSemaCtx *ctx, const OcExpr *init, OcStr name);
 bool oc_sema_check_field_default_const(OcSemaCtx *ctx, const OcExpr *init, OcStr name);
 
