@@ -81,10 +81,12 @@ typedef enum {
 typedef struct OcScope {
     OcScopeKind kind;
     uint32_t depth;
+    OcArena *arena;
     struct OcScope *parent;
     OcSymbol *head;
     OcSymbol **buckets;
-    size_t bucket_count;
+    size_t bucket_count; /* Always power of two */
+    size_t count;
 } OcScope;
 
 OcScope *oc_scope_new(OcArena *arena, OcScope *parent, OcScopeKind kind);

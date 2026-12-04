@@ -23,16 +23,16 @@ Source (.oct)
 [ Octopus IR ]      src/ir/                   (typed CFG SSA IR, verifier, -O1 passes)
    │
    ▼
-[ Native Backend ]  src/backend/              (graph-coloring regalloc, peephole, COFF/ELF objects, link via gcc/clang)
+[ Native Backend ]  src/backend/              (graph-coloring regalloc, structured x86-64 machine IR, peephole, COFF/ELF objects, link via gcc/clang)
 ```
 
 ### Source Layout
 ---
-**`src/common/`** | Shared arena allocator (`OcArena`), resizable arena-backed pointer map (`OcPtrMap`), string views/buffers (`OcStr`/`OcStrBuf`), source loader (`OcSourceFile`), diagnostics (`OcDiagEngine`), and threading.\
+**`src/common/`** | Shared arena allocator (`OcArena`), hash helpers and resizable hash maps/indices (`OcPtrMap`, `OcStrMap`, `OcHashIndex`), string views/buffers (`OcStr`/`OcStrBuf`), source loader (`OcSourceFile`), diagnostics (`OcDiagEngine`), and threading.\
 **`src/frontend/`** | Lexer, token definitions, arena AST, parser, and multi-file module loader.\
 **`src/sema/`** | Scoped analysis contexts (`OcSemaEnv` / `OcModCtx` / `OcFnCtx`), consolidated AST resolution side-tables (`OcExprRes` / `OcStmtRes` / `OcItemRes` in `OcSemaResult`), multi-pass driver (`sema.c`), diagnostics & `--audit-unsafe` (`sema_diag.c`), type system & nominal layout (`type.c`, `sema_types.c`), scoped symbol tables (`symtab.c`), Pass A type checking & flow-sensitive narrowing (`sema_narrow.c`, `sema_const.c`, `sema_call.c`, `sema_expr.c`, `sema_stmt.c`), Pass B post-typecheck safety analysis (`sema_safety.c`, `sema_borrow.c`: definite initialization, ownership/moves, borrows/loans, aliasing, and stack/yield escape analysis), `comptime` evaluator & type introspection (`comptime.c`), generics (`generics.c`), and interfaces (`interfaces.c`: impl lookup and coherence, bounds, object safety, `@derive`, and the built-in prelude of `Eq` / `Ord` / `Hash` / `Iterator`).\
 **`src/ir/`** | Typed SSA IR with block parameters, verifier, AST lowerer (scalar constants are folded; an aggregate constant is built once in each function that reads it; interface calls become direct calls, or indirect calls through a `*dyn` pointer's vtable), and `-O1` passes: `mem2reg`, constant folding with the language's exact integer semantics (operations that would panic are left to the runtime check), algebraic simplification, wrapping-only strength reduction, DCE that keeps checks able to panic, and CFG simplification.\
-**`src/backend/`** | Win64 and System V AMD64 ABIs, Chaitin-Briggs graph-coloring + coalescing regalloc, magic-multiply division reduction, peephole optimizer, x86-64 codegen with checked arithmetic and per-site panic stubs, vtables emitted as tables of 8-byte `jmp` thunks, and the PE/COFF (`.obj`) & ELF64 (`.o`) object emitter. Executables are linked by invoking `gcc` or `clang` (whichever is found first), which also provides the C runtime.\
+**`src/backend/`** | Win64 and System V AMD64 ABIs, Chaitin-Briggs graph-coloring + coalescing regalloc, magic-multiply division reduction, x86-64 codegen with checked arithmetic and per-site panic stubs lowering into structured x86-64 Machine IR (`x64_mach.*`), structured peephole optimizer (`peephole.c`), vtables emitted as tables of 8-byte `jmp` thunks, Intel-syntax assembly formatter (`-S` / `--dump-asm`), and direct PE/COFF (`.obj`) & ELF64 (`.o`) object emission (`x64_obj.c`) straight from `OcMachModule` without text round-tripping. Executables are linked by invoking `gcc` or `clang` (whichever is found first), which also provides the C runtime.\
 **`src/tools/`** | Native test runner (`oc test`).\
 **`std/`** | Core standard library written in Octopus (`io`, `mem`, `str`, `vec`, `fmt`, `sort`).\
 **`tests/`** | Unit and native end-to-end suites run via CTest.

@@ -1,6 +1,5 @@
 #include "backend/x64_obj.h"
 
-#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -79,7 +78,7 @@ static void bb_patch_i32(ByteBuf *b, size_t off, int32_t v) {
 }
 
 /* =========================================================================
- * Assembler Symbol, Relocation & Operand Structures
+ * Object Emitter State
  * ========================================================================= */
 
 typedef enum {
@@ -94,7 +93,7 @@ typedef enum {
 } AsmRelKind;
 
 typedef struct {
-    char *name;
+    const char *name; /* Null-terminated string owned by OcMachModule.arena */
     AsmSection section;
     uint32_t offset;
     bool defined;
@@ -103,7 +102,7 @@ typedef struct {
     bool is_func;
     bool used_in_reloc;
     uint32_t obj_sym_idx;
-} AsmSym;
+} ObjSym;
 
 typedef struct {
     AsmSection section;
@@ -111,56 +110,33 @@ typedef struct {
     size_t sym_idx;
     AsmRelKind kind;
     int32_t addend;
-} AsmFixup;
+} ObjFixup;
 
 typedef struct {
     ByteBuf text;
     ByteBuf rodata;
     AsmSection cur_sec;
 
-    AsmSym *syms;
+    ObjSym *syms;
     size_t sym_count;
-    size_t sym_cap;
 
-    AsmFixup *fixups;
+    ObjFixup *fixups;
     size_t fixup_count;
     size_t fixup_cap;
 
     OcDiagEngine *diag;
     bool had_error;
-} AsmState;
+} ObjState;
 
-static size_t sym_intern(AsmState *st, OcStr name) {
-    for (size_t i = 0; i < st->sym_count; i++) {
-        if (strlen(st->syms[i].name) == name.len &&
-            memcmp(st->syms[i].name, name.data, name.len) == 0) {
-            return i;
-        }
-    }
-    if (st->sym_count >= st->sym_cap) {
-        size_t nc = st->sym_cap == 0 ? 64u : st->sym_cap * 2u;
-        st->syms = (AsmSym *)realloc(st->syms, nc * sizeof(AsmSym));
-        OC_ASSERT(st->syms != NULL);
-        st->sym_cap = nc;
-    }
-    size_t id = st->sym_count++;
-    memset(&st->syms[id], 0, sizeof(AsmSym));
-    st->syms[id].name = (char *)malloc(name.len + 1u);
-    OC_ASSERT(st->syms[id].name != NULL);
-    memcpy(st->syms[id].name, name.data, name.len);
-    st->syms[id].name[name.len] = '\0';
-    return id;
-}
-
-static void add_fixup(AsmState *st, AsmSection sec, uint32_t patch_off,
+static void add_fixup(ObjState *st, AsmSection sec, uint32_t patch_off,
                       size_t sym_idx, AsmRelKind kind, int32_t addend) {
     if (st->fixup_count >= st->fixup_cap) {
         size_t nc = st->fixup_cap == 0 ? 64u : st->fixup_cap * 2u;
-        st->fixups = (AsmFixup *)realloc(st->fixups, nc * sizeof(AsmFixup));
+        st->fixups = (ObjFixup *)realloc(st->fixups, nc * sizeof(ObjFixup));
         OC_ASSERT(st->fixups != NULL);
         st->fixup_cap = nc;
     }
-    st->fixups[st->fixup_count++] = (AsmFixup){
+    st->fixups[st->fixup_count++] = (ObjFixup){
         .section = sec,
         .patch_off = patch_off,
         .sym_idx = sym_idx,
@@ -169,239 +145,31 @@ static void add_fixup(AsmState *st, AsmSection sec, uint32_t patch_off,
     };
 }
 
-/* --- Operand Parsing --- */
-
-typedef enum {
-    OP_NONE = 0,
-    OP_GPR,
-    OP_XMM,
-    OP_IMM,
-    OP_MEM,
-    OP_LABEL
-} OpKind;
-
-typedef struct {
-    OpKind kind;
-    uint8_t reg;       /* 0..15 */
-    uint8_t width;     /* 1, 2, 4, 8, 16 */
-    int64_t imm;
-
-    /* Memory operand */
-    bool rip_rel;
-    bool has_base;
-    bool has_index;
-    uint8_t base_reg;
-    uint8_t index_reg;
-    uint8_t scale;     /* 1, 2, 4, 8 */
-    int32_t disp;
-    OcStr sym_name;
-} AsmOp;
-
-static OcStr trim_s(OcStr s) {
-    while (s.len > 0 && (s.data[0] == ' ' || s.data[0] == '\t' || s.data[0] == '\r')) {
-        s.data++;
-        s.len--;
-    }
-    while (s.len > 0 && (s.data[s.len - 1u] == ' ' || s.data[s.len - 1u] == '\t' || s.data[s.len - 1u] == '\r')) {
-        s.len--;
-    }
-    return s;
-}
-
-static bool parse_gpr(OcStr s, uint8_t *out_reg, uint8_t *out_w) {
-    static const struct { const char *name; uint8_t r; uint8_t w; } regs[] = {
-        { "rax", 0, 8 }, { "rcx", 1, 8 }, { "rdx", 2, 8 }, { "rbx", 3, 8 },
-        { "rsp", 4, 8 }, { "rbp", 5, 8 }, { "rsi", 6, 8 }, { "rdi", 7, 8 },
-        { "r8",  8, 8 }, { "r9",  9, 8 }, { "r10",10, 8 }, { "r11",11, 8 },
-        { "r12",12, 8 }, { "r13",13, 8 }, { "r14",14, 8 }, { "r15",15, 8 },
-
-        { "eax", 0, 4 }, { "ecx", 1, 4 }, { "edx", 2, 4 }, { "ebx", 3, 4 },
-        { "esp", 4, 4 }, { "ebp", 5, 4 }, { "esi", 6, 4 }, { "edi", 7, 4 },
-        { "r8d", 8, 4 }, { "r9d", 9, 4 }, { "r10d",10,4 }, { "r11d",11,4 },
-        { "r12d",12,4 }, { "r13d",13,4 }, { "r14d",14,4 }, { "r15d",15,4 },
-
-        { "ax",  0, 2 }, { "cx",  1, 2 }, { "dx",  2, 2 }, { "bx",  3, 2 },
-        { "sp",  4, 2 }, { "bp",  5, 2 }, { "si",  6, 2 }, { "di",  7, 2 },
-        { "r8w", 8, 2 }, { "r9w", 9, 2 }, { "r10w",10,2 }, { "r11w",11,2 },
-        { "r12w",12,2 }, { "r13w",13,2 }, { "r14w",14,2 }, { "r15w",15,2 },
-
-        { "al",  0, 1 }, { "cl",  1, 1 }, { "dl",  2, 1 }, { "bl",  3, 1 },
-        { "spl", 4, 1 }, { "bpl", 5, 1 }, { "sil", 6, 1 }, { "dil", 7, 1 },
-        { "r8b", 8, 1 }, { "r9b", 9, 1 }, { "r10b",10,1 }, { "r11b",11,1 },
-        { "r12b",12,1 }, { "r13b",13,1 }, { "r14b",14,1 }, { "r15b",15,1 }
-    };
-    for (size_t i = 0; i < OC_ARRAY_LEN(regs); i++) {
-        if (oc_str_eq_cstr(s, regs[i].name)) {
-            *out_reg = regs[i].r;
-            *out_w = regs[i].w;
-            return true;
-        }
-    }
-    return false;
-}
-
-static bool parse_xmm(OcStr s, uint8_t *out_reg) {
-    if (s.len < 4u || memcmp(s.data, "xmm", 3u) != 0) return false;
-    uint32_t v = 0;
-    for (size_t i = 3u; i < s.len; i++) {
-        if (!isdigit((unsigned char)s.data[i])) return false;
-        v = v * 10u + (uint32_t)(s.data[i] - '0');
-    }
-    if (v > 15u) return false;
-    *out_reg = (uint8_t)v;
-    return true;
-}
-
-static bool parse_int64(OcStr s, int64_t *out) {
-    s = trim_s(s);
-    if (s.len == 0) return false;
-    bool neg = false;
-    size_t i = 0;
-    if (s.data[0] == '-') {
-        neg = true;
-        i = 1u;
-    } else if (s.data[0] == '+') {
-        i = 1u;
-    }
-    if (i >= s.len) return false;
-    uint64_t acc = 0;
-    if (s.len - i > 2u && s.data[i] == '0' && (s.data[i + 1u] == 'x' || s.data[i + 1u] == 'X')) {
-        i += 2u;
-        if (i >= s.len) return false;
-        for (; i < s.len; i++) {
-            char c = s.data[i];
-            uint64_t d = 0;
-            if (c >= '0' && c <= '9') d = (uint64_t)(c - '0');
-            else if (c >= 'a' && c <= 'f') d = (uint64_t)(10 + c - 'a');
-            else if (c >= 'A' && c <= 'F') d = (uint64_t)(10 + c - 'A');
-            else return false;
-            acc = (acc << 4u) | d;
-        }
-    } else {
-        for (; i < s.len; i++) {
-            char c = s.data[i];
-            if (c < '0' || c > '9') return false;
-            acc = acc * 10u + (uint64_t)(c - '0');
-        }
-    }
-    *out = neg ? -(int64_t)acc : (int64_t)acc;
-    return true;
-}
-
-static bool parse_operand(OcStr s, AsmOp *out) {
-    memset(out, 0, sizeof(*out));
-    s = trim_s(s);
-    if (s.len == 0) return false;
-
-    uint8_t reg = 0, w = 0;
-    if (parse_gpr(s, &reg, &w)) {
-        out->kind = OP_GPR;
-        out->reg = reg;
-        out->width = w;
-        return true;
-    }
-    if (parse_xmm(s, &reg)) {
-        out->kind = OP_XMM;
-        out->reg = reg;
-        out->width = 16u;
-        return true;
-    }
-
-    int64_t iv = 0;
-    if (parse_int64(s, &iv)) {
-        out->kind = OP_IMM;
-        out->imm = iv;
-        return true;
-    }
-
-    /* Check for memory operand: optional `<size> ptr [...]` */
-    uint8_t mem_w = 0;
-    OcStr rest = s;
-    if (oc_str_starts_with(rest, OC_STR_LIT("byte ptr "))) {
-        mem_w = 1u; rest = trim_s(oc_str_slice(rest, 9u, rest.len));
-    } else if (oc_str_starts_with(rest, OC_STR_LIT("word ptr "))) {
-        mem_w = 2u; rest = trim_s(oc_str_slice(rest, 9u, rest.len));
-    } else if (oc_str_starts_with(rest, OC_STR_LIT("dword ptr "))) {
-        mem_w = 4u; rest = trim_s(oc_str_slice(rest, 10u, rest.len));
-    } else if (oc_str_starts_with(rest, OC_STR_LIT("qword ptr "))) {
-        mem_w = 8u; rest = trim_s(oc_str_slice(rest, 10u, rest.len));
-    } else if (oc_str_starts_with(rest, OC_STR_LIT("xmmword ptr "))) {
-        mem_w = 16u; rest = trim_s(oc_str_slice(rest, 12u, rest.len));
-    }
-
-    if (rest.len >= 2u && rest.data[0] == '[' && rest.data[rest.len - 1u] == ']') {
-        out->kind = OP_MEM;
-        out->width = mem_w;
-        out->scale = 1u;
-        OcStr inner = trim_s(oc_str_slice(rest, 1u, rest.len - 1u));
-
-        /* Parse terms separated by '+' or '-' */
-        size_t pos = 0;
-        int sign = 1;
-        while (pos < inner.len) {
-            while (pos < inner.len && (inner.data[pos] == ' ' || inner.data[pos] == '\t')) pos++;
-            if (pos < inner.len && inner.data[pos] == '+') { sign = 1; pos++; continue; }
-            if (pos < inner.len && inner.data[pos] == '-') { sign = -1; pos++; continue; }
-
-            size_t start = pos;
-            while (pos < inner.len && inner.data[pos] != '+' && inner.data[pos] != '-') pos++;
-            OcStr term = trim_s(oc_str_slice(inner, start, pos));
-            if (term.len == 0) continue;
-
-            if (oc_str_eq_cstr(term, "rip")) {
-                out->rip_rel = true;
-                continue;
-            }
-
-            /* Check `reg*scale` */
-            size_t star = SIZE_MAX;
-            for (size_t k = 0; k < term.len; k++) {
-                if (term.data[k] == '*') { star = k; break; }
-            }
-            if (star != SIZE_MAX) {
-                OcStr rpart = trim_s(oc_str_slice(term, 0u, star));
-                OcStr spart = trim_s(oc_str_slice(term, star + 1u, term.len));
-                int64_t sv = 1;
-                if (!parse_gpr(rpart, &reg, &w) || !parse_int64(spart, &sv)) return false;
-                out->has_index = true;
-                out->index_reg = reg;
-                out->scale = (uint8_t)sv;
-                continue;
-            }
-
-            if (parse_gpr(term, &reg, &w)) {
-                if (!out->has_base) {
-                    out->has_base = true;
-                    out->base_reg = reg;
-                } else {
-                    out->has_index = true;
-                    out->index_reg = reg;
-                    out->scale = 1u;
-                }
-                continue;
-            }
-
-            int64_t dv = 0;
-            if (parse_int64(term, &dv)) {
-                out->disp += (int32_t)(sign * dv);
-                continue;
-            }
-
-            /* Symbol name (e.g., `[rip + .Lstr_0]`) */
-            out->sym_name = term;
-        }
-        return true;
-    }
-
-    /* Otherwise a label / symbol reference */
-    out->kind = OP_LABEL;
-    out->sym_name = s;
-    return true;
-}
-
 /* =========================================================================
- * x86-64 Instruction Encoder
+ * Direct x86-64 Instruction Encoder (OcMachInst -> Machine Bytes)
  * ========================================================================= */
+
+static uint8_t cc_code(OcMachCC cc) {
+    switch (cc) {
+        case OC_CC_O:  return 0x0u;
+        case OC_CC_NO: return 0x1u;
+        case OC_CC_B:  return 0x2u;
+        case OC_CC_AE: return 0x3u;
+        case OC_CC_E:  return 0x4u;
+        case OC_CC_NE: return 0x5u;
+        case OC_CC_BE: return 0x6u;
+        case OC_CC_A:  return 0x7u;
+        case OC_CC_S:  return 0x8u;
+        case OC_CC_NS: return 0x9u;
+        case OC_CC_P:  return 0xAu;
+        case OC_CC_NP: return 0xBu;
+        case OC_CC_L:  return 0xCu;
+        case OC_CC_GE: return 0xDu;
+        case OC_CC_LE: return 0xEu;
+        case OC_CC_G:  return 0xFu;
+    }
+    return 0x4u;
+}
 
 static void emit_rex(ByteBuf *b, bool w, bool r, bool x, bool b_bit, bool force) {
     uint8_t rex = 0x40u | (w ? 8u : 0u) | (r ? 4u : 0u) | (x ? 2u : 0u) | (b_bit ? 1u : 0u);
@@ -414,14 +182,14 @@ static void emit_modrm_rr(ByteBuf *b, uint8_t reg, uint8_t rm) {
     bb_u8(b, (uint8_t)(0xC0u | ((reg & 7u) << 3u) | (rm & 7u)));
 }
 
-static void emit_modrm_mem(AsmState *st, uint8_t reg_field, const AsmOp *mem) {
+static void emit_modrm_mem(ObjState *st, uint8_t reg_field, const OcMachOp *mem) {
     ByteBuf *b = &st->text;
     if (mem->rip_rel) {
         bb_u8(b, (uint8_t)(((reg_field & 7u) << 3u) | 5u));
         uint32_t patch = (uint32_t)b->len;
         bb_u32(b, 0u);
-        size_t sid = sym_intern(st, mem->sym_name);
-        add_fixup(st, SEC_TEXT, patch, sid, REL_PC32, mem->disp);
+        OC_ASSERT(mem->sym_id < st->sym_count);
+        add_fixup(st, SEC_TEXT, patch, (size_t)mem->sym_id, REL_PC32, mem->disp);
         return;
     }
 
@@ -430,7 +198,7 @@ static void emit_modrm_mem(AsmState *st, uint8_t reg_field, const AsmOp *mem) {
 
     uint8_t mod = 0;
     if (!mem->has_base) {
-        mod = 0u; /* disp32 only */
+        mod = 0u;
     } else if (mem->disp == 0 && (base & 7u) != 5u) {
         mod = 0u;
     } else if (mem->disp >= -128 && mem->disp <= 127) {
@@ -455,18 +223,18 @@ static void emit_modrm_mem(AsmState *st, uint8_t reg_field, const AsmOp *mem) {
     }
 }
 
-static void emit_rex_for_mem(ByteBuf *b, bool w, uint8_t reg, const AsmOp *mem, bool force) {
+static void emit_rex_for_mem(ByteBuf *b, bool w, uint8_t reg, const OcMachOp *mem, bool force) {
     bool r = (reg >= 8u);
     bool x = (mem->has_index && mem->index_reg >= 8u);
     bool b_bit = (mem->has_base && mem->base_reg >= 8u);
     emit_rex(b, w, r, x, b_bit, force);
 }
 
-static bool encode_alu_op(AsmState *st, uint8_t alu_idx, const AsmOp *dst, const AsmOp *src) {
+static bool encode_alu_op(ObjState *st, uint8_t alu_idx, const OcMachOp *dst, const OcMachOp *src) {
     /* alu_idx: 0=add, 1=or, 4=and, 5=sub, 6=xor, 7=cmp */
     ByteBuf *b = &st->text;
 
-    if (dst->kind == OP_GPR && src->kind == OP_GPR) {
+    if (dst->kind == OC_MOP_GPR && src->kind == OC_MOP_GPR) {
         uint8_t w = dst->width;
         if (w == 2u) bb_u8(b, 0x66u);
         bool force = (w == 1u && (dst->reg >= 4u || src->reg >= 4u));
@@ -475,7 +243,7 @@ static bool encode_alu_op(AsmState *st, uint8_t alu_idx, const AsmOp *dst, const
         emit_modrm_rr(b, src->reg, dst->reg);
         return true;
     }
-    if (dst->kind == OP_GPR && src->kind == OP_IMM) {
+    if (dst->kind == OC_MOP_GPR && src->kind == OC_MOP_IMM) {
         uint8_t w = dst->width;
         if (w == 2u) bb_u8(b, 0x66u);
         bool force = (w == 1u && dst->reg >= 4u);
@@ -496,7 +264,7 @@ static bool encode_alu_op(AsmState *st, uint8_t alu_idx, const AsmOp *dst, const
         }
         return true;
     }
-    if (dst->kind == OP_MEM && src->kind == OP_IMM) {
+    if (dst->kind == OC_MOP_MEM && src->kind == OC_MOP_IMM) {
         uint8_t w = dst->width > 0 ? dst->width : 8u;
         if (w == 2u) bb_u8(b, 0x66u);
         emit_rex_for_mem(b, w == 8u, 0u, dst, false);
@@ -515,7 +283,7 @@ static bool encode_alu_op(AsmState *st, uint8_t alu_idx, const AsmOp *dst, const
         }
         return true;
     }
-    if (dst->kind == OP_GPR && src->kind == OP_MEM) {
+    if (dst->kind == OC_MOP_GPR && src->kind == OC_MOP_MEM) {
         uint8_t w = dst->width;
         if (w == 2u) bb_u8(b, 0x66u);
         emit_rex_for_mem(b, w == 8u, dst->reg, src, false);
@@ -526,106 +294,173 @@ static bool encode_alu_op(AsmState *st, uint8_t alu_idx, const AsmOp *dst, const
     return false;
 }
 
-static bool encode_instruction(AsmState *st, OcStr mnem, const AsmOp *ops, size_t nops) {
+static bool encode_sse2_2op(ObjState *st, uint8_t pfx, uint8_t op2, bool rex_w,
+                            const OcMachOp *dst, const OcMachOp *src) {
     ByteBuf *b = &st->text;
-
-    /* 0-operand instructions */
-    if (oc_str_eq_cstr(mnem, "ret")) { bb_u8(b, 0xC3u); return true; }
-    if (oc_str_eq_cstr(mnem, "ud2")) { bb_u8(b, 0x0Fu); bb_u8(b, 0x0Bu); return true; }
-    if (oc_str_eq_cstr(mnem, "cdq")) { bb_u8(b, 0x99u); return true; }
-    if (oc_str_eq_cstr(mnem, "cqo")) { bb_u8(b, 0x48u); bb_u8(b, 0x99u); return true; }
-    if (oc_str_eq_cstr(mnem, "nop")) { bb_u8(b, 0x90u); return true; }
-
-    /* push / pop */
-    if (oc_str_eq_cstr(mnem, "push") && nops == 1u && ops[0].kind == OP_GPR) {
-        if (ops[0].reg >= 8u) bb_u8(b, 0x41u);
-        bb_u8(b, (uint8_t)(0x50u + (ops[0].reg & 7u)));
+    bool rw = rex_w &&
+              ((dst->kind == OC_MOP_GPR && dst->width == 8u) ||
+               (src->kind == OC_MOP_GPR && src->width == 8u));
+    if (pfx != 0u) bb_u8(b, pfx);
+    if (src->kind == OC_MOP_MEM) {
+        emit_rex_for_mem(b, rw, dst->reg, src, false);
+        bb_u8(b, 0x0Fu);
+        bb_u8(b, op2);
+        emit_modrm_mem(st, dst->reg, src);
         return true;
     }
-    if (oc_str_eq_cstr(mnem, "pop") && nops == 1u && ops[0].kind == OP_GPR) {
-        if (ops[0].reg >= 8u) bb_u8(b, 0x41u);
-        bb_u8(b, (uint8_t)(0x58u + (ops[0].reg & 7u)));
+    if (src->kind == OC_MOP_XMM || src->kind == OC_MOP_GPR) {
+        emit_rex(b, rw, dst->reg >= 8u, false, src->reg >= 8u, false);
+        bb_u8(b, 0x0Fu);
+        bb_u8(b, op2);
+        emit_modrm_rr(b, dst->reg, src->reg);
         return true;
     }
+    return false;
+}
 
-    /* call / jmp / jcc */
-    if (oc_str_eq_cstr(mnem, "call") && nops == 1u) {
-        if (ops[0].kind == OP_LABEL) {
-            bb_u8(b, 0xE8u);
-            uint32_t patch = (uint32_t)b->len;
-            bb_u32(b, 0u);
-            size_t sid = sym_intern(st, ops[0].sym_name);
-            add_fixup(st, SEC_TEXT, patch, sid, REL_PLT32, 0);
+static bool encode_mach_inst(ObjState *st, const OcMachInst *inst) {
+    ByteBuf *b = &st->text;
+    const OcMachOp *ops = inst->ops;
+    uint8_t nops = inst->nops;
+
+    switch (inst->op) {
+        /* Directives & metadata */
+        case OC_M_SECTION_TEXT:
+            st->cur_sec = SEC_TEXT;
+            return true;
+        case OC_M_SECTION_RODATA:
+            st->cur_sec = SEC_RODATA;
+            return true;
+        case OC_M_GLOBL:
+            OC_ASSERT(inst->sym_id < st->sym_count);
+            st->syms[inst->sym_id].is_global = true;
+            st->syms[inst->sym_id].is_func = true;
+            return true;
+        case OC_M_EXTERN:
+            OC_ASSERT(inst->sym_id < st->sym_count);
+            st->syms[inst->sym_id].is_extern = true;
+            return true;
+        case OC_M_TYPE_FUNC:
+            OC_ASSERT(inst->sym_id < st->sym_count);
+            st->syms[inst->sym_id].is_func = true;
+            return true;
+        case OC_M_LABEL:
+            OC_ASSERT(inst->sym_id < st->sym_count);
+            st->syms[inst->sym_id].defined = true;
+            st->syms[inst->sym_id].section = st->cur_sec;
+            st->syms[inst->sym_id].offset = (uint32_t)(st->cur_sec == SEC_RODATA
+                                                       ? st->rodata.len
+                                                       : st->text.len);
+            return true;
+        case OC_M_BALIGN:
+            if (inst->aux_u32 > 1u) {
+                ByteBuf *sec = (st->cur_sec == SEC_RODATA) ? &st->rodata : &st->text;
+                size_t rem = sec->len % (size_t)inst->aux_u32;
+                if (rem != 0u) bb_zeros(sec, (size_t)inst->aux_u32 - rem);
+            }
+            return true;
+        case OC_M_DATA_BYTES: {
+            ByteBuf *sec = (st->cur_sec == SEC_RODATA) ? &st->rodata : &st->text;
+            bb_bytes(sec, inst->data_ptr, inst->data_len);
             return true;
         }
-        if (ops[0].kind == OP_GPR) {
+        case OC_M_DATA_U32: {
+            ByteBuf *sec = (st->cur_sec == SEC_RODATA) ? &st->rodata : &st->text;
+            bb_u32(sec, inst->aux_u32);
+            return true;
+        }
+        case OC_M_DATA_U64: {
+            ByteBuf *sec = (st->cur_sec == SEC_RODATA) ? &st->rodata : &st->text;
+            bb_u64(sec, inst->aux_u64);
+            return true;
+        }
+        case OC_M_DEBUG_FILE:
+        case OC_M_DEBUG_LOC:
+            return true;
+
+        /* 0-operand instructions */
+        case OC_M_RET: bb_u8(b, 0xC3u); return true;
+        case OC_M_UD2: bb_u8(b, 0x0Fu); bb_u8(b, 0x0Bu); return true;
+        case OC_M_CDQ: bb_u8(b, 0x99u); return true;
+        case OC_M_CQO: bb_u8(b, 0x48u); bb_u8(b, 0x99u); return true;
+        case OC_M_NOP: bb_u8(b, 0x90u); return true;
+
+        /* push / pop */
+        case OC_M_PUSH:
+            if (nops != 1u || ops[0].kind != OC_MOP_GPR) return false;
             if (ops[0].reg >= 8u) bb_u8(b, 0x41u);
-            bb_u8(b, 0xFFu);
-            emit_modrm_rr(b, 2u, ops[0].reg);
+            bb_u8(b, (uint8_t)(0x50u + (ops[0].reg & 7u)));
             return true;
-        }
-        return false;
-    }
-    if (oc_str_eq_cstr(mnem, "jmp") && nops == 1u && ops[0].kind == OP_LABEL) {
-        bb_u8(b, 0xE9u);
-        uint32_t patch = (uint32_t)b->len;
-        bb_u32(b, 0u);
-        size_t sid = sym_intern(st, ops[0].sym_name);
-        add_fixup(st, SEC_TEXT, patch, sid, REL_PLT32, 0);
-        return true;
-    }
+        case OC_M_POP:
+            if (nops != 1u || ops[0].kind != OC_MOP_GPR) return false;
+            if (ops[0].reg >= 8u) bb_u8(b, 0x41u);
+            bb_u8(b, (uint8_t)(0x58u + (ops[0].reg & 7u)));
+            return true;
 
-    /* Conditional jumps jcc */
-    if (mnem.len >= 2u && mnem.data[0] == 'j' && nops == 1u && ops[0].kind == OP_LABEL) {
-        static const struct { const char *name; uint8_t cc; } jccs[] = {
-            { "je",  0x84u }, { "jz",  0x84u }, { "jne", 0x85u }, { "jnz", 0x85u },
-            { "jb",  0x82u }, { "jae", 0x83u }, { "jbe", 0x86u }, { "ja",  0x87u },
-            { "jl",  0x8Cu }, { "jge", 0x8Du }, { "jle", 0x8Eu }, { "jg",  0x8Fu },
-            { "jo",  0x80u }, { "jno", 0x81u }, { "jc",  0x82u }, { "jnc", 0x83u },
-            { "js",  0x88u }, { "jns", 0x89u }
-        };
-        for (size_t i = 0; i < OC_ARRAY_LEN(jccs); i++) {
-            if (oc_str_eq_cstr(mnem, jccs[i].name)) {
-                bb_u8(b, 0x0Fu);
-                bb_u8(b, jccs[i].cc);
+        /* call / jmp / jcc / setcc */
+        case OC_M_CALL:
+            if (nops != 1u) return false;
+            if (ops[0].kind == OC_MOP_SYM) {
+                bb_u8(b, 0xE8u);
                 uint32_t patch = (uint32_t)b->len;
                 bb_u32(b, 0u);
-                size_t sid = sym_intern(st, ops[0].sym_name);
-                add_fixup(st, SEC_TEXT, patch, sid, REL_PC32, 0);
+                OC_ASSERT(ops[0].sym_id < st->sym_count);
+                add_fixup(st, SEC_TEXT, patch, (size_t)ops[0].sym_id, REL_PLT32, 0);
                 return true;
             }
-        }
-    }
+            if (ops[0].kind == OC_MOP_GPR) {
+                if (ops[0].reg >= 8u) bb_u8(b, 0x41u);
+                bb_u8(b, 0xFFu);
+                emit_modrm_rr(b, 2u, ops[0].reg);
+                return true;
+            }
+            return false;
 
-    /* setcc */
-    if (oc_str_starts_with(mnem, OC_STR_LIT("set")) && nops == 1u && ops[0].kind == OP_GPR) {
-        static const struct { const char *name; uint8_t cc; } sccs[] = {
-            { "sete",  0x94u }, { "setz",  0x94u }, { "setne", 0x95u }, { "setnz", 0x95u },
-            { "setb",  0x92u }, { "setae", 0x93u }, { "setbe", 0x96u }, { "seta",  0x97u },
-            { "setp",  0x9Au }, { "setnp", 0x9Bu },
-            { "setl",  0x9Cu }, { "setge", 0x9Du }, { "setle", 0x9Eu }, { "setg",  0x9Fu }
-        };
-        for (size_t i = 0; i < OC_ARRAY_LEN(sccs); i++) {
-            if (oc_str_eq_cstr(mnem, sccs[i].name)) {
+        case OC_M_JMP:
+            if (nops != 1u || ops[0].kind != OC_MOP_SYM) return false;
+            bb_u8(b, 0xE9u);
+            {
+                uint32_t patch = (uint32_t)b->len;
+                bb_u32(b, 0u);
+                OC_ASSERT(ops[0].sym_id < st->sym_count);
+                add_fixup(st, SEC_TEXT, patch, (size_t)ops[0].sym_id, REL_PLT32, 0);
+            }
+            return true;
+
+        case OC_M_JCC:
+            if (nops != 1u || ops[0].kind != OC_MOP_SYM) return false;
+            bb_u8(b, 0x0Fu);
+            bb_u8(b, (uint8_t)(0x80u + cc_code(inst->cc)));
+            {
+                uint32_t patch = (uint32_t)b->len;
+                bb_u32(b, 0u);
+                OC_ASSERT(ops[0].sym_id < st->sym_count);
+                add_fixup(st, SEC_TEXT, patch, (size_t)ops[0].sym_id, REL_PC32, 0);
+            }
+            return true;
+
+        case OC_M_SETCC:
+            if (nops != 1u || ops[0].kind != OC_MOP_GPR) return false;
+            {
                 bool force = (ops[0].reg >= 4u && ops[0].reg <= 7u);
                 emit_rex(b, false, false, false, ops[0].reg >= 8u, force);
                 bb_u8(b, 0x0Fu);
-                bb_u8(b, sccs[i].cc);
+                bb_u8(b, (uint8_t)(0x90u + cc_code(inst->cc)));
                 emit_modrm_rr(b, 0u, ops[0].reg);
-                return true;
             }
-        }
-    }
+            return true;
 
-    /* Unary GPR: neg, not, mul, idiv, div */
-    if (nops == 1u && ops[0].kind == OP_GPR) {
-        uint8_t ext = 255u;
-        if (oc_str_eq_cstr(mnem, "not")) ext = 2u;
-        else if (oc_str_eq_cstr(mnem, "neg")) ext = 3u;
-        else if (oc_str_eq_cstr(mnem, "mul")) ext = 4u;
-        else if (oc_str_eq_cstr(mnem, "div")) ext = 6u;
-        else if (oc_str_eq_cstr(mnem, "idiv")) ext = 7u;
-        if (ext != 255u) {
+        /* Unary GPR: not, neg, mul, div, idiv */
+        case OC_M_NOT:
+        case OC_M_NEG:
+        case OC_M_MUL:
+        case OC_M_DIV:
+        case OC_M_IDIV: {
+            if (nops != 1u || ops[0].kind != OC_MOP_GPR) return false;
+            uint8_t ext = (inst->op == OC_M_NOT) ? 2u
+                        : (inst->op == OC_M_NEG) ? 3u
+                        : (inst->op == OC_M_MUL) ? 4u
+                        : (inst->op == OC_M_DIV) ? 6u : 7u;
             uint8_t w = ops[0].width;
             if (w == 2u) bb_u8(b, 0x66u);
             emit_rex(b, w == 8u, false, false, ops[0].reg >= 8u, w == 1u && ops[0].reg >= 4u);
@@ -633,231 +468,227 @@ static bool encode_instruction(AsmState *st, OcStr mnem, const AsmOp *ops, size_
             emit_modrm_rr(b, ext, ops[0].reg);
             return true;
         }
-    }
 
-    /* mov */
-    if (oc_str_eq_cstr(mnem, "mov") && nops == 2u) {
-        const AsmOp *dst = &ops[0];
-        const AsmOp *src = &ops[1];
-        if (dst->kind == OP_GPR && src->kind == OP_GPR) {
-            uint8_t w = dst->width;
+        /* mov */
+        case OC_M_MOV: {
+            if (nops != 2u) return false;
+            const OcMachOp *dst = &ops[0];
+            const OcMachOp *src = &ops[1];
+            if (dst->kind == OC_MOP_GPR && src->kind == OC_MOP_GPR) {
+                uint8_t w = dst->width;
+                if (w == 2u) bb_u8(b, 0x66u);
+                bool force = (w == 1u && (dst->reg >= 4u || src->reg >= 4u));
+                emit_rex(b, w == 8u, src->reg >= 8u, false, dst->reg >= 8u, force);
+                bb_u8(b, w == 1u ? 0x88u : 0x89u);
+                emit_modrm_rr(b, src->reg, dst->reg);
+                return true;
+            }
+            if (dst->kind == OC_MOP_GPR && src->kind == OC_MOP_IMM) {
+                uint8_t w = dst->width;
+                if (w == 8u) {
+                    if (src->imm >= INT32_MIN && src->imm <= INT32_MAX) {
+                        emit_rex(b, true, false, false, dst->reg >= 8u, false);
+                        bb_u8(b, 0xC7u);
+                        emit_modrm_rr(b, 0u, dst->reg);
+                        bb_u32(b, (uint32_t)(int32_t)src->imm);
+                    } else {
+                        emit_rex(b, true, false, false, dst->reg >= 8u, false);
+                        bb_u8(b, (uint8_t)(0xB8u + (dst->reg & 7u)));
+                        bb_u64(b, (uint64_t)src->imm);
+                    }
+                    return true;
+                }
+                if (w == 4u) {
+                    emit_rex(b, false, false, false, dst->reg >= 8u, false);
+                    bb_u8(b, (uint8_t)(0xB8u + (dst->reg & 7u)));
+                    bb_u32(b, (uint32_t)src->imm);
+                    return true;
+                }
+                if (w == 2u) {
+                    bb_u8(b, 0x66u);
+                    emit_rex(b, false, false, false, dst->reg >= 8u, false);
+                    bb_u8(b, (uint8_t)(0xB8u + (dst->reg & 7u)));
+                    bb_u16(b, (uint16_t)src->imm);
+                    return true;
+                }
+                emit_rex(b, false, false, false, dst->reg >= 8u, dst->reg >= 4u);
+                bb_u8(b, (uint8_t)(0xB0u + (dst->reg & 7u)));
+                bb_u8(b, (uint8_t)src->imm);
+                return true;
+            }
+            if (dst->kind == OC_MOP_GPR && src->kind == OC_MOP_MEM) {
+                uint8_t w = dst->width;
+                if (w == 2u) bb_u8(b, 0x66u);
+                emit_rex_for_mem(b, w == 8u, dst->reg, src, w == 1u && dst->reg >= 4u);
+                bb_u8(b, w == 1u ? 0x8Au : 0x8Bu);
+                emit_modrm_mem(st, dst->reg, src);
+                return true;
+            }
+            if (dst->kind == OC_MOP_MEM && src->kind == OC_MOP_GPR) {
+                uint8_t w = src->width;
+                if (w == 2u) bb_u8(b, 0x66u);
+                emit_rex_for_mem(b, w == 8u, src->reg, dst, w == 1u && src->reg >= 4u);
+                bb_u8(b, w == 1u ? 0x88u : 0x89u);
+                emit_modrm_mem(st, src->reg, dst);
+                return true;
+            }
+            if (dst->kind == OC_MOP_MEM && src->kind == OC_MOP_IMM) {
+                uint8_t w = dst->width > 0 ? dst->width : 8u;
+                if (w == 2u) bb_u8(b, 0x66u);
+                emit_rex_for_mem(b, w == 8u, 0u, dst, false);
+                bb_u8(b, w == 1u ? 0xC6u : 0xC7u);
+                emit_modrm_mem(st, 0u, dst);
+                if (w == 1u) bb_u8(b, (uint8_t)src->imm);
+                else if (w == 2u) bb_u16(b, (uint16_t)src->imm);
+                else bb_u32(b, (uint32_t)(int32_t)src->imm);
+                return true;
+            }
+            return false;
+        }
+
+        case OC_M_MOVABS:
+            if (nops != 2u || ops[0].kind != OC_MOP_GPR || ops[1].kind != OC_MOP_IMM) return false;
+            emit_rex(b, true, false, false, ops[0].reg >= 8u, false);
+            bb_u8(b, (uint8_t)(0xB8u + (ops[0].reg & 7u)));
+            bb_u64(b, (uint64_t)ops[1].imm);
+            return true;
+
+        case OC_M_MOVSXD:
+            if (nops != 2u || ops[0].kind != OC_MOP_GPR) return false;
+            if (ops[1].kind == OC_MOP_GPR) {
+                emit_rex(b, true, ops[0].reg >= 8u, false, ops[1].reg >= 8u, false);
+                bb_u8(b, 0x63u);
+                emit_modrm_rr(b, ops[0].reg, ops[1].reg);
+                return true;
+            }
+            if (ops[1].kind == OC_MOP_MEM) {
+                emit_rex_for_mem(b, true, ops[0].reg, &ops[1], false);
+                bb_u8(b, 0x63u);
+                emit_modrm_mem(st, ops[0].reg, &ops[1]);
+                return true;
+            }
+            return false;
+
+        case OC_M_MOVSX:
+        case OC_M_MOVZX: {
+            if (nops != 2u || ops[0].kind != OC_MOP_GPR) return false;
+            bool is_sx = (inst->op == OC_M_MOVSX);
+            uint8_t sw = ops[1].width > 0 ? ops[1].width : 1u;
+            uint8_t op2 = is_sx ? (sw == 1u ? 0xBEu : 0xBFu) : (sw == 1u ? 0xB6u : 0xB7u);
+            if (ops[1].kind == OC_MOP_GPR) {
+                bool force = (sw == 1u && ops[1].reg >= 4u);
+                emit_rex(b, ops[0].width == 8u, ops[0].reg >= 8u, false, ops[1].reg >= 8u, force);
+                bb_u8(b, 0x0Fu);
+                bb_u8(b, op2);
+                emit_modrm_rr(b, ops[0].reg, ops[1].reg);
+                return true;
+            }
+            if (ops[1].kind == OC_MOP_MEM) {
+                emit_rex_for_mem(b, ops[0].width == 8u, ops[0].reg, &ops[1], false);
+                bb_u8(b, 0x0Fu);
+                bb_u8(b, op2);
+                emit_modrm_mem(st, ops[0].reg, &ops[1]);
+                return true;
+            }
+            return false;
+        }
+
+        case OC_M_LEA:
+            if (nops != 2u || ops[0].kind != OC_MOP_GPR || ops[1].kind != OC_MOP_MEM) return false;
+            emit_rex_for_mem(b, ops[0].width == 8u, ops[0].reg, &ops[1], false);
+            bb_u8(b, 0x8Du);
+            emit_modrm_mem(st, ops[0].reg, &ops[1]);
+            return true;
+
+        /* ALU */
+        case OC_M_ADD: return nops == 2u && encode_alu_op(st, 0u, &ops[0], &ops[1]);
+        case OC_M_OR:  return nops == 2u && encode_alu_op(st, 1u, &ops[0], &ops[1]);
+        case OC_M_AND: return nops == 2u && encode_alu_op(st, 4u, &ops[0], &ops[1]);
+        case OC_M_SUB: return nops == 2u && encode_alu_op(st, 5u, &ops[0], &ops[1]);
+        case OC_M_XOR: return nops == 2u && encode_alu_op(st, 6u, &ops[0], &ops[1]);
+        case OC_M_CMP: return nops == 2u && encode_alu_op(st, 7u, &ops[0], &ops[1]);
+
+        case OC_M_TEST: {
+            if (nops != 2u || ops[0].kind != OC_MOP_GPR || ops[1].kind != OC_MOP_GPR) return false;
+            uint8_t w = ops[0].width;
             if (w == 2u) bb_u8(b, 0x66u);
-            bool force = (w == 1u && (dst->reg >= 4u || src->reg >= 4u));
-            emit_rex(b, w == 8u, src->reg >= 8u, false, dst->reg >= 8u, force);
-            bb_u8(b, w == 1u ? 0x88u : 0x89u);
-            emit_modrm_rr(b, src->reg, dst->reg);
+            emit_rex(b, w == 8u, ops[1].reg >= 8u, false, ops[0].reg >= 8u,
+                     w == 1u && (ops[0].reg >= 4u || ops[1].reg >= 4u));
+            bb_u8(b, w == 1u ? 0x84u : 0x85u);
+            emit_modrm_rr(b, ops[1].reg, ops[0].reg);
             return true;
         }
-        if (dst->kind == OP_GPR && src->kind == OP_IMM) {
-            uint8_t w = dst->width;
-            if (w == 8u) {
-                if (src->imm >= INT32_MIN && src->imm <= INT32_MAX) {
-                    emit_rex(b, true, false, false, dst->reg >= 8u, false);
-                    bb_u8(b, 0xC7u);
-                    emit_modrm_rr(b, 0u, dst->reg);
-                    bb_u32(b, (uint32_t)(int32_t)src->imm);
+
+        case OC_M_IMUL:
+            if (nops == 2u && ops[0].kind == OC_MOP_GPR && ops[1].kind == OC_MOP_GPR) {
+                emit_rex(b, ops[0].width == 8u, ops[0].reg >= 8u, false, ops[1].reg >= 8u, false);
+                bb_u8(b, 0x0Fu);
+                bb_u8(b, 0xAFu);
+                emit_modrm_rr(b, ops[0].reg, ops[1].reg);
+                return true;
+            }
+            if (nops == 3u && ops[0].kind == OC_MOP_GPR && ops[1].kind == OC_MOP_GPR &&
+                ops[2].kind == OC_MOP_IMM) {
+                emit_rex(b, ops[0].width == 8u, ops[0].reg >= 8u, false, ops[1].reg >= 8u, false);
+                if (ops[2].imm >= -128 && ops[2].imm <= 127) {
+                    bb_u8(b, 0x6Bu);
+                    emit_modrm_rr(b, ops[0].reg, ops[1].reg);
+                    bb_u8(b, (uint8_t)(int8_t)ops[2].imm);
                 } else {
-                    emit_rex(b, true, false, false, dst->reg >= 8u, false);
-                    bb_u8(b, (uint8_t)(0xB8u + (dst->reg & 7u)));
-                    bb_u64(b, (uint64_t)src->imm);
+                    bb_u8(b, 0x69u);
+                    emit_modrm_rr(b, ops[0].reg, ops[1].reg);
+                    bb_u32(b, (uint32_t)(int32_t)ops[2].imm);
                 }
                 return true;
             }
-            if (w == 4u) {
-                emit_rex(b, false, false, false, dst->reg >= 8u, false);
-                bb_u8(b, (uint8_t)(0xB8u + (dst->reg & 7u)));
-                bb_u32(b, (uint32_t)src->imm);
+            return false;
+
+        case OC_M_SHL:
+        case OC_M_SHR:
+        case OC_M_SAR: {
+            if (nops != 2u || ops[0].kind != OC_MOP_GPR) return false;
+            uint8_t ext = (inst->op == OC_M_SHL) ? 4u : (inst->op == OC_M_SHR ? 5u : 7u);
+            uint8_t w = ops[0].width;
+            if (w == 2u) bb_u8(b, 0x66u);
+            emit_rex(b, w == 8u, false, false, ops[0].reg >= 8u, w == 1u && ops[0].reg >= 4u);
+            if (ops[1].kind == OC_MOP_IMM) {
+                bb_u8(b, w == 1u ? 0xC0u : 0xC1u);
+                emit_modrm_rr(b, ext, ops[0].reg);
+                bb_u8(b, (uint8_t)ops[1].imm);
                 return true;
             }
-            if (w == 2u) {
-                bb_u8(b, 0x66u);
-                emit_rex(b, false, false, false, dst->reg >= 8u, false);
-                bb_u8(b, (uint8_t)(0xB8u + (dst->reg & 7u)));
-                bb_u16(b, (uint16_t)src->imm);
+            if (ops[1].kind == OC_MOP_GPR && ops[1].reg == 1u && ops[1].width == 1u) {
+                bb_u8(b, w == 1u ? 0xD2u : 0xD3u);
+                emit_modrm_rr(b, ext, ops[0].reg);
                 return true;
             }
-            emit_rex(b, false, false, false, dst->reg >= 8u, dst->reg >= 4u);
-            bb_u8(b, (uint8_t)(0xB0u + (dst->reg & 7u)));
-            bb_u8(b, (uint8_t)src->imm);
-            return true;
+            return false;
         }
-        if (dst->kind == OP_GPR && src->kind == OP_MEM) {
-            uint8_t w = dst->width;
-            if (w == 2u) bb_u8(b, 0x66u);
-            emit_rex_for_mem(b, w == 8u, dst->reg, src, w == 1u && dst->reg >= 4u);
-            bb_u8(b, w == 1u ? 0x8Au : 0x8Bu);
-            emit_modrm_mem(st, dst->reg, src);
-            return true;
-        }
-        if (dst->kind == OP_MEM && src->kind == OP_GPR) {
-            uint8_t w = src->width;
-            if (w == 2u) bb_u8(b, 0x66u);
-            emit_rex_for_mem(b, w == 8u, src->reg, dst, w == 1u && src->reg >= 4u);
-            bb_u8(b, w == 1u ? 0x88u : 0x89u);
-            emit_modrm_mem(st, src->reg, dst);
-            return true;
-        }
-        if (dst->kind == OP_MEM && src->kind == OP_IMM) {
-            uint8_t w = dst->width > 0 ? dst->width : 8u;
-            if (w == 2u) bb_u8(b, 0x66u);
-            emit_rex_for_mem(b, w == 8u, 0u, dst, false);
-            bb_u8(b, w == 1u ? 0xC6u : 0xC7u);
-            emit_modrm_mem(st, 0u, dst);
-            if (w == 1u) bb_u8(b, (uint8_t)src->imm);
-            else if (w == 2u) bb_u16(b, (uint16_t)src->imm);
-            else bb_u32(b, (uint32_t)(int32_t)src->imm);
-            return true;
-        }
-        return false;
-    }
 
-    /* movabs reg64, imm64 */
-    if (oc_str_eq_cstr(mnem, "movabs") && nops == 2u && ops[0].kind == OP_GPR && ops[1].kind == OP_IMM) {
-        emit_rex(b, true, false, false, ops[0].reg >= 8u, false);
-        bb_u8(b, (uint8_t)(0xB8u + (ops[0].reg & 7u)));
-        bb_u64(b, (uint64_t)ops[1].imm);
-        return true;
-    }
-
-    /* movsx / movzx / movsxd */
-    if (oc_str_eq_cstr(mnem, "movsxd") && nops == 2u && ops[0].kind == OP_GPR) {
-        if (ops[1].kind == OP_GPR) {
-            emit_rex(b, true, ops[0].reg >= 8u, false, ops[1].reg >= 8u, false);
-            bb_u8(b, 0x63u);
-            emit_modrm_rr(b, ops[0].reg, ops[1].reg);
-            return true;
-        }
-        if (ops[1].kind == OP_MEM) {
-            emit_rex_for_mem(b, true, ops[0].reg, &ops[1], false);
-            bb_u8(b, 0x63u);
-            emit_modrm_mem(st, ops[0].reg, &ops[1]);
-            return true;
-        }
-        return false;
-    }
-    if ((oc_str_eq_cstr(mnem, "movsx") || oc_str_eq_cstr(mnem, "movzx")) && nops == 2u && ops[0].kind == OP_GPR) {
-        bool is_sx = (mnem.data[3] == 's');
-        uint8_t sw = ops[1].width > 0 ? ops[1].width : 1u;
-        uint8_t op2 = is_sx ? (sw == 1u ? 0xBEu : 0xBFu) : (sw == 1u ? 0xB6u : 0xB7u);
-        if (ops[1].kind == OP_GPR) {
-            bool force = (sw == 1u && ops[1].reg >= 4u);
-            emit_rex(b, ops[0].width == 8u, ops[0].reg >= 8u, false, ops[1].reg >= 8u, force);
-            bb_u8(b, 0x0Fu);
-            bb_u8(b, op2);
-            emit_modrm_rr(b, ops[0].reg, ops[1].reg);
-            return true;
-        }
-        if (ops[1].kind == OP_MEM) {
-            emit_rex_for_mem(b, ops[0].width == 8u, ops[0].reg, &ops[1], false);
-            bb_u8(b, 0x0Fu);
-            bb_u8(b, op2);
-            emit_modrm_mem(st, ops[0].reg, &ops[1]);
-            return true;
-        }
-        return false;
-    }
-
-    /* lea */
-    if (oc_str_eq_cstr(mnem, "lea") && nops == 2u && ops[0].kind == OP_GPR && ops[1].kind == OP_MEM) {
-        emit_rex_for_mem(b, ops[0].width == 8u, ops[0].reg, &ops[1], false);
-        bb_u8(b, 0x8Du);
-        emit_modrm_mem(st, ops[0].reg, &ops[1]);
-        return true;
-    }
-
-    /* ALU: add, or, and, sub, xor, cmp */
-    if (nops == 2u) {
-        uint8_t alu_idx = 255u;
-        if (oc_str_eq_cstr(mnem, "add")) alu_idx = 0u;
-        else if (oc_str_eq_cstr(mnem, "or"))  alu_idx = 1u;
-        else if (oc_str_eq_cstr(mnem, "and")) alu_idx = 4u;
-        else if (oc_str_eq_cstr(mnem, "sub")) alu_idx = 5u;
-        else if (oc_str_eq_cstr(mnem, "xor")) alu_idx = 6u;
-        else if (oc_str_eq_cstr(mnem, "cmp")) alu_idx = 7u;
-        if (alu_idx != 255u) {
-            return encode_alu_op(st, alu_idx, &ops[0], &ops[1]);
-        }
-    }
-
-    /* test */
-    if (oc_str_eq_cstr(mnem, "test") && nops == 2u && ops[0].kind == OP_GPR && ops[1].kind == OP_GPR) {
-        uint8_t w = ops[0].width;
-        if (w == 2u) bb_u8(b, 0x66u);
-        emit_rex(b, w == 8u, ops[1].reg >= 8u, false, ops[0].reg >= 8u, w == 1u && (ops[0].reg >= 4u || ops[1].reg >= 4u));
-        bb_u8(b, w == 1u ? 0x84u : 0x85u);
-        emit_modrm_rr(b, ops[1].reg, ops[0].reg);
-        return true;
-    }
-
-    /* imul */
-    if (oc_str_eq_cstr(mnem, "imul")) {
-        if (nops == 2u && ops[0].kind == OP_GPR && ops[1].kind == OP_GPR) {
-            emit_rex(b, ops[0].width == 8u, ops[0].reg >= 8u, false, ops[1].reg >= 8u, false);
-            bb_u8(b, 0x0Fu);
-            bb_u8(b, 0xAFu);
-            emit_modrm_rr(b, ops[0].reg, ops[1].reg);
-            return true;
-        }
-        if (nops == 3u && ops[0].kind == OP_GPR && ops[1].kind == OP_GPR && ops[2].kind == OP_IMM) {
-            emit_rex(b, ops[0].width == 8u, ops[0].reg >= 8u, false, ops[1].reg >= 8u, false);
-            if (ops[2].imm >= -128 && ops[2].imm <= 127) {
-                bb_u8(b, 0x6Bu);
-                emit_modrm_rr(b, ops[0].reg, ops[1].reg);
-                bb_u8(b, (uint8_t)(int8_t)ops[2].imm);
-            } else {
-                bb_u8(b, 0x69u);
-                emit_modrm_rr(b, ops[0].reg, ops[1].reg);
-                bb_u32(b, (uint32_t)(int32_t)ops[2].imm);
-            }
-            return true;
-        }
-        return false;
-    }
-
-    /* Shifts: shl, shr, sar */
-    if ((oc_str_eq_cstr(mnem, "shl") || oc_str_eq_cstr(mnem, "shr") || oc_str_eq_cstr(mnem, "sar")) &&
-        nops == 2u && ops[0].kind == OP_GPR) {
-        uint8_t ext = oc_str_eq_cstr(mnem, "shl") ? 4u : (oc_str_eq_cstr(mnem, "shr") ? 5u : 7u);
-        uint8_t w = ops[0].width;
-        if (w == 2u) bb_u8(b, 0x66u);
-        emit_rex(b, w == 8u, false, false, ops[0].reg >= 8u, w == 1u && ops[0].reg >= 4u);
-        if (ops[1].kind == OP_IMM) {
-            bb_u8(b, w == 1u ? 0xC0u : 0xC1u);
-            emit_modrm_rr(b, ext, ops[0].reg);
-            bb_u8(b, (uint8_t)ops[1].imm);
-            return true;
-        }
-        if (ops[1].kind == OP_GPR && ops[1].reg == 1u && ops[1].width == 1u) {
-            bb_u8(b, w == 1u ? 0xD2u : 0xD3u);
-            emit_modrm_rr(b, ext, ops[0].reg);
-            return true;
-        }
-        return false;
-    }
-
-    /* SSE2 scalar & packed instructions */
-    if (nops == 2u) {
-        /* movss / movsd / movdqu / movupd */
-        if (oc_str_eq_cstr(mnem, "movss") || oc_str_eq_cstr(mnem, "movsd") ||
-            oc_str_eq_cstr(mnem, "movdqu") || oc_str_eq_cstr(mnem, "movupd")) {
-            uint8_t pfx = oc_str_eq_cstr(mnem, "movsd") ? 0xF2u
-                        : oc_str_eq_cstr(mnem, "movupd") ? 0x66u : 0xF3u;
-            uint8_t op_ld = oc_str_eq_cstr(mnem, "movdqu") ? 0x6Fu : 0x10u;
-            uint8_t op_st = oc_str_eq_cstr(mnem, "movdqu") ? 0x7Fu : 0x11u;
+        /* SSE2 moves */
+        case OC_M_MOVSS:
+        case OC_M_MOVSD:
+        case OC_M_MOVDQU:
+        case OC_M_MOVUPD: {
+            if (nops != 2u) return false;
+            uint8_t pfx = (inst->op == OC_M_MOVSD) ? 0xF2u
+                        : (inst->op == OC_M_MOVUPD) ? 0x66u : 0xF3u;
+            uint8_t op_ld = (inst->op == OC_M_MOVDQU) ? 0x6Fu : 0x10u;
+            uint8_t op_st = (inst->op == OC_M_MOVDQU) ? 0x7Fu : 0x11u;
             bb_u8(b, pfx);
-            if (ops[0].kind == OP_XMM && ops[1].kind == OP_XMM) {
+            if (ops[0].kind == OC_MOP_XMM && ops[1].kind == OC_MOP_XMM) {
                 emit_rex(b, false, ops[0].reg >= 8u, false, ops[1].reg >= 8u, false);
                 bb_u8(b, 0x0Fu); bb_u8(b, op_ld);
                 emit_modrm_rr(b, ops[0].reg, ops[1].reg);
                 return true;
             }
-            if (ops[0].kind == OP_XMM && ops[1].kind == OP_MEM) {
+            if (ops[0].kind == OC_MOP_XMM && ops[1].kind == OC_MOP_MEM) {
                 emit_rex_for_mem(b, false, ops[0].reg, &ops[1], false);
                 bb_u8(b, 0x0Fu); bb_u8(b, op_ld);
                 emit_modrm_mem(st, ops[0].reg, &ops[1]);
                 return true;
             }
-            if (ops[0].kind == OP_MEM && ops[1].kind == OP_XMM) {
+            if (ops[0].kind == OC_MOP_MEM && ops[1].kind == OC_MOP_XMM) {
                 emit_rex_for_mem(b, false, ops[1].reg, &ops[0], false);
                 bb_u8(b, 0x0Fu); bb_u8(b, op_st);
                 emit_modrm_mem(st, ops[1].reg, &ops[0]);
@@ -866,258 +697,86 @@ static bool encode_instruction(AsmState *st, OcStr mnem, const AsmOp *ops, size_
             return false;
         }
 
-        /* movd xmm, r32 / movd r32, xmm */
-        if (oc_str_eq_cstr(mnem, "movd")) {
+        case OC_M_MOVD:
+            if (nops != 2u) return false;
             bb_u8(b, 0x66u);
-            if (ops[0].kind == OP_XMM && ops[1].kind == OP_GPR) {
+            if (ops[0].kind == OC_MOP_XMM && ops[1].kind == OC_MOP_GPR) {
                 emit_rex(b, false, ops[0].reg >= 8u, false, ops[1].reg >= 8u, false);
                 bb_u8(b, 0x0Fu); bb_u8(b, 0x6Eu);
                 emit_modrm_rr(b, ops[0].reg, ops[1].reg);
                 return true;
             }
-            if (ops[0].kind == OP_GPR && ops[1].kind == OP_XMM) {
+            if (ops[0].kind == OC_MOP_GPR && ops[1].kind == OC_MOP_XMM) {
                 emit_rex(b, false, ops[1].reg >= 8u, false, ops[0].reg >= 8u, false);
                 bb_u8(b, 0x0Fu); bb_u8(b, 0x7Eu);
                 emit_modrm_rr(b, ops[1].reg, ops[0].reg);
                 return true;
             }
             return false;
-        }
 
-        /* psrldq xmm, imm8 */
-        if (oc_str_eq_cstr(mnem, "psrldq") && ops[0].kind == OP_XMM && ops[1].kind == OP_IMM) {
+        case OC_M_PSRLDQ:
+            if (nops != 2u || ops[0].kind != OC_MOP_XMM || ops[1].kind != OC_MOP_IMM) return false;
             bb_u8(b, 0x66u);
             emit_rex(b, false, false, false, ops[0].reg >= 8u, false);
             bb_u8(b, 0x0Fu); bb_u8(b, 0x73u);
             emit_modrm_rr(b, 3u, ops[0].reg);
             bb_u8(b, (uint8_t)ops[1].imm);
             return true;
-        }
 
-        /* General SSE2 2-op: prefix(optional) + REX + 0F + op2 + ModRM */
-        static const struct { const char *name; uint8_t pfx; uint8_t op2; bool rex_w; } sse_ops[] = {
-            { "addss",   0xF3u, 0x58u, false }, { "subss",   0xF3u, 0x5Cu, false },
-            { "mulss",   0xF3u, 0x59u, false }, { "divss",   0xF3u, 0x5Eu, false },
-            { "addsd",   0xF2u, 0x58u, false }, { "subsd",   0xF2u, 0x5Cu, false },
-            { "mulsd",   0xF2u, 0x59u, false }, { "divsd",   0xF2u, 0x5Eu, false },
-            { "addps",   0x00u, 0x58u, false }, { "subps",   0x00u, 0x5Cu, false },
-            { "mulps",   0x00u, 0x59u, false },
-            { "addpd",   0x66u, 0x58u, false }, { "subpd",   0x66u, 0x5Cu, false },
-            { "mulpd",   0x66u, 0x59u, false },
-            { "paddd",   0x66u, 0xFEu, false }, { "psubd",   0x66u, 0xFAu, false },
-            { "pxor",    0x66u, 0xEFu, false }, { "xorps",   0x00u, 0x57u, false },
-            { "xorpd",   0x66u, 0x57u, false },
-            { "movhlps", 0x00u, 0x12u, false }, { "unpcklpd",0x66u, 0x14u, false },
-            { "unpckhpd",0x66u, 0x15u, false },
-            { "ucomiss", 0x00u, 0x2Eu, false }, { "ucomisd", 0x66u, 0x2Eu, false },
-            { "cvtss2sd",0xF3u, 0x5Au, false }, { "cvtsd2ss",0xF2u, 0x5Au, false },
-            { "cvtsi2ss",0xF3u, 0x2Au, true  }, { "cvtsi2sd",0xF2u, 0x2Au, true  },
-            { "cvttss2si",0xF3u,0x2Cu, true  }, { "cvttsd2si",0xF2u,0x2Cu, true  }
-        };
-        for (size_t i = 0; i < OC_ARRAY_LEN(sse_ops); i++) {
-            if (oc_str_eq_cstr(mnem, sse_ops[i].name)) {
-                bool rw = sse_ops[i].rex_w &&
-                    ((ops[0].kind == OP_GPR && ops[0].width == 8u) ||
-                     (ops[1].kind == OP_GPR && ops[1].width == 8u));
-                if (sse_ops[i].pfx != 0u) bb_u8(b, sse_ops[i].pfx);
-                if (ops[1].kind == OP_MEM) {
-                    emit_rex_for_mem(b, rw, ops[0].reg, &ops[1], false);
-                    bb_u8(b, 0x0Fu); bb_u8(b, sse_ops[i].op2);
-                    emit_modrm_mem(st, ops[0].reg, &ops[1]);
-                    return true;
-                }
-                if (ops[1].kind == OP_XMM || ops[1].kind == OP_GPR) {
-                    emit_rex(b, rw, ops[0].reg >= 8u, false, ops[1].reg >= 8u, false);
-                    bb_u8(b, 0x0Fu); bb_u8(b, sse_ops[i].op2);
-                    emit_modrm_rr(b, ops[0].reg, ops[1].reg);
-                    return true;
-                }
-                return false;
-            }
-        }
-    }
+        /* General SSE2 2-op */
+        case OC_M_ADDSS:    return nops == 2u && encode_sse2_2op(st, 0xF3u, 0x58u, false, &ops[0], &ops[1]);
+        case OC_M_SUBSS:    return nops == 2u && encode_sse2_2op(st, 0xF3u, 0x5Cu, false, &ops[0], &ops[1]);
+        case OC_M_MULSS:    return nops == 2u && encode_sse2_2op(st, 0xF3u, 0x59u, false, &ops[0], &ops[1]);
+        case OC_M_DIVSS:    return nops == 2u && encode_sse2_2op(st, 0xF3u, 0x5Eu, false, &ops[0], &ops[1]);
+        case OC_M_ADDSD:    return nops == 2u && encode_sse2_2op(st, 0xF2u, 0x58u, false, &ops[0], &ops[1]);
+        case OC_M_SUBSD:    return nops == 2u && encode_sse2_2op(st, 0xF2u, 0x5Cu, false, &ops[0], &ops[1]);
+        case OC_M_MULSD:    return nops == 2u && encode_sse2_2op(st, 0xF2u, 0x59u, false, &ops[0], &ops[1]);
+        case OC_M_DIVSD:    return nops == 2u && encode_sse2_2op(st, 0xF2u, 0x5Eu, false, &ops[0], &ops[1]);
+        case OC_M_ADDPS:    return nops == 2u && encode_sse2_2op(st, 0x00u, 0x58u, false, &ops[0], &ops[1]);
+        case OC_M_SUBPS:    return nops == 2u && encode_sse2_2op(st, 0x00u, 0x5Cu, false, &ops[0], &ops[1]);
+        case OC_M_MULPS:    return nops == 2u && encode_sse2_2op(st, 0x00u, 0x59u, false, &ops[0], &ops[1]);
+        case OC_M_ADDPD:    return nops == 2u && encode_sse2_2op(st, 0x66u, 0x58u, false, &ops[0], &ops[1]);
+        case OC_M_SUBPD:    return nops == 2u && encode_sse2_2op(st, 0x66u, 0x5Cu, false, &ops[0], &ops[1]);
+        case OC_M_MULPD:    return nops == 2u && encode_sse2_2op(st, 0x66u, 0x59u, false, &ops[0], &ops[1]);
+        case OC_M_PADDD:    return nops == 2u && encode_sse2_2op(st, 0x66u, 0xFEu, false, &ops[0], &ops[1]);
+        case OC_M_PSUBD:    return nops == 2u && encode_sse2_2op(st, 0x66u, 0xFAu, false, &ops[0], &ops[1]);
+        case OC_M_PXOR:     return nops == 2u && encode_sse2_2op(st, 0x66u, 0xEFu, false, &ops[0], &ops[1]);
+        case OC_M_XORPS:    return nops == 2u && encode_sse2_2op(st, 0x00u, 0x57u, false, &ops[0], &ops[1]);
+        case OC_M_XORPD:    return nops == 2u && encode_sse2_2op(st, 0x66u, 0x57u, false, &ops[0], &ops[1]);
+        case OC_M_MOVHLPS:  return nops == 2u && encode_sse2_2op(st, 0x00u, 0x12u, false, &ops[0], &ops[1]);
+        case OC_M_UNPCKLPD: return nops == 2u && encode_sse2_2op(st, 0x66u, 0x14u, false, &ops[0], &ops[1]);
+        case OC_M_UNPCKHPD: return nops == 2u && encode_sse2_2op(st, 0x66u, 0x15u, false, &ops[0], &ops[1]);
+        case OC_M_UCOMISS:  return nops == 2u && encode_sse2_2op(st, 0x00u, 0x2Eu, false, &ops[0], &ops[1]);
+        case OC_M_UCOMISD:  return nops == 2u && encode_sse2_2op(st, 0x66u, 0x2Eu, false, &ops[0], &ops[1]);
+        case OC_M_CVTSS2SD: return nops == 2u && encode_sse2_2op(st, 0xF3u, 0x5Au, false, &ops[0], &ops[1]);
+        case OC_M_CVTSD2SS: return nops == 2u && encode_sse2_2op(st, 0xF2u, 0x5Au, false, &ops[0], &ops[1]);
+        case OC_M_CVTSI2SS: return nops == 2u && encode_sse2_2op(st, 0xF3u, 0x2Au, true,  &ops[0], &ops[1]);
+        case OC_M_CVTSI2SD: return nops == 2u && encode_sse2_2op(st, 0xF2u, 0x2Au, true,  &ops[0], &ops[1]);
+        case OC_M_CVTTSS2SI:return nops == 2u && encode_sse2_2op(st, 0xF3u, 0x2Cu, true,  &ops[0], &ops[1]);
+        case OC_M_CVTTSD2SI:return nops == 2u && encode_sse2_2op(st, 0xF2u, 0x2Cu, true,  &ops[0], &ops[1]);
 
-    /* SSE2 3-operand shuffle: pshufd / shufps */
-    if (nops == 3u && ops[0].kind == OP_XMM && ops[1].kind == OP_XMM && ops[2].kind == OP_IMM) {
-        if (oc_str_eq_cstr(mnem, "pshufd")) {
+        /* SSE2 3-op shuffles */
+        case OC_M_PSHUFD:
+            if (nops != 3u || ops[0].kind != OC_MOP_XMM || ops[1].kind != OC_MOP_XMM ||
+                ops[2].kind != OC_MOP_IMM) return false;
             bb_u8(b, 0x66u);
             emit_rex(b, false, ops[0].reg >= 8u, false, ops[1].reg >= 8u, false);
             bb_u8(b, 0x0Fu); bb_u8(b, 0x70u);
             emit_modrm_rr(b, ops[0].reg, ops[1].reg);
             bb_u8(b, (uint8_t)ops[2].imm);
             return true;
-        }
-        if (oc_str_eq_cstr(mnem, "shufps")) {
+
+        case OC_M_SHUFPS:
+            if (nops != 3u || ops[0].kind != OC_MOP_XMM || ops[1].kind != OC_MOP_XMM ||
+                ops[2].kind != OC_MOP_IMM) return false;
             emit_rex(b, false, ops[0].reg >= 8u, false, ops[1].reg >= 8u, false);
             bb_u8(b, 0x0Fu); bb_u8(b, 0xC6u);
             emit_modrm_rr(b, ops[0].reg, ops[1].reg);
             bb_u8(b, (uint8_t)ops[2].imm);
             return true;
-        }
     }
 
     return false;
-}
-
-/* =========================================================================
- * Line Parser & Directive Handler
- * ========================================================================= */
-
-static bool parse_and_assemble_line(AsmState *st, OcStr line) {
-    line = trim_s(line);
-    if (line.len == 0) return true;
-    if (line.data[0] == '#' || (line.len >= 2u && line.data[0] == '/' && line.data[1] == '/')) {
-        return true;
-    }
-
-    /* Label definition: `<name>:` */
-    if (line.data[line.len - 1u] == ':') {
-        OcStr lname = trim_s(oc_str_slice(line, 0u, line.len - 1u));
-        size_t sid = sym_intern(st, lname);
-        st->syms[sid].defined = true;
-        st->syms[sid].section = st->cur_sec;
-        st->syms[sid].offset = (uint32_t)(st->cur_sec == SEC_RODATA ? st->rodata.len : st->text.len);
-        return true;
-    }
-
-    /* Directives starting with '.' */
-    if (line.data[0] == '.') {
-        if (oc_str_starts_with(line, OC_STR_LIT(".intel_syntax")) ||
-            oc_str_starts_with(line, OC_STR_LIT(".file")) ||
-            oc_str_starts_with(line, OC_STR_LIT(".loc"))) {
-            return true;
-        }
-        if (oc_str_eq_cstr(line, ".text")) {
-            st->cur_sec = SEC_TEXT;
-            return true;
-        }
-        if (oc_str_starts_with(line, OC_STR_LIT(".section"))) {
-            if (strstr(line.data, ".rdata") != NULL || strstr(line.data, ".rodata") != NULL) {
-                st->cur_sec = SEC_RODATA;
-            } else if (strstr(line.data, ".text") != NULL) {
-                st->cur_sec = SEC_TEXT;
-            }
-            return true;
-        }
-        if (oc_str_starts_with(line, OC_STR_LIT(".globl "))) {
-            OcStr s = trim_s(oc_str_slice(line, 7u, line.len));
-            size_t sid = sym_intern(st, s);
-            st->syms[sid].is_global = true;
-            st->syms[sid].is_func = true;
-            return true;
-        }
-        if (oc_str_starts_with(line, OC_STR_LIT(".extern "))) {
-            OcStr s = trim_s(oc_str_slice(line, 8u, line.len));
-            size_t sid = sym_intern(st, s);
-            st->syms[sid].is_extern = true;
-            return true;
-        }
-        if (oc_str_starts_with(line, OC_STR_LIT(".type "))) {
-            OcStr rest = trim_s(oc_str_slice(line, 6u, line.len));
-            size_t comma = 0;
-            while (comma < rest.len && rest.data[comma] != ',') comma++;
-            if (comma < rest.len) {
-                size_t sid = sym_intern(st, trim_s(oc_str_slice(rest, 0u, comma)));
-                st->syms[sid].is_func = true;
-            }
-            return true;
-        }
-        if (oc_str_starts_with(line, OC_STR_LIT(".balign "))) {
-            int64_t al = 1;
-            if (parse_int64(oc_str_slice(line, 8u, line.len), &al) && al > 1) {
-                ByteBuf *sec = (st->cur_sec == SEC_RODATA) ? &st->rodata : &st->text;
-                size_t rem = sec->len % (size_t)al;
-                if (rem != 0u) bb_zeros(sec, (size_t)al - rem);
-            }
-            return true;
-        }
-        if (oc_str_starts_with(line, OC_STR_LIT(".byte "))) {
-            ByteBuf *sec = (st->cur_sec == SEC_RODATA) ? &st->rodata : &st->text;
-            OcStr rest = oc_str_slice(line, 6u, line.len);
-            size_t pos = 0;
-            while (pos < rest.len) {
-                size_t start = pos;
-                while (pos < rest.len && rest.data[pos] != ',') pos++;
-                int64_t v = 0;
-                if (parse_int64(oc_str_slice(rest, start, pos), &v)) {
-                    bb_u8(sec, (uint8_t)v);
-                }
-                if (pos < rest.len) pos++;
-            }
-            return true;
-        }
-        if (oc_str_starts_with(line, OC_STR_LIT(".long "))) {
-            ByteBuf *sec = (st->cur_sec == SEC_RODATA) ? &st->rodata : &st->text;
-            int64_t v = 0;
-            if (parse_int64(oc_str_slice(line, 6u, line.len), &v)) {
-                bb_u32(sec, (uint32_t)v);
-            }
-            return true;
-        }
-        if (oc_str_starts_with(line, OC_STR_LIT(".quad "))) {
-            ByteBuf *sec = (st->cur_sec == SEC_RODATA) ? &st->rodata : &st->text;
-            int64_t v = 0;
-            if (parse_int64(oc_str_slice(line, 6u, line.len), &v)) {
-                bb_u64(sec, (uint64_t)v);
-            }
-            return true;
-        }
-        return true;
-    }
-
-    /* Split mnemonic and comma-separated operands */
-    size_t sp = 0;
-    while (sp < line.len && line.data[sp] != ' ' && line.data[sp] != '\t') sp++;
-    OcStr mnem = oc_str_slice(line, 0u, sp);
-    OcStr rest = trim_s(oc_str_slice(line, sp, line.len));
-
-    AsmOp ops[3];
-    size_t nops = 0;
-    size_t pos = 0;
-    while (pos < rest.len && nops < 3u) {
-        size_t start = pos;
-        int bracket = 0;
-        while (pos < rest.len && (rest.data[pos] != ',' || bracket > 0)) {
-            if (rest.data[pos] == '[') bracket++;
-            else if (rest.data[pos] == ']') bracket--;
-            pos++;
-        }
-        OcStr op_str = trim_s(oc_str_slice(rest, start, pos));
-        if (op_str.len > 0) {
-            if (!parse_operand(op_str, &ops[nops])) {
-                if (st->diag != NULL) {
-                    oc_diag_report(st->diag, OC_DIAG_ERROR, NULL, oc_span_make(0, 0),
-                                   "internal x86-64 encoder: invalid operand '" OC_STR_FMT "' in '" OC_STR_FMT "'",
-                                   OC_STR_ARG(op_str), OC_STR_ARG(line));
-                }
-                st->had_error = true;
-                return false;
-            }
-            nops++;
-        }
-        if (pos < rest.len && rest.data[pos] == ',') pos++;
-    }
-    if (pos < rest.len) {
-        /* More operands than any supported x86-64 form takes: never drop them silently */
-        if (st->diag != NULL) {
-            oc_diag_report(st->diag, OC_DIAG_ERROR, NULL, oc_span_make(0, 0),
-                           "internal x86-64 encoder: too many operands in '" OC_STR_FMT "'",
-                           OC_STR_ARG(line));
-        }
-        st->had_error = true;
-        return false;
-    }
-
-    if (!encode_instruction(st, mnem, ops, nops)) {
-        if (st->diag != NULL) {
-            oc_diag_report(st->diag, OC_DIAG_ERROR, NULL, oc_span_make(0, 0),
-                           "internal x86-64 encoder: unsupported instruction '" OC_STR_FMT "'",
-                           OC_STR_ARG(line));
-        }
-        st->had_error = true;
-        return false;
-    }
-    return true;
 }
 
 /* =========================================================================
@@ -1137,24 +796,21 @@ static void coff_write_sym_name(ByteBuf *out, ByteBuf *strtab, const char *name)
     }
 }
 
-static bool write_coff_x64(AsmState *st, const char *obj_path) {
-    /* Resolve intra-.text branches/calls directly; collect COFF relocations for everything else */
+static bool write_coff_x64(ObjState *st, const char *obj_path) {
     typedef struct { uint32_t va; uint32_t sym; uint16_t type; } CoffReloc;
     CoffReloc *relocs = NULL;
     size_t reloc_count = 0, reloc_cap = 0;
 
     for (size_t i = 0; i < st->fixup_count; i++) {
-        const AsmFixup *fx = &st->fixups[i];
-        AsmSym *sym = &st->syms[fx->sym_idx];
+        const ObjFixup *fx = &st->fixups[i];
+        ObjSym *sym = &st->syms[fx->sym_idx];
 
         if (sym->defined && sym->section == SEC_TEXT && !sym->is_global) {
-            /* Intra-section local branch/call: patch rel32 directly */
             int32_t rel = (int32_t)sym->offset - (int32_t)(fx->patch_off + 4u) + fx->addend;
             bb_patch_i32(&st->text, fx->patch_off, rel);
             continue;
         }
         if (sym->defined && sym->section == SEC_TEXT && fx->kind == REL_PLT32) {
-            /* Direct call to defined function in same .text: patch rel32 directly */
             int32_t rel = (int32_t)sym->offset - (int32_t)(fx->patch_off + 4u) + fx->addend;
             bb_patch_i32(&st->text, fx->patch_off, rel);
             continue;
@@ -1171,7 +827,7 @@ static bool write_coff_x64(AsmState *st, const char *obj_path) {
         }
         relocs[reloc_count++] = (CoffReloc){
             .va = fx->patch_off,
-            .sym = (uint32_t)fx->sym_idx, /* remapped to COFF sym index below */
+            .sym = (uint32_t)fx->sym_idx,
             .type = 0x0004u /* IMAGE_REL_AMD64_REL32 */
         };
     }
@@ -1179,13 +835,11 @@ static bool write_coff_x64(AsmState *st, const char *obj_path) {
     bool has_rodata = (st->rodata.len > 0);
     uint16_t num_sections = has_rodata ? 2u : 1u;
 
-    /* Build COFF symbol table */
     ByteBuf symtab, strtab;
     bb_init(&symtab);
     bb_init(&strtab);
     uint32_t num_syms = 0;
 
-    /* Section symbols (index 0 = .text, index 1 = .rdata if present) */
     coff_write_sym_name(&symtab, &strtab, ".text");
     bb_u32(&symtab, 0u); bb_u16(&symtab, 1u); bb_u16(&symtab, 0u); bb_u8(&symtab, 3u); bb_u8(&symtab, 0u);
     num_syms++;
@@ -1196,7 +850,7 @@ static bool write_coff_x64(AsmState *st, const char *obj_path) {
     }
 
     for (size_t i = 0; i < st->sym_count; i++) {
-        AsmSym *s = &st->syms[i];
+        ObjSym *s = &st->syms[i];
         if (!s->is_global && !s->used_in_reloc) continue;
         s->obj_sym_idx = num_syms++;
         coff_write_sym_name(&symtab, &strtab, s->name);
@@ -1204,7 +858,7 @@ static bool write_coff_x64(AsmState *st, const char *obj_path) {
         uint16_t sec_num = 0u;
         if (s->defined) sec_num = (s->section == SEC_RODATA) ? 2u : 1u;
         uint16_t sym_type = s->is_func ? 0x0020u : 0u;
-        uint8_t sclass = (s->is_global || !s->defined) ? 2u : 3u; /* EXTERNAL vs STATIC */
+        uint8_t sclass = (s->is_global || !s->defined) ? 2u : 3u;
         bb_u32(&symtab, val);
         bb_u16(&symtab, sec_num);
         bb_u16(&symtab, sym_type);
@@ -1212,12 +866,10 @@ static bool write_coff_x64(AsmState *st, const char *obj_path) {
         bb_u8(&symtab, 0u);
     }
 
-    /* Remap relocation symbol indices */
     for (size_t i = 0; i < reloc_count; i++) {
         relocs[i].sym = st->syms[relocs[i].sym].obj_sym_idx;
     }
 
-    /* Compute layout offsets */
     bool reloc_ovfl = (reloc_count >= 0xFFFFu);
     size_t stored_relocs = reloc_ovfl ? (reloc_count + 1u) : reloc_count;
     uint32_t hdr_size = 20u + (uint32_t)num_sections * 40u;
@@ -1232,7 +884,7 @@ static bool write_coff_x64(AsmState *st, const char *obj_path) {
     bb_init(&out);
 
     /* IMAGE_FILE_HEADER (20 bytes) */
-    bb_u16(&out, 0x8664u); /* IMAGE_FILE_MACHINE_AMD64 */
+    bb_u16(&out, 0x8664u);
     bb_u16(&out, num_sections);
     bb_u32(&out, 0u);
     bb_u32(&out, symtab_off);
@@ -1240,7 +892,7 @@ static bool write_coff_x64(AsmState *st, const char *obj_path) {
     bb_u16(&out, 0u);
     bb_u16(&out, 0u);
 
-    /* Section 1: .text (40 bytes) */
+    /* Section 1: .text */
     bb_bytes(&out, ".text\0\0\0", 8u);
     bb_u32(&out, 0u);
     bb_u32(&out, 0u);
@@ -1250,9 +902,9 @@ static bool write_coff_x64(AsmState *st, const char *obj_path) {
     bb_u32(&out, 0u);
     bb_u16(&out, reloc_ovfl ? 0xFFFFu : (uint16_t)reloc_count);
     bb_u16(&out, 0u);
-    bb_u32(&out, 0x60500020u | (reloc_ovfl ? 0x01000000u : 0u)); /* CODE | EXECUTE | READ | ALIGN_16BYTES [+ NRELOC_OVFL] */
+    bb_u32(&out, 0x60500020u | (reloc_ovfl ? 0x01000000u : 0u));
 
-    /* Section 2: .rdata (40 bytes) */
+    /* Section 2: .rdata */
     if (has_rodata) {
         bb_bytes(&out, ".rdata\0\0", 8u);
         bb_u32(&out, 0u);
@@ -1263,16 +915,14 @@ static bool write_coff_x64(AsmState *st, const char *obj_path) {
         bb_u32(&out, 0u);
         bb_u16(&out, 0u);
         bb_u16(&out, 0u);
-        bb_u32(&out, 0x40400040u); /* INITIALIZED_DATA | READ | ALIGN_8BYTES */
+        bb_u32(&out, 0x40400040u);
     }
 
-    /* Raw section data */
     bb_bytes(&out, st->text.data, st->text.len);
     if (has_rodata) {
         bb_bytes(&out, st->rodata.data, st->rodata.len);
     }
 
-    /* Relocations */
     if (reloc_ovfl) {
         bb_u32(&out, (uint32_t)stored_relocs);
         bb_u32(&out, 0u);
@@ -1284,7 +934,6 @@ static bool write_coff_x64(AsmState *st, const char *obj_path) {
         bb_u16(&out, relocs[i].type);
     }
 
-    /* Symbol table & string table */
     bb_bytes(&out, symtab.data, symtab.len);
     bb_u32(&out, (uint32_t)(strtab.len + 4u));
     bb_bytes(&out, strtab.data, strtab.len);
@@ -1321,7 +970,7 @@ static void elf_emit_shdr(ByteBuf *out, uint32_t name, uint32_t type, uint64_t f
     bb_u32(out, name);
     bb_u32(out, type);
     bb_u64(out, flags);
-    bb_u64(out, 0u); /* sh_addr */
+    bb_u64(out, 0u);
     bb_u64(out, off);
     bb_u64(out, size);
     bb_u32(out, link);
@@ -1340,14 +989,14 @@ static void elf_emit_sym(ByteBuf *out, uint32_t name, uint8_t bind, uint8_t type
     bb_u64(out, size);
 }
 
-static bool write_elf64_x64(AsmState *st, const char *obj_path) {
+static bool write_elf64_x64(ObjState *st, const char *obj_path) {
     typedef struct { uint64_t off; size_t sym; uint32_t type; int64_t addend; } ElfRel;
     ElfRel *rels = NULL;
     size_t rel_count = 0, rel_cap = 0;
 
     for (size_t i = 0; i < st->fixup_count; i++) {
-        const AsmFixup *fx = &st->fixups[i];
-        AsmSym *sym = &st->syms[fx->sym_idx];
+        const ObjFixup *fx = &st->fixups[i];
+        ObjSym *sym = &st->syms[fx->sym_idx];
 
         if (sym->defined && sym->section == SEC_TEXT && (!sym->is_global || fx->kind == REL_PLT32)) {
             int32_t rel = (int32_t)sym->offset - (int32_t)(fx->patch_off + 4u) + fx->addend;
@@ -1363,21 +1012,11 @@ static bool write_elf64_x64(AsmState *st, const char *obj_path) {
         rels[rel_count++] = (ElfRel){
             .off = fx->patch_off,
             .sym = fx->sym_idx,
-            .type = (fx->kind == REL_PLT32) ? 4u : 2u, /* R_X86_64_PLT32 : R_X86_64_PC32 */
+            .type = (fx->kind == REL_PLT32) ? 4u : 2u,
             .addend = (int64_t)fx->addend - 4
         };
     }
 
-    /* Sections:
-     * 0: NULL
-     * 1: .text
-     * 2: .rodata
-     * 3: .rela.text
-     * 4: .symtab
-     * 5: .strtab
-     * 6: .shstrtab
-     * 7: .note.GNU-stack
-     */
     ByteBuf shstrtab, strtab, symtab, rela;
     bb_init(&shstrtab);
     bb_init(&strtab);
@@ -1395,37 +1034,33 @@ static bool write_elf64_x64(AsmState *st, const char *obj_path) {
     uint32_t sh_shstrtab = elf_str_add(&shstrtab, ".shstrtab");
     uint32_t sh_gnustack = elf_str_add(&shstrtab, ".note.GNU-stack");
 
-    /* ELF symtab: local symbols MUST precede global symbols */
     uint32_t sym_idx = 0;
-    elf_emit_sym(&symtab, 0u, 0u, 0u, 0u, 0u, 0u); sym_idx++; /* STN_UNDEF */
-    elf_emit_sym(&symtab, 0u, 0u, 3u, 1u, 0u, 0u); sym_idx++; /* .text section */
-    elf_emit_sym(&symtab, 0u, 0u, 3u, 2u, 0u, 0u); sym_idx++; /* .rodata section */
+    elf_emit_sym(&symtab, 0u, 0u, 0u, 0u, 0u, 0u); sym_idx++;
+    elf_emit_sym(&symtab, 0u, 0u, 3u, 1u, 0u, 0u); sym_idx++;
+    elf_emit_sym(&symtab, 0u, 0u, 3u, 2u, 0u, 0u); sym_idx++;
 
-    /* Local symbols referenced by relocations */
     for (size_t i = 0; i < st->sym_count; i++) {
-        AsmSym *s = &st->syms[i];
+        ObjSym *s = &st->syms[i];
         if (!s->defined || s->is_global || !s->used_in_reloc) continue;
         s->obj_sym_idx = sym_idx++;
         uint32_t noff = elf_str_add(&strtab, s->name);
         uint16_t shndx = (s->section == SEC_RODATA) ? 2u : 1u;
-        elf_emit_sym(&symtab, noff, 0u /* STB_LOCAL */, 0u, shndx, s->offset, 0u);
+        elf_emit_sym(&symtab, noff, 0u, 0u, shndx, s->offset, 0u);
     }
 
     uint32_t first_global = sym_idx;
 
-    /* Global & extern symbols */
     for (size_t i = 0; i < st->sym_count; i++) {
-        AsmSym *s = &st->syms[i];
+        ObjSym *s = &st->syms[i];
         if (!s->is_global && s->defined) continue;
         if (!s->is_global && !s->used_in_reloc) continue;
         s->obj_sym_idx = sym_idx++;
         uint32_t noff = elf_str_add(&strtab, s->name);
         uint16_t shndx = s->defined ? (s->section == SEC_RODATA ? 2u : 1u) : 0u;
-        uint8_t stype = s->is_func ? 2u /* STT_FUNC */ : 0u;
-        elf_emit_sym(&symtab, noff, 1u /* STB_GLOBAL */, stype, shndx, s->defined ? s->offset : 0u, 0u);
+        uint8_t stype = s->is_func ? 2u : 0u;
+        elf_emit_sym(&symtab, noff, 1u, stype, shndx, s->defined ? s->offset : 0u, 0u);
     }
 
-    /* Emit .rela.text entries (24 bytes each) */
     for (size_t i = 0; i < rel_count; i++) {
         uint64_t r_info = ((uint64_t)st->syms[rels[i].sym].obj_sym_idx << 32u) | (uint64_t)rels[i].type;
         bb_u64(&rela, rels[i].off);
@@ -1433,12 +1068,10 @@ static bool write_elf64_x64(AsmState *st, const char *obj_path) {
         bb_u64(&rela, (uint64_t)rels[i].addend);
     }
 
-    /* Assemble full ELF64 file */
     ByteBuf out;
     bb_init(&out);
-    bb_zeros(&out, 64u); /* Placeholder for Elf64_Ehdr */
+    bb_zeros(&out, 64u);
 
-    /* Align helper */
     while (out.len % 16u != 0u) bb_u8(&out, 0u);
     uint64_t off_text = out.len;
     bb_bytes(&out, st->text.data, st->text.len);
@@ -1464,37 +1097,35 @@ static bool write_elf64_x64(AsmState *st, const char *obj_path) {
     while (out.len % 8u != 0u) bb_u8(&out, 0u);
     uint64_t off_shdrs = out.len;
 
-    /* 8 section headers (64 bytes each) */
     elf_emit_shdr(&out, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
-    elf_emit_shdr(&out, sh_text, 1u /* SHT_PROGBITS */, 6u /* ALLOC|EXEC */, off_text, st->text.len, 0u, 0u, 16u, 0u);
-    elf_emit_shdr(&out, sh_rodata, 1u /* SHT_PROGBITS */, 2u /* ALLOC */, off_rodata, st->rodata.len, 0u, 0u, 8u, 0u);
-    elf_emit_shdr(&out, sh_rela, 4u /* SHT_RELA */, 0x40u /* INFO_LINK */, off_rela, rela.len, 4u, 1u, 8u, 24u);
-    elf_emit_shdr(&out, sh_symtab, 2u /* SHT_SYMTAB */, 0u, off_symtab, symtab.len, 5u, first_global, 8u, 24u);
-    elf_emit_shdr(&out, sh_strtab, 3u /* SHT_STRTAB */, 0u, off_strtab, strtab.len, 0u, 0u, 1u, 0u);
-    elf_emit_shdr(&out, sh_shstrtab, 3u /* SHT_STRTAB */, 0u, off_shstrtab, shstrtab.len, 0u, 0u, 1u, 0u);
-    elf_emit_shdr(&out, sh_gnustack, 1u /* SHT_PROGBITS */, 0u, off_shdrs, 0u, 0u, 0u, 1u, 0u);
+    elf_emit_shdr(&out, sh_text, 1u, 6u, off_text, st->text.len, 0u, 0u, 16u, 0u);
+    elf_emit_shdr(&out, sh_rodata, 1u, 2u, off_rodata, st->rodata.len, 0u, 0u, 8u, 0u);
+    elf_emit_shdr(&out, sh_rela, 4u, 0x40u, off_rela, rela.len, 4u, 1u, 8u, 24u);
+    elf_emit_shdr(&out, sh_symtab, 2u, 0u, off_symtab, symtab.len, 5u, first_global, 8u, 24u);
+    elf_emit_shdr(&out, sh_strtab, 3u, 0u, off_strtab, strtab.len, 0u, 0u, 1u, 0u);
+    elf_emit_shdr(&out, sh_shstrtab, 3u, 0u, off_shstrtab, shstrtab.len, 0u, 0u, 1u, 0u);
+    elf_emit_shdr(&out, sh_gnustack, 1u, 0u, off_shdrs, 0u, 0u, 0u, 1u, 0u);
 
-    /* Fill Elf64_Ehdr at offset 0 */
     ByteBuf ehdr;
     bb_init(&ehdr);
     bb_u8(&ehdr, 0x7Fu); bb_u8(&ehdr, 'E'); bb_u8(&ehdr, 'L'); bb_u8(&ehdr, 'F');
-    bb_u8(&ehdr, 2u); /* ELFCLASS64 */
-    bb_u8(&ehdr, 1u); /* ELFDATA2LSB */
-    bb_u8(&ehdr, 1u); /* EV_CURRENT */
+    bb_u8(&ehdr, 2u);
+    bb_u8(&ehdr, 1u);
+    bb_u8(&ehdr, 1u);
     bb_zeros(&ehdr, 9u);
-    bb_u16(&ehdr, 1u);  /* ET_REL */
-    bb_u16(&ehdr, 62u); /* EM_X86_64 */
-    bb_u32(&ehdr, 1u);  /* EV_CURRENT */
-    bb_u64(&ehdr, 0u);  /* e_entry */
-    bb_u64(&ehdr, 0u);  /* e_phoff */
+    bb_u16(&ehdr, 1u);
+    bb_u16(&ehdr, 62u);
+    bb_u32(&ehdr, 1u);
+    bb_u64(&ehdr, 0u);
+    bb_u64(&ehdr, 0u);
     bb_u64(&ehdr, off_shdrs);
-    bb_u32(&ehdr, 0u);  /* e_flags */
-    bb_u16(&ehdr, 64u); /* e_ehsize */
-    bb_u16(&ehdr, 0u);  /* e_phentsize */
-    bb_u16(&ehdr, 0u);  /* e_phnum */
-    bb_u16(&ehdr, 64u); /* e_shentsize */
-    bb_u16(&ehdr, 8u);  /* e_shnum */
-    bb_u16(&ehdr, 6u);  /* e_shstrndx (.shstrtab) */
+    bb_u32(&ehdr, 0u);
+    bb_u16(&ehdr, 64u);
+    bb_u16(&ehdr, 0u);
+    bb_u16(&ehdr, 0u);
+    bb_u16(&ehdr, 64u);
+    bb_u16(&ehdr, 8u);
+    bb_u16(&ehdr, 6u);
     memcpy(out.data, ehdr.data, 64u);
 
     FILE *fp = fopen(obj_path, "wb");
@@ -1517,27 +1148,40 @@ static bool write_elf64_x64(AsmState *st, const char *obj_path) {
 }
 
 /* =========================================================================
- * Public Entry Point
+ * Public Entry Points
  * ========================================================================= */
 
-bool oc_x64_assemble_to_object(OcStr asm_text, OcTargetKind target,
-                               const char *obj_path, OcDiagEngine *diag) {
-    OC_ASSERT(obj_path != NULL);
+bool oc_x64_emit_object(const OcMachModule *mach, OcTargetKind target,
+                        const char *obj_path, OcDiagEngine *diag) {
+    OC_ASSERT(mach != NULL && obj_path != NULL);
 
-    AsmState st;
+    ObjState st;
     memset(&st, 0, sizeof(st));
     bb_init(&st.text);
     bb_init(&st.rodata);
     st.cur_sec = SEC_TEXT;
     st.diag = diag;
 
-    const char *p = asm_text.data;
-    const char *end = asm_text.data + asm_text.len;
-    while (p < end && !st.had_error) {
-        const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
-        size_t len = nl != NULL ? (size_t)(nl - p) : (size_t)(end - p);
-        parse_and_assemble_line(&st, oc_str_from_parts(p, len));
-        p = nl != NULL ? (nl + 1) : end;
+    st.sym_count = mach->sym_count;
+    if (st.sym_count > 0u) {
+        st.syms = (ObjSym *)calloc(st.sym_count, sizeof(ObjSym));
+        OC_ASSERT(st.syms != NULL);
+        for (size_t i = 0; i < st.sym_count; i++) {
+            st.syms[i].name = mach->syms[i].data != NULL ? mach->syms[i].data : "";
+        }
+    }
+
+    for (size_t i = 0; i < mach->inst_count && !st.had_error; i++) {
+        const OcMachInst *inst = &mach->insts[i];
+        if (inst->removed) continue;
+        if (!encode_mach_inst(&st, inst)) {
+            if (diag != NULL) {
+                oc_diag_report(diag, OC_DIAG_ERROR, NULL, oc_span_make(0, 0),
+                               "internal x86-64 encoder: unsupported machine instruction (opcode %d)",
+                               (int)inst->op);
+            }
+            st.had_error = true;
+        }
     }
 
     bool ok = false;
@@ -1549,10 +1193,21 @@ bool oc_x64_assemble_to_object(OcStr asm_text, OcTargetKind target,
         }
     }
 
-    for (size_t i = 0; i < st.sym_count; i++) free(st.syms[i].name);
     free(st.syms);
     free(st.fixups);
     bb_free(&st.text);
     bb_free(&st.rodata);
+    return ok;
+}
+
+bool oc_x64_assemble_to_object(OcStr asm_text, OcTargetKind target,
+                               const char *obj_path, OcDiagEngine *diag) {
+    OC_ASSERT(obj_path != NULL);
+    OcMachModule mach;
+    bool ok = oc_x64_mach_parse_asm(asm_text, target, &mach, diag);
+    if (ok) {
+        ok = oc_x64_emit_object(&mach, target, obj_path, diag);
+    }
+    oc_mach_module_destroy(&mach);
     return ok;
 }

@@ -12,11 +12,20 @@ void oc_sema_env_init(OcSemaEnv *env, const OcProgram *prog, OcDiagEngine *diag,
     env->diag = diag;
     env->res = res;
     oc_ptrmap_init(&env->body_state, &res->arena, 256u);
+    oc_ptrmap_init(&env->inst_fn_seen, &res->arena, 64u);
+    oc_hash_index_init(&env->concrete_impl_index);
+    oc_ptrmap_init(&env->impls_by_target, &res->arena, 64u);
+    oc_ptrmap_init(&env->generic_impls_by_iface, &res->arena, 32u);
 }
 
 void oc_sema_env_destroy(OcSemaEnv *env) {
     if (env == NULL) return;
     oc_generic_cache_free(&env->generic_cache);
+    oc_hash_index_free(&env->concrete_impl_index);
+    free(env->generic_impls);
+    env->generic_impls = NULL;
+    env->generic_impl_count = 0;
+    env->generic_impl_cap = 0;
 }
 
 void oc_fn_ctx_init(OcFnCtx *fn) {

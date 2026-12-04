@@ -2,6 +2,8 @@
 #include "backend/peephole.h"
 #include "backend/target.h"
 #include "backend/x64_codegen.h"
+#include "backend/x64_mach.h"
+#include "backend/x64_obj.h"
 #include "common/diag.h"
 #include "common/fs.h"
 #include "common/str.h"
@@ -543,8 +545,78 @@ static void test_backend_peephole_rules(OcTestCtx *ctx) {
                   "    cmp rdx, 3\n    mov rax, 0\n    mov rcx, 1\n    jl .L1\n");
 }
 
+static void test_backend_mach_ir_direct_pipeline(OcTestCtx *ctx) {
+    OcMachModule m;
+    oc_mach_module_init(&m, OC_TARGET_WIN64);
+
+    /* O(1) symbol interning dedup across many symbols */
+    uint32_t first_id = oc_mach_intern_sym_cstr(&m, "main");
+    for (int i = 0; i < 400; i++) {
+        uint32_t id = oc_mach_intern_sym_fmt(&m, ".Lsym_%d", i);
+        uint32_t dup = oc_mach_intern_sym_fmt(&m, ".Lsym_%d", i);
+        OC_EXPECT_EQ_U64(ctx, id, dup);
+    }
+    OC_EXPECT_EQ_U64(ctx, oc_mach_intern_sym_cstr(&m, "main"), first_id);
+
+    /* Build structured instructions directly (zero assembly text) */
+    uint32_t s_main = oc_mach_intern_sym_cstr(&m, "main");
+    uint32_t s_fall = oc_mach_intern_sym_cstr(&m, ".Lfall");
+    oc_mach_emit_section(&m, false);
+    oc_mach_emit_globl(&m, s_main);
+    oc_mach_emit_label(&m, s_main);
+    oc_mach_emit2(&m, OC_M_MOV, oc_mop_r64(OC_REG_RAX), oc_mop_r64(OC_REG_RAX)); /* removed */
+    oc_mach_emit2(&m, OC_M_MOV, oc_mop_mem(8u, OC_REG_RBP, -8), oc_mop_r64(OC_REG_RCX));
+    oc_mach_emit2(&m, OC_M_MOV, oc_mop_r64(OC_REG_RCX), oc_mop_mem(8u, OC_REG_RBP, -8)); /* removed */
+    oc_mach_emit1(&m, OC_M_JMP, oc_mop_sym(s_fall)); /* removed fallthrough */
+    oc_mach_emit_label(&m, s_fall);
+    oc_mach_emit2(&m, OC_M_MOV, oc_mop_r64(OC_REG_RAX), oc_mop_imm(0)); /* -> xor eax, eax */
+    oc_mach_emit0(&m, OC_M_RET);
+
+    size_t edits = oc_x64_peephole_optimize_mach(&m);
+    OC_EXPECT_EQ_U64(ctx, edits, 4u);
+
+    /* Direct COFF & ELF64 object emission from OcMachModule without text round-trip */
+    OcDiagEngine diag;
+    oc_diag_init(&diag);
+
+    const char *coff_path = "oc_mach_direct.obj";
+    OC_EXPECT(ctx, oc_x64_emit_object(&m, OC_TARGET_WIN64, coff_path, &diag));
+    {
+        FILE *fp = fopen(coff_path, "rb");
+        OC_EXPECT(ctx, fp != NULL);
+        uint8_t hdr[2] = { 0 };
+        size_t nr = fread(hdr, 1u, 2u, fp);
+        fclose(fp);
+        OC_EXPECT_EQ_U64(ctx, nr, 2u);
+        OC_EXPECT_EQ_U64(ctx, hdr[0], 0x64u);
+        OC_EXPECT_EQ_U64(ctx, hdr[1], 0x86u);
+    }
+    remove(coff_path);
+
+    const char *elf_path = "oc_mach_direct.o";
+    OC_EXPECT(ctx, oc_x64_emit_object(&m, OC_TARGET_SYSV, elf_path, &diag));
+    {
+        FILE *fp = fopen(elf_path, "rb");
+        OC_EXPECT(ctx, fp != NULL);
+        uint8_t hdr[4] = { 0 };
+        size_t nr = fread(hdr, 1u, 4u, fp);
+        fclose(fp);
+        OC_EXPECT_EQ_U64(ctx, nr, 4u);
+        OC_EXPECT_EQ_U64(ctx, hdr[0], 0x7Fu);
+        OC_EXPECT_EQ_U64(ctx, hdr[1], (uint64_t)'E');
+        OC_EXPECT_EQ_U64(ctx, hdr[2], (uint64_t)'L');
+        OC_EXPECT_EQ_U64(ctx, hdr[3], (uint64_t)'F');
+    }
+    remove(elf_path);
+
+    OC_EXPECT(ctx, !oc_diag_has_errors(&diag));
+    oc_diag_destroy(&diag);
+    oc_mach_module_destroy(&m);
+}
+
 void oc_register_backend_tests(OcTestCtx *ctx) {
     oc_run_test(ctx, "backend/peephole_rules", test_backend_peephole_rules);
+    oc_run_test(ctx, "backend/mach_ir_direct_pipeline", test_backend_mach_ir_direct_pipeline);
     oc_run_test(ctx, "backend/win64_vs_sysv_abi", test_backend_win64_vs_sysv_abi);
     oc_run_test(ctx, "backend/e2e_arithmetic_and_exit", test_backend_e2e_arithmetic_and_exit);
     oc_run_test(ctx, "backend/e2e_stdout_ffi", test_backend_e2e_stdout_ffi);

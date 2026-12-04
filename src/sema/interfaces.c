@@ -14,7 +14,11 @@ static OcStr arena_str_from_buf(OcSemaCtx *ctx, const OcStrBuf *buf) {
     return oc_str_from_parts(copy, buf->len);
 }
 
-static void push_impl(OcSemaCtx *ctx, OcImplInfo *impl) {
+static uint64_t hash_concrete_impl(const OcType *target, const OcItem *iface_template) {
+    return oc_hash_combine(oc_hash_ptr(target), oc_hash_ptr(iface_template));
+}
+
+static size_t push_impl(OcSemaCtx *ctx, OcImplInfo *impl) {
     OcSemaResult *res = ctx->env->res;
     if (res->impl_count >= res->impl_cap) {
         size_t nc = res->impl_cap == 0 ? 64u : res->impl_cap * 2u;
@@ -23,7 +27,49 @@ static void push_impl(OcSemaCtx *ctx, OcImplInfo *impl) {
         res->impls = next;
         res->impl_cap = nc;
     }
-    res->impls[res->impl_count++] = impl;
+    size_t idx = res->impl_count++;
+    res->impls[idx] = impl;
+    return idx;
+}
+
+static void impl_list_append(OcPtrMap *map, OcArena *arena, const void *key, OcImplInfo *impl) {
+    OcImplList *list = (OcImplList *)oc_ptrmap_get(map, key);
+    if (list == NULL) {
+        list = (OcImplList *)oc_arena_alloc_zero(arena, sizeof(OcImplList));
+        OC_ASSERT(list != NULL);
+        oc_ptrmap_put(map, arena, key, list);
+    }
+    OcImplListNode *node = OC_ARENA_NEW(arena, OcImplListNode);
+    OC_ASSERT(node != NULL);
+    node->impl = impl;
+    node->next = NULL;
+    if (list->tail != NULL) {
+        list->tail->next = node;
+    } else {
+        list->head = node;
+    }
+    list->tail = node;
+}
+
+static void index_impl(OcSemaCtx *ctx, OcImplInfo *impl, size_t impl_idx) {
+    if (impl == NULL || impl->bad || impl->iface_template == NULL) return;
+    OcSemaEnv *env = ctx->env;
+    OcArena *arena = &env->res->arena;
+    if (impl->is_generic) {
+        if (env->generic_impl_count >= env->generic_impl_cap) {
+            size_t nc = env->generic_impl_cap == 0 ? 16u : env->generic_impl_cap * 2u;
+            OcImplInfo **next = (OcImplInfo **)realloc(env->generic_impls, nc * sizeof(OcImplInfo *));
+            OC_ASSERT(next != NULL);
+            env->generic_impls = next;
+            env->generic_impl_cap = nc;
+        }
+        env->generic_impls[env->generic_impl_count++] = impl;
+        impl_list_append(&env->generic_impls_by_iface, arena, impl->iface_template, impl);
+    } else if (impl->target != NULL) {
+        oc_hash_index_insert(&env->concrete_impl_index,
+                             hash_concrete_impl(impl->target, impl->iface_template), impl_idx);
+        impl_list_append(&env->impls_by_target, arena, impl->target, impl);
+    }
 }
 
 static OcSymbol *bind_type_name(OcSemaCtx *ctx, OcScope *scope, const char *name, OcType *ty, OcSpan span) {
@@ -735,6 +781,9 @@ void oc_sema_resolve_impls(OcSemaCtx *ctx) {
         }
         impl->resolved = true;
         resolve_impl_header(ctx, impl);
+        if (!impl->bad) {
+            index_impl(ctx, impl, i);
+        }
     }
     for (size_t i = 0; i < n; i++) {
         OcImplInfo *impl = ctx->env->res->impls[i];
@@ -820,7 +869,8 @@ static OcImplInfo *instantiate_generic_impl(OcSemaCtx *ctx, OcImplInfo *tmpl, Oc
         entry->impl = NULL;
         return NULL;
     }
-    push_impl(ctx, impl);
+    size_t idx = push_impl(ctx, impl);
+    index_impl(ctx, impl, idx);
     populate_impl_members(ctx, impl);
     if (impl->bad) return impl;
 
@@ -838,18 +888,25 @@ static OcImplInfo *instantiate_generic_impl(OcSemaCtx *ctx, OcImplInfo *tmpl, Oc
 
 OcImplInfo *oc_sema_find_impl_of(OcSemaCtx *ctx, OcType *ty, const OcItem *iface_template) {
     if (oc_type_is_error(ty) || iface_template == NULL) return NULL;
-    for (size_t i = 0; i < ctx->env->res->impl_count; i++) {
-        OcImplInfo *impl = ctx->env->res->impls[i];
-        if (impl->bad || impl->is_generic || impl->iface_template != iface_template || impl->target == NULL) {
-            continue;
-        }
-        if (oc_type_eq(impl->target, ty)) {
-            return impl;
+    OcSemaEnv *env = ctx->env;
+    if (env->concrete_impl_index.cap > 0u) {
+        uint64_t h = hash_concrete_impl(ty, iface_template);
+        size_t mask = env->concrete_impl_index.cap - 1u;
+        for (size_t pos = (size_t)(h & (uint64_t)mask); ; pos = (pos + 1u) & mask) {
+            OcHashIndexSlot sl = env->concrete_impl_index.slots[pos];
+            if (sl.index_plus_1 == 0u) break;
+            if (sl.hash != h) continue;
+            OcImplInfo *impl = env->res->impls[sl.index_plus_1 - 1u];
+            if (!impl->bad && !impl->is_generic && impl->iface_template == iface_template &&
+                impl->target != NULL && oc_type_eq(impl->target, ty)) {
+                return impl;
+            }
         }
     }
-    for (size_t i = 0; i < ctx->env->res->impl_count; i++) {
-        OcImplInfo *impl = ctx->env->res->impls[i];
-        if (impl->bad || !impl->is_generic || impl->iface_template != iface_template) continue;
+    const OcImplList *glist = (const OcImplList *)oc_ptrmap_get(&env->generic_impls_by_iface, iface_template);
+    for (const OcImplListNode *gn = glist != NULL ? glist->head : NULL; gn != NULL; gn = gn->next) {
+        OcImplInfo *impl = gn->impl;
+        if (impl->bad || !impl->is_generic) continue;
         OcImplInfo *inst = instantiate_generic_impl(ctx, impl, ty);
         if (inst != NULL) return inst->bad ? NULL : inst;
     }
@@ -888,9 +945,10 @@ bool oc_sema_find_impl_method(OcSemaCtx *ctx, OcType *ty, OcStr name, OcSpan spa
     OcImplInfo *found = NULL;
     const OcMethodInfo *found_m = NULL;
     OcImplInfo *second = NULL;
-    size_t n = ctx->env->res->impl_count;
-    for (size_t i = 0; i < n; i++) {
-        OcImplInfo *impl = ctx->env->res->impls[i];
+    OcSemaEnv *env = ctx->env;
+    const OcImplList *clist = (const OcImplList *)oc_ptrmap_get(&env->impls_by_target, ty);
+    for (const OcImplListNode *cn = clist != NULL ? clist->head : NULL; cn != NULL; cn = cn->next) {
+        OcImplInfo *impl = cn->impl;
         if (impl->bad || impl->is_generic || !impl->members_ready || impl->target == NULL ||
             !oc_type_eq(impl->target, ty)) {
             continue;
@@ -904,8 +962,9 @@ bool oc_sema_find_impl_method(OcSemaCtx *ctx, OcType *ty, OcStr name, OcSpan spa
             second = impl;
         }
     }
-    for (size_t i = 0; i < n; i++) {
-        OcImplInfo *impl = ctx->env->res->impls[i];
+    size_t gn = env->generic_impl_count;
+    for (size_t i = 0; i < gn; i++) {
+        OcImplInfo *impl = env->generic_impls[i];
         if (impl->bad || !impl->is_generic || !template_has_method(impl, name)) continue;
         OcImplInfo *inst = instantiate_generic_impl(ctx, impl, ty);
         if (inst == NULL || inst->bad || !oc_sema_impl_visible(ctx, inst)) continue;

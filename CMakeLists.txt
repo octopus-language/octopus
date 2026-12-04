@@ -103,6 +103,7 @@ add_library(oc_core STATIC
     src/ir/ir_opt.c
     src/backend/target.c
     src/backend/regalloc.c
+    src/backend/x64_mach.c
     src/backend/peephole.c
     src/backend/x64_codegen.c
     src/backend/x64_obj.c

@@ -12,6 +12,79 @@ void oc_generic_cache_free(OcGenericCache *cache) {
     cache->entries = NULL;
     cache->count = 0;
     cache->cap = 0;
+    oc_hash_index_free(&cache->index);
+}
+
+static uint64_t hash_type_structural(const OcType *t) {
+    if (t == NULL) return 0u;
+    uint64_t h = oc_hash_u64((uint64_t)t->kind);
+    switch (t->kind) {
+        case OC_TY_PTR:
+        case OC_TY_MANY_PTR:
+        case OC_TY_SLICE:
+        case OC_TY_DYN_PTR:
+            h = oc_hash_combine(h, t->as.ptr.is_mut ? 1u : 0u);
+            return oc_hash_combine(h, oc_hash_ptr(t->as.ptr.elem));
+        case OC_TY_ARRAY:
+            h = oc_hash_combine(h, oc_hash_u64(t->as.array.len));
+            return oc_hash_combine(h, oc_hash_ptr(t->as.array.elem));
+        case OC_TY_OPTIONAL:
+            return oc_hash_combine(h, oc_hash_ptr(t->as.optional.inner));
+        case OC_TY_ERROR_UNION:
+            h = oc_hash_combine(h, oc_hash_ptr(t->as.error_union.ok_type));
+            return oc_hash_combine(h, oc_hash_ptr(t->as.error_union.err_type));
+        case OC_TY_FN:
+            h = oc_hash_combine(h, oc_hash_ptr(t->as.fn_type.ret_type));
+            h = oc_hash_combine(h, (uint64_t)t->as.fn_type.param_count);
+            for (size_t i = 0; i < t->as.fn_type.param_count; i++) {
+                h = oc_hash_combine(h, oc_hash_ptr(t->as.fn_type.params[i]));
+            }
+            return h;
+        case OC_TY_RANGE:
+            h = oc_hash_combine(h, t->as.range.inclusive ? 1u : 0u);
+            return oc_hash_combine(h, oc_hash_ptr(t->as.range.elem));
+        case OC_TY_STRUCT:
+            return oc_hash_combine(h, oc_hash_ptr(t->as.struct_info));
+        case OC_TY_ENUM:
+            return oc_hash_combine(h, oc_hash_ptr(t->as.enum_info));
+        case OC_TY_ERROR_SET:
+            return oc_hash_combine(h, oc_hash_ptr(t->as.error_set_info));
+        case OC_TY_INTERFACE:
+            return oc_hash_combine(h, oc_hash_ptr(t->as.iface_info));
+        case OC_TY_MODULE:
+            return oc_hash_combine(h, oc_str_hash(t->as.module_name));
+        default:
+            return h;
+    }
+}
+
+static uint64_t hash_generic_key(const OcItem *tmpl, const OcStructInfo *owner_struct,
+                                 const OcGenericArgVal *args, size_t arg_count) {
+    uint64_t h = oc_hash_combine(oc_hash_ptr(tmpl), oc_hash_ptr(owner_struct));
+    h = oc_hash_combine(h, (uint64_t)arg_count);
+    for (size_t i = 0; i < arg_count; i++) {
+        const OcGenericArgVal *a = &args[i];
+        h = oc_hash_combine(h, a->is_const ? 1u : 0u);
+        h = oc_hash_combine(h, hash_type_structural(a->type));
+        if (a->is_const) {
+            h = oc_hash_combine(h, (uint64_t)a->const_val.kind);
+            switch (a->const_val.kind) {
+                case OC_CONST_INT:
+                    h = oc_hash_combine(h, a->const_val.is_negative ? 1u : 0u);
+                    h = oc_hash_combine(h, oc_hash_u64(a->const_val.u64_val));
+                    break;
+                case OC_CONST_BOOL:
+                    h = oc_hash_combine(h, a->const_val.bool_val ? 1u : 0u);
+                    break;
+                case OC_CONST_STR:
+                    h = oc_hash_combine(h, oc_str_hash(a->const_val.str_val));
+                    break;
+                default:
+                    break;
+            }
+        }
+    }
+    return h;
 }
 
 static bool generic_arg_val_eq(const OcGenericArgVal *a, const OcGenericArgVal *b) {
@@ -37,9 +110,14 @@ static bool generic_arg_val_eq(const OcGenericArgVal *a, const OcGenericArgVal *
 OcGenericInstEntry *oc_generic_cache_find(OcGenericCache *cache, const OcItem *tmpl,
                                       const OcStructInfo *owner_struct,
                                       const OcGenericArgVal *args, size_t arg_count) {
-    if (cache == NULL) return NULL;
-    for (size_t i = 0; i < cache->count; i++) {
-        OcGenericInstEntry *e = &cache->entries[i];
+    if (cache == NULL || cache->index.cap == 0u) return NULL;
+    uint64_t h = hash_generic_key(tmpl, owner_struct, args, arg_count);
+    size_t mask = cache->index.cap - 1u;
+    for (size_t pos = (size_t)(h & (uint64_t)mask); ; pos = (pos + 1u) & mask) {
+        OcHashIndexSlot sl = cache->index.slots[pos];
+        if (sl.index_plus_1 == 0u) break;
+        if (sl.hash != h) continue;
+        OcGenericInstEntry *e = &cache->entries[sl.index_plus_1 - 1u];
         if (e->template_item != tmpl || e->owner_struct != owner_struct ||
             e->arg_count != arg_count) {
             continue;
@@ -73,23 +151,24 @@ OcGenericInstEntry *oc_generic_cache_insert(OcGenericCache *cache, OcArena *aren
         OC_ASSERT(arg_copy != NULL);
         memcpy(arg_copy, args, arg_count * sizeof(OcGenericArgVal));
     }
-    OcGenericInstEntry *e = &cache->entries[cache->count++];
+    size_t idx = cache->count++;
+    OcGenericInstEntry *e = &cache->entries[idx];
     memset(e, 0, sizeof(*e));
     e->template_item = tmpl;
     e->owner_struct = owner_struct;
     e->args = arg_copy;
     e->arg_count = arg_count;
+    oc_hash_index_insert(&cache->index, hash_generic_key(tmpl, owner_struct, arg_copy, arg_count), idx);
     return e;
 }
 
 void oc_sema_record_inst_fn(OcSemaCtx *ctx, const OcItem *item, const OcStructInfo *owner_struct,
                             const OcSourceFile *source, OcScope *mod_scope, OcStr mod_prefix) {
     OcSemaResult *res = ctx->env->res;
-    for (size_t i = 0; i < res->inst_fn_count; i++) {
-        if (res->inst_fns[i].item == item) {
-            return;
-        }
+    if (oc_ptrmap_get(&ctx->env->inst_fn_seen, item) != NULL) {
+        return;
     }
+    oc_ptrmap_put(&ctx->env->inst_fn_seen, &res->arena, item, item);
     if (res->inst_fn_count >= res->inst_fn_cap) {
         size_t nc = res->inst_fn_cap == 0 ? 32u : res->inst_fn_cap * 2u;
         OcInstFnEntry *next = (OcInstFnEntry *)realloc(res->inst_fns, nc * sizeof(OcInstFnEntry));

@@ -167,10 +167,73 @@ static void test_ptrmap_basic_and_grow(OcTestCtx *ctx) {
     oc_arena_destroy(&arena);
 }
 
+static void test_strmap_and_hash_index(OcTestCtx *ctx) {
+    OcArena arena;
+    oc_arena_init(&arena, 4096u);
+
+    OcStrMap smap;
+    oc_strmap_init(&smap, &arena, 16u);
+
+    char names[250][32];
+    int vals[250];
+    for (int i = 0; i < 250; i++) {
+        snprintf(names[i], sizeof(names[i]), "sym_key_%d", i);
+        vals[i] = i * 7 + 1;
+        oc_strmap_put(&smap, &arena, oc_str_from_cstr(names[i]), &vals[i]);
+    }
+    OC_EXPECT_EQ_U64(ctx, smap.count, 250u);
+    OC_EXPECT(ctx, smap.cap >= 512u);
+
+    for (int i = 0; i < 250; i++) {
+        const int *got = (const int *)oc_strmap_get(&smap, oc_str_from_cstr(names[i]));
+        OC_EXPECT(ctx, got == &vals[i]);
+    }
+    int updated = 12345;
+    oc_strmap_put(&smap, &arena, oc_str_from_cstr("sym_key_77"), &updated);
+    OC_EXPECT_EQ_U64(ctx, smap.count, 250u);
+    OC_EXPECT(ctx, oc_strmap_get(&smap, oc_str_from_cstr("sym_key_77")) == &updated);
+    OC_EXPECT(ctx, oc_strmap_get(&smap, OC_STR_LIT("nonexistent")) == NULL);
+
+    /* OcHashIndex grow, lookup, clear, and reuse */
+    OcHashIndex hi;
+    oc_hash_index_init(&hi);
+    uint64_t items[300];
+    for (size_t i = 0; i < 300u; i++) {
+        items[i] = (uint64_t)(i * 131u + 17u);
+        oc_hash_index_insert(&hi, oc_hash_u64(items[i]), i);
+    }
+    OC_EXPECT_EQ_U64(ctx, hi.count, 300u);
+    OC_EXPECT(ctx, hi.cap >= 512u);
+
+    for (size_t i = 0; i < 300u; i++) {
+        uint64_t h = oc_hash_u64(items[i]);
+        size_t mask = hi.cap - 1u;
+        size_t found = SIZE_MAX;
+        for (size_t pos = (size_t)(h & (uint64_t)mask); ; pos = (pos + 1u) & mask) {
+            OcHashIndexSlot sl = hi.slots[pos];
+            if (sl.index_plus_1 == 0u) break;
+            if (sl.hash == h && items[sl.index_plus_1 - 1u] == items[i]) {
+                found = sl.index_plus_1 - 1u;
+                break;
+            }
+        }
+        OC_EXPECT_EQ_U64(ctx, found, i);
+    }
+
+    oc_hash_index_clear(&hi);
+    OC_EXPECT_EQ_U64(ctx, hi.count, 0u);
+    oc_hash_index_insert(&hi, oc_hash_u64(42u), 0u);
+    OC_EXPECT_EQ_U64(ctx, hi.count, 1u);
+
+    oc_hash_index_free(&hi);
+    oc_arena_destroy(&arena);
+}
+
 void oc_register_common_tests(OcTestCtx *ctx) {
     oc_run_test(ctx, "arena_basic_and_alignment", test_arena_basic_and_alignment);
     oc_run_test(ctx, "str_and_strbuf", test_str_and_strbuf);
     oc_run_test(ctx, "source_line_lookup", test_source_line_lookup);
     oc_run_test(ctx, "diag_formatting", test_diag_formatting);
     oc_run_test(ctx, "ptrmap_basic_and_grow", test_ptrmap_basic_and_grow);
+    oc_run_test(ctx, "strmap_and_hash_index", test_strmap_and_hash_index);
 }

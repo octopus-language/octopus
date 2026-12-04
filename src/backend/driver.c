@@ -58,10 +58,10 @@ static int run_tool_cmd(const char *cmd) {
     return system(cmd);
 }
 
-bool oc_backend_assemble_and_link(OcStr asm_text, OcTargetKind target,
-                                  const char *output_path, bool keep_temps,
-                                  OcDiagEngine *diag) {
-    OC_ASSERT(output_path != NULL);
+bool oc_backend_emit_and_link(const OcMachModule *mach, OcTargetKind target,
+                              const char *output_path, bool keep_temps,
+                              OcDiagEngine *diag) {
+    OC_ASSERT(mach != NULL && output_path != NULL);
 
     if (has_unsafe_shell_chars(output_path)) {
         if (diag != NULL) {
@@ -80,8 +80,8 @@ bool oc_backend_assemble_and_link(OcStr asm_text, OcTargetKind target,
 
     bool ok = false;
 
-    /* Step 1: Assemble directly to native PE/COFF (.obj) or ELF64 (.o) in-process */
-    if (!oc_x64_assemble_to_object(asm_text, target, oc_strbuf_cstr(&obj_path), diag)) {
+    /* Step 1: Encode structured machine IR directly to PE/COFF (.obj) or ELF64 (.o) */
+    if (!oc_x64_emit_object(mach, target, oc_strbuf_cstr(&obj_path), diag)) {
         goto cleanup;
     }
 
@@ -112,5 +112,18 @@ cleanup:
     }
     oc_strbuf_free(&obj_path);
     oc_strbuf_free(&cmd);
+    return ok;
+}
+
+bool oc_backend_assemble_and_link(OcStr asm_text, OcTargetKind target,
+                                  const char *output_path, bool keep_temps,
+                                  OcDiagEngine *diag) {
+    OC_ASSERT(output_path != NULL);
+    OcMachModule mach;
+    bool ok = oc_x64_mach_parse_asm(asm_text, target, &mach, diag);
+    if (ok) {
+        ok = oc_backend_emit_and_link(&mach, target, output_path, keep_temps, diag);
+    }
+    oc_mach_module_destroy(&mach);
     return ok;
 }

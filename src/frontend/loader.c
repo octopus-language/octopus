@@ -1,4 +1,5 @@
 #include "frontend/loader.h"
+#include "common/map.h"
 #include "frontend/lexer.h"
 #include "frontend/parser.h"
 
@@ -211,6 +212,7 @@ typedef struct {
     LoaderNode *nodes;
     size_t node_count;
     size_t node_cap;
+    OcHashIndex path_index;
 
     size_t *topo_order;
     size_t topo_count;
@@ -220,9 +222,14 @@ typedef struct {
 } LoaderCtx;
 
 static size_t find_node_by_norm(const LoaderCtx *lc, const char *norm_path) {
-    for (size_t i = 0; i < lc->node_count; i++) {
-        if (strcmp(lc->nodes[i].mod.norm_path, norm_path) == 0) {
-            return i;
+    if (lc->path_index.cap == 0u) return SIZE_MAX;
+    uint64_t h = oc_hash_bytes(norm_path, strlen(norm_path));
+    size_t mask = lc->path_index.cap - 1u;
+    for (size_t pos = (size_t)(h & (uint64_t)mask); ; pos = (pos + 1u) & mask) {
+        OcHashIndexSlot sl = lc->path_index.slots[pos];
+        if (sl.index_plus_1 == 0u) break;
+        if (sl.hash == h && strcmp(lc->nodes[sl.index_plus_1 - 1u].mod.norm_path, norm_path) == 0) {
+            return sl.index_plus_1 - 1u;
         }
     }
     return SIZE_MAX;
@@ -259,6 +266,7 @@ static size_t load_module_dfs(LoaderCtx *lc, const char *file_path,
     lc->nodes[nid].mod.source = (OcSourceFile *)calloc(1u, sizeof(OcSourceFile));
     OC_ASSERT(lc->nodes[nid].mod.source != NULL);
     lc->nodes[nid].mod.norm_path = norm;
+    oc_hash_index_insert(&lc->path_index, oc_hash_bytes(norm, strlen(norm)), nid);
     lc->nodes[nid].mod.module_name = dup_cstr(mod_name);
     lc->nodes[nid].mod.symbol_prefix = dup_cstr(sym_prefix);
     lc->nodes[nid].mod.is_root = is_root;
@@ -389,6 +397,7 @@ bool oc_program_load(const char *entry_path, const OcLoadOptions *opts,
         }
     }
 
+    oc_hash_index_free(&lc.path_index);
     free(lc.nodes);
     free(lc.topo_order);
     oc_strbuf_free(&rdir);

@@ -275,14 +275,13 @@ int oc_cmd_test(int argc, char **argv) {
     if (ran_ir && !oc_diag_has_errors(&diag)) {
         OcTargetKind host = oc_target_host_default();
         const OcTargetInfo *tinfo = oc_target_info(host);
-        OcStrBuf asm_buf, exe_path;
-        oc_strbuf_init(&asm_buf);
+        OcMachModule mach;
+        OcStrBuf exe_path;
         oc_strbuf_init(&exe_path);
 
         oc_strbuf_push_fmt(&exe_path, "oc_test_runner_tmp%s", tinfo->exe_ext);
-        if (oc_x64_emit_module(&ir, host, &asm_buf, NULL, &diag) &&
-            oc_backend_assemble_and_link(oc_strbuf_as_str(&asm_buf), host,
-                                         oc_strbuf_cstr(&exe_path), false, &diag)) {
+        if (oc_x64_codegen_module(&ir, host, NULL, &mach, NULL, &diag) &&
+            oc_backend_emit_and_link(&mach, host, oc_strbuf_cstr(&exe_path), false, &diag)) {
             printf("Running Octopus tests in '%s'...\n", input_path);
             fflush(stdout);
             size_t failed = 0;
@@ -310,7 +309,7 @@ int oc_cmd_test(int argc, char **argv) {
 
         remove(oc_strbuf_cstr(&exe_path));
         oc_strbuf_free(&exe_path);
-        oc_strbuf_free(&asm_buf);
+        oc_mach_module_destroy(&mach);
     } else {
         oc_diag_print_all(&diag, stderr);
     }

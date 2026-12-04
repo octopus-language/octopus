@@ -207,7 +207,10 @@ struct OcType {
     } as;
 };
 
-typedef struct OcTypeBucket OcTypeBucket;
+typedef struct {
+    OcType *type;
+    uint64_t hash;
+} OcTypeSlot;
 
 typedef struct {
     OcArena *arena;
@@ -234,8 +237,9 @@ typedef struct {
     OcType *ty_null;
     OcType *ty_any_error;
 
-    OcTypeBucket **buckets;
-    size_t bucket_count;
+    OcTypeSlot *slots;
+    size_t slot_cap;   /* Always power of two */
+    size_t slot_count;
 } OcTypeTable;
 
 void oc_type_table_init(OcTypeTable *tt, OcArena *arena);

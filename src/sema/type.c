@@ -1,40 +1,49 @@
 #include "sema/type.h"
+#include "common/map.h"
 
 #include <inttypes.h>
 #include <limits.h>
 #include <string.h>
 
-#define OC_TYPE_BUCKET_COUNT 256u
+#define OC_TYPE_INIT_CAP 256u
 #define OC_TARGET_PTR_SIZE 8u
 #define OC_TARGET_PTR_ALIGN 8u
 
-struct OcTypeBucket {
-    OcType *type;
-    struct OcTypeBucket *next;
-};
-
-static uint64_t hash_u64(uint64_t x) {
-    x ^= x >> 33u;
-    x *= UINT64_C(0xff51afd7ed558ccd);
-    x ^= x >> 33u;
-    x *= UINT64_C(0xc4ceb9fe1a85ec53);
-    x ^= x >> 33u;
-    return x;
-}
-
-static uint64_t hash_ptr(const void *p) {
-    return hash_u64((uint64_t)(uintptr_t)p);
-}
-
-static uint64_t hash_combine(uint64_t h, uint64_t v) {
-    return h ^ (v + UINT64_C(0x9e3779b97f4a7c15) + (h << 6u) + (h >> 2u));
-}
+static uint64_t hash_u64(uint64_t x) { return oc_hash_u64(x); }
+static uint64_t hash_ptr(const void *p) { return oc_hash_ptr(p); }
+static uint64_t hash_combine(uint64_t h, uint64_t v) { return oc_hash_combine(h, v); }
 
 static OcType *alloc_prim(OcArena *arena, OcSemaTypeKind kind) {
     OcType *t = (OcType *)oc_arena_alloc_zero(arena, sizeof(OcType));
     OC_ASSERT(t != NULL);
     t->kind = kind;
     return t;
+}
+
+static void type_table_alloc_slots(OcTypeTable *tt, size_t cap) {
+    tt->slots = OC_ARENA_NEW_ARRAY(tt->arena, OcTypeSlot, cap);
+    OC_ASSERT(tt->slots != NULL);
+    memset(tt->slots, 0, cap * sizeof(OcTypeSlot));
+    tt->slot_cap = cap;
+    tt->slot_count = 0;
+}
+
+static void type_table_grow(OcTypeTable *tt) {
+    OcTypeSlot *old_slots = tt->slots;
+    size_t old_cap = tt->slot_cap;
+    size_t new_cap = old_cap == 0 ? OC_TYPE_INIT_CAP : old_cap * 2u;
+    type_table_alloc_slots(tt, new_cap);
+
+    size_t mask = new_cap - 1u;
+    for (size_t i = 0; i < old_cap; i++) {
+        if (old_slots[i].type == NULL) continue;
+        size_t idx = (size_t)(old_slots[i].hash & (uint64_t)mask);
+        while (tt->slots[idx].type != NULL) {
+            idx = (idx + 1u) & mask;
+        }
+        tt->slots[idx] = old_slots[i];
+        tt->slot_count++;
+    }
 }
 
 void oc_type_table_init(OcTypeTable *tt, OcArena *arena) {
@@ -66,38 +75,40 @@ void oc_type_table_init(OcTypeTable *tt, OcArena *arena) {
     tt->ty_null          = alloc_prim(arena, OC_TY_NULL);
     tt->ty_any_error     = alloc_prim(arena, OC_TY_ANY_ERROR);
 
-    tt->bucket_count = OC_TYPE_BUCKET_COUNT;
-    tt->buckets = OC_ARENA_NEW_ARRAY(arena, OcTypeBucket *, tt->bucket_count);
-    OC_ASSERT(tt->buckets != NULL);
-    memset(tt->buckets, 0, tt->bucket_count * sizeof(OcTypeBucket *));
+    type_table_alloc_slots(tt, OC_TYPE_INIT_CAP);
 }
 
 static OcType *intern_lookup_or_insert(OcTypeTable *tt, uint64_t hash, const OcType *probe) {
-    size_t idx = (size_t)(hash % (uint64_t)tt->bucket_count);
-    for (OcTypeBucket *b = tt->buckets[idx]; b != NULL; b = b->next) {
-        if (oc_type_eq(b->type, probe)) {
-            return b->type;
+    if (tt->slots == NULL || (tt->slot_count + 1u) * 10u >= tt->slot_cap * 7u) {
+        type_table_grow(tt);
+    }
+    size_t mask = tt->slot_cap - 1u;
+    size_t idx = (size_t)(hash & (uint64_t)mask);
+    for (;;) {
+        OcTypeSlot *sl = &tt->slots[idx];
+        if (sl->type == NULL) {
+            OcType *created = OC_ARENA_NEW(tt->arena, OcType);
+            OC_ASSERT(created != NULL);
+            *created = *probe;
+
+            if (probe->kind == OC_TY_FN && probe->as.fn_type.param_count > 0) {
+                OcType **params_copy = OC_ARENA_NEW_ARRAY(tt->arena, OcType *, probe->as.fn_type.param_count);
+                OC_ASSERT(params_copy != NULL);
+                memcpy(params_copy, probe->as.fn_type.params,
+                       probe->as.fn_type.param_count * sizeof(OcType *));
+                created->as.fn_type.params = params_copy;
+            }
+
+            sl->type = created;
+            sl->hash = hash;
+            tt->slot_count++;
+            return created;
         }
+        if (sl->hash == hash && oc_type_eq(sl->type, probe)) {
+            return sl->type;
+        }
+        idx = (idx + 1u) & mask;
     }
-
-    OcType *created = OC_ARENA_NEW(tt->arena, OcType);
-    OC_ASSERT(created != NULL);
-    *created = *probe;
-
-    if (probe->kind == OC_TY_FN && probe->as.fn_type.param_count > 0) {
-        OcType **params_copy = OC_ARENA_NEW_ARRAY(tt->arena, OcType *, probe->as.fn_type.param_count);
-        OC_ASSERT(params_copy != NULL);
-        memcpy(params_copy, probe->as.fn_type.params,
-               probe->as.fn_type.param_count * sizeof(OcType *));
-        created->as.fn_type.params = params_copy;
-    }
-
-    OcTypeBucket *node = OC_ARENA_NEW(tt->arena, OcTypeBucket);
-    OC_ASSERT(node != NULL);
-    node->type = created;
-    node->next = tt->buckets[idx];
-    tt->buckets[idx] = node;
-    return created;
 }
 
 OcType *oc_type_ptr(OcTypeTable *tt, OcType *elem, bool is_mut) {

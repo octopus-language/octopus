@@ -185,7 +185,18 @@ typedef struct {
     OcGenericInstEntry *entries;
     size_t count;
     size_t cap;
+    OcHashIndex index;
 } OcGenericCache;
+
+typedef struct OcImplListNode {
+    OcImplInfo *impl;
+    struct OcImplListNode *next;
+} OcImplListNode;
+
+typedef struct {
+    OcImplListNode *head;
+    OcImplListNode *tail;
+} OcImplList;
 
 /* Program-wide semantic analysis environment (one per oc_sema_analyze* run) */
 typedef struct {
@@ -196,6 +207,17 @@ typedef struct {
     /* Function items whose bodies are checked (or being checked): comptime evaluation
      * needs a callee's expression types, so it may check a body ahead of pass 3 */
     OcPtrMap body_state;
+
+    /* O(1) deduplication for res->inst_fns[] */
+    OcPtrMap inst_fn_seen;
+
+    /* O(1) impl lookup tables */
+    OcHashIndex concrete_impl_index;    /* (target, iface_template) -> index in res->impls[] */
+    OcPtrMap impls_by_target;           /* OcType* target -> OcImplListNode* (concrete impls) */
+    OcPtrMap generic_impls_by_iface;    /* const OcItem* iface_template -> OcImplListNode* */
+    OcImplInfo **generic_impls;         /* Compact list of all resolved generic impl templates */
+    size_t generic_impl_count;
+    size_t generic_impl_cap;
 
     /* Shared generic instantiation cache & active instantiation call stack */
     OcGenericCache generic_cache;

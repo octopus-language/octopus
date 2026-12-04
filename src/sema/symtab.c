@@ -11,6 +11,7 @@ OcScope *oc_scope_new(OcArena *arena, OcScope *parent, OcScopeKind kind) {
     OcScope *s = (OcScope *)oc_arena_alloc_zero(arena, sizeof(OcScope));
     OC_ASSERT(s != NULL);
     s->kind = kind;
+    s->arena = arena;
     s->parent = parent;
     s->depth = parent != NULL ? parent->depth + 1u : 0u;
     s->bucket_count = (kind == OC_SCOPE_MODULE || kind == OC_SCOPE_ROOT)
@@ -22,11 +23,27 @@ OcScope *oc_scope_new(OcArena *arena, OcScope *parent, OcScopeKind kind) {
     return s;
 }
 
+static void scope_grow(OcScope *scope) {
+    size_t new_cap = scope->bucket_count * 2u;
+    OcSymbol **new_buckets = OC_ARENA_NEW_ARRAY(scope->arena, OcSymbol *, new_cap);
+    OC_ASSERT(new_buckets != NULL);
+    memset(new_buckets, 0, new_cap * sizeof(OcSymbol *));
+
+    size_t mask = new_cap - 1u;
+    for (OcSymbol *sym = scope->head; sym != NULL; sym = sym->next_in_scope) {
+        size_t idx = (size_t)(oc_str_hash(sym->name) & (uint64_t)mask);
+        sym->next_in_bucket = new_buckets[idx];
+        new_buckets[idx] = sym;
+    }
+    scope->buckets = new_buckets;
+    scope->bucket_count = new_cap;
+}
+
 OcSymbol *oc_scope_lookup_local(const OcScope *scope, OcStr name) {
     if (scope == NULL || name.len == 0) {
         return NULL;
     }
-    size_t idx = (size_t)(oc_str_hash(name) % (uint64_t)scope->bucket_count);
+    size_t idx = (size_t)(oc_str_hash(name) & (uint64_t)(scope->bucket_count - 1u));
     for (OcSymbol *sym = scope->buckets[idx]; sym != NULL; sym = sym->next_in_bucket) {
         if (oc_str_eq(sym->name, name)) {
             return sym;
@@ -53,12 +70,17 @@ bool oc_scope_insert(OcScope *scope, OcSymbol *sym) {
         return false;
     }
 
-    size_t idx = (size_t)(oc_str_hash(sym->name) % (uint64_t)scope->bucket_count);
+    if ((scope->count + 1u) * 10u >= scope->bucket_count * 7u) {
+        scope_grow(scope);
+    }
+
+    size_t idx = (size_t)(oc_str_hash(sym->name) & (uint64_t)(scope->bucket_count - 1u));
     sym->scope_depth = scope->depth;
     sym->next_in_bucket = scope->buckets[idx];
     scope->buckets[idx] = sym;
     sym->next_in_scope = scope->head;
     scope->head = sym;
+    scope->count++;
     return true;
 }
 

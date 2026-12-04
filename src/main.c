@@ -314,20 +314,25 @@ int main(int argc, char **argv) {
                    ran_ir ? ir.fn_count : 0u, (int)opts.opt_level);
         }
     } else if (ran_ir && !oc_diag_has_errors(&diag)) {
-        OcStrBuf asm_buf;
-        oc_strbuf_init(&asm_buf);
+        OcMachModule mach;
         OcCodegenOptions cg_opts = {
             .emit_debug_info = opts.emit_debug_info,
             .disable_peephole = false
         };
-        oc_x64_emit_module_ex(&ir, opts.target, &cg_opts, &asm_buf, NULL, &diag);
+        oc_x64_codegen_module(&ir, opts.target, &cg_opts, &mach, NULL, &diag);
 
         if (opts.dump_asm) {
+            OcStrBuf asm_buf;
+            oc_strbuf_init(&asm_buf);
+            oc_x64_mach_format(&mach, &asm_buf);
             oc_diag_print_all(&diag, stderr);
             fwrite(oc_strbuf_cstr(&asm_buf), 1u, asm_buf.len, stdout);
+            oc_strbuf_free(&asm_buf);
         } else if (opts.emit_asm) {
-            OcStrBuf out_path_buf;
+            OcStrBuf asm_buf, out_path_buf;
+            oc_strbuf_init(&asm_buf);
             oc_strbuf_init(&out_path_buf);
+            oc_x64_mach_format(&mach, &asm_buf);
             const char *out_path = opts.output_path;
             if (out_path == NULL) {
                 OcStr p = oc_str_from_cstr(opts.input_path);
@@ -341,6 +346,7 @@ int main(int argc, char **argv) {
             oc_write_text_file(out_path, oc_strbuf_as_str(&asm_buf), &diag);
             oc_diag_print_all(&diag, stderr);
             oc_strbuf_free(&out_path_buf);
+            oc_strbuf_free(&asm_buf);
         } else if (opts.emit_obj) {
             OcStrBuf out_path_buf;
             oc_strbuf_init(&out_path_buf);
@@ -354,7 +360,7 @@ int main(int argc, char **argv) {
                 oc_strbuf_push_cstr(&out_path_buf, opts.target == OC_TARGET_WIN64 ? ".obj" : ".o");
                 out_path = oc_strbuf_cstr(&out_path_buf);
             }
-            oc_x64_assemble_to_object(oc_strbuf_as_str(&asm_buf), opts.target, out_path, &diag);
+            oc_x64_emit_object(&mach, opts.target, out_path, &diag);
             oc_diag_print_all(&diag, stderr);
             oc_strbuf_free(&out_path_buf);
         } else if (!oc_ir_module_has_main(&ir)) {
@@ -370,13 +376,12 @@ int main(int argc, char **argv) {
                 oc_backend_default_output_path(opts.input_path, opts.target, &out_path_buf);
                 out_path = oc_strbuf_cstr(&out_path_buf);
             }
-            oc_backend_assemble_and_link(oc_strbuf_as_str(&asm_buf), opts.target,
-                                         out_path, false, &diag);
+            oc_backend_emit_and_link(&mach, opts.target, out_path, false, &diag);
             oc_diag_print_all(&diag, stderr);
             oc_strbuf_free(&out_path_buf);
         }
 
-        oc_strbuf_free(&asm_buf);
+        oc_mach_module_destroy(&mach);
     } else {
         oc_diag_print_all(&diag, stderr);
     }
