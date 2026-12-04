@@ -11,9 +11,21 @@ The language and compiler are designed around the attributes of an actual octopu
 
 ## Contributing
 
-Contributions are welcomed and encouraged.
+Contributions are welcomed and open to all.
+
+Bug fixes, feature additions, and more are encouraged as long as they add a real, verifiable, positive 
+change to Octopus. 
 
 ## Documentation
 
-Extensive, ever evolving documentation can be found in the [docs](https://octopus-lang.org/docs/introduction)
-page on our website.
+Extensive, ever evolving [documentation](https://octopus-lang.org/docs/introduction) can be found on our website.
+
+## Disclaimer
+
+For now, Octopus serves simply as a hobby project. LLMs have been used for structuring large files,
+helping plan out the language, and to gather information for research. All code and concepts were written
+& designed by [me](https://github.com/shelloflight), a LLM only touches code to reformat or provide boiler
+plate. This disclaimer serves as the reasoning behind the explosive progress and large diffs.
+
+In the future, I hope to adopt a fully LLM free approach to writing and maintaining Octopus, this way real change can be made by real people.\
+(Psstt... it starts with you! [Contribute](#contributing) today.)

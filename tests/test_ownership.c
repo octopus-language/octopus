@@ -406,8 +406,9 @@ static void test_ownership_nested_vec_and_std_e2e(OcTestCtx *ctx) {
         "    pub fn val(self) -> i64 { return self.val }\n"
         "    pub fn deinit(take self) { self.live.* = self.live.* - 1 }\n"
         "}\n"
+        "// A global: every Track keeps a `*mut` to it, which a local could not allow\n"
+        "var live: i64 = 0\n"
         "fn main() -> i32 {\n"
-        "    var live: i64 = 0\n"
         "    with items = vec.Vec[Track].new() {\n"
         "        let _ = items.push(Track.new(&mut live, 10))\n"
         "        let _ = items.push(Track.new(&mut live, 20))\n"
@@ -936,6 +937,613 @@ static void test_ownership_audit_unsafe_completeness(OcTestCtx *ctx) {
     remove(path);
 }
 
+/* Calls that may store references (a `mut self` receiver or `*mut` argument keeping another
+ * argument): the stored-into value borrows what it keeps, or must not outlive it */
+static void test_ownership_stored_references_rejected(OcTestCtx *ctx) {
+    /* Vec[*i64] filled with a pointer to a local, then returned */
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "import std.vec as vec\n"
+        "fn f() -> vec.Vec[*i64] {\n"
+        "    let x: i64 = 5\n"
+        "    var v = vec.Vec[*i64].new()\n"
+        "    let _ = v.push(&x)\n"
+        "    return v\n"
+        "}\n"
+        "fn main() -> i32 { var v = f(); v.deinit(); return 0 }\n",
+        "returned value borrows local variable 'x'"));
+    /* Pointer to an inner-scope local pushed into an outer Vec */
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "import std.vec as vec\n"
+        "fn main() -> i32 {\n"
+        "    var v = vec.Vec[*i32].new()\n"
+        "    defer v.deinit()\n"
+        "    {\n"
+        "        let x: i32 = 3\n"
+        "        let _ = v.push(&x)\n"
+        "    }\n"
+        "    return 0\n"
+        "}\n",
+        "this call may store a reference to 'x' in 'v', which outlives it"));
+    /* Same through `set` */
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "import std.vec as vec\n"
+        "fn main() -> i32 {\n"
+        "    let z: i32 = 0\n"
+        "    var v = vec.Vec[*i32].new()\n"
+        "    defer v.deinit()\n"
+        "    let _ = v.push(&z)\n"
+        "    {\n"
+        "        let x: i32 = 1\n"
+        "        let _ = v.set(0, &x)\n"
+        "    }\n"
+        "    return 0\n"
+        "}\n",
+        "this call may store a reference to 'x' in 'v', which outlives it"));
+    /* Pushed through a pointer parameter into the caller's Vec */
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "import std.vec as vec\n"
+        "struct Reg { items: vec.Vec[*i32],\n"
+        "    pub fn deinit(take self) { self.items.deinit() } }\n"
+        "fn add(r: *mut Reg) {\n"
+        "    let x: i32 = 8\n"
+        "    let _ = r.items.push(&x)\n"
+        "}\n"
+        "fn main() -> i32 { var r = Reg { items: vec.Vec[*i32].new() }; add(&mut r); r.deinit(); return 0 }\n",
+        "this call may store a reference to local variable 'x' in memory that outlives function 'add'"));
+    /* A function storing one parameter through another */
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "struct Holder { p: ?*i32 }\n"
+        "fn set(h: *mut Holder, p: *i32) { h.p = p }\n"
+        "fn main() -> i32 {\n"
+        "    var h = Holder { p: null }\n"
+        "    {\n"
+        "        let x: i32 = 5\n"
+        "        set(&mut h, &x)\n"
+        "    }\n"
+        "    if let p = h.p { return p.* }\n"
+        "    return 0\n"
+        "}\n",
+        "this call may store a reference to 'x' in 'h', which outlives it"));
+    /* A `mut self` method keeping its argument */
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "struct Holder {\n"
+        "    p: ?*i32,\n"
+        "    pub fn keep(mut self, p: *i32) { self.p = p }\n"
+        "}\n"
+        "fn main() -> i32 {\n"
+        "    var h = Holder { p: null }\n"
+        "    {\n"
+        "        let x: i32 = 5\n"
+        "        h.keep(&x)\n"
+        "    }\n"
+        "    if let p = h.p { return p.* }\n"
+        "    return 0\n"
+        "}\n",
+        "this call may store a reference to 'x' in 'h', which outlives it"));
+    /* Through `*mut dyn` with an unknown target: every implementer counts */
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "interface Sink { fn put(mut self, p: *i32) }\n"
+        "struct Keeper { p: ?*i32 }\n"
+        "impl Sink for Keeper { fn put(mut self, p: *i32) { self.p = p } }\n"
+        "fn feed(s: *mut dyn Sink) {\n"
+        "    let x: i32 = 7\n"
+        "    s.put(&x)\n"
+        "}\n"
+        "fn main() -> i32 {\n"
+        "    var k = Keeper { p: null }\n"
+        "    feed(&mut k)\n"
+        "    if let p = k.p { return p.* }\n"
+        "    return 0\n"
+        "}\n",
+        "this call may store a reference to local variable 'x' in memory that outlives function 'feed'"));
+    /* Through `*mut dyn` pointing at a local */
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "interface Sink { fn put(mut self, p: *i32) }\n"
+        "struct Keeper { p: ?*i32 }\n"
+        "impl Sink for Keeper { fn put(mut self, p: *i32) { self.p = p } }\n"
+        "fn main() -> i32 {\n"
+        "    var k = Keeper { p: null }\n"
+        "    {\n"
+        "        let s: *mut dyn Sink = &mut k\n"
+        "        let x: i32 = 7\n"
+        "        s.put(&x)\n"
+        "    }\n"
+        "    if let p = k.p { return p.* }\n"
+        "    return 0\n"
+        "}\n",
+        "this call may store a reference to 'x' in 'k', which outlives it"));
+    /* Through a struct argument holding a `*mut` */
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "import std.vec as vec\n"
+        "struct Ctx { out: *mut vec.Vec[*i32] }\n"
+        "fn record(c: Ctx, p: *i32) { let _ = c.out.push(p) }\n"
+        "fn main() -> i32 {\n"
+        "    var v = vec.Vec[*i32].new()\n"
+        "    defer v.deinit()\n"
+        "    {\n"
+        "        let x: i32 = 1\n"
+        "        record(Ctx { out: &mut v }, &x)\n"
+        "    }\n"
+        "    return 0\n"
+        "}\n",
+        "this call may store a reference to 'x' in 'v', which outlives it"));
+    /* A slice of a temporary array stored in the caller's memory */
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "import std.vec as vec\n"
+        "fn fill(v: *mut vec.Vec[[]i32]) { let _ = v.push([1, 2, 3][0..]) }\n"
+        "fn main() -> i32 { var v = vec.Vec[[]i32].new(); defer v.deinit(); fill(&mut v); return 0 }\n",
+        "this call may store a reference to a temporary array in memory that outlives function 'fill'"));
+    /* Arena memory stored in a Vec that outlives the `with` block */
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "import std.mem as mem\n"
+        "import std.vec as vec\n"
+        "fn main() -> i32 {\n"
+        "    var outer = vec.Vec[[]mut i64].new()\n"
+        "    defer outer.deinit()\n"
+        "    with arena = mem.Arena.new(4096) {\n"
+        "        if let nums = arena.alloc_i64(2) {\n"
+        "            let _ = outer.push(nums)\n"
+        "        }\n"
+        "    }\n"
+        "    return 0\n"
+        "}\n",
+        "this call may store a reference allocated from scoped resource 'arena' in 'outer'"));
+    /* mem.swap moving an inner-scope pointer outward */
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "import std.mem as mem\n"
+        "fn main() -> i32 {\n"
+        "    let z: i32 = 0\n"
+        "    var p: *i32 = &z\n"
+        "    {\n"
+        "        let y: i32 = 1\n"
+        "        var q: *i32 = &y\n"
+        "        mem.swap(&mut p, &mut q)\n"
+        "    }\n"
+        "    return p.*\n"
+        "}\n",
+        "this call may store a reference to 'y' in 'p', which outlives it"));
+    /* A Vec[str] keeps borrowing the buffer its strings point into */
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "import std.vec as vec\n"
+        "fn main() -> i32 {\n"
+        "    var buf = vec.ByteBuf.new()\n"
+        "    defer buf.deinit()\n"
+        "    let _ = buf.push_str(\"hello\")\n"
+        "    var names = vec.Vec[str].new()\n"
+        "    defer names.deinit()\n"
+        "    let _ = names.push(buf.as_str())\n"
+        "    buf.clear()\n"
+        "    return 0\n"
+        "}\n",
+        "cannot mutably borrow 'buf' while 'names' holds a shared borrow of it"));
+    /* Same for HashMap keys */
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "import std.map as map\n"
+        "import std.vec as vec\n"
+        "fn main() -> i32 {\n"
+        "    var buf = vec.ByteBuf.new()\n"
+        "    defer buf.deinit()\n"
+        "    let _ = buf.push_str(\"key\")\n"
+        "    var m = map.HashMap[str, i64].new()\n"
+        "    defer m.deinit()\n"
+        "    let _ = m.insert(buf.as_str(), 1)\n"
+        "    buf.clear()\n"
+        "    return 0\n"
+        "}\n",
+        "cannot mutably borrow 'buf' while 'm' holds a shared borrow of it"));
+}
+
+/* Mutating through a pointer while a value derived through it (and possibly pointing into
+ * memory its target owns) is alive */
+static void test_ownership_reborrows_through_pointers_rejected(OcTestCtx *ctx) {
+    /* Slice through a pointer, then push through it (use after free) */
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "import std.vec as vec\n"
+        "fn main() -> i32 {\n"
+        "    var v = vec.Vec[i64].new()\n"
+        "    defer v.deinit()\n"
+        "    let _ = v.push(11)\n"
+        "    let pv = &mut v\n"
+        "    let s = pv.as_slice()\n"
+        "    let _ = pv.push(2)\n"
+        "    return s[0] as i32\n"
+        "}\n",
+        "cannot mutate through 'pv' while 's' holds a borrow derived from it"));
+    /* Same through a field of the pointer's target */
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "import std.vec as vec\n"
+        "struct Box { items: vec.Vec[i64], pub fn deinit(take self) { self.items.deinit() } }\n"
+        "fn main() -> i32 {\n"
+        "    var b = Box { items: vec.Vec[i64].new() }\n"
+        "    defer b.deinit()\n"
+        "    let _ = b.items.push(1)\n"
+        "    let pb = &mut b\n"
+        "    let s = pb.items.as_slice()\n"
+        "    let _ = pb.items.push(2)\n"
+        "    return s[0] as i32\n"
+        "}\n",
+        "cannot mutate through 'pb' while 's' holds a borrow derived from it"));
+    /* Passing the pointer to a `*mut` parameter */
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "import std.vec as vec\n"
+        "fn grow(v: *mut vec.Vec[i64]) { for i in 0..1000 { let _ = v.push(i as i64) } }\n"
+        "fn main() -> i32 {\n"
+        "    var v = vec.Vec[i64].new()\n"
+        "    defer v.deinit()\n"
+        "    let _ = v.push(1)\n"
+        "    let pv = &mut v\n"
+        "    let s = pv.as_slice()\n"
+        "    grow(pv)\n"
+        "    return s[0] as i32\n"
+        "}\n",
+        "cannot mutate through 'pv' while 's' holds a borrow derived from it"));
+    /* Shared and mutable slices through one pointer */
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "import std.vec as vec\n"
+        "fn main() -> i32 {\n"
+        "    var v = vec.Vec[i64].new()\n"
+        "    defer v.deinit()\n"
+        "    let _ = v.push(1)\n"
+        "    let pv = &mut v\n"
+        "    let s = pv.as_slice()\n"
+        "    let m = pv.as_mut_slice()\n"
+        "    m[0] = 42\n"
+        "    return s[0] as i32\n"
+        "}\n",
+        "cannot mutate through 'pv' while 's' holds a borrow derived from it"));
+    /* Pointer and a slice through it in the same call */
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "import std.vec as vec\n"
+        "fn append_all(dst: *mut vec.Vec[i64], src: []i64) { for x in src { let _ = dst.push(x) } }\n"
+        "fn main() -> i32 {\n"
+        "    var v = vec.Vec[i64].new()\n"
+        "    defer v.deinit()\n"
+        "    let _ = v.push(1)\n"
+        "    let pv = &mut v\n"
+        "    append_all(pv, pv.as_slice())\n"
+        "    return 0\n"
+        "}\n",
+        "overlapping mutable alias of 'v' in call arguments"));
+    /* Element pointer through `get_mut`, then push through the parent */
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "import std.vec as vec\n"
+        "fn main() -> i32 {\n"
+        "    var v = vec.Vec[i64].new()\n"
+        "    defer v.deinit()\n"
+        "    let _ = v.push(1)\n"
+        "    let pv = &mut v\n"
+        "    if let e = pv.get_mut(0) {\n"
+        "        let _ = pv.push(5)\n"
+        "        e.* = 3\n"
+        "    }\n"
+        "    return 0\n"
+        "}\n",
+        "cannot mutate through 'pv' while 'e' holds a borrow derived from it"));
+    /* Inside a function taking `*mut Vec` */
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "import std.vec as vec\n"
+        "fn f(v: *mut vec.Vec[i64]) -> i64 {\n"
+        "    let s = v.as_slice()\n"
+        "    let _ = v.push(1)\n"
+        "    return s[0]\n"
+        "}\n"
+        "fn main() -> i32 { var v = vec.Vec[i64].new(); defer v.deinit(); let _ = v.push(3); return f(&mut v) as i32 }\n",
+        "cannot mutate through 'v' while 's' holds a borrow derived from it"));
+    /* Inside a `mut self` method */
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "import std.vec as vec\n"
+        "struct Bag {\n"
+        "    items: vec.Vec[i64],\n"
+        "    pub fn first_after_push(mut self) -> i64 {\n"
+        "        let s = self.items.as_slice()\n"
+        "        let _ = self.items.push(1)\n"
+        "        return s[0]\n"
+        "    }\n"
+        "    pub fn deinit(take self) { self.items.deinit() }\n"
+        "}\n"
+        "fn main() -> i32 { var b = Bag { items: vec.Vec[i64].new() }; defer b.deinit(); return b.first_after_push() as i32 }\n",
+        "cannot mutate through 'self' while 's' holds a borrow derived from it"));
+    /* A slice returned by a function given the pointer */
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "import std.vec as vec\n"
+        "fn view(v: *vec.Vec[i64]) -> []i64 { return v.as_slice() }\n"
+        "fn main() -> i32 {\n"
+        "    var v = vec.Vec[i64].new()\n"
+        "    defer v.deinit()\n"
+        "    let _ = v.push(1)\n"
+        "    let pv = &mut v\n"
+        "    let s = view(pv)\n"
+        "    let _ = pv.push(2)\n"
+        "    return s[0] as i32\n"
+        "}\n",
+        "cannot mutate through 'pv' while 's' holds a borrow derived from it"));
+    /* A view of one parameter stored in another, then freed */
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "import std.vec as vec\n"
+        "fn link(buf: *mut vec.ByteBuf, names: *mut vec.Vec[str]) {\n"
+        "    let _ = names.push(buf.as_str())\n"
+        "    buf.clear()\n"
+        "}\n"
+        "fn main() -> i32 {\n"
+        "    var b = vec.ByteBuf.new()\n"
+        "    defer b.deinit()\n"
+        "    var n = vec.Vec[str].new()\n"
+        "    defer n.deinit()\n"
+        "    link(&mut b, &mut n)\n"
+        "    return 0\n"
+        "}\n",
+        "cannot mutate through 'buf' while 'names' holds a borrow derived from it"));
+    /* A struct holding a slice through the pointer */
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "import std.vec as vec\n"
+        "struct View { s: []i64 }\n"
+        "fn main() -> i32 {\n"
+        "    var v = vec.Vec[i64].new()\n"
+        "    defer v.deinit()\n"
+        "    let _ = v.push(1)\n"
+        "    let pv = &mut v\n"
+        "    let w = View { s: pv.as_slice() }\n"
+        "    let _ = pv.push(2)\n"
+        "    return w.s[0] as i32\n"
+        "}\n",
+        "cannot mutate through 'pv' while 'w' holds a borrow derived from it"));
+    /* An argument pointing into memory the receiver owns, in the same call */
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "import std.vec as vec\n"
+        "struct Doc {\n"
+        "    buf: vec.ByteBuf,\n"
+        "    pub fn dup(mut self) -> bool { return self.buf.push_bytes(self.buf.as_slice()) }\n"
+        "    pub fn deinit(take self) { self.buf.deinit() }\n"
+        "}\n"
+        "fn main() -> i32 { var d = Doc { buf: vec.ByteBuf.new() }; defer d.deinit(); let _ = d.dup(); return 0 }\n",
+        "cannot mutate through 'self' while this argument borrows from it"));
+}
+
+/* Programs near those rules that stay valid */
+static void test_ownership_stores_and_reborrows_allowed_e2e(OcTestCtx *ctx) {
+    static const struct { const char *name; const char *code; int exit_code; } cases[] = {
+        /* push_str copies bytes: the source buffer stays free to change */
+        { "allowed_ok01",
+        "import std.vec as vec\n"
+        "fn main() -> i32 {\n"
+        "    var line = vec.ByteBuf.new()\n"
+        "    defer line.deinit()\n"
+        "    var out = vec.ByteBuf.new()\n"
+        "    defer out.deinit()\n"
+        "    let _ = line.push_str(\"abc\")\n"
+        "    let _ = out.push_str(line.as_str())\n"
+        "    line.clear()\n"
+        "    return out.len() as i32\n"
+        "}\n",
+          3 },
+        /* A reborrow used before mutating through the parent */
+        { "allowed_ok02",
+        "import std.vec as vec\n"
+        "fn main() -> i32 {\n"
+        "    var v = vec.Vec[i64].new()\n"
+        "    defer v.deinit()\n"
+        "    let _ = v.push(1)\n"
+        "    let pv = &mut v\n"
+        "    if let e = pv.get_mut(0) {\n"
+        "        e.* = 7\n"
+        "    }\n"
+        "    let _ = pv.push(2)\n"
+        "    return pv.as_slice()[0] as i32\n"
+        "}\n",
+          7 },
+        /* A slice of a mutable slice, written through both */
+        { "allowed_ok03",
+        "fn main() -> i32 {\n"
+        "    var a: [4]i32 = [1, 2, 3, 4]\n"
+        "    let m: []mut i32 = &mut a\n"
+        "    let part = m[1..3]\n"
+        "    part[0] = 9\n"
+        "    m[3] = 1\n"
+        "    return a[1]\n"
+        "}\n",
+          9 },
+        /* Vec[*i32] of locals that outlive it */
+        { "allowed_ok04",
+        "import std.vec as vec\n"
+        "fn main() -> i32 {\n"
+        "    let x: i32 = 4\n"
+        "    let y: i32 = 5\n"
+        "    var v = vec.Vec[*i32].new()\n"
+        "    defer v.deinit()\n"
+        "    let _ = v.push(&x)\n"
+        "    let _ = v.push(&y)\n"
+        "    var t: i32 = 0\n"
+        "    for p in v.iter() { t += p.*.* }\n"
+        "    return t\n"
+        "}\n",
+          9 },
+        /* Storing through a parameter a reference that outlives the target */
+        { "allowed_ok05",
+        "struct Holder { p: ?*i32 }\n"
+        "fn set(h: *mut Holder, p: *i32) { h.p = p }\n"
+        "fn main() -> i32 {\n"
+        "    let x: i32 = 5\n"
+        "    var h = Holder { p: null }\n"
+        "    set(&mut h, &x)\n"
+        "    if let p = h.p { return p.* }\n"
+        "    return 0\n"
+        "}\n",
+          5 },
+        /* Writing a local buffer through `*mut dyn Writer` */
+        { "allowed_ok06",
+        "import std.io as io\n"
+        "import std.vec as vec\n"
+        "fn emit(w: *mut dyn io.Writer) {\n"
+        "    var tmp: [3]u8 = [65, 66, 10]\n"
+        "    let _ = w.write(tmp[0..3]) catch 0\n"
+        "}\n"
+        "fn main() -> i32 {\n"
+        "    var b = vec.ByteBuf.new()\n"
+        "    defer b.deinit()\n"
+        "    emit(&mut b)\n"
+        "    return b.len() as i32\n"
+        "}\n",
+          3 },
+        /* mem.swap of two Vecs */
+        { "allowed_ok07",
+        "import std.mem as mem\n"
+        "import std.vec as vec\n"
+        "fn main() -> i32 {\n"
+        "    var a = vec.Vec[i32].new()\n"
+        "    defer a.deinit()\n"
+        "    var b = vec.Vec[i32].new()\n"
+        "    defer b.deinit()\n"
+        "    let _ = b.push(3)\n"
+        "    mem.swap(&mut a, &mut b)\n"
+        "    let _ = a.push(4)\n"
+        "    let _ = b.push(1)\n"
+        "    return a.len() as i32\n"
+        "}\n",
+          2 },
+        /* Methods through a `*mut Vec` parameter */
+        { "allowed_ok08",
+        "import std.vec as vec\n"
+        "fn total(v: *mut vec.Vec[i64]) -> i64 {\n"
+        "    let _ = v.push(10)\n"
+        "    var t: i64 = 0\n"
+        "    for x in v.as_slice() { t += x }\n"
+        "    let _ = v.push(1)\n"
+        "    return t\n"
+        "}\n"
+        "fn main() -> i32 {\n"
+        "    var v = vec.Vec[i64].new()\n"
+        "    defer v.deinit()\n"
+        "    let _ = v.push(5)\n"
+        "    return total(&mut v) as i32\n"
+        "}\n",
+          15 },
+        /* HashMap[str, i64] with static keys */
+        { "allowed_ok09",
+        "import std.map as map\n"
+        "fn main() -> i32 {\n"
+        "    var m = map.HashMap[str, i64].new()\n"
+        "    defer m.deinit()\n"
+        "    let _ = m.insert(\"a\", 1)\n"
+        "    let _ = m.insert(\"b\", 2)\n"
+        "    return m.len() as i32\n"
+        "}\n",
+          2 },
+        /* HashMap.remove with a local key */
+        { "allowed_ok10",
+        "import std.map as map\n"
+        "fn main() -> i32 {\n"
+        "    var m = map.HashMap[str, i64].new()\n"
+        "    defer m.deinit()\n"
+        "    let _ = m.insert(\"a\", 1)\n"
+        "    var k: str = \"a\"\n"
+        "    if let old = m.remove(&k) { k = \"b\" }\n"
+        "    return m.len() as i32\n"
+        "}\n",
+          0 },
+        /* fmt.print with a tuple of borrowed values */
+        { "allowed_ok11",
+        "import std.fmt as fmt\n"
+        "fn main() -> i32 {\n"
+        "    let name: str = \"x\"\n"
+        "    var n: i64 = 3\n"
+        "    fmt.print(\"{} = {}\\n\", (name, n))\n"
+        "    n += 1\n"
+        "    return n as i32\n"
+        "}\n",
+          4 },
+        /* Reading one field of self while pushing to another */
+        { "allowed_ok12",
+        "import std.vec as vec\n"
+        "struct Rec {\n"
+        "    items: vec.Vec[i64],\n"
+        "    name: vec.ByteBuf,\n"
+        "    pub fn add_name_len(mut self) {\n"
+        "        let n = self.name.as_str()\n"
+        "        let _ = self.items.push(n.len as i64)\n"
+        "    }\n"
+        "    pub fn deinit(take self) { self.items.deinit(); self.name.deinit() }\n"
+        "}\n"
+        "fn main() -> i32 {\n"
+        "    var r = Rec { items: vec.Vec[i64].new(), name: vec.ByteBuf.new() }\n"
+        "    defer r.deinit()\n"
+        "    let _ = r.name.push_str(\"abcd\")\n"
+        "    r.add_name_len()\n"
+        "    if let x = r.items.get(0) { return x.* as i32 }\n"
+        "    return 0\n"
+        "}\n",
+          4 },
+        /* fmt.write copying a borrowed string */
+        { "allowed_ok13",
+        "import std.fmt as fmt\n"
+        "import std.vec as vec\n"
+        "fn main() -> i32 {\n"
+        "    var out = vec.ByteBuf.new()\n"
+        "    defer out.deinit()\n"
+        "    var label = vec.ByteBuf.new()\n"
+        "    defer label.deinit()\n"
+        "    let _ = label.push_str(\"n\")\n"
+        "    let _ = fmt.write(&mut out, \"{}={}\", (label.as_str(), 42))\n"
+        "    label.clear()\n"
+        "    return out.len() as i32\n"
+        "}\n",
+          4 },
+        /* Vec[Vec[i64]] with get_mut and moves */
+        { "allowed_ok14",
+        "import std.vec as vec\n"
+        "fn main() -> i32 {\n"
+        "    var grid = vec.Vec[vec.Vec[i64]].new()\n"
+        "    defer grid.deinit()\n"
+        "    var r0 = vec.Vec[i64].new()\n"
+        "    let _ = r0.push(5)\n"
+        "    let _ = grid.push(r0)\n"
+        "    if let m = grid.get_mut(0) { let _ = m.push(6) }\n"
+        "    var t: i64 = 0\n"
+        "    if let row = grid.get(0) { for x in row.as_slice() { t += x } }\n"
+        "    let _ = grid.push(vec.Vec[i64].new())\n"
+        "    return t as i32\n"
+        "}\n",
+          11 },
+        /* Copies of a pointer parameter */
+        { "allowed_ok15",
+        "fn bump(c: *mut i64) {\n"
+        "    let a = c\n"
+        "    let b = c\n"
+        "    a.* = a.* + 1\n"
+        "    b.* = b.* + 1\n"
+        "}\n"
+        "fn main() -> i32 { var n: i64 = 0; bump(&mut n); bump(&mut n); return n as i32 }\n",
+          4 },
+        /* A value copied out through `self` passed back to a `mut self` method */
+        { "allowed_ok16",
+        "struct P {\n"
+        "    words: []str,\n"
+        "    pos: usize,\n"
+        "    fn peek(self) -> str { return self.words[self.pos] }\n"
+        "    fn eat(mut self, w: str) -> usize {\n"
+        "        self.pos += 1\n"
+        "        return w.len\n"
+        "    }\n"
+        "    fn step(mut self) -> usize {\n"
+        "        let w = self.peek()\n"
+        "        return self.eat(w)\n"
+        "    }\n"
+        "}\n"
+        "fn main() -> i32 {\n"
+        "    var ws: [2]str = [\"ab\", \"cde\"]\n"
+        "    var p = P { words: ws[0..2], pos: 0 }\n"
+        "    let a = p.step()\n"
+        "    let b = p.step()\n"
+        "    return (a + b) as i32\n"
+        "}\n",
+          5 },
+    };
+    for (size_t i = 0; i < OC_ARRAY_LEN(cases); i++) {
+        int ec = -1;
+        OC_EXPECT(ctx, build_and_run_single(cases[i].name, cases[i].code, OC_OPT_O0, &ec));
+        OC_EXPECT_EQ_U64(ctx, (uint64_t)ec, (uint64_t)cases[i].exit_code);
+    }
+}
+
 void oc_register_ownership_tests(OcTestCtx *ctx) {
     oc_run_test(ctx, "ownership.parse_and_receivers", test_ownership_parse_and_receivers);
     oc_run_test(ctx, "ownership.moves_and_control_flow_e2e", test_ownership_moves_and_control_flow_e2e);
@@ -943,4 +1551,7 @@ void oc_register_ownership_tests(OcTestCtx *ctx) {
     oc_run_test(ctx, "ownership.p50_p51_and_moves_rejected", test_ownership_p50_p51_and_moves_rejected);
     oc_run_test(ctx, "ownership.leaks_and_control_flow_rejected", test_ownership_leaks_and_control_flow_rejected);
     oc_run_test(ctx, "ownership.audit_unsafe_completeness", test_ownership_audit_unsafe_completeness);
+    oc_run_test(ctx, "ownership.stored_references_rejected", test_ownership_stored_references_rejected);
+    oc_run_test(ctx, "ownership.reborrows_through_pointers_rejected", test_ownership_reborrows_through_pointers_rejected);
+    oc_run_test(ctx, "ownership.stores_and_reborrows_allowed_e2e", test_ownership_stores_and_reborrows_allowed_e2e);
 }

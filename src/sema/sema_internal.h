@@ -24,6 +24,16 @@ typedef struct OcLoan {
      * false: only into memory the root owns or refers to (result of a by-value `self` call),
      * which still blocks mutation of the root but survives the root's own copy dying. */
     bool is_storage;
+    /* true: a reborrow through pointer local `root_id` (a value read from a `*T`, `[]T` or
+     * `*dyn I` local, or from a `self` receiver). It does not point into the pointer local itself,
+     * so escape checks ignore it; it marks the holder as derived from that pointer, so mutating
+     * through the pointer (a `mut self` call, a `*mut` argument) conflicts with it. `field`
+     * is the first field read through the pointer, when known. */
+    bool is_deref;
+    /* A reborrow that may point into memory the pointer's target owns (`p.as_slice()` of a
+     * `*mut Vec`), which mutating through the pointer can free. Otherwise it is a copy of the
+     * pointer or points into the target's own storage, which stays valid. */
+    bool is_owned;
     bool has_field;
     OcStr field;
     OcSpan span;
@@ -564,6 +574,23 @@ void oc_sema_call_borrow_push(OcSemaCtx *ctx, OcCallBorrowList *list, OcCallArgB
 void oc_sema_record_arg_borrow_if_any(OcSemaCtx *ctx, const OcExprInfo *arg_info, const OcType *param_ty,
                                       OcSpan arg_span, OcCallBorrowList *borrows,
                                       const OcLoan **result_loans);
+
+/* Reborrows through pointer locals (sema_borrow.c) */
+bool oc_sema_is_ref_local(const OcSymbol *sym);
+const OcLoan *oc_loans_add_deref(OcSemaCtx *ctx, const OcLoan *list, const OcSymbol *ptr, bool owned,
+                                 bool has_field, OcStr field, OcSpan span);
+/* Marks the reborrows in `list` whose pointer's target owns memory a value of type `ty` can
+ * point into as owned */
+const OcLoan *oc_loans_mark_owned(OcSemaCtx *ctx, const OcLoan *list, const OcType *ty,
+                                  bool (*may_point_into)(OcSemaCtx *, const OcSymbol *, const OcType *));
+const OcLoan *oc_loans_set_deref_field(OcSemaCtx *ctx, const OcLoan *list, uint32_t ptr_id, OcStr field);
+/* A call may mutate through a reference: the target of `base` (a pointer local, `self`, or a
+ * local holding mutable references; NULL for a temporary), or the locals `target` refers to.
+ * Rejects the call while another live value borrows that memory, unless that value is the
+ * reference itself or the reference was derived from it. */
+void oc_sema_check_mut_use_through(OcSemaCtx *ctx, const OcSymbol *base, bool base_is_ref,
+                                   bool has_field, OcStr field, OcRefOrigin target, OcSpan span);
+bool oc_sema_root_outlives_function(const OcSymbol *root);
 
 /* Flow-sensitive smart narrowing (sema_narrow.c) */
 void oc_narrow_state_init(OcNarrowState *s);

@@ -483,7 +483,7 @@ enum Expr {
     Call1(str, usize),
     Call2(str, usize, usize),
     Call3(str, (usize, usize, usize)),
-    Assign(str, usize),
+    Assign(usize, usize, usize), // the name's offset and length in the source, then the value
     Seq(usize, usize),
 }
 
@@ -583,7 +583,7 @@ struct Parser {
                             Token.Equal => {
                                 self.pos += 2
                                 let rhs: usize = try self.parse_add(ast)
-                                return try ast.add(Expr.Assign(name, rhs))
+                                return try ast.add(Expr.Assign(first.pos, name.len, rhs))
                             }
                             _ => {}
                         }
@@ -860,7 +860,7 @@ fn eval_call3(name: str, a: f64, b: f64, c: f64) -> f64 ! CalcError {
     return CalcError.UnknownFn
 }
 
-fn eval_node(ast: *Ast, idx: usize, env: *mut map.HashMap[str, f64]) -> f64 ! CalcError {
+fn eval_node(ast: *Ast, idx: usize, env: *map.HashMap[str, f64]) -> f64 ! CalcError {
     match ast.get(idx) {
         Expr.Num(v) => return v
         Expr.Var(name) => {
@@ -908,13 +908,8 @@ fn eval_node(ast: *Ast, idx: usize, env: *mut map.HashMap[str, f64]) -> f64 ! Ca
             let c: f64 = try eval_node(ast, c_idx, env)
             return try eval_call3(name, a, b, c)
         }
-        Expr.Assign(name, rhs_idx) => {
-            let v: f64 = try eval_node(ast, rhs_idx, env)
-            if not env.insert(name, v) {
-                return CalcError.OutOfMemory
-            }
-            return v
-        }
+        // Statements are evaluated by `eval_expr_in`, which can update `env`
+        Expr.Assign(_, _, _) => return CalcError.UnexpectedToken
         Expr.Seq(first, second) => {
             let _ = try eval_node(ast, first, env)
             return try eval_node(ast, second, env)
@@ -922,11 +917,50 @@ fn eval_node(ast: *Ast, idx: usize, env: *mut map.HashMap[str, f64]) -> f64 ! Ca
     }
 }
 
+// `env` outlives the arena, so it may only keep names that point into `src`. `ast` holds an
+// allocator, so the compiler must assume any string it yields may live in the arena: assignments
+// name their variable by its span in `src` and are applied here, while `eval_node` only reads.
 fn eval_expr_in(src: str, env: *mut map.HashMap[str, f64], err_pos: *mut usize) -> f64 ! CalcError {
     with arena = mem.Arena.new(16384) {
         with ast = Ast.new_in(&arena) {
             try parse_into(src, &mut ast, &arena, err_pos)
-            return try eval_node(&ast, ast.root, env)
+            // `a; b; c` parses as `Seq(Seq(a, b), c)`: collect the statements last to first
+            with stmts = vec.Vec[usize].new_in(&arena) {
+                var idx: usize = ast.root
+                loop {
+                    match ast.get(idx) {
+                        Expr.Seq(first, second) => {
+                            if not stmts.push(second) {
+                                return CalcError.OutOfMemory
+                            }
+                            idx = first
+                        }
+                        _ => {
+                            if not stmts.push(idx) {
+                                return CalcError.OutOfMemory
+                            }
+                            break
+                        }
+                    }
+                }
+                var result: f64 = 0.0
+                var i: usize = stmts.len()
+                while i > 0 {
+                    i -= 1
+                    let stmt: usize = stmts.as_slice()[i]
+                    result = match ast.get(stmt) {
+                        Expr.Assign(pos, len, rhs) => {
+                            let v: f64 = try eval_node(&ast, rhs, env)
+                            if not env.insert(src[pos..pos + len], v) {
+                                return CalcError.OutOfMemory
+                            }
+                            v
+                        }
+                        _ => try eval_node(&ast, stmt, env)
+                    }
+                }
+                return result
+            }
         }
     }
 }

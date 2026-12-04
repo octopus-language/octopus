@@ -121,7 +121,7 @@ bool oc_type_has_mut_ref(const OcType *t) {
 
 static bool loan_same(const OcLoan *a, const OcLoan *b) {
     return a->root_id == b->root_id && a->is_mut == b->is_mut && a->is_storage == b->is_storage &&
-           a->has_field == b->has_field &&
+           a->is_deref == b->is_deref && a->is_owned == b->is_owned && a->has_field == b->has_field &&
            (!a->has_field || oc_str_eq(a->field, b->field));
 }
 
@@ -167,7 +167,7 @@ const OcLoan *oc_value_loans(OcSemaCtx *ctx, OcRefOrigin o, const OcType *ty, Oc
         /* A loan already recorded on this root (e.g. by a method call, with the method's
          * own `self` / `mut self` mutability) is more precise than the value's type */
         for (const OcLoan *l = out; l != NULL; l = l->next) {
-            if (l->root_id == o.local->local_id) return out;
+            if (l->root_id == o.local->local_id && !l->is_deref) return out;
         }
         out = oc_loans_add(ctx, out, o.local, oc_type_has_mut_ref(ty), true, o.has_field, o.field_name, span);
     }
@@ -376,7 +376,7 @@ static const OcSymbol *find_loan_on(OcSemaCtx *ctx, const OcSymbol *root, bool h
     for (size_t i = 0; i < n; i++) {
         if (i == root->local_id || ctx->fn.locals[i] == NULL) continue;
         for (const OcLoan *l = ctx->fn.flow.vars[i].origin.loans; l != NULL; l = l->next) {
-            if (l->root_id != root->local_id) continue;
+            if (l->root_id != root->local_id || l->is_deref) continue;
             if (only_mut && !l->is_mut) continue;
             if (!fields_overlap(has_field, field, l->has_field, l->field)) continue;
             *out_loan = l;
@@ -974,6 +974,7 @@ void oc_sema_check_escape_return(OcSemaCtx *ctx, OcRefOrigin origin, OcSpan span
     }
     if (!origin.is_local || origin.local == NULL) {
         for (const OcLoan *l = origin.loans; l != NULL; l = l->next) {
+            if (l->is_deref) continue;
             const OcSymbol *root = oc_sema_loan_root(ctx, l);
             if (root == NULL || root_outlives_function(root)) continue;
             /* A by-value parameter is a shallow copy: memory it merely refers to outlives it */
@@ -1013,6 +1014,7 @@ void oc_sema_check_escape_assign(OcSemaCtx *ctx, uint32_t target_depth, const Oc
     }
     if (!rhs_origin.is_local || rhs_origin.local == NULL) {
         for (const OcLoan *l = rhs_origin.loans; l != NULL; l = l->next) {
+            if (l->is_deref) continue;
             const OcSymbol *root = oc_sema_loan_root(ctx, l);
             if (root == NULL) continue;
             bool escapes = target_through_deref ? !root_outlives_function(root)
@@ -1125,12 +1127,15 @@ void oc_sema_record_arg_borrow_if_any(OcSemaCtx *ctx, const OcExprInfo *arg_info
     const OcLoan *loans = oc_value_loans(ctx, arg_info->origin, param_ty, arg_span);
     *result_loans = oc_loans_merge(ctx, *result_loans, loans);
     for (const OcLoan *l = arg_info->origin.loans; l != NULL; l = l->next) {
+        /* A copy of a pointer doesn't conflict with mutating through it; a reborrow into memory
+         * its target owns does (`p.push_all(p.as_slice())`) */
+        if (l->is_deref && !l->is_owned) continue;
         if (oc_type_can_hold_ref(param_ty) && l->root_id < ctx->fn.local_count && ctx->fn.locals[l->root_id] != NULL) {
             oc_sema_call_borrow_push(ctx, borrows, (OcCallArgBorrow){
                 .root_id = l->root_id,
                 .has_field = l->has_field,
                 .field = l->field,
-                .is_mut = l->is_mut,
+                .is_mut = l->is_mut && !l->is_deref,
                 .span = arg_span,
                 .root_name = ctx->fn.locals[l->root_id]->name
             });
@@ -1170,3 +1175,196 @@ void oc_sema_record_arg_borrow_if_any(OcSemaCtx *ctx, const OcExprInfo *arg_info
     }
 }
 
+
+bool oc_sema_root_outlives_function(const OcSymbol *root) {
+    return root != NULL && root_outlives_function(root);
+}
+
+/* --- Reborrows Through Pointer Locals --- */
+
+static bool is_ref_type(const OcType *t) {
+    if (t != NULL && t->kind == OC_TY_OPTIONAL) t = t->as.optional.inner;
+    return t != NULL && (t->kind == OC_TY_PTR || t->kind == OC_TY_SLICE || t->kind == OC_TY_DYN_PTR);
+}
+
+/* A local whose value refers to memory elsewhere: a pointer, slice or `dyn` pointer local
+ * (optionals included), or a `self` / `mut self` receiver */
+bool oc_sema_is_ref_local(const OcSymbol *sym) {
+    if (sym == NULL || sym->local_id == UINT32_MAX) return false;
+    if (sym->is_self) return sym->self_kind == OC_SELF_REF || sym->self_kind == OC_SELF_MUT_REF;
+    return is_ref_type(sym->type);
+}
+
+const OcLoan *oc_loans_add_deref(OcSemaCtx *ctx, const OcLoan *list, const OcSymbol *ptr, bool owned,
+                                 bool has_field, OcStr field, OcSpan span) {
+    if (!oc_sema_is_ref_local(ptr)) return list;
+    OcLoan probe = { .root_id = ptr->local_id, .is_mut = false, .is_storage = false, .is_deref = true,
+                     .is_owned = owned, .has_field = has_field, .field = field, .span = span, .next = NULL };
+    if (loans_contain(list, &probe)) return list;
+    OcLoan *n = OC_ARENA_NEW(&ctx->env->res->arena, OcLoan);
+    OC_ASSERT(n != NULL);
+    *n = probe;
+    n->next = list;
+    return n;
+}
+
+/* Narrows the field-less reborrows of `ptr_id` in `list` to `field` (a value read as `p.field`) */
+const OcLoan *oc_loans_set_deref_field(OcSemaCtx *ctx, const OcLoan *list, uint32_t ptr_id, OcStr field) {
+    bool any = false;
+    for (const OcLoan *l = list; l != NULL; l = l->next) {
+        if (l->is_deref && l->root_id == ptr_id && !l->has_field) { any = true; break; }
+    }
+    if (!any) return list;
+    const OcLoan *out = NULL;
+    for (const OcLoan *l = list; l != NULL; l = l->next) {
+        OcLoan copy = *l;
+        if (copy.is_deref && copy.root_id == ptr_id && !copy.has_field) {
+            copy.has_field = true;
+            copy.field = field;
+        }
+        if (loans_contain(out, &copy)) continue;
+        OcLoan *n = OC_ARENA_NEW(&ctx->env->res->arena, OcLoan);
+        OC_ASSERT(n != NULL);
+        *n = copy;
+        n->next = out;
+        out = n;
+    }
+    return out;
+}
+
+const OcLoan *oc_loans_mark_owned(OcSemaCtx *ctx, const OcLoan *list, const OcType *ty,
+                                  bool (*may_point_into)(OcSemaCtx *, const OcSymbol *, const OcType *)) {
+    bool any = false;
+    for (const OcLoan *l = list; l != NULL && !any; l = l->next) {
+        if (l->is_deref && !l->is_owned) {
+            const OcSymbol *p = oc_sema_loan_root(ctx, l);
+            any = p != NULL && may_point_into(ctx, p, ty);
+        }
+    }
+    if (!any) return list;
+    const OcLoan *out = NULL;
+    for (const OcLoan *l = list; l != NULL; l = l->next) {
+        OcLoan copy = *l;
+        if (copy.is_deref && !copy.is_owned) {
+            const OcSymbol *p = oc_sema_loan_root(ctx, &copy);
+            if (p != NULL && may_point_into(ctx, p, ty)) copy.is_owned = true;
+        }
+        if (loans_contain(out, &copy)) continue;
+        OcLoan *n = OC_ARENA_NEW(&ctx->env->res->arena, OcLoan);
+        OC_ASSERT(n != NULL);
+        *n = copy;
+        n->next = out;
+        out = n;
+    }
+    return out;
+}
+
+/* Holds only copies of pointers (or references into their targets' own storage): mutating
+ * through those pointers leaves it valid */
+static bool holds_only_copies(const OcLocalFlow *lf) {
+    bool any_deref = false;
+    for (const OcLoan *l = lf->origin.loans; l != NULL; l = l->next) {
+        if (!l->is_deref) continue;
+        if (l->is_owned) return false;
+        any_deref = true;
+    }
+    return any_deref;
+}
+
+/* `id` is the reference being used, or one it was derived from */
+static bool is_ancestor_of_use(const OcRefOrigin *target, const OcSymbol *base, uint32_t id) {
+    if (base != NULL && base->local_id == id) return true;
+    for (const OcLoan *l = target->loans; l != NULL; l = l->next) {
+        if (l->is_deref && l->root_id == id) return true;
+    }
+    return false;
+}
+
+/* Finds a live local, other than the reference in use and those it was derived from, holding
+ * a loan on `root_id` (`deref`: a reborrow through pointer local `root_id`) */
+static const OcSymbol *find_conflicting_holder(OcSemaCtx *ctx, uint32_t root_id, bool deref,
+                                               bool has_field, OcStr field,
+                                               const OcRefOrigin *target, const OcSymbol *base,
+                                               OcSpan *out_span) {
+    size_t n = oc_min_size(ctx->fn.flow.count, ctx->fn.local_count);
+    for (size_t i = 0; i < n; i++) {
+        if (i == root_id || ctx->fn.locals[i] == NULL) continue;
+        if (is_ancestor_of_use(target, base, (uint32_t)i)) continue;
+        const OcLocalFlow *lf = &ctx->fn.flow.vars[i];
+        if (!deref && holds_only_copies(lf)) continue;
+        if (!deref && lf->holds_borrow && lf->borrow_target_id == root_id &&
+            fields_overlap(has_field, field, lf->borrow_has_field, lf->borrow_field)) {
+            *out_span = lf->borrow_span;
+            return ctx->fn.locals[i];
+        }
+        for (const OcLoan *l = lf->origin.loans; l != NULL; l = l->next) {
+            if (l->root_id != root_id || l->is_deref != deref) continue;
+            if (deref && !l->is_owned) continue;
+            if (!fields_overlap(has_field, field, l->has_field, l->field)) continue;
+            *out_span = l->span;
+            return ctx->fn.locals[i];
+        }
+    }
+    return NULL;
+}
+
+static void report_mut_use_conflict(OcSemaCtx *ctx, const OcSymbol *base, const OcSymbol *root,
+                                    const OcSymbol *holder, OcSpan holder_span, OcSpan span) {
+    if (root != NULL && (base == NULL || root != base)) {
+        if (base != NULL) {
+            oc_sema_error(ctx, span,
+                          "cannot mutate '" OC_STR_FMT "' through '" OC_STR_FMT "' while '" OC_STR_FMT "' holds a borrow of it",
+                          OC_STR_ARG(root->name), OC_STR_ARG(base->name), OC_STR_ARG(holder->name));
+        } else {
+            oc_sema_error(ctx, span,
+                          "cannot mutate '" OC_STR_FMT "' through this reference while '" OC_STR_FMT "' holds a borrow of it",
+                          OC_STR_ARG(root->name), OC_STR_ARG(holder->name));
+        }
+        oc_sema_note(ctx, holder_span, "borrow of '" OC_STR_FMT "' held by '" OC_STR_FMT "' created here",
+                     OC_STR_ARG(root->name), OC_STR_ARG(holder->name));
+    } else {
+        oc_sema_error(ctx, span,
+                      "cannot mutate through '" OC_STR_FMT "' while '" OC_STR_FMT "' holds a borrow derived from it",
+                      OC_STR_ARG(base->name), OC_STR_ARG(holder->name));
+        oc_sema_note(ctx, holder_span, "'" OC_STR_FMT "' borrows through '" OC_STR_FMT "' here",
+                     OC_STR_ARG(holder->name), OC_STR_ARG(base->name));
+    }
+    oc_sema_note(ctx, span, "the call may reallocate or free memory that '" OC_STR_FMT "' points into",
+                 OC_STR_ARG(holder->name));
+}
+
+void oc_sema_check_mut_use_through(OcSemaCtx *ctx, const OcSymbol *base, bool base_is_ref,
+                                   bool has_field, OcStr field, OcRefOrigin target, OcSpan span) {
+    if (ctx->fn.unsafe_depth > 0u) return;
+    OcSpan hs = span;
+    /* Values derived through the pointer itself (`let s = p.as_slice()`) */
+    if (base != NULL && base_is_ref && oc_sema_is_ref_local(base)) {
+        const OcSymbol *holder = find_conflicting_holder(ctx, base->local_id, true, has_field, field,
+                                                         &target, base, &hs);
+        if (holder != NULL) {
+            report_mut_use_conflict(ctx, base, NULL, holder, hs, span);
+            return;
+        }
+    }
+    /* Other values borrowing the locals the reference points to */
+    if (target.is_local && target.local != NULL && target.local->local_id != UINT32_MAX) {
+        const OcSymbol *holder = find_conflicting_holder(ctx, target.local->local_id, false,
+                                                         target.has_field, target.field_name,
+                                                         &target, base, &hs);
+        if (holder != NULL) {
+            report_mut_use_conflict(ctx, base, target.local, holder, hs, span);
+            return;
+        }
+    }
+    for (const OcLoan *l = target.loans; l != NULL; l = l->next) {
+        if (l->is_deref || !l->is_mut) continue;
+        const OcSymbol *root = oc_sema_loan_root(ctx, l);
+        if (root == NULL) continue;
+        const OcSymbol *holder = find_conflicting_holder(ctx, l->root_id, false, l->has_field, l->field,
+                                                         &target, base, &hs);
+        if (holder != NULL) {
+            report_mut_use_conflict(ctx, base, root, holder, hs, span);
+            return;
+        }
+    }
+}
