@@ -12,13 +12,13 @@
 //   - Built-in unit tests (`@test` + `std.testing`)
 //
 // Build & run:
-//   oc exclude/test/octplot.oct -o exclude/test/octplot.exe
-//   ./exclude/test/octplot.exe
-//   ./exclude/test/octplot.exe "r = 5; pi * r^2"
-//   ./exclude/test/octplot.exe --plot "sin(2*x) * exp(-abs(x) * 0.25)" --range -6 6
+//   oc examples/octplot.oct -o examples/octplot.exe
+//   ./examples/octplot.exe
+//   ./examples/octplot.exe "r = 5; pi * r^2"
+//   ./examples/octplot.exe --plot "sin(2*x) * exp(-abs(x) * 0.25)" --range -6 6
 //
 // Run built-in tests:
-//   oc test exclude/test/octplot.oct
+//   oc test examples/octplot.oct
 
 import std.fmt as fmt
 import std.fs as fs
@@ -1589,7 +1589,7 @@ fn main(args: []str) -> i32 {
 }
 
 // ============================================================================
-// 9. Built-In Unit Tests (`oc test exclude/test/octplot.oct`)
+// 9. Built-In Unit Tests (`oc test examples/octplot.oct`)
 // ============================================================================
 
 fn expect_close(actual: f64, expected: f64, eps: f64) {
