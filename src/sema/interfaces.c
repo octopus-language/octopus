@@ -9,13 +9,13 @@
 /* --- Small Helpers --- */
 
 static OcStr arena_str_from_buf(OcSemaCtx *ctx, const OcStrBuf *buf) {
-    char *copy = oc_arena_strdup_n(&ctx->res->arena, oc_strbuf_cstr(buf), buf->len);
+    char *copy = oc_arena_strdup_n(&ctx->env->res->arena, oc_strbuf_cstr(buf), buf->len);
     OC_ASSERT(copy != NULL);
     return oc_str_from_parts(copy, buf->len);
 }
 
 static void push_impl(OcSemaCtx *ctx, OcImplInfo *impl) {
-    OcSemaResult *res = ctx->res;
+    OcSemaResult *res = ctx->env->res;
     if (res->impl_count >= res->impl_cap) {
         size_t nc = res->impl_cap == 0 ? 64u : res->impl_cap * 2u;
         OcImplInfo **next = (OcImplInfo **)realloc(res->impls, nc * sizeof(OcImplInfo *));
@@ -39,11 +39,11 @@ static OcSymbol *bind_type_name(OcSemaCtx *ctx, OcScope *scope, const char *name
  * resolved (and its unknown names reported) before any instantiation exists */
 static OcScope *placeholder_scope(OcSemaCtx *ctx, OcScope *parent, const OcGenericParam *params,
                                   size_t count) {
-    OcScope *sc = oc_scope_new(&ctx->res->arena, parent, OC_SCOPE_BLOCK);
+    OcScope *sc = oc_scope_new(&ctx->env->res->arena, parent, OC_SCOPE_BLOCK);
     for (size_t i = 0; i < count; i++) {
         OcSymbol *sym = oc_sema_alloc_symbol(ctx, params[i].kind == OC_GPARAM_CONST ? OC_SYM_CONST : OC_SYM_TYPE,
                                              params[i].name.name, params[i].name.span);
-        sym->type = ctx->res->types.ty_error;
+        sym->type = ctx->env->res->types.ty_error;
         sym->is_resolved = true;
         (void)oc_scope_insert(sc, sym);
     }
@@ -124,7 +124,7 @@ static const char *format_method_sig(OcSemaCtx *ctx, OcSelfKind sk, const OcType
     } else {
         oc_strbuf_push_cstr(&b, ")");
     }
-    char *copy = oc_arena_strdup_n(&ctx->res->arena, oc_strbuf_cstr(&b), b.len);
+    char *copy = oc_arena_strdup_n(&ctx->env->res->arena, oc_strbuf_cstr(&b), b.len);
     oc_strbuf_free(&b);
     return copy != NULL ? copy : "fn(...)";
 }
@@ -195,7 +195,7 @@ static OcStr method_symbol(OcSemaCtx *ctx, const OcImplInfo *impl, const OcMetho
 
 bool oc_sema_impl_visible(const OcSemaCtx *ctx, const OcImplInfo *impl) {
     if (impl->iface == NULL) return false;
-    return impl->iface->is_pub || oc_str_eq(impl->iface->module_prefix, ctx->cur_module_prefix);
+    return impl->iface->is_pub || oc_str_eq(impl->iface->module_prefix, ctx->mod.prefix);
 }
 
 /* Saved "which module are we in" state, for work done on behalf of another module */
@@ -208,18 +208,18 @@ typedef struct {
 
 static OcModuleSwitch enter_module(OcSemaCtx *ctx, const OcSourceFile *source, OcScope *mod_scope,
                                    OcStr prefix, OcScope *scope) {
-    OcModuleSwitch saved = { ctx->source, ctx->cur_module_scope, ctx->scope, ctx->cur_module_prefix };
-    ctx->source = source;
-    ctx->cur_module_scope = mod_scope;
-    ctx->cur_module_prefix = prefix;
+    OcModuleSwitch saved = { ctx->mod.source, ctx->mod.scope, ctx->scope, ctx->mod.prefix };
+    ctx->mod.source = source;
+    ctx->mod.scope = mod_scope;
+    ctx->mod.prefix = prefix;
     ctx->scope = scope != NULL ? scope : mod_scope;
     return saved;
 }
 
 static void leave_module(OcSemaCtx *ctx, OcModuleSwitch saved) {
-    ctx->source = saved.source;
-    ctx->cur_module_scope = saved.mod_scope;
-    ctx->cur_module_prefix = saved.prefix;
+    ctx->mod.source = saved.source;
+    ctx->mod.scope = saved.mod_scope;
+    ctx->mod.prefix = saved.prefix;
     ctx->scope = saved.scope;
 }
 
@@ -229,7 +229,7 @@ OcType *oc_sema_new_interface_type(OcSemaCtx *ctx, const OcItem *item, const OcI
                                    OcStr name, OcStr base_name, OcStr mangled_name, OcStr prefix,
                                    bool is_pub, const OcSourceFile *def_source, OcScope *def_scope,
                                    OcScope *type_scope, const OcGenericArgVal *args, size_t arg_count) {
-    OcInterfaceInfo *info = (OcInterfaceInfo *)oc_arena_alloc_zero(&ctx->res->arena, sizeof(OcInterfaceInfo));
+    OcInterfaceInfo *info = (OcInterfaceInfo *)oc_arena_alloc_zero(&ctx->env->res->arena, sizeof(OcInterfaceInfo));
     OC_ASSERT(info != NULL);
     info->name = name;
     info->base_name = base_name;
@@ -244,7 +244,7 @@ OcType *oc_sema_new_interface_type(OcSemaCtx *ctx, const OcItem *item, const OcI
     info->generic_args = args;
     info->generic_arg_count = arg_count;
     info->is_pub = is_pub;
-    OcType *ty = oc_type_new_interface(&ctx->res->types, info);
+    OcType *ty = oc_type_new_interface(&ctx->env->res->types, info);
     info->self_type = ty;
     return ty;
 }
@@ -257,7 +257,7 @@ OcInterfaceInfo *oc_sema_resolve_iface_ref(OcSemaCtx *ctx, const OcTypeNode *nod
     if (oc_type_is_error(t)) return NULL;
     if (t->kind != OC_TY_INTERFACE) {
         oc_sema_error(ctx, node->span, "'%s' is not an interface",
-                      oc_type_to_cstr(&ctx->res->arena, t));
+                      oc_type_to_cstr(&ctx->env->res->arena, t));
         return NULL;
     }
     return t->as.iface_info;
@@ -266,7 +266,7 @@ OcInterfaceInfo *oc_sema_resolve_iface_ref(OcSemaCtx *ctx, const OcTypeNode *nod
 /* Resolves interface method `mi`'s signature with `Self` bound to `self_ty` */
 static OcType *resolve_iface_method_sig(OcSemaCtx *ctx, const OcInterfaceInfo *iface, const OcItem *mi,
                                         OcType *self_ty) {
-    OcScope *sc = oc_scope_new(&ctx->res->arena, iface->type_scope, OC_SCOPE_BLOCK);
+    OcScope *sc = oc_scope_new(&ctx->env->res->arena, iface->type_scope, OC_SCOPE_BLOCK);
     bind_type_name(ctx, sc, "Self", self_ty, iface->span);
     OcModuleSwitch saved = enter_module(ctx, iface->def_source, iface->def_module_scope,
                                         iface->module_prefix, sc);
@@ -296,15 +296,15 @@ static void validate_bounds_of(OcSemaCtx *ctx, const OcGenericParam *params, siz
 
 /* Pass 2: interface declarations are well-formed; bounds of every generic item resolve */
 void oc_sema_resolve_interfaces(OcSemaCtx *ctx) {
-    for (size_t i = 0; i < ctx->mod->item_count; i++) {
-        const OcItem *item = ctx->mod->items[i];
+    for (size_t i = 0; i < ctx->mod.ast->item_count; i++) {
+        const OcItem *item = ctx->mod.ast->items[i];
         switch (item->kind) {
             case OC_ITEM_INTERFACE: {
                 const OcGenericParam *gp = item->as.interface_decl.generic_params;
                 size_t gpc = item->as.interface_decl.generic_param_count;
                 validate_bounds_of(ctx, gp, gpc);
-                OcScope *sc = placeholder_scope(ctx, ctx->cur_module_scope, gp, gpc);
-                bind_type_name(ctx, sc, "Self", ctx->res->types.ty_error, item->span);
+                OcScope *sc = placeholder_scope(ctx, ctx->mod.scope, gp, gpc);
+                bind_type_name(ctx, sc, "Self", ctx->env->res->types.ty_error, item->span);
                 OcScope *saved_scope = ctx->scope;
                 ctx->scope = sc;
                 for (size_t m = 0; m < item->as.interface_decl.method_count; m++) {
@@ -384,7 +384,7 @@ bool oc_sema_iface_dyn_ready(OcSemaCtx *ctx, OcInterfaceInfo *iface, OcSpan use_
         }
         if (iface->object_safe) {
             size_t mc = item->as.interface_decl.method_count;
-            iface->dyn_methods = mc > 0 ? OC_ARENA_NEW_ARRAY(&ctx->res->arena, OcMethodInfo, mc) : NULL;
+            iface->dyn_methods = mc > 0 ? OC_ARENA_NEW_ARRAY(&ctx->env->res->arena, OcMethodInfo, mc) : NULL;
             iface->dyn_method_count = mc;
             for (size_t m = 0; m < mc; m++) {
                 const OcItem *mi = item->as.interface_decl.methods[m];
@@ -393,7 +393,7 @@ bool oc_sema_iface_dyn_ready(OcSemaCtx *ctx, OcInterfaceInfo *iface, OcSpan use_
                     .module_prefix = iface->module_prefix,
                     .span = mi->span,
                     .item = mi,
-                    .fn_type = resolve_iface_method_sig(ctx, iface, mi, ctx->res->types.ty_error),
+                    .fn_type = resolve_iface_method_sig(ctx, iface, mi, ctx->env->res->types.ty_error),
                     .self_kind = fn_item_self_kind(mi),
                     .is_pub = iface->is_pub,
                     .is_generic = false
@@ -435,15 +435,15 @@ bool oc_sema_iface_dyn_ready(OcSemaCtx *ctx, OcInterfaceInfo *iface, OcSpan use_
 /* --- Impl Registration (pass 1) --- */
 
 void oc_sema_collect_impl(OcSemaCtx *ctx, const OcItem *item) {
-    OcImplInfo *impl = (OcImplInfo *)oc_arena_alloc_zero(&ctx->res->arena, sizeof(OcImplInfo));
+    OcImplInfo *impl = (OcImplInfo *)oc_arena_alloc_zero(&ctx->env->res->arena, sizeof(OcImplInfo));
     OC_ASSERT(impl != NULL);
     impl->item = item;
     impl->template_item = item;
-    impl->def_source = ctx->source;
-    impl->def_module_scope = ctx->cur_module_scope;
-    impl->module_prefix = ctx->cur_module_prefix;
+    impl->def_source = ctx->mod.source;
+    impl->def_module_scope = ctx->mod.scope;
+    impl->module_prefix = ctx->mod.prefix;
     impl->is_generic = item->as.impl_decl.generic_param_count > 0;
-    impl->is_builtin = (ctx->cur_module_scope == ctx->res->root_scope);
+    impl->is_builtin = (ctx->mod.scope == ctx->env->res->root_scope);
     if (impl->is_generic) {
         oc_sema_validate_generic_params(ctx, item, item->as.impl_decl.generic_params,
                                         item->as.impl_decl.generic_param_count);
@@ -473,7 +473,7 @@ static const char *impl_desc(OcSemaCtx *ctx, const OcImplInfo *impl) {
             oc_strbuf_push_cstr(&b, "...");
         }
     }
-    char *copy = oc_arena_strdup_n(&ctx->res->arena, oc_strbuf_cstr(&b), b.len);
+    char *copy = oc_arena_strdup_n(&ctx->env->res->arena, oc_strbuf_cstr(&b), b.len);
     oc_strbuf_free(&b);
     return copy != NULL ? copy : "";
 }
@@ -484,7 +484,7 @@ static void populate_impl_members(OcSemaCtx *ctx, OcImplInfo *impl) {
     const OcItem *iitem = iface->item;
     const OcItem *item = impl->item;
     size_t mc = iitem->as.interface_decl.method_count;
-    impl->methods = mc > 0 ? OC_ARENA_NEW_ARRAY(&ctx->res->arena, OcMethodInfo, mc) : NULL;
+    impl->methods = mc > 0 ? OC_ARENA_NEW_ARRAY(&ctx->env->res->arena, OcMethodInfo, mc) : NULL;
     if (mc > 0) memset(impl->methods, 0, mc * sizeof(OcMethodInfo));
     impl->method_count = mc;
 
@@ -548,8 +548,9 @@ static void populate_impl_members(OcSemaCtx *ctx, OcImplInfo *impl) {
             .is_pub = iface->is_pub,
             .is_generic = false
         };
-        oc_ptrmap_put(&ctx->res->item_types, &ctx->res->arena, mi, fty);
-        oc_ptrmap_put(&ctx->res->impl_fn_owner, &ctx->res->arena, mi, impl);
+        OcItemRes *ir = oc_sema_item_res_mut(ctx->env->res, mi);
+        ir->type = fty;
+        ir->impl_owner = impl;
     }
     for (size_t j = 0; j < mc; j++) {
         if (impl->methods[j].item == NULL) {
@@ -567,7 +568,7 @@ static void populate_impl_members(OcSemaCtx *ctx, OcImplInfo *impl) {
 /* Builds the impl's scope: `Self` plus (for generic-impl instances) its parameters */
 static void resolve_concrete_header(OcSemaCtx *ctx, OcImplInfo *impl, OcScope *param_scope) {
     const OcItem *item = impl->item;
-    impl->scope = oc_scope_new(&ctx->res->arena, param_scope != NULL ? param_scope : impl->def_module_scope,
+    impl->scope = oc_scope_new(&ctx->env->res->arena, param_scope != NULL ? param_scope : impl->def_module_scope,
                                OC_SCOPE_BLOCK);
     OcModuleSwitch saved = enter_module(ctx, impl->def_source, impl->def_module_scope,
                                         impl->module_prefix, impl->scope);
@@ -575,8 +576,8 @@ static void resolve_concrete_header(OcSemaCtx *ctx, OcImplInfo *impl, OcScope *p
     if (!oc_type_is_error(target) && (target->kind == OC_TY_INTERFACE || target->kind == OC_TY_DYN_PTR)) {
         oc_sema_error(ctx, item->as.impl_decl.target->span,
                       "an impl target must be a concrete type, not '%s'",
-                      oc_type_to_cstr(&ctx->res->arena, target));
-        target = ctx->res->types.ty_error;
+                      oc_type_to_cstr(&ctx->env->res->arena, target));
+        target = ctx->env->res->types.ty_error;
     }
     if (oc_type_is_error(target)) {
         impl->bad = true;
@@ -652,7 +653,7 @@ static void resolve_impl_header(OcSemaCtx *ctx, OcImplInfo *impl) {
         }
         if (iface_sym == NULL || iface_sym->item_decl == NULL || iface_sym->item_decl->kind != OC_ITEM_INTERFACE) {
             /* Resolve against placeholders to report the problem */
-            OcScope *ph = placeholder_scope(ctx, ctx->cur_module_scope, item->as.impl_decl.generic_params,
+            OcScope *ph = placeholder_scope(ctx, ctx->mod.scope, item->as.impl_decl.generic_params,
                                             item->as.impl_decl.generic_param_count);
             ctx->scope = ph;
             (void)oc_sema_resolve_iface_ref(ctx, item->as.impl_decl.iface);
@@ -663,7 +664,7 @@ static void resolve_impl_header(OcSemaCtx *ctx, OcImplInfo *impl) {
         impl->iface_template = iface_sym->item_decl;
         target_sym = lookup_named_sym(ctx, t);
         if (target_sym == NULL || target_sym->kind != OC_SYM_TYPE || !target_sym->is_generic) {
-            OcScope *ph = placeholder_scope(ctx, ctx->cur_module_scope, item->as.impl_decl.generic_params,
+            OcScope *ph = placeholder_scope(ctx, ctx->mod.scope, item->as.impl_decl.generic_params,
                                             item->as.impl_decl.generic_param_count);
             ctx->scope = ph;
             (void)oc_sema_resolve_type(ctx, t);
@@ -700,8 +701,8 @@ static void resolve_impl_header(OcSemaCtx *ctx, OcImplInfo *impl) {
     }
 
     /* Coherence: at most one impl of an interface for any type */
-    for (size_t i = 0; i < ctx->res->impl_count; i++) {
-        OcImplInfo *other = ctx->res->impls[i];
+    for (size_t i = 0; i < ctx->env->res->impl_count; i++) {
+        OcImplInfo *other = ctx->env->res->impls[i];
         if (other == impl) break;
         if (other->bad || other->iface_template != impl->iface_template ||
             other->template_item != other->item) {
@@ -725,10 +726,10 @@ static void resolve_impl_header(OcSemaCtx *ctx, OcImplInfo *impl) {
 static void check_derive_fields(OcSemaCtx *ctx, OcImplInfo *impl);
 
 void oc_sema_resolve_impls(OcSemaCtx *ctx) {
-    size_t n = ctx->res->impl_count;
+    size_t n = ctx->env->res->impl_count;
     for (size_t i = 0; i < n; i++) {
-        OcImplInfo *impl = ctx->res->impls[i];
-        if (impl->def_module_scope != ctx->cur_module_scope || impl->item != impl->template_item ||
+        OcImplInfo *impl = ctx->env->res->impls[i];
+        if (impl->def_module_scope != ctx->mod.scope || impl->item != impl->template_item ||
             impl->resolved) {
             continue;
         }
@@ -736,8 +737,8 @@ void oc_sema_resolve_impls(OcSemaCtx *ctx) {
         resolve_impl_header(ctx, impl);
     }
     for (size_t i = 0; i < n; i++) {
-        OcImplInfo *impl = ctx->res->impls[i];
-        if (impl->def_module_scope != ctx->cur_module_scope || impl->is_generic || impl->bad ||
+        OcImplInfo *impl = ctx->env->res->impls[i];
+        if (impl->def_module_scope != ctx->mod.scope || impl->is_generic || impl->bad ||
             impl->members_ready || impl->iface == NULL) {
             continue;
         }
@@ -755,9 +756,9 @@ static void check_impl_method_body(OcSemaCtx *ctx, OcImplInfo *impl, const OcMet
 }
 
 void oc_sema_check_impl_bodies(OcSemaCtx *ctx) {
-    for (size_t i = 0; i < ctx->res->impl_count; i++) {
-        OcImplInfo *impl = ctx->res->impls[i];
-        if (impl->def_module_scope != ctx->cur_module_scope || impl->is_generic || impl->bad ||
+    for (size_t i = 0; i < ctx->env->res->impl_count; i++) {
+        OcImplInfo *impl = ctx->env->res->impls[i];
+        if (impl->def_module_scope != ctx->mod.scope || impl->is_generic || impl->bad ||
             impl->is_builtin || !impl->members_ready || impl->item != impl->template_item) {
             continue;
         }
@@ -785,12 +786,12 @@ static OcImplInfo *instantiate_generic_impl(OcSemaCtx *ctx, OcImplInfo *tmpl, Oc
         free(vals);
         return NULL;
     }
-    OcGenericInstEntry *cached = oc_generic_cache_find(ctx->generic_cache, titem, NULL, vals, pc);
+    OcGenericInstEntry *cached = oc_generic_cache_find(&ctx->env->generic_cache, titem, NULL, vals, pc);
     if (cached != NULL) {
         free(vals);
         return cached->impl;
     }
-    OcGenericInstEntry *entry = oc_generic_cache_insert(ctx->generic_cache, &ctx->res->arena, titem, NULL, vals, pc);
+    OcGenericInstEntry *entry = oc_generic_cache_insert(&ctx->env->generic_cache, &ctx->env->res->arena, titem, NULL, vals, pc);
     free(vals);
     const OcGenericArgVal *args = entry->args;
 
@@ -800,10 +801,10 @@ static OcImplInfo *instantiate_generic_impl(OcSemaCtx *ctx, OcImplInfo *tmpl, Oc
         return NULL;
     }
 
-    OcItem *cloned = oc_ast_clone_item(&ctx->res->arena, titem);
+    OcItem *cloned = oc_ast_clone_item(&ctx->env->res->arena, titem);
     cloned->as.impl_decl.generic_params = NULL;
     cloned->as.impl_decl.generic_param_count = 0;
-    OcImplInfo *impl = (OcImplInfo *)oc_arena_alloc_zero(&ctx->res->arena, sizeof(OcImplInfo));
+    OcImplInfo *impl = (OcImplInfo *)oc_arena_alloc_zero(&ctx->env->res->arena, sizeof(OcImplInfo));
     OC_ASSERT(impl != NULL);
     impl->item = cloned;
     impl->template_item = titem;
@@ -837,8 +838,8 @@ static OcImplInfo *instantiate_generic_impl(OcSemaCtx *ctx, OcImplInfo *tmpl, Oc
 
 OcImplInfo *oc_sema_find_impl_of(OcSemaCtx *ctx, OcType *ty, const OcItem *iface_template) {
     if (oc_type_is_error(ty) || iface_template == NULL) return NULL;
-    for (size_t i = 0; i < ctx->res->impl_count; i++) {
-        OcImplInfo *impl = ctx->res->impls[i];
+    for (size_t i = 0; i < ctx->env->res->impl_count; i++) {
+        OcImplInfo *impl = ctx->env->res->impls[i];
         if (impl->bad || impl->is_generic || impl->iface_template != iface_template || impl->target == NULL) {
             continue;
         }
@@ -846,8 +847,8 @@ OcImplInfo *oc_sema_find_impl_of(OcSemaCtx *ctx, OcType *ty, const OcItem *iface
             return impl;
         }
     }
-    for (size_t i = 0; i < ctx->res->impl_count; i++) {
-        OcImplInfo *impl = ctx->res->impls[i];
+    for (size_t i = 0; i < ctx->env->res->impl_count; i++) {
+        OcImplInfo *impl = ctx->env->res->impls[i];
         if (impl->bad || !impl->is_generic || impl->iface_template != iface_template) continue;
         OcImplInfo *inst = instantiate_generic_impl(ctx, impl, ty);
         if (inst != NULL) return inst->bad ? NULL : inst;
@@ -887,9 +888,9 @@ bool oc_sema_find_impl_method(OcSemaCtx *ctx, OcType *ty, OcStr name, OcSpan spa
     OcImplInfo *found = NULL;
     const OcMethodInfo *found_m = NULL;
     OcImplInfo *second = NULL;
-    size_t n = ctx->res->impl_count;
+    size_t n = ctx->env->res->impl_count;
     for (size_t i = 0; i < n; i++) {
-        OcImplInfo *impl = ctx->res->impls[i];
+        OcImplInfo *impl = ctx->env->res->impls[i];
         if (impl->bad || impl->is_generic || !impl->members_ready || impl->target == NULL ||
             !oc_type_eq(impl->target, ty)) {
             continue;
@@ -904,7 +905,7 @@ bool oc_sema_find_impl_method(OcSemaCtx *ctx, OcType *ty, OcStr name, OcSpan spa
         }
     }
     for (size_t i = 0; i < n; i++) {
-        OcImplInfo *impl = ctx->res->impls[i];
+        OcImplInfo *impl = ctx->env->res->impls[i];
         if (impl->bad || !impl->is_generic || !template_has_method(impl, name)) continue;
         OcImplInfo *inst = instantiate_generic_impl(ctx, impl, ty);
         if (inst == NULL || inst->bad || !oc_sema_impl_visible(ctx, inst)) continue;
@@ -922,7 +923,7 @@ bool oc_sema_find_impl_method(OcSemaCtx *ctx, OcType *ty, OcStr name, OcSpan spa
         oc_sema_error(ctx, span,
                       "method '" OC_STR_FMT "' of type '%s' is ambiguous: both '" OC_STR_FMT "' and '"
                       OC_STR_FMT "' provide it",
-                      OC_STR_ARG(name), oc_type_to_cstr(&ctx->res->arena, ty),
+                      OC_STR_ARG(name), oc_type_to_cstr(&ctx->env->res->arena, ty),
                       OC_STR_ARG(found->iface->name), OC_STR_ARG(second->iface->name));
     }
     *out_impl = found;
@@ -937,7 +938,7 @@ void oc_sema_use_impl_method(OcSemaCtx *ctx, OcImplInfo *impl, const OcMethodInf
     if (impl == NULL || m == NULL || impl->bad || m->item == NULL) return;
     check_impl_method_body(ctx, impl, m);
 
-    OcSemaResult *res = ctx->res;
+    OcSemaResult *res = ctx->env->res;
     for (size_t i = 0; i < res->inst_fn_count; i++) {
         if (res->inst_fns[i].item == m->item) return;
     }
@@ -970,7 +971,7 @@ void oc_sema_fill_method_call(OcSemaCtx *ctx, OcMethodCall *mc, OcImplInfo *impl
 
 const OcVtableInfo *oc_sema_impl_vtable(OcSemaCtx *ctx, OcImplInfo *impl, OcSpan use_span) {
     if (impl->vtable != NULL) return impl->vtable;
-    OcVtableInfo *vt = (OcVtableInfo *)oc_arena_alloc_zero(&ctx->res->arena, sizeof(OcVtableInfo));
+    OcVtableInfo *vt = (OcVtableInfo *)oc_arena_alloc_zero(&ctx->env->res->arena, sizeof(OcVtableInfo));
     OC_ASSERT(vt != NULL);
     OcStrBuf b;
     oc_strbuf_init(&b);
@@ -980,14 +981,14 @@ const OcVtableInfo *oc_sema_impl_vtable(OcSemaCtx *ctx, OcImplInfo *impl, OcSpan
     oc_strbuf_free(&b);
     vt->entry_count = impl->method_count;
     vt->entries = impl->method_count > 0
-        ? OC_ARENA_NEW_ARRAY(&ctx->res->arena, OcStr, impl->method_count) : NULL;
+        ? OC_ARENA_NEW_ARRAY(&ctx->env->res->arena, OcStr, impl->method_count) : NULL;
     for (size_t m = 0; m < impl->method_count; m++) {
         vt->entries[m] = method_symbol(ctx, impl, &impl->methods[m]);
         oc_sema_use_impl_method(ctx, impl, &impl->methods[m], use_span);
     }
     impl->vtable = vt;
 
-    OcSemaResult *res = ctx->res;
+    OcSemaResult *res = ctx->env->res;
     if (res->vtable_count >= res->vtable_cap) {
         size_t nc = res->vtable_cap == 0 ? 16u : res->vtable_cap * 2u;
         OcVtableInfo **next = (OcVtableInfo **)realloc(res->vtables, nc * sizeof(OcVtableInfo *));
@@ -1008,8 +1009,8 @@ bool oc_sema_check_dyn_coerce(OcSemaCtx *ctx, const OcExpr *expr, OcExprInfo *in
     if (dst->as.ptr.is_mut && !src->as.ptr.is_mut) {
         oc_sema_error(ctx, span,
                       "mismatched mutability in %s: cannot use immutable '%s' as '%s'",
-                      context, oc_type_to_cstr(&ctx->res->arena, src),
-                      oc_type_to_cstr(&ctx->res->arena, dst));
+                      context, oc_type_to_cstr(&ctx->env->res->arena, src),
+                      oc_type_to_cstr(&ctx->env->res->arena, dst));
         return false;
     }
     if (!oc_sema_iface_dyn_ready(ctx, iface, span)) return false;
@@ -1018,12 +1019,12 @@ bool oc_sema_check_dyn_coerce(OcSemaCtx *ctx, const OcExpr *expr, OcExprInfo *in
     if (impl == NULL || impl->bad) {
         oc_sema_error(ctx, span,
                       "mismatched types in %s: type '%s' does not implement interface '" OC_STR_FMT "'",
-                      context, oc_type_to_cstr(&ctx->res->arena, elem), OC_STR_ARG(iface->name));
+                      context, oc_type_to_cstr(&ctx->env->res->arena, elem), OC_STR_ARG(iface->name));
         return false;
     }
     const OcVtableInfo *vt = oc_sema_impl_vtable(ctx, impl, span);
     if (expr != NULL) {
-        oc_ptrmap_put(&ctx->res->dyn_coercions, &ctx->res->arena, expr, vt);
+        oc_sema_expr_res_mut(ctx->env->res, expr)->dyn_vtable = vt;
     }
     return true;
 }
@@ -1039,24 +1040,24 @@ static bool check_bounds_impl(OcSemaCtx *ctx, const OcGenericParam *params, size
         OcType *arg = vals[i].type;
         if (oc_type_is_error(arg)) continue;
         for (size_t b = 0; b < params[i].bound_count; b++) {
-            const OcSourceFile *saved_source = ctx->source;
+            const OcSourceFile *saved_source = ctx->mod.source;
             OcScope *saved_scope = ctx->scope;
-            ctx->source = def_source;
+            ctx->mod.source = def_source;
             ctx->scope = inst_scope;
             OcInterfaceInfo *iface = oc_sema_resolve_iface_ref(ctx, params[i].bounds[b]);
-            ctx->source = saved_source;
+            ctx->mod.source = saved_source;
             ctx->scope = saved_scope;
             if (iface == NULL) continue;
             if (oc_sema_find_impl(ctx, arg, iface) != NULL) continue;
             ok = false;
             if (!report) return false;
             oc_sema_error(ctx, use_span, "type '%s' does not implement interface '" OC_STR_FMT "'",
-                          oc_type_to_cstr(&ctx->res->arena, arg), OC_STR_ARG(iface->name));
-            ctx->source = def_source;
+                          oc_type_to_cstr(&ctx->env->res->arena, arg), OC_STR_ARG(iface->name));
+            ctx->mod.source = def_source;
             oc_sema_note(ctx, params[i].bounds[b]->span,
                          "required by the bound '" OC_STR_FMT ": " OC_STR_FMT "'",
                          OC_STR_ARG(params[i].name.name), OC_STR_ARG(iface->name));
-            ctx->source = saved_source;
+            ctx->mod.source = saved_source;
         }
     }
     return ok;
@@ -1140,11 +1141,11 @@ static OcGenModule *compile_generated(OcSemaCtx *ctx, const char *virtual_path, 
     }
     oc_token_list_init(&gm->tokens);
     OcLexer lx;
-    oc_lexer_init(&lx, &gm->source, ctx->diag);
+    oc_lexer_init(&lx, &gm->source, ctx->env->diag);
     (void)oc_lexer_tokenize_all(&lx, &gm->tokens);
-    (void)oc_parse_module(&gm->source, &gm->tokens, ctx->diag, &gm->module);
+    (void)oc_parse_module(&gm->source, &gm->tokens, ctx->env->diag, &gm->module);
 
-    OcSemaResult *res = ctx->res;
+    OcSemaResult *res = ctx->env->res;
     if (res->gen_module_count >= res->gen_module_cap) {
         size_t nc = res->gen_module_cap == 0 ? 8u : res->gen_module_cap * 2u;
         OcGenModule **next = (OcGenModule **)realloc(res->gen_modules, nc * sizeof(OcGenModule *));
@@ -1428,12 +1429,12 @@ void oc_sema_collect_derives(OcSemaCtx *ctx, const OcItem *item) {
             if (item->kind == OC_ITEM_STRUCT) {
                 name = item->as.struct_decl.name.name;
                 derive_header(&text, kind, name, item->as.struct_decl.generic_params,
-                              item->as.struct_decl.generic_param_count, ctx->source);
+                              item->as.struct_decl.generic_param_count, ctx->mod.source);
                 derive_struct(&text, kind, item);
             } else {
                 name = item->as.enum_decl.name.name;
                 derive_header(&text, kind, name, item->as.enum_decl.generic_params,
-                              item->as.enum_decl.generic_param_count, ctx->source);
+                              item->as.enum_decl.generic_param_count, ctx->mod.source);
                 derive_enum(&text, kind, item);
             }
             oc_strbuf_push_cstr(&text, "}\n");
@@ -1446,21 +1447,21 @@ void oc_sema_collect_derives(OcSemaCtx *ctx, const OcItem *item) {
             oc_strbuf_free(&text);
             if (gm == NULL) continue;
 
-            const OcSourceFile *saved_source = ctx->source;
+            const OcSourceFile *saved_source = ctx->mod.source;
             for (size_t k = 0; k < gm->module.item_count; k++) {
                 const OcItem *gi = gm->module.items[k];
                 if (gi->kind != OC_ITEM_IMPL) continue;
-                ctx->source = &gm->source;
+                ctx->mod.source = &gm->source;
                 oc_sema_collect_impl(ctx, gi);
-                ctx->source = saved_source;
-                OcImplInfo *impl = ctx->res->impls[ctx->res->impl_count - 1u];
-                OcDeriveOrigin *origin = (OcDeriveOrigin *)oc_arena_alloc_zero(&ctx->res->arena, sizeof(OcDeriveOrigin));
+                ctx->mod.source = saved_source;
+                OcImplInfo *impl = ctx->env->res->impls[ctx->env->res->impl_count - 1u];
+                OcDeriveOrigin *origin = (OcDeriveOrigin *)oc_arena_alloc_zero(&ctx->env->res->arena, sizeof(OcDeriveOrigin));
                 OC_ASSERT(origin != NULL);
                 origin->decl = item;
                 origin->decl_source = saved_source;
                 origin->kind = kind;
                 origin->attr_span = arg->span;
-                oc_ptrmap_put(&ctx->res->derive_origins, &ctx->res->arena, impl, origin);
+                oc_ptrmap_put(&ctx->env->res->derive_origins, &ctx->env->res->arena, impl, origin);
             }
         }
     }
@@ -1472,10 +1473,10 @@ static bool field_supports(OcSemaCtx *ctx, OcType *ft, const OcInterfaceInfo *if
 }
 
 static void check_derive_fields(OcSemaCtx *ctx, OcImplInfo *impl) {
-    const OcDeriveOrigin *origin = (const OcDeriveOrigin *)oc_ptrmap_get(&ctx->res->derive_origins, impl);
+    const OcDeriveOrigin *origin = (const OcDeriveOrigin *)oc_ptrmap_get(&ctx->env->res->derive_origins, impl);
     if (origin == NULL || impl->target == NULL) return;
-    const OcSourceFile *saved_source = ctx->source;
-    ctx->source = origin->decl_source;
+    const OcSourceFile *saved_source = ctx->mod.source;
+    ctx->mod.source = origin->decl_source;
     const OcInterfaceInfo *iface = impl->iface;
     const char *dname = k_derive_names[origin->kind];
     if (impl->target->kind == OC_TY_STRUCT) {
@@ -1485,7 +1486,7 @@ static void check_derive_fields(OcSemaCtx *ctx, OcImplInfo *impl) {
                 oc_sema_error(ctx, si->fields[f].span,
                               "cannot derive '%s' for '" OC_STR_FMT "': field '" OC_STR_FMT "' of type '%s' does not implement '%s'",
                               dname, OC_STR_ARG(si->name), OC_STR_ARG(si->fields[f].name),
-                              oc_type_to_cstr(&ctx->res->arena, si->fields[f].type), dname);
+                              oc_type_to_cstr(&ctx->env->res->arena, si->fields[f].type), dname);
                 impl->bad = true;
             }
         }
@@ -1498,17 +1499,17 @@ static void check_derive_fields(OcSemaCtx *ctx, OcImplInfo *impl) {
                     oc_sema_error(ctx, ei->variants[v].span,
                                   "cannot derive '%s' for '" OC_STR_FMT "': variant '" OC_STR_FMT "' has an owning payload of type '%s'",
                                   dname, OC_STR_ARG(ei->name), OC_STR_ARG(ei->variants[v].name),
-                                  oc_type_to_cstr(&ctx->res->arena, pt));
+                                  oc_type_to_cstr(&ctx->env->res->arena, pt));
                     impl->bad = true;
                 } else if (!field_supports(ctx, pt, iface)) {
                     oc_sema_error(ctx, ei->variants[v].span,
                                   "cannot derive '%s' for '" OC_STR_FMT "': variant '" OC_STR_FMT "' has a payload of type '%s', which does not implement '%s'",
                                   dname, OC_STR_ARG(ei->name), OC_STR_ARG(ei->variants[v].name),
-                                  oc_type_to_cstr(&ctx->res->arena, pt), dname);
+                                  oc_type_to_cstr(&ctx->env->res->arena, pt), dname);
                     impl->bad = true;
                 }
             }
         }
     }
-    ctx->source = saved_source;
+    ctx->mod.source = saved_source;
 }

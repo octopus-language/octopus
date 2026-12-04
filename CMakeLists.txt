@@ -72,6 +72,7 @@ find_package(Threads REQUIRED)
 
 add_library(oc_core STATIC
     src/common/arena.c
+    src/common/map.c
     src/common/str.c
     src/common/fs.c
     src/common/diag.c
@@ -84,6 +85,13 @@ add_library(oc_core STATIC
     src/sema/type.c
     src/sema/symtab.c
     src/sema/sema.c
+    src/sema/sema_diag.c
+    src/sema/sema_types.c
+    src/sema/sema_borrow.c
+    src/sema/sema_narrow.c
+    src/sema/sema_safety.c
+    src/sema/sema_const.c
+    src/sema/sema_call.c
     src/sema/sema_expr.c
     src/sema/sema_stmt.c
     src/sema/comptime.c

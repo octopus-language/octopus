@@ -1,6 +1,7 @@
 #include "common/arena.h"
 #include "common/diag.h"
 #include "common/fs.h"
+#include "common/map.h"
 #include "common/str.h"
 #include "test_harness.h"
 
@@ -130,9 +131,46 @@ static void test_diag_formatting(OcTestCtx *ctx) {
     oc_source_free(&src);
 }
 
+static void test_ptrmap_basic_and_grow(OcTestCtx *ctx) {
+    OcArena arena;
+    oc_arena_init(&arena, 4096u);
+
+    OcPtrMap map;
+    oc_ptrmap_init(&map, &arena, 16u);
+    OC_EXPECT(ctx, oc_ptrmap_get(&map, NULL) == NULL);
+
+    int keys[200];
+    int vals[200];
+    for (int i = 0; i < 200; i++) {
+        keys[i] = i;
+        vals[i] = i * 10;
+        oc_ptrmap_put(&map, &arena, &keys[i], &vals[i]);
+    }
+    OC_EXPECT_EQ_U64(ctx, map.count, 200u);
+    OC_EXPECT(ctx, map.cap >= 256u);
+
+    for (int i = 0; i < 200; i++) {
+        const int *got = (const int *)oc_ptrmap_get(&map, &keys[i]);
+        OC_EXPECT(ctx, got == &vals[i]);
+    }
+
+    /* Overwrite existing key */
+    int updated = 999;
+    oc_ptrmap_put(&map, &arena, &keys[42], &updated);
+    OC_EXPECT_EQ_U64(ctx, map.count, 200u);
+    OC_EXPECT(ctx, oc_ptrmap_get(&map, &keys[42]) == &updated);
+
+    /* Missing key */
+    int missing = 0;
+    OC_EXPECT(ctx, oc_ptrmap_get(&map, &missing) == NULL);
+
+    oc_arena_destroy(&arena);
+}
+
 void oc_register_common_tests(OcTestCtx *ctx) {
     oc_run_test(ctx, "arena_basic_and_alignment", test_arena_basic_and_alignment);
     oc_run_test(ctx, "str_and_strbuf", test_str_and_strbuf);
     oc_run_test(ctx, "source_line_lookup", test_source_line_lookup);
     oc_run_test(ctx, "diag_formatting", test_diag_formatting);
+    oc_run_test(ctx, "ptrmap_basic_and_grow", test_ptrmap_basic_and_grow);
 }

@@ -169,7 +169,7 @@ static int64_t ct_as_i64(const OcConstVal *v) {
 
 static const OcType *ct_expr_type(CtEnv *env, const OcExpr *expr) {
     if (expr == NULL) return NULL;
-    return (const OcType *)oc_ptrmap_get(&env->sema->res->expr_types, expr);
+    return oc_sema_expr_type(env->sema->env->res, expr);
 }
 
 static uint64_t ct_bits(const OcConstVal *v) {
@@ -202,7 +202,7 @@ static bool ct_int_op(CtEnv *env, OcSpan span, const OcType *t, OcIntOp op,
             return true;
         case OC_INTEVAL_OVERFLOW:
             oc_sema_error(env->sema, span, "integer overflow in comptime evaluation (type '%s')",
-                          oc_type_to_cstr(&env->sema->res->arena, t != NULL ? t : env->sema->res->types.ty_i64));
+                          oc_type_to_cstr(&env->sema->env->res->arena, t != NULL ? t : env->sema->env->res->types.ty_i64));
             return false;
         case OC_INTEVAL_DIV_ZERO:
             oc_sema_error(env->sema, span, "division by zero in comptime expression");
@@ -272,7 +272,7 @@ static bool ct_eval_call(CtEnv *env, const OcExpr *expr, OcConstVal *out) {
         oc_sema_error(env->sema, expr->span, "comptime recursion depth limit (%u) exceeded", CT_MAX_DEPTH);
         if (env->trace != NULL) {
             env->trace->has_note = true;
-            env->trace->last_note_source = env->sema->source;
+            env->trace->last_note_source = env->sema->mod.source;
             env->trace->last_note_span = expr->span;
         }
         return false;
@@ -281,14 +281,14 @@ static bool ct_eval_call(CtEnv *env, const OcExpr *expr, OcConstVal *out) {
     const OcSymbol *fn_sym = NULL;
     const OcExpr *callee = expr->as.call.callee;
     if (callee != NULL) {
-        fn_sym = oc_sema_expr_symbol(env->sema->res, callee);
+        fn_sym = oc_sema_expr_symbol(env->sema->env->res, callee);
     }
     if (fn_sym == NULL && callee != NULL && callee->kind == OC_EXPR_IDENT) {
-        fn_sym = oc_scope_lookup(env->sema->cur_module_scope, callee->as.ident.name);
+        fn_sym = oc_scope_lookup(env->sema->mod.scope, callee->as.ident.name);
     } else if (fn_sym == NULL && callee != NULL && callee->kind == OC_EXPR_FIELD) {
         const OcExpr *tgt = callee->as.field.target;
         if (tgt != NULL && tgt->kind == OC_EXPR_IDENT) {
-            const OcSymbol *msym = oc_scope_lookup(env->sema->cur_module_scope, tgt->as.ident.name);
+            const OcSymbol *msym = oc_scope_lookup(env->sema->mod.scope, tgt->as.ident.name);
             if (msym != NULL && msym->kind == OC_SYM_IMPORT && msym->module_scope != NULL) {
                 fn_sym = oc_scope_lookup_local(msym->module_scope, callee->as.field.field.name);
             }
@@ -308,7 +308,7 @@ static bool ct_eval_call(CtEnv *env, const OcExpr *expr, OcConstVal *out) {
     /* Evaluation uses the callee's recorded expression types (integer widths): make sure its
      * body has been checked. Imported modules are analyzed first, so this only checks bodies
      * of the current module that pass 3 has not reached yet. */
-    if (oc_scope_lookup_local(env->sema->cur_module_scope, fn_item->as.fn_decl.name.name) == fn_sym &&
+    if (oc_scope_lookup_local(env->sema->mod.scope, fn_item->as.fn_decl.name.name) == fn_sym &&
         !oc_sema_ensure_fn_body_checked(env->sema, fn_item, fn_sym->type, NULL)) {
         oc_sema_error(env->sema, expr->span,
                       "cannot evaluate '" OC_STR_FMT "' at comptime while its own body is being checked",
@@ -353,16 +353,15 @@ static bool ct_eval_call(CtEnv *env, const OcExpr *expr, OcConstVal *out) {
     free(arg_vals);
 
     /* Switch diagnostic source and module scope when evaluating an imported or instantiated callee */
-    const OcSourceFile *saved_source = env->sema->source;
-    OcScope *saved_mod_scope = env->sema->cur_module_scope;
+    OcModCtx saved_mod = env->sema->mod;
     OcScope *saved_scope = env->sema->scope;
     if (fn_sym->def_source != NULL && fn_sym->def_module_scope != NULL) {
-        env->sema->source = fn_sym->def_source;
-        env->sema->cur_module_scope = fn_sym->def_module_scope;
+        env->sema->mod.source = fn_sym->def_source;
+        env->sema->mod.scope = fn_sym->def_module_scope;
         env->sema->scope = fn_sym->def_module_scope;
-    } else if (env->sema->prog != NULL) {
-        for (size_t m = 0; m < env->sema->prog->module_count; m++) {
-            const OcLoadedModule *lm = &env->sema->prog->modules[m];
+    } else if (env->sema->env->prog != NULL) {
+        for (size_t m = 0; m < env->sema->env->prog->module_count; m++) {
+            const OcLoadedModule *lm = &env->sema->env->prog->modules[m];
             bool found = false;
             for (size_t it = 0; it < lm->ast.item_count; it++) {
                 if (lm->ast.items[it] == fn_item) {
@@ -371,10 +370,10 @@ static bool ct_eval_call(CtEnv *env, const OcExpr *expr, OcConstVal *out) {
                 }
             }
             if (found) {
-                env->sema->source = lm->source;
-                if (m < env->sema->res->module_scope_count) {
-                    env->sema->cur_module_scope = env->sema->res->module_scopes[m];
-                    env->sema->scope = env->sema->res->module_scopes[m];
+                env->sema->mod.source = lm->source;
+                if (m < env->sema->env->res->module_scope_count) {
+                    env->sema->mod.scope = env->sema->env->res->module_scopes[m];
+                    env->sema->scope = env->sema->env->res->module_scopes[m];
                 }
                 break;
             }
@@ -382,22 +381,21 @@ static bool ct_eval_call(CtEnv *env, const OcExpr *expr, OcConstVal *out) {
     }
 
     CtFlow flow = ct_eval_block(&sub, fn_item->as.fn_decl.body);
-    env->sema->source = saved_source;
-    env->sema->cur_module_scope = saved_mod_scope;
+    env->sema->mod = saved_mod;
     env->sema->scope = saved_scope;
     env->steps = sub.steps;
     free(sub.vars);
 
     if (flow == CT_ERROR) {
         if (env->trace == NULL || !env->trace->has_note ||
-            env->trace->last_note_source != env->sema->source ||
+            env->trace->last_note_source != env->sema->mod.source ||
             env->trace->last_note_span.start != expr->span.start ||
             env->trace->last_note_span.end != expr->span.end) {
             oc_sema_note(env->sema, expr->span, "in comptime call to '" OC_STR_FMT "'",
                          OC_STR_ARG(fn_item->as.fn_decl.name.name));
             if (env->trace != NULL) {
                 env->trace->has_note = true;
-                env->trace->last_note_source = env->sema->source;
+                env->trace->last_note_source = env->sema->mod.source;
                 env->trace->last_note_span = expr->span;
             }
         }
@@ -453,14 +451,14 @@ static bool ct_eval_expr(CtEnv *env, const OcExpr *expr, OcConstVal *out) {
             return true;
 
         case OC_EXPR_STRING_LIT:
-            *out = ct_make_str(oc_comptime_decode_str_lit(&env->sema->res->arena, expr->as.lit_text));
+            *out = ct_make_str(oc_comptime_decode_str_lit(&env->sema->env->res->arena, expr->as.lit_text));
             return true;
 
         case OC_EXPR_BUILTIN: {
             if (oc_str_eq_cstr(expr->as.builtin.name.name, "panic")) {
                 OcStr msg = { NULL, 0u };
                 if (expr->as.builtin.arg_count == 1u &&
-                    oc_sema_expr_const_str(env->sema->res, expr->as.builtin.args[0], &msg)) {
+                    oc_sema_expr_const_str(env->sema->env->res, expr->as.builtin.args[0], &msg)) {
                     oc_sema_error(env->sema, expr->span, "comptime evaluation panicked: " OC_STR_FMT,
                                   OC_STR_ARG(msg));
                 } else {
@@ -469,13 +467,13 @@ static bool ct_eval_expr(CtEnv *env, const OcExpr *expr, OcConstVal *out) {
                 return false;
             }
             OcStr cached_s;
-            if (oc_sema_expr_const_str(env->sema->res, expr, &cached_s)) {
+            if (oc_sema_expr_const_str(env->sema->env->res, expr, &cached_s)) {
                 *out = ct_make_str(cached_s);
                 return true;
             }
             uint64_t cached_u = 0;
-            if (oc_sema_expr_const_u64(env->sema->res, expr, &cached_u)) {
-                const OcType *bt = oc_sema_expr_type(env->sema->res, expr);
+            if (oc_sema_expr_const_u64(env->sema->env->res, expr, &cached_u)) {
+                const OcType *bt = oc_sema_expr_type(env->sema->env->res, expr);
                 if (bt != NULL && bt->kind == OC_TY_BOOL) {
                     *out = ct_make_bool(cached_u != 0u);
                 } else {
@@ -512,7 +510,7 @@ static bool ct_eval_expr(CtEnv *env, const OcExpr *expr, OcConstVal *out) {
         case OC_EXPR_SIZEOF:
         case OC_EXPR_ALIGNOF: {
             uint64_t cached_sz = 0;
-            if (oc_sema_expr_const_u64(env->sema->res, expr, &cached_sz)) {
+            if (oc_sema_expr_const_u64(env->sema->env->res, expr, &cached_sz)) {
                 *out = (OcConstVal){
                     .kind = OC_CONST_INT,
                     .u64_val = cached_sz,
@@ -543,13 +541,13 @@ static bool ct_eval_expr(CtEnv *env, const OcExpr *expr, OcConstVal *out) {
                 *out = b->val;
                 return true;
             }
-            const OcSymbol *rsym = oc_sema_expr_symbol(env->sema->res, expr);
+            const OcSymbol *rsym = oc_sema_expr_symbol(env->sema->env->res, expr);
             if (rsym != NULL && rsym->kind == OC_SYM_CONST && rsym->const_val.kind != OC_CONST_NONE) {
                 *out = rsym->const_val;
                 return true;
             }
             OcSymbol *sym = oc_scope_lookup(env->sema->scope, expr->as.ident.name);
-            if (sym == NULL) sym = oc_scope_lookup(env->sema->cur_module_scope, expr->as.ident.name);
+            if (sym == NULL) sym = oc_scope_lookup(env->sema->mod.scope, expr->as.ident.name);
             if (sym != NULL && sym->kind == OC_SYM_CONST && sym->const_val.kind != OC_CONST_NONE) {
                 *out = sym->const_val;
                 return true;
@@ -563,7 +561,7 @@ static bool ct_eval_expr(CtEnv *env, const OcExpr *expr, OcConstVal *out) {
         case OC_EXPR_FIELD: {
             const OcExpr *tgt = expr->as.field.target;
             if (tgt != NULL && tgt->kind == OC_EXPR_IDENT) {
-                OcSymbol *msym = oc_scope_lookup(env->sema->cur_module_scope, tgt->as.ident.name);
+                OcSymbol *msym = oc_scope_lookup(env->sema->mod.scope, tgt->as.ident.name);
                 if (msym != NULL && msym->kind == OC_SYM_IMPORT && msym->module_scope != NULL) {
                     OcSymbol *cs = oc_scope_lookup_local(msym->module_scope, expr->as.field.field.name);
                     if (cs != NULL && cs->kind == OC_SYM_CONST && cs->const_val.kind != OC_CONST_NONE) {
@@ -689,7 +687,7 @@ static bool ct_eval_expr(CtEnv *env, const OcExpr *expr, OcConstVal *out) {
         case OC_EXPR_CAST: {
             OcConstVal sv;
             if (!ct_eval_expr(env, expr->as.cast_expr.expr, &sv)) return false;
-            const OcType *dst = oc_sema_expr_type(env->sema->res, expr);
+            const OcType *dst = oc_sema_expr_type(env->sema->env->res, expr);
             if (dst == NULL) {
                 dst = oc_sema_resolve_type(env->sema, expr->as.cast_expr.target_type);
             }
@@ -868,7 +866,7 @@ static CtFlow ct_eval_stmt(CtEnv *env, const OcStmt *stmt) {
             if (!ok) {
                 OcStr msg = { NULL, 0u };
                 if (stmt->as.assert_stmt.msg != NULL &&
-                    oc_sema_expr_const_str(env->sema->res, stmt->as.assert_stmt.msg, &msg)) {
+                    oc_sema_expr_const_str(env->sema->env->res, stmt->as.assert_stmt.msg, &msg)) {
                     oc_sema_error(env->sema, stmt->span, "assertion failed during comptime evaluation: " OC_STR_FMT,
                                   OC_STR_ARG(msg));
                 } else {
@@ -968,7 +966,7 @@ bool oc_comptime_eval_expr(OcSemaCtx *ctx, const OcExpr *expr, OcConstVal *out_v
 
 bool oc_comptime_eval_builtin(OcSemaCtx *ctx, const OcExpr *expr, OcType **out_type, OcConstVal *out_val) {
     OC_ASSERT(ctx != NULL && expr != NULL && expr->kind == OC_EXPR_BUILTIN);
-    OcTypeTable *tt = &ctx->res->types;
+    OcTypeTable *tt = &ctx->env->res->types;
     OcStr bname = expr->as.builtin.name.name;
 
     if (oc_str_eq_cstr(bname, "target_os")) {
@@ -1025,7 +1023,7 @@ bool oc_comptime_eval_builtin(OcSemaCtx *ctx, const OcExpr *expr, OcType **out_t
             if (out_type != NULL) *out_type = tt->ty_error;
             return false;
         }
-        const char *ts = oc_type_to_cstr(&ctx->res->arena, ty);
+        const char *ts = oc_type_to_cstr(&ctx->env->res->arena, ty);
         if (out_type != NULL) *out_type = tt->ty_str;
         if (out_val != NULL) *out_val = ct_make_str(oc_str_from_cstr(ts));
         return true;

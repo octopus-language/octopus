@@ -84,7 +84,7 @@ OcGenericInstEntry *oc_generic_cache_insert(OcGenericCache *cache, OcArena *aren
 
 void oc_sema_record_inst_fn(OcSemaCtx *ctx, const OcItem *item, const OcStructInfo *owner_struct,
                             const OcSourceFile *source, OcScope *mod_scope, OcStr mod_prefix) {
-    OcSemaResult *res = ctx->res;
+    OcSemaResult *res = ctx->env->res;
     for (size_t i = 0; i < res->inst_fn_count; i++) {
         if (res->inst_fns[i].item == item) {
             return;
@@ -107,15 +107,14 @@ void oc_sema_record_inst_fn(OcSemaCtx *ctx, const OcItem *item, const OcStructIn
 }
 
 bool oc_sema_inst_stack_push(OcSemaCtx *ctx, OcSpan use_span, const char *desc) {
-    if (ctx->inst_stack == NULL) return true;
-    if (ctx->inst_stack->count >= OC_MAX_GENERIC_DEPTH) {
+    if (ctx->env->inst_stack.count >= OC_MAX_GENERIC_DEPTH) {
         oc_sema_error(ctx, use_span,
                       "generic instantiation depth limit (%u) exceeded while instantiating '%s'",
                       OC_MAX_GENERIC_DEPTH, desc);
         return false;
     }
-    ctx->inst_stack->frames[ctx->inst_stack->count++] = (OcInstStackFrame){
-        .source = ctx->source,
+    ctx->env->inst_stack.frames[ctx->env->inst_stack.count++] = (OcInstStackFrame){
+        .source = ctx->mod.source,
         .span = use_span,
         .desc = desc
     };
@@ -123,8 +122,8 @@ bool oc_sema_inst_stack_push(OcSemaCtx *ctx, OcSpan use_span, const char *desc) 
 }
 
 void oc_sema_inst_stack_pop(OcSemaCtx *ctx) {
-    if (ctx->inst_stack != NULL && ctx->inst_stack->count > 0) {
-        ctx->inst_stack->count--;
+    if (ctx->env->inst_stack.count > 0) {
+        ctx->env->inst_stack.count--;
     }
 }
 
@@ -318,7 +317,7 @@ void oc_sema_validate_generic_params(OcSemaCtx *ctx, const OcItem *item,
                 oc_sema_error(ctx, params[i].value_type != NULL ? params[i].value_type->span : params[i].span,
                               "const generic parameter '" OC_STR_FMT "' must have an integer or 'bool' type, found '%s'",
                               OC_STR_ARG(params[i].name.name),
-                              oc_type_to_cstr(&ctx->res->arena, vt));
+                              oc_type_to_cstr(&ctx->env->res->arena, vt));
             }
         }
     }
@@ -327,7 +326,7 @@ void oc_sema_validate_generic_params(OcSemaCtx *ctx, const OcItem *item,
 /* --- Resolving Ambiguous Expression Nodes as Types --- */
 
 OcType *oc_sema_resolve_expr_as_type(OcSemaCtx *ctx, const OcExpr *expr) {
-    OcTypeTable *tt = &ctx->res->types;
+    OcTypeTable *tt = &ctx->env->res->types;
     if (expr == NULL) return tt->ty_error;
 
     if (expr->kind == OC_EXPR_GROUP) {
@@ -493,7 +492,7 @@ static bool resolve_generic_args(OcSemaCtx *ctx, OcStr tmpl_name,
                 oc_sema_error(ctx, args[i].span,
                               "generic parameter '" OC_STR_FMT "' expects a constant '%s' value, found a type",
                               OC_STR_ARG(params[i].name.name),
-                              oc_type_to_cstr(&ctx->res->arena, vty));
+                              oc_type_to_cstr(&ctx->env->res->arena, vty));
                 ok = false;
                 out_vals[i] = (OcGenericArgVal){ .is_const = true, .type = vty };
                 continue;
@@ -518,7 +517,7 @@ static bool resolve_generic_args(OcSemaCtx *ctx, OcStr tmpl_name,
                 !oc_int_type_fits_u64(vty, cv.u64_val, cv.is_negative)) {
                 oc_sema_error(ctx, args[i].span,
                               "const generic argument does not fit in '%s'",
-                              oc_type_to_cstr(&ctx->res->arena, vty));
+                              oc_type_to_cstr(&ctx->env->res->arena, vty));
                 ok = false;
             }
             out_vals[i] = (OcGenericArgVal){
@@ -534,7 +533,7 @@ static bool resolve_generic_args(OcSemaCtx *ctx, OcStr tmpl_name,
 OcScope *oc_sema_build_inst_scope(OcSemaCtx *ctx, OcScope *parent_scope,
                                  const OcGenericParam *params, const OcGenericArgVal *vals,
                                  size_t count) {
-    OcScope *sc = oc_scope_new(&ctx->res->arena, parent_scope, OC_SCOPE_BLOCK);
+    OcScope *sc = oc_scope_new(&ctx->env->res->arena, parent_scope, OC_SCOPE_BLOCK);
     for (size_t i = 0; i < count; i++) {
         if (vals[i].is_const) {
             OcSymbol *sym = oc_sema_alloc_symbol(ctx, OC_SYM_CONST, params[i].name.name, params[i].name.span);
@@ -556,8 +555,8 @@ OcScope *oc_sema_build_inst_scope(OcSemaCtx *ctx, OcScope *parent_scope,
 
 OcType *oc_sema_instantiate_type(OcSemaCtx *ctx, OcSymbol *tmpl_sym,
                                  const OcGenericArg *args, size_t arg_count, OcSpan use_span) {
-    OcTypeTable *tt = &ctx->res->types;
-    OcArena *arena = &ctx->res->arena;
+    OcTypeTable *tt = &ctx->env->res->types;
+    OcArena *arena = &ctx->env->res->arena;
     if (tmpl_sym == NULL || tmpl_sym->item_decl == NULL) {
         return tt->ty_error;
     }
@@ -582,10 +581,10 @@ OcType *oc_sema_instantiate_type(OcSemaCtx *ctx, OcSymbol *tmpl_sym,
 
     OcScope *def_scope = tmpl_sym->def_module_scope != NULL
         ? tmpl_sym->def_module_scope
-        : ctx->cur_module_scope;
+        : ctx->mod.scope;
     const OcSourceFile *def_source = tmpl_sym->def_source != NULL
         ? tmpl_sym->def_source
-        : ctx->source;
+        : ctx->mod.source;
 
     OcGenericArgVal *vals = gparam_count > 0
         ? (OcGenericArgVal *)calloc(gparam_count, sizeof(OcGenericArgVal))
@@ -596,7 +595,7 @@ OcType *oc_sema_instantiate_type(OcSemaCtx *ctx, OcSymbol *tmpl_sym,
         return tt->ty_error;
     }
 
-    OcGenericInstEntry *cached = oc_generic_cache_find(ctx->generic_cache, tmpl, NULL, vals, gparam_count);
+    OcGenericInstEntry *cached = oc_generic_cache_find(&ctx->env->generic_cache, tmpl, NULL, vals, gparam_count);
     if (cached != NULL) {
         free(vals);
         return cached->type != NULL ? cached->type : tt->ty_error;
@@ -612,7 +611,7 @@ OcType *oc_sema_instantiate_type(OcSemaCtx *ctx, OcSymbol *tmpl_sym,
     }
 
     OcItem *cloned = oc_ast_clone_item(arena, tmpl);
-    OcGenericInstEntry *entry = oc_generic_cache_insert(ctx->generic_cache, arena, tmpl, NULL, vals, gparam_count);
+    OcGenericInstEntry *entry = oc_generic_cache_insert(&ctx->env->generic_cache, arena, tmpl, NULL, vals, gparam_count);
     entry->cloned_item = cloned;
 
     OcScope *inst_scope = oc_sema_build_inst_scope(ctx, def_scope, gparams, vals, gparam_count);
@@ -623,15 +622,13 @@ OcType *oc_sema_instantiate_type(OcSemaCtx *ctx, OcSymbol *tmpl_sym,
         return tt->ty_error;
     }
 
-    /* Save caller context and switch into the defining module + generic scope */
-    const OcSourceFile *saved_source = ctx->source;
-    OcScope *saved_mod_scope = ctx->cur_module_scope;
+    /* Save caller module view and switch into the defining module + generic scope */
+    OcModCtx saved_mod = ctx->mod;
     OcScope *saved_scope = ctx->scope;
-    OcStr saved_prefix = ctx->cur_module_prefix;
 
-    ctx->source = def_source;
-    ctx->cur_module_scope = def_scope;
-    ctx->cur_module_prefix = tmpl_sym->module_prefix;
+    ctx->mod.source = def_source;
+    ctx->mod.scope = def_scope;
+    ctx->mod.prefix = tmpl_sym->module_prefix;
     ctx->scope = inst_scope;
 
     OcType *result_ty = tt->ty_error;
@@ -659,7 +656,7 @@ OcType *oc_sema_instantiate_type(OcSemaCtx *ctx, OcSymbol *tmpl_sym,
         result_ty = oc_type_new_struct(tt, info);
         info->self_type = result_ty;
         entry->type = result_ty;
-        oc_ptrmap_put(&ctx->res->item_types, arena, cloned, result_ty);
+        oc_sema_item_res_mut(ctx->env->res, cloned)->type = result_ty;
 
         oc_sema_populate_struct_members(ctx, cloned, info);
 
@@ -690,7 +687,7 @@ OcType *oc_sema_instantiate_type(OcSemaCtx *ctx, OcSymbol *tmpl_sym,
         result_ty = oc_type_new_enum(tt, info);
         info->self_type = result_ty;
         entry->type = result_ty;
-        oc_ptrmap_put(&ctx->res->item_types, arena, cloned, result_ty);
+        oc_sema_item_res_mut(ctx->env->res, cloned)->type = result_ty;
 
         oc_sema_populate_enum_variants(ctx, cloned, info);
 
@@ -711,9 +708,7 @@ OcType *oc_sema_instantiate_type(OcSemaCtx *ctx, OcSymbol *tmpl_sym,
         entry->type = result_ty;
     }
 
-    ctx->source = saved_source;
-    ctx->cur_module_scope = saved_mod_scope;
-    ctx->cur_module_prefix = saved_prefix;
+    ctx->mod = saved_mod;
     ctx->scope = saved_scope;
     oc_sema_inst_stack_pop(ctx);
     free(vals);
@@ -739,29 +734,25 @@ void oc_sema_ensure_inst_method_checked(OcSemaCtx *ctx, const OcStructInfo *si,
     oc_strbuf_push_str(&desc, si->name);
     oc_strbuf_push_char(&desc, '.');
     oc_strbuf_push_str(&desc, m->name);
-    char *desc_cstr = oc_arena_strdup_n(&ctx->res->arena, oc_strbuf_cstr(&desc), desc.len);
+    char *desc_cstr = oc_arena_strdup_n(&ctx->env->res->arena, oc_strbuf_cstr(&desc), desc.len);
     oc_strbuf_free(&desc);
 
     if (!oc_sema_inst_stack_push(ctx, use_span, desc_cstr != NULL ? desc_cstr : "method")) {
         return;
     }
 
-    const OcSourceFile *saved_source = ctx->source;
-    OcScope *saved_mod_scope = ctx->cur_module_scope;
+    OcModCtx saved_mod = ctx->mod;
     OcScope *saved_scope = ctx->scope;
-    OcStr saved_prefix = ctx->cur_module_prefix;
 
-    ctx->source = si->def_source != NULL ? si->def_source : saved_source;
-    ctx->cur_module_scope = si->def_module_scope != NULL ? si->def_module_scope : saved_mod_scope;
-    ctx->cur_module_prefix = si->module_prefix;
+    ctx->mod.source = si->def_source != NULL ? si->def_source : saved_mod.source;
+    ctx->mod.scope = si->def_module_scope != NULL ? si->def_module_scope : saved_mod.scope;
+    ctx->mod.prefix = si->module_prefix;
 
     (void)oc_sema_ensure_fn_body_checked_in_scope(
         ctx, m->item, m->fn_type, (OcStructInfo *)si,
-        si->type_scope != NULL ? si->type_scope : ctx->cur_module_scope);
+        si->type_scope != NULL ? si->type_scope : ctx->mod.scope);
 
-    ctx->source = saved_source;
-    ctx->cur_module_scope = saved_mod_scope;
-    ctx->cur_module_prefix = saved_prefix;
+    ctx->mod = saved_mod;
     ctx->scope = saved_scope;
     oc_sema_inst_stack_pop(ctx);
 }
@@ -780,8 +771,8 @@ static OcSymbol *instantiate_fn_with_vals(OcSemaCtx *ctx,
                                           const OcGenericArgVal *vals,
                                           size_t val_count,
                                           OcSpan use_span) {
-    OcArena *arena = &ctx->res->arena;
-    OcGenericInstEntry *cached = oc_generic_cache_find(ctx->generic_cache, tmpl_item, owner_struct, vals, val_count);
+    OcArena *arena = &ctx->env->res->arena;
+    OcGenericInstEntry *cached = oc_generic_cache_find(&ctx->env->generic_cache, tmpl_item, owner_struct, vals, val_count);
     if (cached != NULL) {
         return cached->sym;
     }
@@ -808,7 +799,7 @@ static OcSymbol *instantiate_fn_with_vals(OcSemaCtx *ctx,
     cloned->as.fn_decl.generic_param_count = 0;
     cloned->as.fn_decl.name.name = mangled_name;
 
-    OcGenericInstEntry *entry = oc_generic_cache_insert(ctx->generic_cache, arena, tmpl_item, owner_struct, vals, val_count);
+    OcGenericInstEntry *entry = oc_generic_cache_insert(&ctx->env->generic_cache, arena, tmpl_item, owner_struct, vals, val_count);
     entry->cloned_item = cloned;
 
     OcScope *inst_scope = oc_sema_build_inst_scope(ctx, parent_type_scope,
@@ -819,20 +810,18 @@ static OcSymbol *instantiate_fn_with_vals(OcSemaCtx *ctx,
         return NULL;
     }
 
-    const OcSourceFile *saved_source = ctx->source;
-    OcScope *saved_mod_scope = ctx->cur_module_scope;
+    OcModCtx saved_mod = ctx->mod;
     OcScope *saved_scope = ctx->scope;
-    OcStr saved_prefix = ctx->cur_module_prefix;
 
-    ctx->source = def_source;
-    ctx->cur_module_scope = def_mod_scope;
-    ctx->cur_module_prefix = def_prefix;
+    ctx->mod.source = def_source;
+    ctx->mod.scope = def_mod_scope;
+    ctx->mod.prefix = def_prefix;
     ctx->scope = inst_scope;
 
     OcSelfKind self_kind = OC_SELF_NONE;
     OcType *fn_type = oc_sema_resolve_fn_signature(ctx, cloned, (OcStructInfo *)owner_struct,
                                                    &self_kind);
-    oc_ptrmap_put(&ctx->res->item_types, arena, cloned, fn_type);
+    oc_sema_item_res_mut(ctx->env->res, cloned)->type = fn_type;
 
     OcSymbol *sym = oc_sema_alloc_symbol(ctx, OC_SYM_FN, mangled_name, cloned->as.fn_decl.name.span);
     sym->type = fn_type;
@@ -855,9 +844,7 @@ static OcSymbol *instantiate_fn_with_vals(OcSemaCtx *ctx,
     (void)oc_sema_ensure_fn_body_checked_in_scope(ctx, cloned, fn_type,
                                                   (OcStructInfo *)owner_struct, inst_scope);
 
-    ctx->source = saved_source;
-    ctx->cur_module_scope = saved_mod_scope;
-    ctx->cur_module_prefix = saved_prefix;
+    ctx->mod = saved_mod;
     ctx->scope = saved_scope;
     oc_sema_inst_stack_pop(ctx);
 
@@ -875,9 +862,9 @@ OcSymbol *oc_sema_instantiate_fn_explicit(OcSemaCtx *ctx, OcSymbol *tmpl_sym,
     const OcGenericParam *gparams = tmpl->as.fn_decl.generic_params;
     size_t gparam_count = tmpl->as.fn_decl.generic_param_count;
     OcScope *def_scope = tmpl_sym->def_module_scope != NULL
-        ? tmpl_sym->def_module_scope : ctx->cur_module_scope;
+        ? tmpl_sym->def_module_scope : ctx->mod.scope;
     const OcSourceFile *def_source = tmpl_sym->def_source != NULL
-        ? tmpl_sym->def_source : ctx->source;
+        ? tmpl_sym->def_source : ctx->mod.source;
 
     OcGenericArgVal *vals = (OcGenericArgVal *)calloc(gparam_count, sizeof(OcGenericArgVal));
     OC_ASSERT(vals != NULL);
@@ -904,9 +891,9 @@ OcSymbol *oc_sema_instantiate_method_explicit(OcSemaCtx *ctx, const OcStructInfo
     const OcItem *tmpl = m->item;
     const OcGenericParam *gparams = tmpl->as.fn_decl.generic_params;
     size_t gparam_count = tmpl->as.fn_decl.generic_param_count;
-    OcScope *def_scope = si->def_module_scope != NULL ? si->def_module_scope : ctx->cur_module_scope;
+    OcScope *def_scope = si->def_module_scope != NULL ? si->def_module_scope : ctx->mod.scope;
     OcScope *parent_scope = si->type_scope != NULL ? si->type_scope : def_scope;
-    const OcSourceFile *def_source = si->def_source != NULL ? si->def_source : ctx->source;
+    const OcSourceFile *def_source = si->def_source != NULL ? si->def_source : ctx->mod.source;
 
     OcGenericArgVal *vals = (OcGenericArgVal *)calloc(gparam_count, sizeof(OcGenericArgVal));
     OC_ASSERT(vals != NULL);
@@ -1253,9 +1240,9 @@ OcSymbol *oc_sema_instantiate_fn_inferred(OcSemaCtx *ctx, OcSymbol *tmpl_sym,
         return NULL;
     }
     OcScope *def_scope = tmpl_sym->def_module_scope != NULL
-        ? tmpl_sym->def_module_scope : ctx->cur_module_scope;
+        ? tmpl_sym->def_module_scope : ctx->mod.scope;
     const OcSourceFile *def_source = tmpl_sym->def_source != NULL
-        ? tmpl_sym->def_source : ctx->source;
+        ? tmpl_sym->def_source : ctx->mod.source;
     return infer_and_instantiate_callable(ctx, tmpl_sym->item_decl, tmpl_sym->name, NULL,
                                           def_source, def_scope, def_scope,
                                           tmpl_sym->module_prefix, tmpl_sym->is_pub,
@@ -1269,9 +1256,9 @@ OcSymbol *oc_sema_instantiate_method_inferred(OcSemaCtx *ctx, const OcStructInfo
     if (si == NULL || m == NULL || m->item == NULL || m->item->kind != OC_ITEM_FN) {
         return NULL;
     }
-    OcScope *def_scope = si->def_module_scope != NULL ? si->def_module_scope : ctx->cur_module_scope;
+    OcScope *def_scope = si->def_module_scope != NULL ? si->def_module_scope : ctx->mod.scope;
     OcScope *parent_scope = si->type_scope != NULL ? si->type_scope : def_scope;
-    const OcSourceFile *def_source = si->def_source != NULL ? si->def_source : ctx->source;
+    const OcSourceFile *def_source = si->def_source != NULL ? si->def_source : ctx->mod.source;
     return infer_and_instantiate_callable(ctx, m->item, m->name, si,
                                           def_source, def_scope, parent_scope,
                                           si->module_prefix, m->is_pub,

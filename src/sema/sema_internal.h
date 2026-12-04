@@ -131,6 +131,22 @@ typedef struct OcYield {
 } OcYield;
 
 typedef struct {
+    OcType **narrowed; /* Per-local narrowed type during Pass A (NULL if unnarrowed) */
+    size_t count;
+    size_t cap;
+    bool terminated;
+    bool warned_unreachable;
+} OcNarrowState;
+
+typedef struct {
+    bool has_break;
+    OcNarrowState break_narrow;
+    OcStr label;
+    bool is_loop;
+    OcYield *yield;
+} OcTypeLoopTrack;
+
+typedef struct {
     bool has_break;
     OcFlowState break_flow;
     bool has_continue;
@@ -138,7 +154,7 @@ typedef struct {
     uint32_t scope_depth; /* Loop body scope depth (locals >= this belong to the loop) */
     OcStr label;          /* Loop label, empty if none */
     bool is_loop;         /* A `loop` (the only kind that can produce a value) */
-    OcYield *yield;       /* The `loop`'s values when it is used as a value, else NULL */
+    void *safety_yield;   /* Safety-pass yield collector when `loop` is used as a value */
 } OcLoopTrack;
 
 #define OC_MAX_GENERIC_DEPTH 64u
@@ -171,31 +187,55 @@ typedef struct {
     size_t cap;
 } OcGenericCache;
 
+/* Program-wide semantic analysis environment (one per oc_sema_analyze* run) */
 typedef struct {
-    const OcModule *mod;
-    const OcSourceFile *source;
     const OcProgram *prog;
-    size_t cur_mod_index;
-    OcStr cur_module_prefix;
-    OcScope *cur_module_scope;
     OcDiagEngine *diag;
     OcSemaResult *res;
-    OcScope *scope;
 
-    /* Current function / method context */
-    OcStr current_fn_name;
-    OcType *current_ret_type;
-    OcStructInfo *current_struct;
-    OcSymbol *current_self_sym;
-    bool current_fn_is_deinit;
+    /* Function items whose bodies are checked (or being checked): comptime evaluation
+     * needs a callee's expression types, so it may check a body ahead of pass 3 */
+    OcPtrMap body_state;
+
+    /* Shared generic instantiation cache & active instantiation call stack */
+    OcGenericCache generic_cache;
+    OcInstStack inst_stack;
+
+    bool had_error;
+} OcSemaEnv;
+
+/* Module-scoped view (switched cleanly when entering a module, generic def, or impl) */
+typedef struct {
+    const OcModule *ast;
+    const OcSourceFile *source;
+    size_t index;
+    OcStr prefix;
+    OcScope *scope;
+    bool comptime_consts_ready; /* Pass 2 reached constants whose value needs comptime calls */
+} OcModCtx;
+
+/* Per-function body checking state (fresh instance per checked function) */
+typedef struct {
+    OcStr name;
+    OcType *ret_type;
+    OcStructInfo *owner_struct;
+    OcSymbol *self_sym;
+    bool is_deinit;
     bool in_fn;
-    uint32_t fn_scope_depth;
+    uint32_t scope_depth;
 
     /* Per-function local symbol table (indexed by local_id) */
     OcSymbol **locals;
     size_t local_count;
     size_t local_cap;
 
+    /* Pass A (typecheck + narrowing) state */
+    OcNarrowState narrow;
+    OcTypeLoopTrack *type_loops;
+    size_t type_loop_count;
+    size_t type_loop_cap;
+
+    /* Pass B (post-typecheck safety: init, moves, borrows, escape) state */
     OcFlowState flow;
     uint32_t loop_depth;
     uint32_t defer_depth;
@@ -206,39 +246,111 @@ typedef struct {
     OcLoopTrack *loop_stack;
     size_t loop_stack_count;
     size_t loop_stack_cap;
+} OcFnCtx;
 
-    /* Function items whose bodies are checked (or being checked): comptime evaluation
-     * needs a callee's expression types, so it may check a body ahead of pass 3 */
-    OcPtrMap *body_state;
+/* Active semantic checker context passed through sema routines */
+typedef struct {
+    OcSemaEnv *env;        /* Shared program-wide environment */
+    OcModCtx mod;          /* Current module view */
+    OcFnCtx fn;            /* Active function / constant-eval state */
+    OcScope *scope;        /* Active lexical scope */
 
-    /* Shared generic instantiation cache & active instantiation call stack */
-    OcGenericCache *generic_cache;
-    OcInstStack *inst_stack;
-
-    bool had_error;
-    bool comptime_consts_ready; /* Pass 2 reached constants whose value needs comptime calls */
-    bool allow_iface_type;      /* Resolving a bound / `impl` header: an interface is expected */
-    bool sig_allows_self;       /* Resolving an interface or impl method signature */
-    OcType *call_expected;      /* Expected type of the call being checked (return-type inference) */
+    bool allow_iface_type; /* Resolving a bound / `impl` header: an interface is expected */
+    bool sig_allows_self;  /* Resolving an interface or impl method signature */
+    OcType *call_expected; /* Expected type of the call being checked (return-type inference) */
 } OcSemaCtx;
 
-/* Side-table helpers (sema.c) */
-void oc_ptrmap_init(OcPtrMap *map, OcArena *arena, size_t bucket_count);
-void oc_ptrmap_put(OcPtrMap *map, OcArena *arena, const void *key, const void *val);
-const void *oc_ptrmap_get(const OcPtrMap *map, const void *key);
+typedef enum {
+    OC_EXIT_SCOPE = 0,
+    OC_EXIT_RETURN,
+    OC_EXIT_BREAK,
+    OC_EXIT_CONTINUE,
+    OC_EXIT_TRY
+} OcExitKind;
 
-/* Diagnostic & audit helpers (sema.c) */
-void oc_sema_error(OcSemaCtx *ctx, OcSpan span, const char *fmt, ...);
+typedef struct {
+    uint32_t root_id;
+    bool has_field;
+    OcStr field;
+    bool is_mut;
+    OcSpan span;
+    OcStr root_name;
+} OcCallArgBorrow;
+
+typedef struct {
+    OcCallArgBorrow *items;
+    size_t count;
+    size_t cap;
+} OcCallBorrowList;
+
+static inline const OcExpr *oc_sema_unwrap_group(const OcExpr *e) {
+    while (e != NULL && e->kind == OC_EXPR_GROUP) {
+        e = e->as.group.inner;
+    }
+    return e;
+}
+
+static inline size_t oc_sema_find_struct_field_idx(const OcStructInfo *si, OcStr name) {
+    if (si == NULL) return SIZE_MAX;
+    for (size_t i = 0; i < si->field_count; i++) {
+        if (oc_str_eq(si->fields[i].name, name)) return i;
+    }
+    return SIZE_MAX;
+}
+
+/* Context lifecycle & core symbol helpers (sema.c) */
+void oc_sema_env_init(OcSemaEnv *env, const OcProgram *prog, OcDiagEngine *diag, OcSemaResult *res);
+void oc_sema_env_destroy(OcSemaEnv *env);
+void oc_fn_ctx_init(OcFnCtx *fn);
+void oc_fn_ctx_free(OcFnCtx *fn);
+OcSemaCtx oc_sema_ctx_make(OcSemaEnv *env, OcModCtx mod, OcScope *scope);
+void oc_sema_ctx_destroy(OcSemaCtx *ctx);
+OcExprRes *oc_sema_expr_res_mut(OcSemaResult *res, const OcExpr *expr);
+OcStmtRes *oc_sema_stmt_res_mut(OcSemaResult *res, const OcStmt *stmt);
+OcItemRes *oc_sema_item_res_mut(OcSemaResult *res, const OcItem *item);
+OcSymbol *oc_sema_alloc_symbol(OcSemaCtx *ctx, OcSymbolKind kind, OcStr name, OcSpan span);
+uint32_t oc_sema_register_local(OcSemaCtx *ctx, OcSymbol *sym, OcInitState init);
 /* Type-checks `fn_item`'s body now if pass 3 has not reached it yet. Returns false when the
  * body is still being checked further up the stack (a cyclic comptime dependency). */
 bool oc_sema_ensure_fn_body_checked(OcSemaCtx *ctx, const OcItem *fn_item, OcType *fn_type,
                                     OcStructInfo *owner_struct);
 bool oc_sema_ensure_fn_body_checked_in_scope(OcSemaCtx *ctx, const OcItem *fn_item, OcType *fn_type,
                                              OcStructInfo *owner_struct, OcScope *fn_parent_scope);
+/* Resolves a top-level constant on first use (forward references, dependency order) */
+void oc_sema_resolve_const_sym(OcSemaCtx *ctx, OcSymbol *sym);
+
+/* Diagnostics, type compatibility & unsafe audit (sema_diag.c) */
+void oc_sema_error(OcSemaCtx *ctx, OcSpan span, const char *fmt, ...);
+void oc_sema_warning(OcSemaCtx *ctx, OcSpan span, const char *fmt, ...);
+void oc_sema_note(OcSemaCtx *ctx, OcSpan span, const char *fmt, ...);
+size_t oc_sema_add_unsafe_entry(OcSemaCtx *ctx, OcUnsafeKind kind, OcSpan span,
+                                OcStr enclosing_fn, OcStr detail);
+void oc_sema_record_unsafe_op(OcSemaCtx *ctx, uint32_t op_flag, OcSpan span, const char *desc);
+/* Coercion / assignability check. Returns true if `src` can be used where `dst` is expected. */
+bool oc_sema_is_assignable(const OcType *dst, const OcType *src);
+/* Reports a smart type-mismatch diagnostic with cast / unwrap / mutability hints. */
+void oc_sema_report_type_mismatch(OcSemaCtx *ctx, OcSpan span, const char *context,
+                                  const OcType *expected, const OcType *actual);
+void oc_sema_report_operator_not_defined(OcSemaCtx *ctx, OcSpan span, const char *op,
+                                         const OcType *ty);
+void oc_sema_report_unknown_struct_field(OcSemaCtx *ctx, OcSpan span,
+                                         const OcStructInfo *si, OcStr name);
+void oc_sema_report_unknown_struct_method(OcSemaCtx *ctx, OcSpan span,
+                                          const OcStructInfo *si, OcStr name);
+void oc_sema_report_unknown_enum_variant(OcSemaCtx *ctx, OcSpan span,
+                                         const OcEnumInfo *ei, OcStr name);
+void oc_sema_report_unknown_error_variant(OcSemaCtx *ctx, OcSpan span,
+                                          const OcErrorSetInfo *esi, OcStr name);
+
+/* Type resolution & nominal member population (sema_types.c) */
+OcType *oc_sema_resolve_type(OcSemaCtx *ctx, const OcTypeNode *node);
+OcType *oc_sema_resolve_type_alias_sym(OcSemaCtx *ctx, OcSymbol *sym);
 void oc_sema_check_struct_attrs(OcSemaCtx *ctx, const OcItem *item, OcStructInfo *info);
 OcType *oc_sema_resolve_fn_signature(OcSemaCtx *ctx, const OcItem *fn_item,
                                      OcStructInfo *owner_struct,
                                      OcSelfKind *out_self_kind);
+/* Struct field defaults (`name: T = value`): checked once the struct's members exist */
+void oc_sema_check_field_defaults(OcSemaCtx *ctx, const OcItem *item, OcStructInfo *info);
 void oc_sema_populate_struct_members(OcSemaCtx *ctx, const OcItem *item, OcStructInfo *info);
 void oc_sema_populate_enum_variants(OcSemaCtx *ctx, const OcItem *item, OcEnumInfo *info);
 
@@ -267,12 +379,6 @@ void oc_sema_ensure_inst_method_checked(OcSemaCtx *ctx, const OcStructInfo *si,
                                         const OcMethodInfo *m, OcSpan use_span);
 void oc_sema_record_inst_fn(OcSemaCtx *ctx, const OcItem *item, const OcStructInfo *owner_struct,
                             const OcSourceFile *source, OcScope *mod_scope, OcStr mod_prefix);
-void oc_sema_warning(OcSemaCtx *ctx, OcSpan span, const char *fmt, ...);
-void oc_sema_note(OcSemaCtx *ctx, OcSpan span, const char *fmt, ...);
-
-size_t oc_sema_add_unsafe_entry(OcSemaCtx *ctx, OcUnsafeKind kind, OcSpan span,
-                                OcStr enclosing_fn, OcStr detail);
-void oc_sema_record_unsafe_op(OcSemaCtx *ctx, uint32_t op_flag, OcSpan span, const char *desc);
 
 /* Generics helpers shared with interfaces.c (generics.c) */
 OcGenericInstEntry *oc_generic_cache_find(OcGenericCache *cache, const OcItem *tmpl,
@@ -338,73 +444,103 @@ bool oc_sema_check_dyn_coerce(OcSemaCtx *ctx, const OcExpr *expr, OcExprInfo *in
                               OcType *expected, const char *context);
 bool oc_sema_impl_visible(const OcSemaCtx *ctx, const OcImplInfo *impl);
 
-/* Type resolution & compatibility (sema.c) */
-OcType *oc_sema_resolve_type(OcSemaCtx *ctx, const OcTypeNode *node);
-OcSymbol *oc_sema_alloc_symbol(OcSemaCtx *ctx, OcSymbolKind kind, OcStr name, OcSpan span);
-uint32_t oc_sema_register_local(OcSemaCtx *ctx, OcSymbol *sym, OcInitState init);
-
-/* Coercion / assignability check. Returns true if `src` can be used where `dst` is expected. */
-bool oc_sema_is_assignable(const OcType *dst, const OcType *src);
-/* Reports a smart type-mismatch diagnostic with cast / unwrap / mutability hints. */
-void oc_sema_report_type_mismatch(OcSemaCtx *ctx, OcSpan span, const char *context,
-                                  const OcType *expected, const OcType *actual);
-
-/* Literal & constant helpers (sema_expr.c) */
+/* Literals, coercion & constant initializers (sema_const.c) */
 bool oc_parse_int_literal(OcStr lex, uint64_t *out_val);
 bool oc_parse_char_literal(OcStr lex, uint32_t *out_codepoint);
 OcType *oc_sema_default_type(OcSemaCtx *ctx, OcType *t);
+OcType *oc_sema_unwrap_expected_for_literal(OcType *expected);
+bool oc_sema_check_int_const_range(OcSemaCtx *ctx, OcSpan span, const OcConstVal *cv,
+                                   const OcType *target);
+bool oc_sema_check_coerce(OcSemaCtx *ctx, const OcExpr *expr, OcExprInfo *info,
+                          OcType *expected, const char *context);
+bool oc_sema_eval_const_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *expected,
+                             OcConstVal *out_val, OcType **out_type);
 /* Reports an error unless `init` (already checked) is a compile-time constant expression:
  * literals, constants, functions, enum variants, and array / struct / enum-variant literals
  * built from them, combined only with operations that cannot panic. `name` is the constant. */
 bool oc_sema_check_const_initializer(OcSemaCtx *ctx, const OcExpr *init, OcStr name);
-/* Resolves a top-level constant on first use (forward references, dependency order) */
-void oc_sema_resolve_const_sym(OcSemaCtx *ctx, OcSymbol *sym);
-bool oc_sema_eval_const_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *expected,
-                             OcConstVal *out_val, OcType **out_type);
+bool oc_sema_check_field_default_const(OcSemaCtx *ctx, const OcExpr *init, OcStr name);
+
+/* Call & method dispatch (sema_call.c) */
+bool oc_sema_struct_member_visible(const OcSemaCtx *ctx, const OcStructInfo *si, bool is_pub);
+OcExprInfo oc_sema_check_call_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *expected);
 
 /* Expression checking (sema_expr.c) */
+OcExprInfo oc_sema_make_expr_info(OcType *type);
+void oc_sema_record_expr_result(OcSemaCtx *ctx, const OcExpr *expr, const OcExprInfo *info);
+OcExprInfo oc_sema_check_expr_impl(OcSemaCtx *ctx, const OcExpr *expr, OcType *expected,
+                                   bool check_init);
 OcExprInfo oc_sema_check_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *expected);
 OcExprInfo oc_sema_check_expr_place(OcSemaCtx *ctx, const OcExpr *expr);
 OcExprInfo oc_sema_check_expr_rvalue(OcSemaCtx *ctx, const OcExpr *expr, OcType *expected);
-bool oc_sema_check_coerce(OcSemaCtx *ctx, const OcExpr *expr, OcExprInfo *info,
-                          OcType *expected, const char *context);
+/* `assert` / `@panic` message: a constant string, recorded for lowering */
+bool oc_sema_check_panic_message(OcSemaCtx *ctx, const OcExpr *msg);
 
-/* Ownership & move helpers (sema_stmt.c) */
-bool oc_sema_check_move_while_borrowed(OcSemaCtx *ctx, const OcSymbol *root,
-                                       bool has_field, OcStr field, OcSpan span);
-bool oc_sema_check_self_no_moved_fields(OcSemaCtx *ctx, OcSpan span);
-void oc_sema_consume_value(OcSemaCtx *ctx, const OcExpr *expr, const OcExprInfo *info);
-void oc_sema_check_try_exit_ownership(OcSemaCtx *ctx, OcSpan span);
-void oc_sema_check_scope_exit(OcSemaCtx *ctx, uint32_t min_depth, OcSpan span);
-void oc_flow_merge_moves_into(OcFlowState *dst, const OcFlowState *a, const OcFlowState *b);
-
-/* Flow, narrowing, aliasing & escape helpers (sema_stmt.c) */
+/* Flow, borrows, ownership, aliasing & escape analysis (sema_borrow.c) */
 void oc_flow_init(OcFlowState *f);
 void oc_flow_free(OcFlowState *f);
 void oc_flow_ensure(OcFlowState *f, size_t count);
+void oc_flow_ensure_self_fields(OcFlowState *f, size_t count);
 void oc_flow_copy(OcFlowState *dst, const OcFlowState *src);
 void oc_flow_merge(OcSemaCtx *ctx, OcFlowState *dst, const OcFlowState *a, const OcFlowState *b);
+void oc_flow_merge_moves_into(OcFlowState *dst, const OcFlowState *a, const OcFlowState *b);
 void oc_flow_release_scope_borrows(OcSemaCtx *ctx, uint32_t min_depth);
+void oc_flow_set_origin(OcSemaCtx *ctx, uint32_t id, OcRefOrigin o, OcSpan span);
 
 OcRefOrigin oc_origin_none(void);
 OcRefOrigin oc_origin_merge(OcSemaCtx *ctx, OcRefOrigin a, OcRefOrigin b);
-/* Borrow tracking through values (sema_stmt.c) */
 bool oc_type_has_mut_ref(const OcType *t);
 const OcLoan *oc_loans_merge(OcSemaCtx *ctx, const OcLoan *a, const OcLoan *b);
 const OcLoan *oc_loans_add(OcSemaCtx *ctx, const OcLoan *list, const OcSymbol *root, bool is_mut,
                            bool is_storage, bool has_field, OcStr field, OcSpan span);
 /* All loans carried by a value of type `ty` with origin `o` (its direct root becomes a loan) */
 const OcLoan *oc_value_loans(OcSemaCtx *ctx, OcRefOrigin o, const OcType *ty, OcSpan span);
+const OcSymbol *oc_sema_loan_root(const OcSemaCtx *ctx, const OcLoan *l);
+void oc_sema_record_local_borrow(OcSemaCtx *ctx, uint32_t holder_id, const OcType *ty,
+                                 OcRefOrigin origin, OcSpan span);
+
 bool oc_sema_check_borrow(OcSemaCtx *ctx, const OcSymbol *root, bool has_field, OcStr field,
                           bool is_mut, OcSpan span);
+bool oc_sema_check_direct_mutation_while_borrowed(OcSemaCtx *ctx, const OcSymbol *root,
+                                                  bool has_field, OcStr field, OcSpan span);
+bool oc_sema_check_move_while_borrowed(OcSemaCtx *ctx, const OcSymbol *root,
+                                       bool has_field, OcStr field, OcSpan span);
+bool oc_sema_check_self_no_moved_fields(OcSemaCtx *ctx, OcSpan span);
+void oc_sema_consume_value(OcSemaCtx *ctx, const OcExpr *expr, const OcExprInfo *info);
+void oc_sema_check_scope_exit_ownership(OcSemaCtx *ctx, uint32_t min_depth, OcExitKind exit_kind,
+                                        OcSpan exit_span, bool is_err_return,
+                                        bool is_ambig_err_return);
+void oc_sema_check_try_exit_ownership(OcSemaCtx *ctx, OcSpan span);
+void oc_sema_check_scope_exit(OcSemaCtx *ctx, uint32_t min_depth, OcSpan span);
+void oc_sema_check_loop_backedge_ownership(OcSemaCtx *ctx, const OcFlowState *entry_flow,
+                                           const OcFlowState *body_end_flow,
+                                           const OcLoopTrack *track, uint32_t loop_depth,
+                                           OcSpan loop_span);
 void oc_sema_check_escape_return(OcSemaCtx *ctx, OcRefOrigin origin, OcSpan span);
 void oc_sema_check_escape_assign(OcSemaCtx *ctx, uint32_t target_depth, const OcSymbol *target_sym,
                                  bool target_through_deref, OcRefOrigin rhs_origin, OcSpan span);
+void oc_sema_check_call_arg_aliasing(OcSemaCtx *ctx, const OcCallArgBorrow *borrows, size_t count);
+void oc_sema_call_borrow_push(OcSemaCtx *ctx, OcCallBorrowList *list, OcCallArgBorrow b);
+void oc_sema_record_arg_borrow_if_any(OcSemaCtx *ctx, const OcExprInfo *arg_info, const OcType *param_ty,
+                                      OcSpan arg_span, OcCallBorrowList *borrows,
+                                      const OcLoan **result_loans);
 
+/* Flow-sensitive smart narrowing (sema_narrow.c) */
+void oc_narrow_state_init(OcNarrowState *s);
+void oc_narrow_state_free(OcNarrowState *s);
+void oc_narrow_state_ensure(OcNarrowState *s, size_t count);
+void oc_narrow_state_copy(OcNarrowState *dst, const OcNarrowState *src);
+void oc_narrow_state_merge(OcNarrowState *dst, const OcNarrowState *a, const OcNarrowState *b);
 void oc_narrow_list_free(OcNarrowList *list);
 void oc_sema_apply_narrowing(OcSemaCtx *ctx, const OcNarrowList *facts);
+void oc_sema_apply_safety_null_facts(OcSemaCtx *ctx, const OcNarrowList *facts);
+void oc_sema_extract_null_facts(const OcSemaResult *res, const OcExpr *cond,
+                                OcNarrowList *out_true, OcNarrowList *out_false);
 OcExprInfo oc_sema_check_cond_with_narrowing(OcSemaCtx *ctx, const OcExpr *cond,
                                              OcNarrowList *out_true, OcNarrowList *out_false);
+
+/* Post-typecheck safety pass: definite init, moves, borrows & escape (sema_safety.c) */
+void oc_sema_check_fn_safety(OcSemaCtx *ctx, const OcItem *fn_item);
 
 /* Statement & function body checking (sema_stmt.c) */
 void oc_sema_check_stmt(OcSemaCtx *ctx, const OcStmt *stmt);
@@ -416,11 +552,6 @@ void oc_yield_free(OcYield *y);
 void oc_sema_check_block_stmts(OcSemaCtx *ctx, const OcStmt *block, OcYield *y);
 /* Settles the type of the collected values and converts each one to it */
 OcExprInfo oc_yield_finalize(OcSemaCtx *ctx, OcYield *y);
-/* `assert` / `@panic` message: a constant string, recorded for lowering */
-bool oc_sema_check_panic_message(OcSemaCtx *ctx, const OcExpr *msg);
-bool oc_sema_check_field_default_const(OcSemaCtx *ctx, const OcExpr *init, OcStr name);
-/* Struct field defaults (`name: T = value`): checked once the struct's members exist */
-void oc_sema_check_field_defaults(OcSemaCtx *ctx, const OcItem *item, OcStructInfo *info);
 void oc_sema_check_block(OcSemaCtx *ctx, const OcStmt *block, OcScopeKind scope_kind);
 void oc_sema_check_fn_body(OcSemaCtx *ctx, const OcItem *fn_item, OcType *fn_type,
                            OcStructInfo *owner_struct);
