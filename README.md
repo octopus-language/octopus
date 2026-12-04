@@ -1,4 +1,4 @@
-# Octopus
+# [Octopus](https://octopus-lang.org)
 
 Octopus is a low-level systems programming language built to be easy to pick up and work with, compiling directly to native executables (`.exe` / `ELF`).
 
@@ -9,11 +9,11 @@ The language and compiler are designed around the attributes of an actual octopu
 **Defensive** | Safe defaults for low-level systems code without hiding the machine.\
 **Capable** | Multipurpose with systems programming at the forefront.
 
-### Contributing
----
+## Contributing
+
 Contributions are welcomed and encouraged.
 
-### Documentation
----
+## Documentation
+
 Extensive, ever evolving documentation can be found in the [docs](https://octopus-lang.org/docs/introduction)
 page on our website.
