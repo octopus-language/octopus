@@ -68,3 +68,29 @@ pub fn println_bool(b: bool) {
     print_bool(b)
     putc('\n')
 }
+
+pub error IoError {
+    WriteFailed,
+    OutOfMemory,
+}
+
+// A byte sink. `write` consumes a prefix of `bytes` and returns how many bytes it took.
+pub interface Writer {
+    fn write(mut self, bytes: []u8) -> usize ! IoError
+}
+
+// Writes to the process's standard output.
+pub struct Stdout {
+    pub fn new() -> Stdout {
+        return Stdout {}
+    }
+}
+
+impl Writer for Stdout {
+    fn write(mut self, bytes: []u8) -> usize ! IoError {
+        for b in bytes {
+            putc(b)
+        }
+        return bytes.len
+    }
+}

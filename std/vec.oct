@@ -1,5 +1,7 @@
 // Standard growable dynamic containers for Octopus.
 
+import std.io as io
+
 extern "C" fn malloc(size: usize) -> ?[*]mut u8
 extern "C" fn realloc(ptr: ?[*]mut u8, size: usize) -> ?[*]mut u8
 extern "C" fn free(ptr: ?[*]mut u8)
@@ -159,6 +161,11 @@ pub struct Vec[T] {
         return []
     }
 
+    // An iterator over pointers to the elements: `for p in v.iter() { ... p.* ... }`
+    pub fn iter(self) -> SliceIter[T] {
+        return SliceIter[T].new(self.as_slice())
+    }
+
     pub fn as_mut_slice(mut self) -> []mut T {
         if let ptr = self.data {
             unsafe {
@@ -202,6 +209,27 @@ pub struct Vec[T] {
 
 pub type VecI64 = Vec[i64]
 
+// Walks a slice front to back, yielding a pointer to each element.
+pub struct SliceIter[T] {
+    items: []T,
+    pos: usize,
+
+    pub fn new(items: []T) -> SliceIter[T] {
+        return SliceIter[T] { items: items, pos: 0 }
+    }
+}
+
+impl[T] Iterator[*T] for SliceIter[T] {
+    fn next(mut self) -> ?*T {
+        if self.pos >= self.items.len {
+            return null
+        }
+        let p: *T = &self.items[self.pos]
+        self.pos += 1
+        return p
+    }
+}
+
 pub struct ByteBuf {
     buf: Vec[u8],
 
@@ -222,19 +250,26 @@ pub struct ByteBuf {
     }
 
     pub fn push_str(mut self, s: str) -> bool {
-        if s.len == 0 {
+        return self.push_bytes(s as []u8)
+    }
+
+    pub fn push_bytes(mut self, bytes: []u8) -> bool {
+        if bytes.len == 0 {
             return true
         }
-        if not self.buf.reserve(self.buf.len + s.len) {
+        if bytes.len > MAX_USIZE - self.buf.len {
+            return false
+        }
+        if not self.buf.reserve(self.buf.len + bytes.len) {
             return false
         }
         if let ptr = self.buf.data {
-            for i in 0..s.len {
+            for i in 0..bytes.len {
                 unsafe {
-                    ptr[self.buf.len + i] = s[i]
+                    ptr[self.buf.len + i] = bytes[i]
                 }
             }
-            self.buf.len += s.len
+            self.buf.len += bytes.len
             return true
         }
         return false
@@ -264,5 +299,14 @@ pub struct ByteBuf {
 
     pub fn deinit(take self) {
         self.buf.deinit()
+    }
+}
+
+impl io.Writer for ByteBuf {
+    fn write(mut self, bytes: []u8) -> usize ! io.IoError {
+        if not self.push_bytes(bytes) {
+            return io.IoError.OutOfMemory
+        }
+        return bytes.len
     }
 }

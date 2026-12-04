@@ -1,76 +1,78 @@
-// Standard formatting helpers writing into `std.vec.ByteBuf`.
+// Standard formatting helpers. Each writes text to any `std.io.Writer` (such as a
+// `std.vec.ByteBuf` or `std.io.Stdout`) and returns false if the writer fails.
 
-import std.vec as vec
+import std.io as io
 
-pub fn write_str(buf: *mut vec.ByteBuf, s: str) -> bool {
-    return buf.push_str(s)
-}
-
-pub fn write_byte(buf: *mut vec.ByteBuf, b: u8) -> bool {
-    return buf.push(b)
-}
-
-pub fn write_u64(buf: *mut vec.ByteBuf, n: u64) -> bool {
-    if n == 0 {
-        return buf.push('0')
+// Writes all of `bytes`, retrying on short writes.
+pub fn write_bytes(w: *mut dyn io.Writer, bytes: []u8) -> bool {
+    var rest: []u8 = bytes
+    while rest.len > 0 {
+        let n = w.write(rest) catch |_| { return false }
+        if n == 0 or n > rest.len {
+            return false
+        }
+        rest = rest[n..]
     }
+    return true
+}
+
+pub fn write_str(w: *mut dyn io.Writer, s: str) -> bool {
+    return write_bytes(w, s as []u8)
+}
+
+pub fn write_byte(w: *mut dyn io.Writer, b: u8) -> bool {
+    let one: [1]u8 = [b]
+    return write_bytes(w, one[..])
+}
+
+pub fn write_u64(w: *mut dyn io.Writer, n: u64) -> bool {
     var digits: [24]u8 = [0; 24]
     var count: usize = 0
     var cur: u64 = n
-    while cur > 0 {
+    while cur > 0 or count == 0 {
         let d: u64 = cur % 10
         digits[count] = (48 + d) as u8
         count += 1
         cur = cur / 10
     }
-    var i: usize = count
-    while i > 0 {
-        i -= 1
-        if not buf.push(digits[i]) {
-            return false
-        }
+    var out: [24]u8 = [0; 24]
+    for i in 0..count {
+        out[i] = digits[count - 1 - i]
     }
-    return true
+    return write_bytes(w, out[0..count])
 }
 
-pub fn write_i64(buf: *mut vec.ByteBuf, n: i64) -> bool {
+pub fn write_i64(w: *mut dyn io.Writer, n: i64) -> bool {
     if n < 0 {
-        if not buf.push('-') {
+        if not write_byte(w, '-') {
             return false
         }
         let mag: u64 = (0 as u64) -% (n as u64)
-        return write_u64(buf, mag)
+        return write_u64(w, mag)
     }
-    return write_u64(buf, n as u64)
+    return write_u64(w, n as u64)
 }
 
-pub fn write_hex(buf: *mut vec.ByteBuf, n: u64) -> bool {
-    if not buf.push_str("0x") {
-        return false
-    }
-    if n == 0 {
-        return buf.push('0')
-    }
+pub fn write_hex(w: *mut dyn io.Writer, n: u64) -> bool {
     let hex_chars: str = "0123456789abcdef"
     var digits: [16]u8 = [0; 16]
     var count: usize = 0
     var cur: u64 = n
-    while cur > 0 {
+    while cur > 0 or count == 0 {
         let nibble: usize = (cur & 15) as usize
         digits[count] = hex_chars[nibble]
         count += 1
         cur = cur >> 4
     }
-    var i: usize = count
-    while i > 0 {
-        i -= 1
-        if not buf.push(digits[i]) {
-            return false
-        }
+    var out: [18]u8 = [0; 18]
+    out[0] = '0'
+    out[1] = 'x'
+    for i in 0..count {
+        out[2 + i] = digits[count - 1 - i]
     }
-    return true
+    return write_bytes(w, out[0..count + 2])
 }
 
-pub fn write_bool(buf: *mut vec.ByteBuf, b: bool) -> bool {
-    return buf.push_str(if b { "true" } else { "false" })
+pub fn write_bool(w: *mut dyn io.Writer, b: bool) -> bool {
+    return write_str(w, if b { "true" } else { "false" })
 }

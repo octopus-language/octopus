@@ -91,6 +91,8 @@ static bool has_mut_ref_depth(const OcType *t, uint32_t depth) {
         case OC_TY_MANY_PTR:
         case OC_TY_SLICE:
             return t->as.ptr.is_mut || has_mut_ref_depth(t->as.ptr.elem, depth + 1u);
+        case OC_TY_DYN_PTR:
+            return t->as.ptr.is_mut;
         case OC_TY_ARRAY:
             return has_mut_ref_depth(t->as.array.elem, depth + 1u);
         case OC_TY_OPTIONAL:
@@ -948,7 +950,7 @@ static void record_local_borrow(OcSemaCtx *ctx, uint32_t holder_id, const OcType
     if (!origin.is_local || origin.local == NULL || origin.local->local_id == UINT32_MAX) {
         return;
     }
-    bool is_ref = (ty->kind == OC_TY_PTR || ty->kind == OC_TY_SLICE);
+    bool is_ref = (ty->kind == OC_TY_PTR || ty->kind == OC_TY_SLICE || ty->kind == OC_TY_DYN_PTR);
     if (!is_ref) return;
 
     ctx->flow.vars[holder_id].holds_borrow = true;
@@ -971,7 +973,8 @@ static bool root_outlives_function(const OcSymbol *root) {
     }
     return root->is_param && root->type != NULL &&
            (root->type->kind == OC_TY_PTR || root->type->kind == OC_TY_SLICE ||
-            root->type->kind == OC_TY_MANY_PTR || root->type->kind == OC_TY_STR);
+            root->type->kind == OC_TY_MANY_PTR || root->type->kind == OC_TY_STR ||
+            root->type->kind == OC_TY_DYN_PTR);
 }
 
 static void report_temp_escape(OcSemaCtx *ctx, OcRefOrigin origin, OcSpan span, const char *how) {
@@ -1635,7 +1638,8 @@ static void check_binding_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
             /* Copying an existing local *mut / []mut variable creates an overlapping mutable alias */
             const OcExpr *init_unw = unwrap_group_expr(stmt->as.binding.init);
             bool init_is_ref_var = (init_unw != NULL && init_unw->kind == OC_EXPR_IDENT);
-            bool final_is_mut_ref = (final_ty->kind == OC_TY_PTR || final_ty->kind == OC_TY_SLICE) &&
+            bool final_is_mut_ref = (final_ty->kind == OC_TY_PTR || final_ty->kind == OC_TY_SLICE ||
+                                     final_ty->kind == OC_TY_DYN_PTR) &&
                                     final_ty->as.ptr.is_mut;
             if (init_is_ref_var && final_is_mut_ref && init_info.origin.is_local) {
                 oc_sema_check_borrow(ctx, init_info.origin.local, init_info.origin.has_field,
@@ -2122,6 +2126,64 @@ static void check_while_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
     oc_narrow_list_free(&f_facts);
 }
 
+/* `for x in it` where `it` (or `*mut` to it) implements `Iterator[T]`: the loop calls
+ * `it.next()` until it returns null. Returns false if the type is not an iterator. */
+static bool check_for_iterator(OcSemaCtx *ctx, const OcStmt *stmt, const OcExprInfo *iter_info,
+                               OcType **out_elem) {
+    const OcExpr *iterable = stmt->as.for_stmt.iterable;
+    OcType *it_ty = iter_info->type;
+    bool through_ptr = false;
+    if (it_ty->kind == OC_TY_PTR) {
+        through_ptr = true;
+        it_ty = it_ty->as.ptr.elem;
+    }
+    if (ctx->res->iface_iterator_item == NULL) return false;
+    OcImplInfo *impl = oc_sema_find_impl_of(ctx, it_ty, ctx->res->iface_iterator_item);
+    if (impl == NULL || impl->bad || !impl->members_ready || impl->method_count != 1u) return false;
+    const OcMethodInfo *m = &impl->methods[0];
+    if (m->fn_type == NULL || m->fn_type->kind != OC_TY_FN) return false;
+    OcType *ret = m->fn_type->as.fn_type.ret_type;
+    if (ret->kind != OC_TY_OPTIONAL) return false;
+    *out_elem = ret->as.optional.inner;
+
+    if (through_ptr) {
+        if (!iter_info->type->as.ptr.is_mut) {
+            oc_sema_error(ctx, iterable->span,
+                          "cannot iterate through immutable pointer '%s'; 'next' needs '*mut %s'",
+                          oc_type_to_cstr(&ctx->res->arena, iter_info->type),
+                          oc_type_to_cstr(&ctx->res->arena, it_ty));
+        }
+    } else if (iter_info->is_lvalue) {
+        if (!iter_info->is_mut_lvalue) {
+            oc_sema_error(ctx, iterable->span, "cannot iterate over immutable iterator of type '%s'",
+                          oc_type_to_cstr(&ctx->res->arena, it_ty));
+            if (iter_info->lvalue_root != NULL && !iter_info->lvalue_root->is_param) {
+                oc_sema_note(ctx, iter_info->lvalue_root->span,
+                             "help: declare '" OC_STR_FMT "' as mutable with 'var " OC_STR_FMT " ...'",
+                             OC_STR_ARG(iter_info->lvalue_root->name), OC_STR_ARG(iter_info->lvalue_root->name));
+            }
+        } else if (iter_info->lvalue_root != NULL && iter_info->lvalue_root->local_id != UINT32_MAX &&
+                   !iter_info->lvalue_through_deref) {
+            oc_sema_check_borrow(ctx, iter_info->lvalue_root, iter_info->has_lvalue_field,
+                                 iter_info->lvalue_field, true, iterable->span);
+        }
+    } else if (oc_type_is_owning(it_ty)) {
+        oc_sema_error(ctx, iterable->span,
+                      "cannot iterate over a temporary owning iterator of type '%s'; bind it to a 'var' first",
+                      oc_type_to_cstr(&ctx->res->arena, it_ty));
+    }
+
+    oc_sema_use_impl_method(ctx, impl, m, iterable->span);
+    OcForIter *fi = OC_ARENA_NEW(&ctx->res->arena, OcForIter);
+    OC_ASSERT(fi != NULL);
+    memset(fi, 0, sizeof(*fi));
+    oc_sema_fill_method_call(ctx, &fi->next, impl, m);
+    fi->iter_type = iter_info->type;
+    fi->item_type = ret;
+    oc_ptrmap_put(&ctx->res->for_iters, &ctx->res->arena, stmt, fi);
+    return true;
+}
+
 static void check_for_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
     OcTypeTable *tt = &ctx->res->types;
     OcExprInfo iter_info = oc_sema_check_expr_place(ctx, stmt->as.for_stmt.iterable);
@@ -2136,9 +2198,10 @@ static void check_for_stmt(OcSemaCtx *ctx, const OcStmt *stmt) {
             elem_ty = iter_info.type->as.array.elem;
         } else if (iter_info.type->kind == OC_TY_STR) {
             elem_ty = tt->ty_u8;
-        } else {
+        } else if (!check_for_iterator(ctx, stmt, &iter_info, &elem_ty)) {
             oc_sema_error(ctx, stmt->as.for_stmt.iterable->span,
-                          "cannot iterate over type '%s'; expected range, slice, array, or 'str'",
+                          "cannot iterate over type '%s'; expected range, slice, array, 'str', "
+                          "or a type that implements 'Iterator'",
                           oc_type_to_cstr(&ctx->res->arena, iter_info.type));
         }
     }
@@ -3051,8 +3114,9 @@ void oc_sema_check_fn_body(OcSemaCtx *ctx, const OcItem *fn_item, OcType *fn_typ
     for (size_t i = 0; i < fn_item->as.fn_decl.param_count; i++) {
         const OcParam *p = &fn_item->as.fn_decl.params[i];
         if (p->is_self) {
-            if (owner_struct != NULL) {
-                OcType *self_ty = owner_struct->self_type;
+            const OcImplInfo *impl = (const OcImplInfo *)oc_ptrmap_get(&ctx->res->impl_fn_owner, fn_item);
+            if (owner_struct != NULL || impl != NULL) {
+                OcType *self_ty = impl != NULL ? impl->target : owner_struct->self_type;
                 if (self_ty == NULL) {
                     OcSymbol *struct_sym = oc_scope_lookup(ctx->cur_module_scope, owner_struct->name);
                     self_ty = struct_sym != NULL ? struct_sym->type : ctx->res->types.ty_error;
@@ -3065,7 +3129,7 @@ void oc_sema_check_fn_body(OcSemaCtx *ctx, const OcItem *fn_item, OcType *fn_typ
                 ss->self_kind = p->self_kind;
                 oc_scope_insert(ctx->scope, ss);
                 oc_sema_register_local(ctx, ss, OC_INIT_INIT);
-                if (p->self_kind == OC_SELF_TAKE && owner_struct->field_count > 0u) {
+                if (p->self_kind == OC_SELF_TAKE && owner_struct != NULL && owner_struct->field_count > 0u) {
                     oc_flow_ensure_self_fields(&ctx->flow, owner_struct->field_count);
                 }
                 ctx->current_self_sym = ss;

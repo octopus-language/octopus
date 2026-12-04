@@ -198,6 +198,13 @@ typedef struct {
     size_t block_cap;
 } OcIrFn;
 
+/* A dynamic-dispatch table: a code label followed by one 8-byte `jmp` thunk per method */
+typedef struct {
+    OcStr label;
+    const OcStr *entries;
+    size_t entry_count;
+} OcIrVtable;
+
 typedef struct {
     OcArena arena;
     const OcSourceFile *source;
@@ -206,6 +213,9 @@ typedef struct {
     OcIrFn **fns;
     size_t fn_count;
     size_t fn_cap;
+
+    OcIrVtable *vtables;
+    size_t vtable_count;
 } OcIrModule;
 
 /* Module & function lifecycle */

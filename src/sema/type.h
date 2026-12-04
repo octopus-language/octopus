@@ -50,7 +50,10 @@ typedef enum {
     OC_TY_STRUCT,
     OC_TY_ENUM,
     OC_TY_ERROR_SET,
-    OC_TY_MODULE
+    OC_TY_MODULE,
+
+    OC_TY_INTERFACE,   /* An interface: only valid as a bound or behind `*dyn` */
+    OC_TY_DYN_PTR      /* `*dyn I` / `*mut dyn I`: data pointer + vtable pointer (as.ptr) */
 } OcSemaTypeKind;
 
 typedef enum {
@@ -146,6 +149,29 @@ typedef struct {
     size_t variant_count;
 } OcErrorSetInfo;
 
+typedef struct OcInterfaceInfo {
+    OcStr name;             /* Display name, e.g. "Iterator[i64]" */
+    OcStr base_name;        /* Uninstantiated name, e.g. "Iterator" */
+    OcStr mangled_name;     /* Assembly-safe name, e.g. "Iterator__i64" */
+    OcStr module_prefix;
+    OcSpan span;
+    const OcItem *item;           /* Declaration (a clone for generic instances) */
+    const OcItem *template_item;  /* The declaration as written (same as `item` if not generic) */
+    OcType *self_type;            /* The OC_TY_INTERFACE type */
+    const OcSourceFile *def_source;
+    struct OcScope *def_module_scope;
+    struct OcScope *type_scope;   /* Scope with the generic parameters bound */
+    const struct OcGenericArgVal *generic_args;
+    size_t generic_arg_count;
+    bool is_pub;
+    /* Method signatures as seen through `*dyn` (resolved on first use; vtable order) */
+    OcMethodInfo *dyn_methods;
+    size_t dyn_method_count;
+    bool dyn_ready;
+    bool dyn_checked;
+    bool object_safe;
+} OcInterfaceInfo;
+
 struct OcType {
     OcSemaTypeKind kind;
     union {
@@ -176,6 +202,7 @@ struct OcType {
         OcStructInfo *struct_info;
         OcEnumInfo *enum_info;
         OcErrorSetInfo *error_set_info;
+        OcInterfaceInfo *iface_info;
         OcStr module_name;
     } as;
 };
@@ -221,11 +248,13 @@ OcType *oc_type_optional(OcTypeTable *tt, OcType *inner);
 OcType *oc_type_error_union(OcTypeTable *tt, OcType *ok_type, OcType *err_type);
 OcType *oc_type_fn(OcTypeTable *tt, OcType *const *params, size_t param_count, OcType *ret_type);
 OcType *oc_type_range(OcTypeTable *tt, OcType *elem, bool inclusive);
+OcType *oc_type_dyn_ptr(OcTypeTable *tt, OcType *iface, bool is_mut);
 
 OcType *oc_type_new_struct(OcTypeTable *tt, OcStructInfo *info);
 OcType *oc_type_new_enum(OcTypeTable *tt, OcEnumInfo *info);
 OcType *oc_type_new_error_set(OcTypeTable *tt, OcErrorSetInfo *info);
 OcType *oc_type_new_module(OcTypeTable *tt, OcStr name);
+OcType *oc_type_new_interface(OcTypeTable *tt, OcInterfaceInfo *info);
 
 bool oc_type_eq(const OcType *a, const OcType *b);
 bool oc_type_is_error(const OcType *t);

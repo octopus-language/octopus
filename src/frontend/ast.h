@@ -31,7 +31,7 @@ typedef struct {
 /* --- Generics --- */
 
 typedef enum {
-    OC_GPARAM_TYPE = 0,  /* T  or  T: Constraint */
+    OC_GPARAM_TYPE = 0,  /* T  or  T: Bound + Bound */
     OC_GPARAM_CONST      /* N: usize  or  const N: usize */
 } OcGenericParamKind;
 
@@ -39,8 +39,8 @@ typedef struct {
     OcGenericParamKind kind;
     OcIdent name;
     OcTypeNode *value_type;  /* Non-NULL for OC_GPARAM_CONST */
-    OcIdent constraint;      /* Optional constraint name for OC_GPARAM_TYPE */
-    bool has_constraint;
+    OcTypeNode **bounds;     /* Interface bounds of an OC_GPARAM_TYPE (`T: Ord + Hash`) */
+    size_t bound_count;
     OcSpan span;
 } OcGenericParam;
 
@@ -62,7 +62,8 @@ typedef enum {
     OC_TYPE_ARRAY,       /* [N]T */
     OC_TYPE_OPTIONAL,    /* ?T */
     OC_TYPE_ERROR_UNION, /* T ! E or !T (err_type == NULL) */
-    OC_TYPE_FN           /* fn(A, B) -> R */
+    OC_TYPE_FN,          /* fn(A, B) -> R */
+    OC_TYPE_DYN          /* dyn Iface (only valid behind `*` / `*mut`) */
 } OcTypeKind;
 
 struct OcTypeNode {
@@ -99,6 +100,9 @@ struct OcTypeNode {
             size_t param_count;
             OcTypeNode *ret_type; /* NULL means void */
         } fn_type;
+        struct {
+            OcTypeNode *iface;    /* OC_TYPE_NAMED or OC_TYPE_INSTANCE naming an interface */
+        } dyn_type;
     } as;
 };
 
@@ -465,7 +469,9 @@ typedef enum {
     OC_ITEM_ENUM,
     OC_ITEM_ERROR,
     OC_ITEM_CONST,
-    OC_ITEM_TYPE_ALIAS
+    OC_ITEM_TYPE_ALIAS,
+    OC_ITEM_INTERFACE,
+    OC_ITEM_IMPL
 } OcItemKind;
 
 struct OcItem {
@@ -524,6 +530,21 @@ struct OcItem {
             OcIdent name;
             OcTypeNode *target;
         } type_alias;
+        struct {
+            OcIdent name;
+            OcGenericParam *generic_params;
+            size_t generic_param_count;
+            OcItem **methods;      /* OC_ITEM_FN signatures without bodies */
+            size_t method_count;
+        } interface_decl;
+        struct {
+            OcGenericParam *generic_params; /* `impl[T] ...` */
+            size_t generic_param_count;
+            OcTypeNode *iface;     /* Interface (OC_TYPE_NAMED / OC_TYPE_INSTANCE) */
+            OcTypeNode *target;    /* Implementing type */
+            OcItem **methods;      /* OC_ITEM_FN with bodies */
+            size_t method_count;
+        } impl_decl;
     } as;
 };
 

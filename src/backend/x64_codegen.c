@@ -2335,6 +2335,18 @@ bool oc_x64_emit_module_ex(const OcIrModule *mod, OcTargetKind target_kind,
     if (cg.used_panic) {
         emit_panic_routine(&cg);
     }
+    /* Vtables: entry `i` is the 8-byte thunk at `label + 8*i`, which jumps to the method */
+    for (size_t i = 0; i < mod->vtable_count; i++) {
+        const OcIrVtable *vt = &mod->vtables[i];
+        oc_strbuf_push_cstr(out_asm, ".balign 8\n");
+        emit_mangled_name(out_asm, vt->label);
+        oc_strbuf_push_cstr(out_asm, ":\n");
+        for (size_t k = 0; k < vt->entry_count; k++) {
+            oc_strbuf_push_cstr(out_asm, "    jmp ");
+            emit_mangled_name(out_asm, vt->entries[k]);
+            oc_strbuf_push_cstr(out_asm, "\n.balign 8\n");
+        }
+    }
     free(cg.traps);
     free(cg.debug_files);
 

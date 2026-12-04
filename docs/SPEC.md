@@ -20,8 +20,11 @@ Source files are UTF-8 encoded with the `.oct` extension.
 | Control Flow | `if`, `else`, `match`, `for`, `in`, `while`, `loop`, `break`, `continue`, `return`, `defer`, `errdefer`, `with`, `assert`, `unreachable` |
 | Values & Ops | `true`, `false`, `null`, `self`, `mut`, `as`, `try`, `catch`, `orelse`, `unsafe`, `comptime`, `sizeof`, `alignof` |
 | Logical Words | `and`, `or`, `not` |
+| Contextual | `interface`, `impl`, `dyn` |
 
-Primitive type names (`i8`..`i64`, `u8`..`u64`, `isize`, `usize`, `f32`, `f64`, `bool`, `str`, `void`, `noreturn`) are predeclared in root scope.
+`interface`, `impl` and `dyn` are keywords only where they start an interface or impl item (`interface Name`, `impl Iface for Type`) or name an interface in a pointer type (`*dyn Writer`). Elsewhere they are ordinary identifiers.
+
+Primitive type names (`i8`..`i64`, `u8`..`u64`, `isize`, `usize`, `f32`, `f64`, `bool`, `str`, `void`, `noreturn`) are predeclared in root scope, as are the built-in interfaces `Eq`, `Ord`, `Hash` and `Iterator` and the `Ordering` enum (see Interfaces).
 
 #### Literals
 **Integers** | Decimal (`1_000`), hex (`0xFF`), binary (`0b1010`), octal (`0o755`). Default type: `i32`.\
@@ -59,11 +62,12 @@ Statically and strongly typed. Local bindings infer types from initializers; fun
 | `?T` | Optional value (`T` or `null`) |
 | `T ! E` / `!T` | Error union (`T` or error set `E` / any error) |
 | `fn(A, B) -> R` | Function pointer |
+| `*dyn I` / `*mut dyn I` | Pointer to a value of any type that implements interface `I` (data pointer + vtable pointer, 16 bytes) |
 
 > [!NOTE]
 > `?*T`, `?*mut T`, `?[*]T`, and `?[*]mut T` use null-pointer optimization (8 bytes, directly matching C nullable pointers).
 
-**Implicit conversions** | A pointer to an array converts to a slice of the whole array: `*[N]T` to `[]T`, and `*mut [N]T` to `[]T` or `[]mut T`. So `&arr` and `&mut arr` can be passed where a slice is expected.
+**Implicit conversions** | A pointer to an array converts to a slice of the whole array: `*[N]T` to `[]T`, and `*mut [N]T` to `[]T` or `[]mut T`. So `&arr` and `&mut arr` can be passed where a slice is expected. A pointer to a value whose type implements interface `I` converts to a `dyn` pointer: `*T` to `*dyn I`, and `*mut T` to `*dyn I` or `*mut dyn I` (also where `?*dyn I` is expected). `*mut dyn I` converts to `*dyn I`.
 
 #### Structs, Enums & Error Sets
 ```octopus
@@ -171,7 +175,7 @@ Calling `extern` functions requires an `unsafe` block.
 > [!NOTE]
 > Bitwise ops bind tighter than comparisons (`(flags & MASK) == 0` needs no extra parentheses). Numeric conversions require explicit `as`.
 
-**Comparisons** | `==` and `!=` are defined for numbers, `bool`, `str`, pointers, optionals (including against `null`), function pointers, error sets, and enums without payloads. They are not defined for structs, arrays, slices, or enums with payloads: compare the fields or elements, or use `match`. `<`, `<=`, `>`, `>=` are defined for numbers and `str`.
+**Comparisons** | `==` and `!=` are defined for numbers, `bool`, `str`, pointers, optionals (including against `null`), function pointers, error sets, and enums without payloads. `<`, `<=`, `>`, `>=` are defined for numbers and `str`. `str` values compare by content, byte by byte (a string orders before any longer string it is a prefix of). A struct or enum gets `==` / `!=` from an `Eq` impl and `<`, `<=`, `>`, `>=` from an `Ord` impl (see Interfaces), often written as `@derive(Eq, Ord)`. Without one, comparing structs, enums with payloads, arrays or slices is an error: compare the fields or elements, or use `match`.
 
 #### Integer Arithmetic
 Integer arithmetic is exact or it stops the program; it never silently produces a different number.
@@ -206,6 +210,7 @@ let v = ptr.value // narrowed from ?*Node to *Node
 for i in 0..items.len { total += items[i] }
 for item in items { process(item) }
 for i, item in items { print_row(i, item) } // i: usize, counting from 0
+for tok in lexer { handle(tok) }             // lexer implements Iterator[Token]
 while n > 0 { n -= 1 }
 while let tok = lexer.next() { handle(tok) } // stops at the first null
 loop { if done { break } }
@@ -218,6 +223,7 @@ outer: for row in grid {
 }
 ```
 
+**Iterators** | `for x in it` also accepts a value whose type implements `Iterator[T]`. The loop calls `it.next()` before each iteration and stops at the first `null`; `x` has type `T`. `it` must be a mutable place (`var`), a `*mut` pointer to an iterator, or a temporary that doesn't own resources (`for p in v.iter()`).\
 **Labels** | A label (`name:`) goes before `for`, `while` or `loop`. `break name` and `continue name` then leave or restart that loop from inside nested loops. A label may not reuse the name of an enclosing loop's label.
 
 #### Blocks & Control Flow as Values
@@ -378,19 +384,79 @@ fn max[T](a: T, b: T) -> T {
 - **Inference**: generic arguments on function and method calls are inferred left-to-right from call arguments when omitted (e.g. `max(3, 4)`), or passed explicitly (`max[u8](3, 4)`, `v.map[i64](x)`).
 - **Identity & Reflection**: instantiations with identical canonical arguments are the same type across modules, and `@type_name(Vec[i64])` evaluates to `"Vec[i64]"`.
 - **Safety**: borrow checking, escape analysis, privacy, checked integer arithmetic, and bounds checks run unchanged on every concrete instantiation. Errors inside generic bodies attach `in instantiation of '...' requested here` notes.
+- **Bounds**: a type parameter can require interfaces: `fn sort[T: Ord](xs: []mut T)`, `struct Map[K: Hash + Eq, V]`, `fn sum[I: Iterator[i64]](it: I)`. Each use is checked where the generic is instantiated: `type 'P' does not implement interface 'Ord'`, with a note pointing at the bound. The body is still checked on each concrete type, so it can use whatever that type provides.
+
+### Interfaces
+---
+An interface names a set of methods. A type implements it with an `impl` block, and the interface can then be used as a generic bound (static dispatch) or behind a `*dyn` pointer (dynamic dispatch).
+
+```octopus
+pub interface Writer {
+    fn write(mut self, bytes: []u8) -> usize ! IoError
+}
+
+pub interface Iterator[T] {
+    fn next(mut self) -> ?T
+}
+
+impl Writer for ByteBuf {
+    fn write(mut self, bytes: []u8) -> usize ! IoError {
+        if not self.push_bytes(bytes) { return IoError.OutOfMemory }
+        return bytes.len
+    }
+}
+
+impl[T] Iterator[*T] for SliceIter[T] {
+    fn next(mut self) -> ?*T { ... }
+}
+
+fn log(w: *mut dyn Writer, msg: str) { ... }   // dynamic dispatch
+fn largest[T: Ord](xs: []T) -> T { ... }        // static dispatch through a bound
+```
+
+**Declarations** | An interface lists method signatures without bodies. A method has a receiver (`self`, `mut self` or `take self`) or none (a static function such as `fn default() -> Self`). `Self` names the implementing type. Interfaces can be generic (`Iterator[T]`) and are private to their module unless `pub`. Interface methods can't be generic or named `deinit`.\
+**Impls** | `impl Iface for Type { ... }` gives a body for every interface method, with the same signature after replacing `Self` and the interface's type arguments; missing and extra methods are errors (helper methods belong in the type itself). Generic types use generic impls: `impl[T] Iface[*T] for SliceIter[T]`. An impl is never `pub`: it is usable wherever both the interface and the type are visible.\
+**Coherence** | An impl must live in the module that declares the interface or the module that declares the type, and a type implements an interface at most once (generic impls that could overlap conflict). An impl for every type at once (`impl[T] Iface for T`) is not supported.\
+**Calls** | `x.m(...)` looks for an inherent method of the type first, then for a method of an interface the type implements; if two implemented interfaces both provide `m`, the call is ambiguous. Static functions are called on the type (`Rect.default()`, or `T.default()` inside generic code). Calls through impls are direct calls, with no runtime cost.\
+**`dyn` pointers** | `*dyn I` and `*mut dyn I` point to a value of any type implementing `I`, together with a table of that type's methods. They are made by implicit conversion (`let w: *mut dyn Writer = &mut buf`), and method calls on them go through the table. A `dyn` pointer is borrow-checked like any other pointer. `dyn I` itself is not a type; neither is a bare interface name (`fn f(w: Writer)` is an error).\
+**Object safety** | An interface can be used with `dyn` only if every method has a `self` or `mut self` receiver (no `take self`, no static functions) and `Self` appears nowhere else in the method's signature.
+
+**Built-in interfaces** | Predeclared in every module:
+
+```octopus
+pub enum Ordering { Less, Equal, Greater }
+pub interface Eq { fn eq(self, other: *Self) -> bool }
+pub interface Ord { fn cmp(self, other: *Self) -> Ordering }
+pub interface Hash { fn hash(self) -> u64 }
+pub interface Iterator[T] { fn next(mut self) -> ?T }
+```
+
+Integers, `bool` and `str` implement `Eq`, `Ord` and `Hash`; `f32` and `f64` implement `Eq`. For a struct or enum, `a == b` and `a != b` call `Eq.eq`, and `a < b`, `a <= b`, `a > b`, `a >= b` call `Ord.cmp`; both operands are borrowed, so a temporary owning value can't be compared directly. `Iterator[T]` drives `for x in it` (see Loops).
+
+**`@derive`** | `@derive(Eq, Ord, Hash)` (any subset) on a struct or enum writes the impls: `Eq` compares every field (or the variant and its payloads), `Ord` compares fields in declaration order (enums: by variant order, then payloads), and `Hash` combines the hashes of the fields. Every field or payload must implement the interface being derived.
+
+```octopus
+@derive(Eq, Ord, Hash)
+struct Version { major: u32, minor: u32 }
+
+let floor = Version { major: 1, minor: 2 }
+if latest >= floor { enable_feature() }
+```
 
 ### Grammar (EBNF)
 ---
 ```ebnf
 Program        = { Item } ;
 Item           = [ Attrs ] [ "pub" ] ( ImportDecl | FnDecl | ExternFnDecl
-                 | StructDecl | EnumDecl | ErrorDecl | ConstDecl | TypeAlias ) ;
+                 | StructDecl | EnumDecl | ErrorDecl | ConstDecl | TypeAlias
+                 | InterfaceDecl ) | ImplDecl ;
 
 ImportDecl     = "import" Ident { "." Ident } [ "as" Ident ] Term ;
 FnDecl         = "fn" Ident [ GenericParams ] "(" [ ParamList ] ")" [ "->" Type ] Block ;
 ExternFnDecl   = "extern" [ StringLit ] "fn" Ident "(" [ ParamList ] ")" [ "->" Type ] Term ;
 GenericParams  = "[" GenericParam { "," GenericParam } [ "," ] "]" ;
-GenericParam   = [ "const" ] Ident ":" Type | Ident [ ":" Ident ] ;
+GenericParam   = [ "const" ] Ident ":" Type | Ident [ ":" Bound { "+" Bound } ] ;
+Bound          = PathType [ "[" GenericArgs "]" ] ;
 ParamList      = Param { "," Param } [ "," ] ;
 Param          = [ "mut" | "take" ] "self" | Ident ":" Type ;
 
@@ -400,8 +466,11 @@ EnumDecl       = "enum" Ident [ GenericParams ] "{" { Ident [ "(" TypeList ")" ]
 ErrorDecl      = "error" Ident "{" { Ident [ "," | Term ] } "}" ;
 ConstDecl      = "const" Ident [ ":" Type ] "=" Expr Term ;
 TypeAlias      = "type" Ident "=" Type Term ;
+InterfaceDecl  = "interface" Ident [ GenericParams ] "{" { FnSig } "}" ;
+FnSig          = "fn" Ident "(" [ ParamList ] ")" [ "->" Type ] Term ;
+ImplDecl       = "impl" [ GenericParams ] Bound "for" Type "{" { FnDecl } "}" ;
 
-Type           = "?" Type | "!" Type | "*" [ "mut" ] Type | "[*]" [ "mut" ] Type
+Type           = "?" Type | "!" Type | "*" [ "mut" ] [ "dyn" ] Type | "[*]" [ "mut" ] Type
                | "[]" [ "mut" ] Type | "[" Expr "]" Type
                | "fn" "(" [ TypeList ] ")" [ "->" Type ]
                | PathType [ "[" GenericArgs "]" ] [ "!" Type ] ;

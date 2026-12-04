@@ -13,6 +13,8 @@ Generates paired Octopus (`.oct`) and C (`.c`) programs exercising:
   `break value`, labeled `break` / `continue`, and `for i, x in xs`.
 - Move-only owning resources (`OwnTok`, `OwnPair`, `OwnBox`) moved through branches, loops,
   early returns, `defer`, `errdefer` + `try`, `with`, `if let`, `orelse`, `match`, and `mem.replace`/`swap`.
+- Interfaces: static calls through bounded generics, `*mut dyn` vtable calls, `@derive(Eq, Ord)`
+  driving `==` / `<` and `std.sort.sort`, and an `Iterator[i64]` impl driving `for x in it`.
 
 The C reference mirrors Octopus runtime semantics: checked helpers flush stdout and exit 101
 on overflow, division by zero, MIN / -1, out-of-range shift, or out-of-bounds index.
@@ -720,6 +722,131 @@ class G:
         ]
         return po, pc
 
+    def iface_decls(self):
+        """Paired Octopus and C helpers exercising interfaces, impls, dyn dispatch and derive."""
+        r = self.r
+        xs = [r.randrange(-1000, 1001) for _ in range(r.randrange(3, 9))]
+        keys = [(r.randrange(-3, 4), r.randrange(-50, 51)) for _ in range(r.randrange(3, 8))]
+        s2_init = r.randrange(-100, 101)
+        m2_init = r.randrange(-100, 101)
+        st_a = r.randrange(-10, 11)
+        st_b = st_a + r.randrange(0, 41)
+        st_c = r.randrange(1, 6)
+        n_dyn = r.randrange(1, 4)
+
+        xs_o = ", ".join(str(x) for x in xs)
+        keys_o = ", ".join(f"Key {{ a: {a}, b: {b} }}" for a, b in keys)
+        dyn_targets = ["&mut s2", "&mut m2", "&mut m1"][:n_dyn]
+        po = [
+            "import std.sort",
+            "interface Acc {\n"
+            "    fn feed(mut self, x: i64)\n"
+            "    fn total(self) -> i64\n"
+            "}",
+            "struct SumAcc { s: i64 }",
+            "impl Acc for SumAcc {\n"
+            "    fn feed(mut self, x: i64) { self.s = self.s +% x }\n"
+            "    fn total(self) -> i64 { return self.s }\n"
+            "}",
+            "struct MixAcc { h: i64, n: i64 }",
+            "impl Acc for MixAcc {\n"
+            "    fn feed(mut self, x: i64) {\n"
+            "        self.h = (self.h *% 31) +% x\n"
+            "        self.n += 1\n"
+            "    }\n"
+            "    fn total(self) -> i64 { return self.h +% self.n }\n"
+            "}",
+            "fn acc_feed_all[A: Acc](a: *mut A, xs: []i64) {\n"
+            "    for x in xs { a.feed(x) }\n"
+            "}",
+            "fn acc_dyn(accs: []*mut dyn Acc, xs: []i64) -> i64 {\n"
+            "    for i, x in xs { accs[i % accs.len].feed(x) }\n"
+            "    var t: i64 = 0\n"
+            "    for a in accs { t = t +% a.total() }\n"
+            "    return t\n"
+            "}",
+            "@derive(Eq, Ord)\nstruct Key { a: i64, b: i64 }",
+            "struct Stepper { cur: i64, end: i64, step: i64 }",
+            "impl Iterator[i64] for Stepper {\n"
+            "    fn next(mut self) -> ?i64 {\n"
+            "        if self.cur >= self.end { return null }\n"
+            "        let v = self.cur\n"
+            "        self.cur += self.step\n"
+            "        return v\n"
+            "    }\n"
+            "}",
+            f"fn key_run() -> i64 {{\n"
+            f"    var ks: [{len(keys)}]Key = [{keys_o}]\n"
+            f"    sort.sort(ks[..])\n"
+            f"    var h: i64 = 0\n"
+            f"    var marks: i64 = 0\n"
+            f"    for i, k in ks {{\n"
+            f"        h = (h *% 1000003) +% (k.a *% 7) +% k.b\n"
+            f"        if i > 0 and ks[i - 1] < k {{ marks += 1 }}\n"
+            f"        if i > 0 and ks[i - 1] == k {{ marks += 100 }}\n"
+            f"    }}\n"
+            f"    return h +% marks\n"
+            f"}}",
+            f"fn iface_run() -> i64 {{\n"
+            f"    let xs: [{len(xs)}]i64 = [{xs_o}]\n"
+            f"    var s1 = SumAcc {{ s: 0 }}\n"
+            f"    var m1 = MixAcc {{ h: 0, n: 0 }}\n"
+            f"    acc_feed_all(&mut s1, xs[..])\n"
+            f"    var s2 = SumAcc {{ s: {s2_init} }}\n"
+            f"    var m2 = MixAcc {{ h: {m2_init}, n: 0 }}\n"
+            f"    var dt: i64 = 0\n"
+            f"    {{\n"
+            f"        let accs: [{n_dyn}]*mut dyn Acc = [{', '.join(dyn_targets)}]\n"
+            f"        dt = acc_dyn(accs[..], xs[..])\n"
+            f"    }}\n"
+            f"    var it = Stepper {{ cur: {st_a}, end: {st_b}, step: {st_c} }}\n"
+            f"    var st: i64 = 0\n"
+            f"    for v in it {{ st = (st *% 3) +% v }}\n"
+            f"    return s1.total() +% m1.total() +% s2.total() +% m2.total() +% dt +% st +% key_run()\n"
+            f"}}",
+        ]
+
+        xs_c = ", ".join(f"{x}LL" for x in xs)
+        keys_c = ", ".join(f"{{{a}LL, {b}LL}}" for a, b in keys)
+        pc = [
+            "typedef struct { int64_t a, b; } Key;\n"
+            "static int key_cmp(const void *pa, const void *pb) {\n"
+            "    const Key *x = (const Key *)pa, *y = (const Key *)pb;\n"
+            "    if (x->a != y->a) return x->a < y->a ? -1 : 1;\n"
+            "    if (x->b != y->b) return x->b < y->b ? -1 : 1;\n"
+            "    return 0;\n"
+            "}\n"
+            f"static int64_t key_run(void) {{\n"
+            f"    Key ks[{len(keys)}] = {{{keys_c}}};\n"
+            f"    qsort(ks, {len(keys)}, sizeof(Key), key_cmp);\n"
+            f"    uint64_t h = 0; int64_t marks = 0;\n"
+            f"    for (int i = 0; i < {len(keys)}; i++) {{\n"
+            f"        h = h * 1000003ULL + (uint64_t)ks[i].a * 7ULL + (uint64_t)ks[i].b;\n"
+            f"        if (i > 0 && key_cmp(&ks[i - 1], &ks[i]) < 0) marks += 1;\n"
+            f"        if (i > 0 && key_cmp(&ks[i - 1], &ks[i]) == 0) marks += 100;\n"
+            f"    }}\n"
+            f"    return (int64_t)(h + (uint64_t)marks);\n"
+            f"}}\n"
+            f"static int64_t iface_run(void) {{\n"
+            f"    const int64_t xs[{len(xs)}] = {{{xs_c}}};\n"
+            f"    uint64_t s1 = 0, s2 = (uint64_t){s2_init}LL, m1h = 0, m2h = (uint64_t){m2_init}LL;\n"
+            f"    int64_t m1n = 0, m2n = 0;\n"
+            f"    for (int i = 0; i < {len(xs)}; i++) s1 += (uint64_t)xs[i];\n"
+            f"    for (int i = 0; i < {len(xs)}; i++) {{\n"
+            f"        int t = i % {n_dyn};\n"
+            f"        if (t == 0) s2 += (uint64_t)xs[i];\n"
+            f"        else if (t == 1) {{ m2h = m2h * 31ULL + (uint64_t)xs[i]; m2n += 1; }}\n"
+            f"        else {{ m1h = m1h * 31ULL + (uint64_t)xs[i]; m1n += 1; }}\n"
+            f"    }}\n"
+            f"    uint64_t m1t = m1h + (uint64_t)m1n, m2t = m2h + (uint64_t)m2n;\n"
+            f"    uint64_t dt = s2 + ({n_dyn} > 1 ? m2t : 0) + ({n_dyn} > 2 ? m1t : 0);\n"
+            f"    uint64_t st = 0;\n"
+            f"    for (int64_t v = {st_a}; v < {st_b}; v += {st_c}) st = st * 3ULL + (uint64_t)v;\n"
+            f"    return (int64_t)(s1 + m1t + s2 + m2t + dt + st + (uint64_t)key_run());\n"
+            f"}}",
+        ]
+        return po, pc
+
     def program(self):
         T, ct, bits = self.T, self.ct, self.bits
         F, fct = self.F, self.fct
@@ -729,7 +856,8 @@ class G:
         mn = "INT64_MIN" if bits == 64 else f"INT{bits}_MIN"
         kpo, kpc = self.consts()
         opo, opc = self.own_decls()
-        po = ["import std.io", opo[0]] + kpo + opo[1:] + [
+        ipo, ipc = self.iface_decls()
+        po = ["import std.io", opo[0], ipo[0]] + kpo + opo[1:] + ipo[1:] + [
               f"struct Pt {{ x: {T}, y: {T} }}",
               f"struct FPt {{ a: {F}, b: {F} }}",
               "error E { Zero }",
@@ -775,7 +903,7 @@ class G:
               f"static uint64_t fbits({fct} x) {{ if (x != x) return {self.fnan}ULL; {self.fbit_c} b = 0; memcpy(&b, &x, sizeof(b)); return (uint64_t)b; }}",
               f"static void fshow({fct} x) {{ printf(\"%llu\\n\", (unsigned long long)fbits(x)); }}",
               f"static {ct} sumk(const {ct} *xs, size_t n) {{ {ct} t = 0; for (size_t i = 0; i < n; i++) t = ({ct})((uint64_t)t + (uint64_t)xs[i]); return t; }}"]
-        pc[3:3] = kpc + opc
+        pc[3:3] = kpc + opc + ipc
         if not self.sgn:
             pc = [l.replace("(uint64_t)(int64_t)b", "(uint64_t)b") for l in pc]
         for i in range(self.r.randrange(2, 4)):
@@ -815,6 +943,8 @@ class G:
         mc.append(f"    printf(\"%llu\\n\", (unsigned long long){exp_u8}u);")
         mo.append("    io.println_i64(own_run())")
         mc.append("    printf(\"%lld\\n\", (long long)own_run());")
+        mo.append("    io.println_i64(iface_run())")
+        mc.append("    printf(\"%lld\\n\", (long long)iface_run());")
         mo.append("    return 0\n}")
         mc.append("    return 0;\n}")
         po.append("\n".join(mo))

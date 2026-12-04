@@ -162,6 +162,7 @@ typedef struct {
     OcItem *cloned_item;
     OcType *type;
     OcSymbol *sym;
+    OcImplInfo *impl;                 /* Generic-impl instances */
 } OcGenericInstEntry;
 
 typedef struct {
@@ -216,6 +217,8 @@ typedef struct {
 
     bool had_error;
     bool comptime_consts_ready; /* Pass 2 reached constants whose value needs comptime calls */
+    bool allow_iface_type;      /* Resolving a bound / `impl` header: an interface is expected */
+    bool sig_allows_self;       /* Resolving an interface or impl method signature */
 } OcSemaCtx;
 
 /* Side-table helpers (sema.c) */
@@ -269,6 +272,70 @@ void oc_sema_note(OcSemaCtx *ctx, OcSpan span, const char *fmt, ...);
 size_t oc_sema_add_unsafe_entry(OcSemaCtx *ctx, OcUnsafeKind kind, OcSpan span,
                                 OcStr enclosing_fn, OcStr detail);
 void oc_sema_record_unsafe_op(OcSemaCtx *ctx, uint32_t op_flag, OcSpan span, const char *desc);
+
+/* Generics helpers shared with interfaces.c (generics.c) */
+OcGenericInstEntry *oc_generic_cache_find(OcGenericCache *cache, const OcItem *tmpl,
+                                          const OcStructInfo *owner_struct,
+                                          const OcGenericArgVal *args, size_t arg_count);
+OcGenericInstEntry *oc_generic_cache_insert(OcGenericCache *cache, OcArena *arena,
+                                            const OcItem *tmpl, const OcStructInfo *owner_struct,
+                                            const OcGenericArgVal *args, size_t arg_count);
+bool oc_sema_inst_stack_push(OcSemaCtx *ctx, OcSpan use_span, const char *desc);
+void oc_sema_inst_stack_pop(OcSemaCtx *ctx);
+OcScope *oc_sema_build_inst_scope(OcSemaCtx *ctx, OcScope *parent_scope,
+                                  const OcGenericParam *params, const OcGenericArgVal *vals,
+                                  size_t count);
+/* Matches type pattern `pat` (mentioning `params`) against `actual`; true when every
+ * parameter got bound. `vals` receives the bindings. */
+bool oc_sema_unify_type_pattern(OcSemaCtx *ctx, const OcTypeNode *pat, OcType *actual,
+                                const OcGenericParam *params, size_t param_count,
+                                OcScope *def_scope, OcGenericArgVal *vals);
+void oc_sema_mangle_type(const OcType *t, OcStrBuf *out);
+OcStr oc_sema_make_display_name(OcArena *arena, OcStr base, const OcGenericArgVal *args, size_t count);
+OcStr oc_sema_make_mangled_name(OcArena *arena, OcStr base, const OcGenericArgVal *args, size_t count);
+
+/* Interfaces, impls, bounds & dynamic dispatch (interfaces.c) */
+void oc_sema_prelude_text(OcStrBuf *out);
+/* Lexes and parses generated source; the result lives as long as the sema result */
+OcGenModule *oc_sema_compile_generated(OcSemaCtx *ctx, const char *virtual_path, const OcStrBuf *text);
+void oc_sema_insert_top_symbol(OcSemaCtx *ctx, OcSymbol *sym);
+void oc_sema_collect_interface(OcSemaCtx *ctx, const OcItem *item);
+void oc_sema_collect_impl(OcSemaCtx *ctx, const OcItem *item);
+/* Pass 1: `@derive(Eq, Ord, Hash)` on a struct / enum adds generated impls to the module */
+void oc_sema_collect_derives(OcSemaCtx *ctx, const OcItem *item);
+/* Pass 2: interface signatures, impl headers & members, bounds of generic items */
+void oc_sema_resolve_interfaces(OcSemaCtx *ctx);
+void oc_sema_resolve_impls(OcSemaCtx *ctx);
+/* Pass 3: impl method bodies */
+void oc_sema_check_impl_bodies(OcSemaCtx *ctx);
+/* Builds the info of a generic interface instance (called by oc_sema_instantiate_type) */
+OcType *oc_sema_new_interface_type(OcSemaCtx *ctx, const OcItem *item, const OcItem *template_item,
+                                   OcStr name, OcStr base_name, OcStr mangled_name, OcStr prefix,
+                                   bool is_pub, const OcSourceFile *def_source, OcScope *def_scope,
+                                   OcScope *type_scope, const OcGenericArgVal *args, size_t arg_count);
+/* Resolves a type node that must name an interface (bounds, impl headers, `dyn`) */
+OcInterfaceInfo *oc_sema_resolve_iface_ref(OcSemaCtx *ctx, const OcTypeNode *node);
+/* Checks object safety and resolves the methods as seen through `*dyn` */
+bool oc_sema_iface_dyn_ready(OcSemaCtx *ctx, OcInterfaceInfo *iface, OcSpan use_span);
+OcImplInfo *oc_sema_find_impl(OcSemaCtx *ctx, OcType *ty, const OcInterfaceInfo *iface);
+/* Finds the impl of any instance of the interface declared by `iface_template` */
+OcImplInfo *oc_sema_find_impl_of(OcSemaCtx *ctx, OcType *ty, const OcItem *iface_template);
+/* Finds the impl method `name` of `ty`. Reports an ambiguity (two interfaces) at `span`. */
+bool oc_sema_find_impl_method(OcSemaCtx *ctx, OcType *ty, OcStr name, OcSpan span,
+                              OcImplInfo **out_impl, const OcMethodInfo **out_method);
+/* Checks the body of an impl method on first use and queues it for lowering */
+void oc_sema_use_impl_method(OcSemaCtx *ctx, OcImplInfo *impl, const OcMethodInfo *m, OcSpan use_span);
+void oc_sema_fill_method_call(OcSemaCtx *ctx, OcMethodCall *mc, OcImplInfo *impl, const OcMethodInfo *m);
+const OcVtableInfo *oc_sema_impl_vtable(OcSemaCtx *ctx, OcImplInfo *impl, OcSpan use_span);
+/* Checks the interface bounds of `params` against `vals` (bounds resolved in `inst_scope`).
+ * Reports failures at `use_span` in the current source. */
+bool oc_sema_check_bounds(OcSemaCtx *ctx, const OcGenericParam *params, size_t count,
+                          const OcGenericArgVal *vals, OcScope *inst_scope,
+                          const OcSourceFile *def_source, OcSpan use_span);
+/* `*T` / `*mut T` (or `*dyn` weakening) to `*dyn I`: checks and records the vtable */
+bool oc_sema_check_dyn_coerce(OcSemaCtx *ctx, const OcExpr *expr, OcExprInfo *info,
+                              OcType *expected, const char *context);
+bool oc_sema_impl_visible(const OcSemaCtx *ctx, const OcImplInfo *impl);
 
 /* Type resolution & compatibility (sema.c) */
 OcType *oc_sema_resolve_type(OcSemaCtx *ctx, const OcTypeNode *node);

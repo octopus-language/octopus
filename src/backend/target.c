@@ -150,6 +150,7 @@ OcValClass oc_type_val_class(const OcType *t) {
 
         case OC_TY_SLICE:
         case OC_TY_STR:
+        case OC_TY_DYN_PTR:
             return OC_VCLASS_PAIR;
 
         case OC_TY_ERROR_UNION: {

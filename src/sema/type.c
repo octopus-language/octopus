@@ -190,6 +190,23 @@ OcType *oc_type_range(OcTypeTable *tt, OcType *elem, bool inclusive) {
     return intern_lookup_or_insert(tt, h, &probe);
 }
 
+OcType *oc_type_dyn_ptr(OcTypeTable *tt, OcType *iface, bool is_mut) {
+    OcType probe;
+    memset(&probe, 0, sizeof(probe));
+    probe.kind = OC_TY_DYN_PTR;
+    probe.as.ptr.elem = iface;
+    probe.as.ptr.is_mut = is_mut;
+    uint64_t h = hash_combine(hash_u64((uint64_t)OC_TY_DYN_PTR), hash_ptr(iface));
+    h = hash_combine(h, is_mut ? 1u : 0u);
+    return intern_lookup_or_insert(tt, h, &probe);
+}
+
+OcType *oc_type_new_interface(OcTypeTable *tt, OcInterfaceInfo *info) {
+    OcType *t = alloc_prim(tt->arena, OC_TY_INTERFACE);
+    t->as.iface_info = info;
+    return t;
+}
+
 OcType *oc_type_new_struct(OcTypeTable *tt, OcStructInfo *info) {
     OcType *t = alloc_prim(tt->arena, OC_TY_STRUCT);
     t->as.struct_info = info;
@@ -225,6 +242,7 @@ bool oc_type_eq(const OcType *a, const OcType *b) {
         case OC_TY_PTR:
         case OC_TY_MANY_PTR:
         case OC_TY_SLICE:
+        case OC_TY_DYN_PTR:
             return a->as.ptr.is_mut == b->as.ptr.is_mut &&
                    oc_type_eq(a->as.ptr.elem, b->as.ptr.elem);
         case OC_TY_ARRAY:
@@ -257,6 +275,8 @@ bool oc_type_eq(const OcType *a, const OcType *b) {
             return a->as.enum_info == b->as.enum_info;
         case OC_TY_ERROR_SET:
             return a->as.error_set_info == b->as.error_set_info;
+        case OC_TY_INTERFACE:
+            return a->as.iface_info == b->as.iface_info;
         case OC_TY_MODULE:
             return oc_str_eq(a->as.module_name, b->as.module_name);
         default:
@@ -548,6 +568,7 @@ bool oc_type_layout(OcType *t, uint64_t *out_size, uint64_t *out_align) {
         case OC_TY_NULL:
         case OC_TY_MODULE:
         case OC_TY_RANGE:
+        case OC_TY_INTERFACE:
             return false;
 
         case OC_TY_VOID:
@@ -582,6 +603,7 @@ bool oc_type_layout(OcType *t, uint64_t *out_size, uint64_t *out_align) {
 
         case OC_TY_STR:
         case OC_TY_SLICE:
+        case OC_TY_DYN_PTR:
             size = OC_TARGET_PTR_SIZE * 2u; align = OC_TARGET_PTR_ALIGN; break;
 
         case OC_TY_ARRAY: {
@@ -735,6 +757,7 @@ static bool can_hold_ref_depth(const OcType *t, uint32_t depth) {
         case OC_TY_MANY_PTR:
         case OC_TY_SLICE:
         case OC_TY_STR:
+        case OC_TY_DYN_PTR:
             return true;
         case OC_TY_ARRAY:
             return can_hold_ref_depth(t->as.array.elem, depth + 1u);
@@ -899,6 +922,13 @@ void oc_type_format(const OcType *t, OcStrBuf *out) {
         case OC_TY_MODULE:
             oc_strbuf_push_cstr(out, "module ");
             oc_strbuf_push_str(out, t->as.module_name);
+            break;
+        case OC_TY_INTERFACE:
+            oc_strbuf_push_str(out, t->as.iface_info->name);
+            break;
+        case OC_TY_DYN_PTR:
+            oc_strbuf_push_cstr(out, t->as.ptr.is_mut ? "*mut dyn " : "*dyn ");
+            oc_type_format(t->as.ptr.elem, out);
             break;
     }
 }

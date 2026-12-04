@@ -99,8 +99,9 @@ static void dump_generic_params_inline(const OcGenericParam *gp, size_t count, F
             dump_type_inline(gp[i].value_type, out);
         } else {
             fprintf(out, OC_STR_FMT, OC_STR_ARG(gp[i].name.name));
-            if (gp[i].has_constraint) {
-                fprintf(out, ": " OC_STR_FMT, OC_STR_ARG(gp[i].constraint.name));
+            for (size_t b = 0; b < gp[i].bound_count; b++) {
+                fputs(b == 0 ? ": " : " + ", out);
+                dump_type_inline(gp[i].bounds[b], out);
             }
         }
     }
@@ -188,6 +189,10 @@ static void dump_type_inline(const OcTypeNode *ty, FILE *out) {
             }
             fputs(") -> ", out);
             dump_type_inline(ty->as.fn_type.ret_type, out);
+            break;
+        case OC_TYPE_DYN:
+            fputs("dyn ", out);
+            dump_type_inline(ty->as.dyn_type.iface, out);
             break;
     }
 }
@@ -683,6 +688,30 @@ static void dump_item(const OcItem *item, FILE *out, int depth) {
             dump_type_inline(item->as.type_alias.target, out);
             fputs(")\n", out);
             break;
+
+        case OC_ITEM_INTERFACE:
+            fprintf(out, "%sInterface(" OC_STR_FMT, vis, OC_STR_ARG(item->as.interface_decl.name.name));
+            dump_generic_params_inline(item->as.interface_decl.generic_params,
+                                       item->as.interface_decl.generic_param_count, out);
+            fputs(")\n", out);
+            for (size_t i = 0; i < item->as.interface_decl.method_count; i++) {
+                dump_item(item->as.interface_decl.methods[i], out, depth + 1);
+            }
+            break;
+
+        case OC_ITEM_IMPL:
+            fputs("Impl", out);
+            dump_generic_params_inline(item->as.impl_decl.generic_params,
+                                       item->as.impl_decl.generic_param_count, out);
+            fputc('(', out);
+            dump_type_inline(item->as.impl_decl.iface, out);
+            fputs(" for ", out);
+            dump_type_inline(item->as.impl_decl.target, out);
+            fputs(")\n", out);
+            for (size_t i = 0; i < item->as.impl_decl.method_count; i++) {
+                dump_item(item->as.impl_decl.methods[i], out, depth + 1);
+            }
+            break;
     }
 }
 
@@ -734,6 +763,23 @@ static OcGenericParam *clone_generic_params(OcArena *arena, const OcGenericParam
     for (size_t i = 0; i < count; i++) {
         dst[i] = src[i];
         dst[i].value_type = clone_type(arena, src[i].value_type);
+        if (src[i].bound_count > 0) {
+            dst[i].bounds = OC_ARENA_NEW_ARRAY(arena, OcTypeNode *, src[i].bound_count);
+            OC_ASSERT(dst[i].bounds != NULL);
+            for (size_t b = 0; b < src[i].bound_count; b++) {
+                dst[i].bounds[b] = clone_type(arena, src[i].bounds[b]);
+            }
+        }
+    }
+    return dst;
+}
+
+static OcItem **clone_item_array(OcArena *arena, OcItem *const *src, size_t count) {
+    if (count == 0 || src == NULL) return NULL;
+    OcItem **dst = OC_ARENA_NEW_ARRAY(arena, OcItem *, count);
+    OC_ASSERT(dst != NULL);
+    for (size_t i = 0; i < count; i++) {
+        dst[i] = oc_ast_clone_item(arena, src[i]);
     }
     return dst;
 }
@@ -786,6 +832,9 @@ static OcTypeNode *clone_type(OcArena *arena, const OcTypeNode *ty) {
                 }
             }
             c->as.fn_type.ret_type = clone_type(arena, ty->as.fn_type.ret_type);
+            break;
+        case OC_TYPE_DYN:
+            c->as.dyn_type.iface = clone_type(arena, ty->as.dyn_type.iface);
             break;
     }
     return c;
@@ -1096,6 +1145,20 @@ OcItem *oc_ast_clone_item(OcArena *arena, const OcItem *item) {
             break;
         case OC_ITEM_TYPE_ALIAS:
             c->as.type_alias.target = clone_type(arena, item->as.type_alias.target);
+            break;
+        case OC_ITEM_INTERFACE:
+            c->as.interface_decl.generic_params = clone_generic_params(
+                arena, item->as.interface_decl.generic_params, item->as.interface_decl.generic_param_count);
+            c->as.interface_decl.methods = clone_item_array(arena, item->as.interface_decl.methods,
+                                                            item->as.interface_decl.method_count);
+            break;
+        case OC_ITEM_IMPL:
+            c->as.impl_decl.generic_params = clone_generic_params(
+                arena, item->as.impl_decl.generic_params, item->as.impl_decl.generic_param_count);
+            c->as.impl_decl.iface = clone_type(arena, item->as.impl_decl.iface);
+            c->as.impl_decl.target = clone_type(arena, item->as.impl_decl.target);
+            c->as.impl_decl.methods = clone_item_array(arena, item->as.impl_decl.methods,
+                                                       item->as.impl_decl.method_count);
             break;
     }
     return c;

@@ -509,14 +509,19 @@ static void test_generics_safety_and_diagnostics(OcTestCtx *ctx) {
         "operator '>' is not defined for struct 'Point'",
         "in instantiation of 'max_val[Point]' requested here"));
 
-    /* Reserved `: Constraint` syntax rejected cleanly in v1 */
+    /* A bound must name an interface */
     OC_EXPECT(ctx, expect_sema_error_contains(
-        "fn max_val[T: Ord](a: T, b: T) -> T {\n"
+        "fn max_val[T: Ordd](a: T, b: T) -> T {\n"
         "    if a > b { return a }\n"
         "    return b\n"
         "}\n"
         "fn main() -> i32 { return 0 }\n",
-        "unknown generic constraint 'Ord'", NULL));
+        "unknown type 'Ordd'; did you mean 'Ord'?", NULL));
+    OC_EXPECT(ctx, expect_sema_error_contains(
+        "struct Point { x: i64 }\n"
+        "fn max_val[T: Point](a: T) -> T { return a }\n"
+        "fn main() -> i32 { return 0 }\n",
+        "'Point' is not an interface", NULL));
 
     /* Generic extern fn rejected */
     OC_EXPECT(ctx, expect_sema_error_contains(

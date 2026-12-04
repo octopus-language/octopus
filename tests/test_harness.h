@@ -84,5 +84,6 @@ void oc_register_module_tests(OcTestCtx *ctx);
 void oc_register_opt_tooling_tests(OcTestCtx *ctx);
 void oc_register_generics_tests(OcTestCtx *ctx);
 void oc_register_ownership_tests(OcTestCtx *ctx);
+void oc_register_interface_tests(OcTestCtx *ctx);
 
 #endif /* OC_TEST_HARNESS_H */

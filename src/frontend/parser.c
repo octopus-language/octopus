@@ -283,10 +283,12 @@ static void synchronize_item(OcParser *p) {
 /* --- Forward Declarations --- */
 
 static OcTypeNode *parse_type(OcParser *p);
+static OcTypeNode *parse_primary_type(OcParser *p);
 static OcExpr *parse_expr_bp(OcParser *p, uint8_t min_bp, bool allow_struct_lit);
 static OcStmt *parse_block(OcParser *p);
 static OcStmt *parse_stmt(OcParser *p);
-static OcItem *parse_fn_item(OcParser *p, bool is_pub, bool is_extern, OcStr abi, OcSpan start_span);
+static OcItem *parse_fn_item(OcParser *p, bool is_pub, bool is_extern, OcStr abi, OcSpan start_span,
+                             bool sig_only);
 static OcStmt *parse_if_stmt(OcParser *p);
 static OcStmt *parse_match_stmt(OcParser *p);
 static OcStmt *parse_loop_stmt(OcParser *p, OcIdent label);
@@ -463,10 +465,18 @@ static void parse_generic_params(OcParser *p, OcGenericParam **out_params, size_
                     gp.value_type = parse_type(p);
                     if (gp.value_type != NULL) end_sp = gp.value_type->span;
                 } else {
+                    /* Interface bounds: `T: Ord`, `T: Hash + Eq`, `T: Iterator[i64]` */
                     gp.kind = OC_GPARAM_TYPE;
-                    gp.has_constraint = true;
-                    expect_ident(p, &gp.constraint);
-                    end_sp = gp.constraint.span;
+                    OcTempBuf bounds;
+                    temp_init(&bounds, sizeof(OcTypeNode *));
+                    do {
+                        OcTypeNode *bt = parse_primary_type(p);
+                        if (bt == NULL) break;
+                        temp_push(&bounds, &bt);
+                        end_sp = bt->span;
+                    } while (match_tok(p, OC_TOK_PLUS));
+                    gp.bounds = (OcTypeNode **)temp_commit(
+                        &bounds, &p->mod->arena, _Alignof(OcTypeNode *), &gp.bound_count);
                 }
             } else {
                 gp.kind = OC_GPARAM_TYPE;
@@ -613,6 +623,19 @@ static OcTypeNode *parse_primary_type(OcParser *p) {
         res->as.fn_type.params = (OcTypeNode **)temp_commit(
             &params, &p->mod->arena, _Alignof(OcTypeNode *), &res->as.fn_type.param_count);
         res->as.fn_type.ret_type = ret;
+        leave_depth(p);
+        return res;
+    }
+
+    if (t.kind == OC_TOK_IDENT && oc_str_eq_cstr(tok_text(p, t), "dyn") &&
+        peek_at(p, 1u).kind == OC_TOK_IDENT) {
+        /* `dyn Iface` (contextual keyword): an interface object, used behind a pointer */
+        advance_tok(p);
+        OcTypeNode *iface = parse_primary_type(p);
+        if (iface != NULL) {
+            res = alloc_type(p, OC_TYPE_DYN, oc_span_merge(t.span, iface->span));
+            res->as.dyn_type.iface = iface;
+        }
         leave_depth(p);
         return res;
     }
@@ -2023,7 +2046,8 @@ static void parse_attr_list(OcParser *p, OcTempBuf *attrs) {
     }
 }
 
-static OcItem *parse_fn_item(OcParser *p, bool is_pub, bool is_extern, OcStr abi, OcSpan start_span) {
+static OcItem *parse_fn_item(OcParser *p, bool is_pub, bool is_extern, OcStr abi, OcSpan start_span,
+                             bool sig_only) {
     expect_tok(p, OC_TOK_KW_FN, "'fn'");
     OcIdent name;
     expect_ident(p, &name);
@@ -2093,7 +2117,16 @@ static OcItem *parse_fn_item(OcParser *p, bool is_pub, bool is_extern, OcStr abi
     }
 
     OcStmt *body = NULL;
-    if (is_extern) {
+    if (sig_only) {
+        if (peek(p).kind == OC_TOK_LBRACE) {
+            error_at(p, peek(p).span,
+                     "interface methods cannot have a body; write the body in an 'impl' block");
+            OcStmt *ignored = parse_block(p);
+            OC_UNUSED(ignored);
+        } else {
+            expect_term(p);
+        }
+    } else if (is_extern) {
         expect_term(p);
     } else {
         body = parse_block(p);
@@ -2143,7 +2176,7 @@ static OcItem *parse_struct_item(OcParser *p, bool is_pub, bool is_extern, OcSpa
 
         bool member_pub = match_tok(p, OC_TOK_KW_PUB);
         if (peek(p).kind == OC_TOK_KW_FN) {
-            OcItem *method = parse_fn_item(p, member_pub, false, OC_STR_LIT(""), peek(p).span);
+            OcItem *method = parse_fn_item(p, member_pub, false, OC_STR_LIT(""), peek(p).span, false);
             if (method != NULL) {
                 method->doc_comments = (OcStr *)temp_commit(
                     &member_docs, &p->mod->arena, _Alignof(OcStr), &method->doc_count);
@@ -2293,6 +2326,95 @@ static OcItem *parse_error_item(OcParser *p, bool is_pub, OcSpan start_span) {
     return item;
 }
 
+/* Members of an `interface` (signatures) or `impl` (methods with bodies) block */
+static void parse_member_fns(OcParser *p, bool sig_only, OcTempBuf *methods) {
+    expect_tok(p, OC_TOK_LBRACE, "'{'");
+    skip_terminators(p);
+    while (!is_eof(p) && peek(p).kind != OC_TOK_RBRACE) {
+        size_t pos_before = p->pos;
+        OcTempBuf member_docs;
+        temp_init(&member_docs, sizeof(OcStr));
+        while (peek(p).kind == OC_TOK_DOC_COMMENT) {
+            OcStr doc = tok_text(p, advance_tok(p));
+            temp_push(&member_docs, &doc);
+            skip_newlines(p);
+        }
+        if (peek(p).kind == OC_TOK_KW_PUB) {
+            error_at(p, peek(p).span,
+                     sig_only ? "interface methods take the interface's visibility; remove 'pub'"
+                              : "impl methods take the interface's visibility; remove 'pub'");
+            advance_tok(p);
+        }
+        if (peek(p).kind == OC_TOK_KW_FN) {
+            OcItem *method = parse_fn_item(p, false, false, OC_STR_LIT(""), peek(p).span, sig_only);
+            if (method != NULL) {
+                method->doc_comments = (OcStr *)temp_commit(
+                    &member_docs, &p->mod->arena, _Alignof(OcStr), &method->doc_count);
+                temp_push(methods, &method);
+            } else {
+                temp_free(&member_docs);
+            }
+        } else {
+            temp_free(&member_docs);
+            error_expected(p, sig_only ? "method signature ('fn ...')" : "method ('fn ...')");
+            synchronize_stmt(p);
+        }
+        skip_terminators(p);
+        if (p->pos == pos_before) {
+            advance_tok(p);
+        }
+    }
+    expect_tok(p, OC_TOK_RBRACE, "'}'");
+}
+
+static OcItem *parse_interface_item(OcParser *p, bool is_pub, OcSpan start_span) {
+    advance_tok(p); /* contextual `interface` */
+    OcIdent name;
+    expect_ident(p, &name);
+    OcGenericParam *gparams = NULL;
+    size_t gparam_count = 0;
+    parse_generic_params(p, &gparams, &gparam_count);
+    OcTempBuf methods;
+    temp_init(&methods, sizeof(OcItem *));
+    parse_member_fns(p, true, &methods);
+    OcItem *item = alloc_item(p, OC_ITEM_INTERFACE, is_pub, oc_span_merge(start_span, prev_tok(p).span));
+    item->as.interface_decl.name = name;
+    item->as.interface_decl.generic_params = gparams;
+    item->as.interface_decl.generic_param_count = gparam_count;
+    item->as.interface_decl.methods = (OcItem **)temp_commit(
+        &methods, &p->mod->arena, _Alignof(OcItem *), &item->as.interface_decl.method_count);
+    return item;
+}
+
+static OcItem *parse_impl_item(OcParser *p, bool is_pub, OcSpan start_span) {
+    OcToken kw = advance_tok(p); /* contextual `impl` */
+    if (is_pub) {
+        error_at(p, kw.span, "'impl' blocks cannot be 'pub'; their methods take the interface's visibility");
+    }
+    OcGenericParam *gparams = NULL;
+    size_t gparam_count = 0;
+    parse_generic_params(p, &gparams, &gparam_count);
+    OcTypeNode *iface = parse_primary_type(p);
+    OcTypeNode *target = NULL;
+    if (peek(p).kind == OC_TOK_KW_FOR) {
+        advance_tok(p);
+        target = parse_type(p);
+    } else {
+        error_expected(p, "'for' (impl Interface for Type)");
+    }
+    OcTempBuf methods;
+    temp_init(&methods, sizeof(OcItem *));
+    parse_member_fns(p, false, &methods);
+    OcItem *item = alloc_item(p, OC_ITEM_IMPL, false, oc_span_merge(start_span, prev_tok(p).span));
+    item->as.impl_decl.generic_params = gparams;
+    item->as.impl_decl.generic_param_count = gparam_count;
+    item->as.impl_decl.iface = iface;
+    item->as.impl_decl.target = target;
+    item->as.impl_decl.methods = (OcItem **)temp_commit(
+        &methods, &p->mod->arena, _Alignof(OcItem *), &item->as.impl_decl.method_count);
+    return item;
+}
+
 static OcItem *parse_import_item(OcParser *p, bool is_pub, OcSpan start_span) {
     expect_tok(p, OC_TOK_KW_IMPORT, "'import'");
     OcTempBuf segs;
@@ -2351,7 +2473,7 @@ static OcItem *parse_top_item(OcParser *p) {
             item = parse_import_item(p, is_pub, start_sp);
             break;
         case OC_TOK_KW_FN:
-            item = parse_fn_item(p, is_pub, false, OC_STR_LIT(""), start_sp);
+            item = parse_fn_item(p, is_pub, false, OC_STR_LIT(""), start_sp, false);
             break;
         case OC_TOK_KW_EXTERN: {
             advance_tok(p);
@@ -2360,7 +2482,7 @@ static OcItem *parse_top_item(OcParser *p) {
                 abi = tok_text(p, advance_tok(p));
             }
             if (peek(p).kind == OC_TOK_KW_FN) {
-                item = parse_fn_item(p, is_pub, true, abi, start_sp);
+                item = parse_fn_item(p, is_pub, true, abi, start_sp, false);
             } else if (peek(p).kind == OC_TOK_KW_STRUCT) {
                 item = parse_struct_item(p, is_pub, true, start_sp);
             } else {
@@ -2408,6 +2530,21 @@ static OcItem *parse_top_item(OcParser *p) {
             item = alloc_item(p, OC_ITEM_TYPE_ALIAS, is_pub, oc_span_merge(start_sp, end_sp));
             item->as.type_alias.name = name;
             item->as.type_alias.target = target;
+            break;
+        }
+        case OC_TOK_IDENT: {
+            OcStr kw = tok_text(p, peek(p));
+            OcTokenKind next = peek_at(p, 1u).kind;
+            if (oc_str_eq_cstr(kw, "interface") && next == OC_TOK_IDENT) {
+                item = parse_interface_item(p, is_pub, start_sp);
+                break;
+            }
+            if (oc_str_eq_cstr(kw, "impl") && (next == OC_TOK_IDENT || next == OC_TOK_LBRACKET)) {
+                item = parse_impl_item(p, is_pub, start_sp);
+                break;
+            }
+            error_expected(p, "top-level declaration");
+            synchronize_item(p);
             break;
         }
         default:

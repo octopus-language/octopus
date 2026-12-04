@@ -1,0 +1,62 @@
+// Sorting for any element type that implements `Ord`.
+
+// Sorts `xs` in place in ascending order. Heapsort: O(n log n) comparisons, no extra memory,
+// not stable.
+pub fn sort[T: Ord](xs: []mut T) {
+    let n: usize = xs.len
+    if n < 2 {
+        return
+    }
+    var start: usize = n / 2
+    while start > 0 {
+        start -= 1
+        sift_down(xs, start, n)
+    }
+    var end: usize = n
+    while end > 1 {
+        end -= 1
+        swap_at(xs, 0, end)
+        sift_down(xs, 0, end)
+    }
+}
+
+// True if `xs` is in ascending order.
+pub fn is_sorted[T: Ord](xs: []T) -> bool {
+    for i in 1..xs.len {
+        if xs[i] < xs[i - 1] {
+            return false
+        }
+    }
+    return true
+}
+
+fn sift_down[T: Ord](xs: []mut T, root: usize, end: usize) {
+    var r: usize = root
+    loop {
+        let left: usize = 2 * r + 1
+        if left >= end {
+            return
+        }
+        var big: usize = left
+        if left + 1 < end and xs[big] < xs[left + 1] {
+            big = left + 1
+        }
+        if not (xs[r] < xs[big]) {
+            return
+        }
+        swap_at(xs, r, big)
+        r = big
+    }
+}
+
+fn swap_at[T](xs: []mut T, i: usize, j: usize) {
+    if i == j {
+        return
+    }
+    // A bitwise exchange: neither value is copied or dropped
+    unsafe {
+        let tmp: T = xs[i]
+        xs[i] = xs[j]
+        xs[j] = tmp
+    }
+}

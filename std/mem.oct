@@ -52,6 +52,13 @@ pub fn swap[T](a: *mut T, b: *mut T) {
     }
 }
 
+// A source of memory blocks. A block stays valid until the allocator that returned it is
+// reset or destroyed; there is no per-block free.
+pub interface Allocator {
+    // `size` bytes aligned to 8, or null when out of memory
+    fn alloc(self, size: usize) -> ?[]mut u8
+}
+
 // A bump allocator. Allocation borrows the arena immutably (`self`), so any number of
 // allocations can be live at once; `reset` takes `mut self` and `deinit` takes `take self`,
 // so the compiler rejects them while any allocation is still in use. The bump offset lives
@@ -178,5 +185,11 @@ pub struct Arena {
                 free(b)
             }
         }
+    }
+}
+
+impl Allocator for Arena {
+    fn alloc(self, size: usize) -> ?[]mut u8 {
+        return self.alloc_bytes(size)
     }
 }
