@@ -36,6 +36,14 @@ void oc_source_free(OcSourceFile *file);
  * frees, or NULL if the path cannot be resolved (e.g. the file does not exist). */
 char *oc_fs_canonical_path(const char *path);
 
+/* True if `path` names an existing directory. */
+bool oc_fs_is_dir(const char *path);
+
+/* Calls `visit` once for each entry of the directory `dir` (never `.` or `..`), in
+ * byte-wise name order. Returns false if the directory cannot be read. */
+typedef void (*OcFsDirVisitor)(const char *name, bool is_dir, void *user);
+bool oc_fs_list_dir(const char *dir, OcFsDirVisitor visit, void *user);
+
 OcStr oc_source_as_str(const OcSourceFile *file);
 OcLineCol oc_source_line_col(const OcSourceFile *file, uint32_t offset);
 OcStr oc_source_line_text(const OcSourceFile *file, uint32_t line_1based);

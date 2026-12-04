@@ -13,6 +13,9 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <wchar.h>
+#else
+#include <dirent.h>
+#include <sys/stat.h>
 #endif
 
 /* Keep offsets strictly within uint32_t so OcSpan stays compact (8 bytes) */
@@ -265,6 +268,108 @@ void oc_source_free(OcSourceFile *file) {
     free(file->content);
     free(file->line_offsets);
     memset(file, 0, sizeof(*file));
+}
+
+bool oc_fs_is_dir(const char *path) {
+    if (path == NULL || path[0] == '\0') return false;
+#if defined(_WIN32)
+    DWORD attrs = GetFileAttributesA(path);
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+#else
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+#endif
+}
+
+typedef struct {
+    char *name;
+    bool is_dir;
+} OcDirEntry;
+
+static int dir_entry_cmp(const void *a, const void *b) {
+    return strcmp(((const OcDirEntry *)a)->name, ((const OcDirEntry *)b)->name);
+}
+
+static bool dir_entries_push(OcDirEntry **items, size_t *count, size_t *cap,
+                             const char *name, bool is_dir) {
+    if (*count == *cap) {
+        size_t nc = *cap == 0 ? 16u : *cap * 2u;
+        OcDirEntry *grown = (OcDirEntry *)realloc(*items, nc * sizeof(OcDirEntry));
+        if (grown == NULL) return false;
+        *items = grown;
+        *cap = nc;
+    }
+    char *copy = dup_cstr(name);
+    if (copy == NULL) return false;
+    (*items)[*count].name = copy;
+    (*items)[*count].is_dir = is_dir;
+    (*count)++;
+    return true;
+}
+
+bool oc_fs_list_dir(const char *dir, OcFsDirVisitor visit, void *user) {
+    OC_ASSERT(dir != NULL);
+    OC_ASSERT(visit != NULL);
+    OcDirEntry *items = NULL;
+    size_t count = 0;
+    size_t cap = 0;
+    bool ok = true;
+
+#if defined(_WIN32)
+    size_t dl = strlen(dir);
+    char *pattern = (char *)malloc(dl + 3u);
+    if (pattern == NULL) return false;
+    memcpy(pattern, dir, dl);
+    size_t pl = dl;
+    if (pl > 0 && pattern[pl - 1u] != '\\' && pattern[pl - 1u] != '/') pattern[pl++] = '\\';
+    pattern[pl++] = '*';
+    pattern[pl] = '\0';
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    free(pattern);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    do {
+        if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
+        bool is_dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        if (!dir_entries_push(&items, &count, &cap, fd.cFileName, is_dir)) {
+            ok = false;
+            break;
+        }
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+#else
+    DIR *d = opendir(dir);
+    if (d == NULL) return false;
+    size_t dl = strlen(dir);
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        size_t nl = strlen(ent->d_name);
+        char *full = (char *)malloc(dl + nl + 2u);
+        if (full == NULL) {
+            ok = false;
+            break;
+        }
+        memcpy(full, dir, dl);
+        full[dl] = '/';
+        memcpy(full + dl + 1u, ent->d_name, nl + 1u);
+        bool is_dir = oc_fs_is_dir(full);
+        free(full);
+        if (!dir_entries_push(&items, &count, &cap, ent->d_name, is_dir)) {
+            ok = false;
+            break;
+        }
+    }
+    closedir(d);
+#endif
+
+    if (ok && count > 1u) qsort(items, count, sizeof(OcDirEntry), dir_entry_cmp);
+    for (size_t i = 0; i < count; i++) {
+        if (ok) visit(items[i].name, items[i].is_dir, user);
+        free(items[i].name);
+    }
+    free(items);
+    return ok;
 }
 
 OcStr oc_source_as_str(const OcSourceFile *file) {

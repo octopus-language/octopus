@@ -208,7 +208,7 @@ export fn oc_add(a: i32, b: i32) -> i32 {
 | 15 | Assignment | `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=` | Right |
 
 > [!NOTE]
-> Bitwise ops bind tighter than comparisons (`(flags & MASK) == 0` needs no extra parentheses). Numeric conversions require explicit `as`.
+> Bitwise ops bind tighter than comparisons (`(flags & MASK) == 0` needs no extra parentheses). Numeric conversions require explicit `as`. `&&`, `||` and `!` are accepted spellings of `and`, `or` and `not`; `oc fmt` writes the words.
 
 **Comparisons** | `==` and `!=` are defined for numbers, `bool`, `str`, pointers, optionals (including against `null`), function pointers, error sets, and enums without payloads. `<`, `<=`, `>`, `>=` are defined for numbers and `str`. `str` values compare by content, byte by byte (a string orders before any longer string it is a prefix of). A struct or enum gets `==` / `!=` from an `Eq` impl and `<`, `<=`, `>`, `>=` from an `Ord` impl (see Interfaces), often written as `@derive(Eq, Ord)`. Without one, comparing structs, enums with payloads, arrays or slices is an error: compare the fields or elements, or use `match`.
 

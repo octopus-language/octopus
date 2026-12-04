@@ -52,7 +52,7 @@ jobs:
       - name: Differential fuzzing
         if: matrix.fuzz_seeds > 0
         run: |
-          python3 tests/fuzz/drive.py build/oc . 1 ${{ matrix.fuzz_seeds }} --levels=-O0,-O1 --cc gcc
+          python3 tests/fuzz/drive.py build/oc . 1 ${{ matrix.fuzz_seeds }} --levels=-O0,-O1 --cc gcc --fmt
 
   windows:
     name: Windows (${{ matrix.label }})
@@ -105,4 +105,4 @@ jobs:
         if: matrix.fuzz_seeds > 0
         shell: pwsh
         run: |
-          python tests/fuzz/drive.py build/oc.exe . 1 ${{ matrix.fuzz_seeds }} --levels=-O0,-O1 --cc gcc
+          python tests/fuzz/drive.py build/oc.exe . 1 ${{ matrix.fuzz_seeds }} --levels=-O0,-O1 --cc gcc --fmt

@@ -579,4 +579,8 @@ const char *oc_assign_op_str(OcAssignOp op);
 void oc_ast_dump_module(const OcModule *mod, FILE *stream);
 OcItem *oc_ast_clone_item(OcArena *arena, const OcItem *item);
 
+/* Structural equality of two parsed modules: every node, name, literal and flag, ignoring
+ * source spans (doc comments compare without trailing whitespace). */
+bool oc_ast_module_equal(const OcModule *a, const OcModule *b);
+
 #endif /* OC_FRONTEND_AST_H */

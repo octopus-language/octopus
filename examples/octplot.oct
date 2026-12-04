@@ -131,16 +131,9 @@ fn m_sin(x: f64) -> f64 {
     let x15: f64 = x13 * x2
     let x17: f64 = x15 * x2
     let x19: f64 = x17 * x2
-    return r -
-        x3 / (FACT_3 as f64) +
-        x5 / (FACT_5 as f64) -
-        x7 / (FACT_7 as f64) +
-        x9 / (FACT_9 as f64) -
-        x11 / (FACT_11 as f64) +
-        x13 / (FACT_13 as f64) -
-        x15 / (FACT_15 as f64) +
-        x17 / (FACT_17 as f64) -
-        x19 / (FACT_19 as f64)
+    return r - x3 / (FACT_3 as f64) + x5 / (FACT_5 as f64) - x7 / (FACT_7 as f64) +
+        x9 / (FACT_9 as f64) - x11 / (FACT_11 as f64) + x13 / (FACT_13 as f64) -
+        x15 / (FACT_15 as f64) + x17 / (FACT_17 as f64) - x19 / (FACT_19 as f64)
 }
 
 fn m_cos(x: f64) -> f64 {
@@ -292,7 +285,11 @@ struct EvalDiag {
 
 impl fmt.Format for EvalDiag {
     fn format(self, w: *mut dyn io.Writer) -> bool {
-        return fmt.write(w, "{} at col {}: {}", (@error_name(self.err), self.pos + 1, error_description(self.err)))
+        return fmt.write(
+            w,
+            "{} at col {}: {}",
+            (@error_name(self.err), self.pos + 1, error_description(self.err)),
+        )
     }
 }
 
@@ -368,7 +365,8 @@ struct Lexer {
             let save: usize = self.pos
             self.pos += 1
             var neg: bool = false
-            if self.pos < self.src.len and (self.src[self.pos] == '+' or self.src[self.pos] == '-') {
+            if self.pos < self.src.len and
+                    (self.src[self.pos] == '+' or self.src[self.pos] == '-') {
                 neg = self.src[self.pos] == '-'
                 self.pos += 1
             }
@@ -403,7 +401,8 @@ impl Iterator[TokenSpan] for Lexer {
         let start: usize = self.pos
         let b: u8 = self.src[self.pos]
 
-        if is_digit(b) or (b == '.' and self.pos + 1 < self.src.len and is_digit(self.src[self.pos + 1])) {
+        if is_digit(b) or
+                (b == '.' and self.pos + 1 < self.src.len and is_digit(self.src[self.pos + 1])) {
             let num: f64 = self.lex_number()
             return TokenSpan { tok: Token.Number(num), pos: start }
         }
@@ -494,10 +493,7 @@ struct Ast {
     root: usize,
 
     pub fn new_in(al: *dyn mem.Allocator) -> Ast {
-        return Ast {
-            nodes: vec.Vec[Expr].new_in(al),
-            root: 0,
-        }
+        return Ast { nodes: vec.Vec[Expr].new_in(al), root: 0 }
     }
 
     pub fn add(mut self, node: Expr) -> usize ! CalcError {
@@ -732,9 +728,7 @@ struct Parser {
 
             let sep = self.peek() orelse { return self.fail(CalcError.ExpectedRParen) }
             match sep.tok {
-                Token.Comma => {
-                    self.pos += 1
-                }
+                Token.Comma => { self.pos += 1 }
                 Token.RParen => {
                     self.pos += 1
                     break
@@ -753,7 +747,12 @@ struct Parser {
     }
 }
 
-fn parse_into(src: str, ast: *mut Ast, al: *dyn mem.Allocator, err_pos_out: *mut usize) -> void ! CalcError {
+fn parse_into(
+    src: str,
+    ast: *mut Ast,
+    al: *dyn mem.Allocator,
+    err_pos_out: *mut usize,
+) -> void ! CalcError {
     with toks = vec.Vec[TokenSpan].new_in(al) {
         var lex = Lexer.new(src)
         for span in lex {
@@ -775,40 +774,67 @@ fn parse_into(src: str, ast: *mut Ast, al: *dyn mem.Allocator, err_pos_out: *mut
 // ============================================================================
 
 fn seed_env(env: *mut map.HashMap[str, f64]) -> bool {
-    return env.insert("pi", PI) and
-        env.insert("tau", TAU) and
-        env.insert("e", E) and
+    return env.insert("pi", PI) and env.insert("tau", TAU) and env.insert("e", E) and
         env.insert("phi", PHI)
 }
 
 fn eval_call1(name: str, a: f64) -> f64 ! CalcError {
-    if name == "sin" { return m_sin(a) }
-    if name == "cos" { return m_cos(a) }
-    if name == "tan" { return try m_tan(a) }
-    if name == "abs" { return m_abs(a) }
-    if name == "sqrt" { return try m_sqrt(a) }
-    if name == "exp" { return m_exp(a) }
-    if name == "ln" { return try m_ln(a) }
-    if name == "floor" { return m_floor(a) }
-    if name == "ceil" { return m_ceil(a) }
+    if name == "sin" {
+        return m_sin(a)
+    }
+    if name == "cos" {
+        return m_cos(a)
+    }
+    if name == "tan" {
+        return try m_tan(a)
+    }
+    if name == "abs" {
+        return m_abs(a)
+    }
+    if name == "sqrt" {
+        return try m_sqrt(a)
+    }
+    if name == "exp" {
+        return m_exp(a)
+    }
+    if name == "ln" {
+        return try m_ln(a)
+    }
+    if name == "floor" {
+        return m_floor(a)
+    }
+    if name == "ceil" {
+        return m_ceil(a)
+    }
     if name == "sinc" {
-        if m_abs(a) < 1.0e-9 { return 1.0 }
+        if m_abs(a) < 1.0e-9 {
+            return 1.0
+        }
         return m_sin(a) / a
     }
-    if name == "min" or name == "max" or name == "hypot" or name == "pow" or name == "clamp" or name == "lerp" {
+    if name == "min" or name == "max" or name == "hypot" or name == "pow" or name == "clamp" or
+            name == "lerp" {
         return CalcError.WrongArity
     }
     return CalcError.UnknownFn
 }
 
 fn eval_call2(name: str, a: f64, b: f64) -> f64 ! CalcError {
-    if name == "min" { return if a < b { a } else { b } }
-    if name == "max" { return if a > b { a } else { b } }
-    if name == "pow" { return try m_pow(a, b) }
-    if name == "hypot" { return try m_sqrt(a * a + b * b) }
+    if name == "min" {
+        return if a < b { a } else { b }
+    }
+    if name == "max" {
+        return if a > b { a } else { b }
+    }
+    if name == "pow" {
+        return try m_pow(a, b)
+    }
+    if name == "hypot" {
+        return try m_sqrt(a * a + b * b)
+    }
     if name == "sin" or name == "cos" or name == "tan" or name == "abs" or name == "sqrt" or
-        name == "exp" or name == "ln" or name == "floor" or name == "ceil" or name == "sinc" or
-        name == "clamp" or name == "lerp" {
+            name == "exp" or name == "ln" or name == "floor" or name == "ceil" or name == "sinc" or
+            name == "clamp" or name == "lerp" {
         return CalcError.WrongArity
     }
     return CalcError.UnknownFn
@@ -816,14 +842,19 @@ fn eval_call2(name: str, a: f64, b: f64) -> f64 ! CalcError {
 
 fn eval_call3(name: str, a: f64, b: f64, c: f64) -> f64 ! CalcError {
     if name == "clamp" {
-        if a < b { return b }
-        if a > c { return c }
+        if a < b {
+            return b
+        }
+        if a > c {
+            return c
+        }
         return a
     }
     if name == "lerp" {
         return a + (b - a) * c
     }
-    if name == "sin" or name == "cos" or name == "min" or name == "max" or name == "pow" or name == "hypot" {
+    if name == "sin" or name == "cos" or name == "min" or name == "max" or name == "pow" or
+            name == "hypot" {
         return CalcError.WrongArity
     }
     return CalcError.UnknownFn
@@ -838,9 +869,7 @@ fn eval_node(ast: *Ast, idx: usize, env: *mut map.HashMap[str, f64]) -> f64 ! Ca
             }
             return CalcError.UnknownIdent
         }
-        Expr.Neg(inner) => {
-            return -(try eval_node(ast, inner, env))
-        }
+        Expr.Neg(inner) => { return -(try eval_node(ast, inner, env)) }
         Expr.Binary(op, lhs, rhs) => {
             let a: f64 = try eval_node(ast, lhs, env)
             let b: f64 = try eval_node(ast, rhs, env)
@@ -849,11 +878,15 @@ fn eval_node(ast: *Ast, idx: usize, env: *mut map.HashMap[str, f64]) -> f64 ! Ca
                 BinOp.Sub => a - b
                 BinOp.Mul => a * b
                 BinOp.Div => {
-                    if b == 0.0 { return CalcError.DivisionByZero }
+                    if b == 0.0 {
+                        return CalcError.DivisionByZero
+                    }
                     a / b
                 }
                 BinOp.Mod => {
-                    if b == 0.0 { return CalcError.DivisionByZero }
+                    if b == 0.0 {
+                        return CalcError.DivisionByZero
+                    }
                     m_fmod(a, b)
                 }
                 BinOp.Pow => try m_pow(a, b)
@@ -914,8 +947,12 @@ impl Eq for OrderedF64 {
 
 impl Ord for OrderedF64 {
     fn cmp(self, other: *OrderedF64) -> Ordering {
-        if self.val < other.val { return Ordering.Less }
-        if self.val > other.val { return Ordering.Greater }
+        if self.val < other.val {
+            return Ordering.Less
+        }
+        if self.val > other.val {
+            return Ordering.Greater
+        }
         return Ordering.Equal
     }
 }
@@ -928,8 +965,12 @@ fn find_extrema[T: Ord](xs: []T) -> ?(usize, usize) {
     var min_i: usize = 0
     var max_i: usize = 0
     for i in 1..xs.len {
-        if xs[i] < xs[min_i] { min_i = i }
-        if xs[i] > xs[max_i] { max_i = i }
+        if xs[i] < xs[min_i] {
+            min_i = i
+        }
+        if xs[i] > xs[max_i] {
+            max_i = i
+        }
     }
     return (min_i, max_i)
 }
@@ -969,7 +1010,13 @@ impl fmt.Format for PlotStats {
         let ok2: bool = fmt.write(
             w,
             "  mean: {}   median: {}   integral: {}   roots: {}   (arena: {} B)\n",
-            (round3(self.mean), round3(self.median), round3(self.integral), self.roots, self.arena_bytes),
+            (
+                round3(self.mean),
+                round3(self.median),
+                round3(self.integral),
+                self.roots,
+                self.arena_bytes,
+            ),
         )
         return ok1 and ok2
     }
@@ -977,11 +1024,7 @@ impl fmt.Format for PlotStats {
 
 fn round3(x: f64) -> f64 {
     let scaled: f64 = x * 1000.0
-    let rounded: f64 = if scaled >= 0.0 {
-        m_floor(scaled + 0.5)
-    } else {
-        m_ceil(scaled - 0.5)
-    }
+    let rounded: f64 = if scaled >= 0.0 { m_floor(scaled + 0.5) } else { m_ceil(scaled - 0.5) }
     let out: f64 = rounded / 1000.0
     return if m_abs(out) < 0.0005 { 0.0 } else { out }
 }
@@ -998,7 +1041,9 @@ fn write_padded_num(w: *mut dyn io.Writer, val: f64, col_width: usize) -> bool {
         let s: str = tmp.as_str()
         if s.len < col_width {
             for _ in 0..(col_width - s.len) {
-                if not fmt.write_byte(w, ' ') { return false }
+                if not fmt.write_byte(w, ' ') {
+                    return false
+                }
             }
         }
         return fmt.write_str(w, s)
@@ -1068,10 +1113,12 @@ fn render_plot(
                         for i in 0..width {
                             sum_y = sum_y + ys[i]
                             if i + 1 < width {
-                                integral = integral + 0.5 * (ys[i] + ys[i + 1]) * (xs[i + 1] - xs[i])
+                                integral = integral +
+                                    0.5 * (ys[i] + ys[i + 1]) * (xs[i + 1] - xs[i])
                                 let a: f64 = ys[i]
                                 let b: f64 = ys[i + 1]
-                                if (a < 0.0 and b > 0.0) or (a > 0.0 and b < 0.0) or m_abs(a) < 1.0e-6 {
+                                if (a < 0.0 and b > 0.0) or (a > 0.0 and b < 0.0) or
+                                        m_abs(a) < 1.0e-6 {
                                     root_count += 1
                                 }
                             }
@@ -1145,13 +1192,18 @@ fn render_plot(
                                 let y: f64 = ys[col]
                                 let norm: f64 = (y_max - y) / y_span
                                 var r_i: i64 = m_floor(norm * ((height - 1) as f64) + 0.5) as i64
-                                if r_i < 0 { r_i = 0 }
-                                if r_i >= (height as i64) { r_i = (height as i64) - 1 }
+                                if r_i < 0 {
+                                    r_i = 0
+                                }
+                                if r_i >= (height as i64) {
+                                    r_i = (height as i64) - 1
+                                }
                                 let row: usize = r_i as usize
 
                                 let is_root: bool = if col + 1 < width {
                                     let next_y: f64 = ys[col + 1]
-                                    (y < 0.0 and next_y > 0.0) or (y > 0.0 and next_y < 0.0) or m_abs(y) < 1.0e-6
+                                    (y < 0.0 and next_y > 0.0) or (y > 0.0 and next_y < 0.0) or
+                                        m_abs(y) < 1.0e-6
                                 } else {
                                     m_abs(y) < 1.0e-6
                                 }
@@ -1161,7 +1213,13 @@ fn render_plot(
                                 } else if col > 0 and col + 1 < width {
                                     let dy: f64 = ys[col + 1] - ys[col - 1]
                                     let slope_thresh: f64 = y_span * 0.04
-                                    if dy > slope_thresh { '/' } else if dy < -slope_thresh { '\\' } else { '*' }
+                                    if dy > slope_thresh {
+                                        '/'
+                                    } else if dy < -slope_thresh {
+                                        '\\'
+                                    } else {
+                                        '*'
+                                    }
                                 } else {
                                     '*'
                                 }
@@ -1176,7 +1234,9 @@ fn render_plot(
                             )
 
                             let _ = fmt.write_str(w, "          +")
-                            for _ in 0..width { let _ = fmt.write_byte(w, '-') }
+                            for _ in 0..width {
+                                let _ = fmt.write_byte(w, '-')
+                            }
                             let _ = fmt.write_str(w, "+\n")
 
                             let mid_row: usize = height / 2
@@ -1197,7 +1257,9 @@ fn render_plot(
                             }
 
                             let _ = fmt.write_str(w, "          +")
-                            for _ in 0..width { let _ = fmt.write_byte(w, '-') }
+                            for _ in 0..width {
+                                let _ = fmt.write_byte(w, '-')
+                            }
                             let _ = fmt.write_str(w, "+\n")
 
                             // X-axis footer labels (left, center, right aligned using stack FixedBuffer)
@@ -1212,7 +1274,11 @@ fn render_plot(
                                         }
                                         {
                                             let mw: *mut dyn io.Writer = &mut mid_s
-                                            let _ = fmt.write(mw, "{}", round3(0.5 * (cfg.x_min + cfg.x_max)))
+                                            let _ = fmt.write(
+                                                mw,
+                                                "{}",
+                                                round3(0.5 * (cfg.x_min + cfg.x_max)),
+                                            )
                                         }
                                         {
                                             let rw: *mut dyn io.Writer = &mut right_s
@@ -1222,16 +1288,32 @@ fn render_plot(
                                         let ms: str = mid_s.as_str()
                                         let rs: str = right_s.as_str()
                                         let total_w: usize = width + 2
-                                        let mid_start: usize = if total_w > ms.len { (total_w - ms.len) / 2 } else { 0 }
-                                        let gap1: usize = if mid_start > ls.len { mid_start - ls.len } else { 1 }
+                                        let mid_start: usize = if total_w > ms.len {
+                                            (total_w - ms.len) / 2
+                                        } else {
+                                            0
+                                        }
+                                        let gap1: usize = if mid_start > ls.len {
+                                            mid_start - ls.len
+                                        } else {
+                                            1
+                                        }
                                         let after_mid: usize = ls.len + gap1 + ms.len
-                                        let gap2: usize = if total_w > after_mid + rs.len { total_w - after_mid - rs.len } else { 1 }
+                                        let gap2: usize = if total_w > after_mid + rs.len {
+                                            total_w - after_mid - rs.len
+                                        } else {
+                                            1
+                                        }
 
                                         let _ = fmt.write_str(w, "          ")
                                         let _ = fmt.write_str(w, ls)
-                                        for _ in 0..gap1 { let _ = fmt.write_byte(w, ' ') }
+                                        for _ in 0..gap1 {
+                                            let _ = fmt.write_byte(w, ' ')
+                                        }
                                         let _ = fmt.write_str(w, ms)
-                                        for _ in 0..gap2 { let _ = fmt.write_byte(w, ' ') }
+                                        for _ in 0..gap2 {
+                                            let _ = fmt.write_byte(w, ' ')
+                                        }
                                         let _ = fmt.write_str(w, rs)
                                         let _ = fmt.write_byte(w, '\n')
                                     }
@@ -1290,21 +1372,16 @@ fn check_comptime_invariants() {
 fn run_showcase() -> i32 {
     fmt.println("===========================================================================", ())
     fmt.println("  OctPlot - Expression Evaluator & ASCII Function Plotter (Pure Octopus)", ())
-    fmt.println("  target={} | ast={} ({} B) | token={} ({} B) | unsafe=0", (
-        @target_os(),
-        @type_name(Ast),
-        sizeof(Ast),
-        @type_name(Token),
-        sizeof(Token),
-    ))
+    fmt.println(
+        "  target={} | ast={} ({} B) | token={} ({} B) | unsafe=0",
+        (@target_os(), @type_name(Ast), sizeof(Ast), @type_name(Token), sizeof(Token)),
+    )
     fmt.println("===========================================================================\n", ())
 
     // 1) Quick expression evaluation showcase
     fmt.println("[1] Expression Evaluator (recursive-descent + Arena AST + HashMap env):", ())
     let demos: [4]str = [
-        "2 + 3 * 4^2 - (10 / 2)",
-        "phi^2 - phi - 1",
-        "r = 5; area = pi * r^2; area",
+        "2 + 3 * 4^2 - (10 / 2)", "phi^2 - phi - 1", "r = 5; area = pi * r^2; area",
         "hypot(3, 4) + lerp(10, 20, 0.25)",
     ]
     with env = map.HashMap[str, f64].new() {
@@ -1353,7 +1430,9 @@ fn print_usage() {
     io.println("Usage:")
     io.println("  octplot                                   Run built-in demo showcase")
     io.println("  octplot \"<expr>\"                          Evaluate an expression or statements")
-    io.println("  octplot --file <path>                     Evaluate expressions line-by-line from file")
+    io.println(
+        "  octplot --file <path>                     Evaluate expressions line-by-line from file",
+    )
     io.println("  octplot --plot \"<f(x)>\" [options]         Plot f(x) in the terminal")
     io.println("")
     io.println("Plot options:")
@@ -1514,7 +1593,10 @@ fn main(args: []str) -> i32 {
 // ============================================================================
 
 fn expect_close(actual: f64, expected: f64, eps: f64) {
-    testing.expect_msg(m_abs(actual - expected) <= eps, "floating-point values differ beyond tolerance")
+    testing.expect_msg(
+        m_abs(actual - expected) <= eps,
+        "floating-point values differ beyond tolerance",
+    )
 }
 
 @test

@@ -331,51 +331,83 @@ pub fn hex(value: u64) -> Hex {
 }
 
 impl Format for Hex {
-    fn format(self, w: *mut dyn io.Writer) -> bool { return write_hex(w, self.value) }
+    fn format(self, w: *mut dyn io.Writer) -> bool {
+        return write_hex(w, self.value)
+    }
 }
 
 impl Format for i8 {
-    fn format(self, w: *mut dyn io.Writer) -> bool { return write_i64(w, self as i64) }
+    fn format(self, w: *mut dyn io.Writer) -> bool {
+        return write_i64(w, self as i64)
+    }
 }
 impl Format for i16 {
-    fn format(self, w: *mut dyn io.Writer) -> bool { return write_i64(w, self as i64) }
+    fn format(self, w: *mut dyn io.Writer) -> bool {
+        return write_i64(w, self as i64)
+    }
 }
 impl Format for i32 {
-    fn format(self, w: *mut dyn io.Writer) -> bool { return write_i64(w, self as i64) }
+    fn format(self, w: *mut dyn io.Writer) -> bool {
+        return write_i64(w, self as i64)
+    }
 }
 impl Format for i64 {
-    fn format(self, w: *mut dyn io.Writer) -> bool { return write_i64(w, self) }
+    fn format(self, w: *mut dyn io.Writer) -> bool {
+        return write_i64(w, self)
+    }
 }
 impl Format for isize {
-    fn format(self, w: *mut dyn io.Writer) -> bool { return write_i64(w, self as i64) }
+    fn format(self, w: *mut dyn io.Writer) -> bool {
+        return write_i64(w, self as i64)
+    }
 }
 impl Format for u8 {
-    fn format(self, w: *mut dyn io.Writer) -> bool { return write_u64(w, self as u64) }
+    fn format(self, w: *mut dyn io.Writer) -> bool {
+        return write_u64(w, self as u64)
+    }
 }
 impl Format for u16 {
-    fn format(self, w: *mut dyn io.Writer) -> bool { return write_u64(w, self as u64) }
+    fn format(self, w: *mut dyn io.Writer) -> bool {
+        return write_u64(w, self as u64)
+    }
 }
 impl Format for u32 {
-    fn format(self, w: *mut dyn io.Writer) -> bool { return write_u64(w, self as u64) }
+    fn format(self, w: *mut dyn io.Writer) -> bool {
+        return write_u64(w, self as u64)
+    }
 }
 impl Format for u64 {
-    fn format(self, w: *mut dyn io.Writer) -> bool { return write_u64(w, self) }
+    fn format(self, w: *mut dyn io.Writer) -> bool {
+        return write_u64(w, self)
+    }
 }
 impl Format for usize {
-    fn format(self, w: *mut dyn io.Writer) -> bool { return write_u64(w, self as u64) }
+    fn format(self, w: *mut dyn io.Writer) -> bool {
+        return write_u64(w, self as u64)
+    }
 }
 impl Format for f32 {
-    fn format(self, w: *mut dyn io.Writer) -> bool { return write_f32(w, self) }
+    fn format(self, w: *mut dyn io.Writer) -> bool {
+        return write_f32(w, self)
+    }
 }
 impl Format for f64 {
-    fn format(self, w: *mut dyn io.Writer) -> bool { return write_f64(w, self) }
+    fn format(self, w: *mut dyn io.Writer) -> bool {
+        return write_f64(w, self)
+    }
 }
 impl Format for bool {
-    fn format(self, w: *mut dyn io.Writer) -> bool { return write_bool(w, self) }
+    fn format(self, w: *mut dyn io.Writer) -> bool {
+        return write_bool(w, self)
+    }
 }
 impl Format for str {
-    fn format(self, w: *mut dyn io.Writer) -> bool { return write_str(w, self) }
+    fn format(self, w: *mut dyn io.Writer) -> bool {
+        return write_str(w, self)
+    }
 }
 impl Format for anyerror {
-    fn format(self, w: *mut dyn io.Writer) -> bool { return write_str(w, @error_name(self)) }
+    fn format(self, w: *mut dyn io.Writer) -> bool {
+        return write_str(w, @error_name(self))
+    }
 }

@@ -37,8 +37,8 @@ pub fn lower_bound[T: Ord](xs: []T, target: *T) -> usize {
     while lo < hi {
         let mid: usize = lo + (hi - lo) / 2
         match xs[mid].cmp(target) {
-            Ordering.Less => { lo = mid + 1 },
-            _ => { hi = mid },
+            Ordering.Less => { lo = mid + 1 }
+            _ => { hi = mid }
         }
     }
     return lo
@@ -51,9 +51,9 @@ pub fn binary_search[T: Ord](xs: []T, target: *T) -> ?usize {
     while lo < hi {
         let mid: usize = lo + (hi - lo) / 2
         match xs[mid].cmp(target) {
-            Ordering.Less => { lo = mid + 1 },
-            Ordering.Greater => { hi = mid },
-            Ordering.Equal => { return mid },
+            Ordering.Less => { lo = mid + 1 }
+            Ordering.Greater => { hi = mid }
+            Ordering.Equal => { return mid }
         }
     }
     return null

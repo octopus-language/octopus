@@ -237,8 +237,12 @@ pub struct HashMap[K: Hash + Eq, V] {
                 8
             } else if (self.len + 1) * 10 > self.cap * 7 {
                 if self.cap > HashMap[K, V].max_cap() / 2 {
-                    comptime if @needs_deinit(K) { key.deinit() }
-                    comptime if @needs_deinit(V) { value.deinit() }
+                    comptime if @needs_deinit(K) {
+                        key.deinit()
+                    }
+                    comptime if @needs_deinit(V) {
+                        value.deinit()
+                    }
                     return false
                 }
                 self.cap * 2
@@ -246,8 +250,12 @@ pub struct HashMap[K: Hash + Eq, V] {
                 self.cap // rehash in place to clear tombstones
             }
             if not self.rehash(next_cap) {
-                comptime if @needs_deinit(K) { key.deinit() }
-                comptime if @needs_deinit(V) { value.deinit() }
+                comptime if @needs_deinit(K) {
+                    key.deinit()
+                }
+                comptime if @needs_deinit(V) {
+                    value.deinit()
+                }
                 return false
             }
         }
@@ -304,8 +312,12 @@ pub struct HashMap[K: Hash + Eq, V] {
                 }
             }
         }
-        comptime if @needs_deinit(K) { key.deinit() }
-        comptime if @needs_deinit(V) { value.deinit() }
+        comptime if @needs_deinit(K) {
+            key.deinit()
+        }
+        comptime if @needs_deinit(V) {
+            value.deinit()
+        }
         return false
     }
 

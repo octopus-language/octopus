@@ -96,7 +96,11 @@ pub struct Vec[T] {
         if needed > max_elems {
             return false // the byte size would not fit in usize
         }
-        let doubled: usize = if self.cap <= max_elems / 2 and self.cap * 2 > needed { self.cap * 2 } else { needed }
+        let doubled: usize = if self.cap <= max_elems / 2 and self.cap * 2 > needed {
+            self.cap * 2
+        } else {
+            needed
+        }
         let next_cap: usize = if doubled < 8 { 8 } else { doubled }
         let byte_size: usize = next_cap * sizeof(T)
         let raw = if let old_data = self.data {

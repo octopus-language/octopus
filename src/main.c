@@ -14,6 +14,7 @@
 #include "ir/ir_lower.h"
 #include "ir/ir_opt.h"
 #include "sema/sema.h"
+#include "tools/fmt.h"
 #include "tools/test_runner.h"
 
 #include <inttypes.h>
@@ -46,6 +47,7 @@ static void print_usage(FILE *stream) {
     fprintf(stream,
             "Usage: oc [options] <source.oct>\n"
             "       oc test [options] <source.oct>\n"
+            "       oc fmt [--check | --stdout] <path>...\n"
             "\n"
             "The Octopus Programming Language Compiler\n"
             "\n"
@@ -211,6 +213,9 @@ static bool parse_args(int argc, char **argv, OcCliOptions *opts, OcDiagEngine *
 int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "test") == 0) {
         return oc_cmd_test(argc - 2, argv + 2);
+    }
+    if (argc >= 2 && strcmp(argv[1], "fmt") == 0) {
+        return oc_cmd_fmt(argc - 2, argv + 2);
     }
 
     OcDiagEngine diag;

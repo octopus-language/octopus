@@ -281,7 +281,8 @@ pub fn utf8_decode(s: str, pos: usize) -> (u32, usize) {
             let b2: u32 = s[pos + 2] as u32
             let b3: u32 = s[pos + 3] as u32
             if (b1 & 0xC0) == 0x80 and (b2 & 0xC0) == 0x80 and (b3 & 0xC0) == 0x80 {
-                let cp: u32 = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+                let cp: u32 = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) |
+                    (b3 & 0x3F)
                 if cp >= 0x10000 and cp <= 0x10FFFF {
                     return (cp, 4)
                 }
@@ -300,28 +301,47 @@ pub fn is_valid_utf8(bytes: []u8) -> bool {
         if b0 < 0x80 {
             i += 1
         } else if (b0 & 0xE0) == 0xC0 {
-            if i + 1 >= bytes.len { return false }
+            if i + 1 >= bytes.len {
+                return false
+            }
             let b1: u32 = bytes[i + 1] as u32
-            if (b1 & 0xC0) != 0x80 { return false }
+            if (b1 & 0xC0) != 0x80 {
+                return false
+            }
             let cp: u32 = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
-            if cp < 0x80 { return false }
+            if cp < 0x80 {
+                return false
+            }
             i += 2
         } else if (b0 & 0xF0) == 0xE0 {
-            if i + 2 >= bytes.len { return false }
+            if i + 2 >= bytes.len {
+                return false
+            }
             let b1: u32 = bytes[i + 1] as u32
             let b2: u32 = bytes[i + 2] as u32
-            if (b1 & 0xC0) != 0x80 or (b2 & 0xC0) != 0x80 { return false }
+            if (b1 & 0xC0) != 0x80 or (b2 & 0xC0) != 0x80 {
+                return false
+            }
             let cp: u32 = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
-            if cp < 0x800 or (cp >= 0xD800 and cp <= 0xDFFF) { return false }
+            if cp < 0x800 or (cp >= 0xD800 and cp <= 0xDFFF) {
+                return false
+            }
             i += 3
         } else if (b0 & 0xF8) == 0xF0 {
-            if i + 3 >= bytes.len { return false }
+            if i + 3 >= bytes.len {
+                return false
+            }
             let b1: u32 = bytes[i + 1] as u32
             let b2: u32 = bytes[i + 2] as u32
             let b3: u32 = bytes[i + 3] as u32
-            if (b1 & 0xC0) != 0x80 or (b2 & 0xC0) != 0x80 or (b3 & 0xC0) != 0x80 { return false }
-            let cp: u32 = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
-            if cp < 0x10000 or cp > 0x10FFFF { return false }
+            if (b1 & 0xC0) != 0x80 or (b2 & 0xC0) != 0x80 or (b3 & 0xC0) != 0x80 {
+                return false
+            }
+            let cp: u32 = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) |
+                (b3 & 0x3F)
+            if cp < 0x10000 or cp > 0x10FFFF {
+                return false
+            }
             i += 4
         } else {
             return false

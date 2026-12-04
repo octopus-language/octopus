@@ -14,7 +14,39 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gen_full  # noqa: E402
 
 
-def run_seed(seed, oc_bin, root_dir, workdir, levels, cc_bin, exe_ext, keep_bad):
+def compile_and_run(oc_bin, root_dir, lv, src, exe):
+    """Builds `src` with Octopus at `lv` and runs it: the result string to compare."""
+    comp = subprocess.run([oc_bin, lv, "-I", root_dir, src, "-o", exe],
+                          capture_output=True, text=True, timeout=120)
+    if comp.returncode != 0:
+        return "COMPILE_FAIL: " + (comp.stderr or comp.stdout)[:300]
+    try:
+        proc = subprocess.run([exe], capture_output=True, text=True, timeout=20)
+        result = f"rc={proc.returncode}\n{proc.stdout}"
+    except subprocess.TimeoutExpired:
+        result = "TIMEOUT"
+    try:
+        os.remove(exe)
+    except OSError:
+        pass
+    return result
+
+
+def format_and_run(oc_bin, root_dir, lv, src, fsrc, exe):
+    """`oc fmt` round trip: the formatted program must not change under a second `oc fmt`,
+    and must behave like the original (built at `lv`)."""
+    r1 = subprocess.run([oc_bin, "fmt", "--stdout", src], capture_output=True, timeout=60)
+    if r1.returncode != 0:
+        return "FMT_FAIL: " + r1.stderr.decode("utf-8", "replace")[:300]
+    with open(fsrc, "wb") as f:
+        f.write(r1.stdout)
+    r2 = subprocess.run([oc_bin, "fmt", "--stdout", fsrc], capture_output=True, timeout=60)
+    if r2.returncode != 0 or r2.stdout != r1.stdout:
+        return "FMT_NOT_IDEMPOTENT"
+    return compile_and_run(oc_bin, root_dir, lv, fsrc, exe)
+
+
+def run_seed(seed, oc_bin, root_dir, workdir, levels, cc_bin, exe_ext, keep_bad, check_fmt):
     src = os.path.join(workdir, f"s{seed}.oct")
     csrc = os.path.join(workdir, f"s{seed}.c")
     o_code, c_code = gen_full.G(seed).program()
@@ -41,25 +73,18 @@ def run_seed(seed, oc_bin, root_dir, workdir, levels, cc_bin, exe_ext, keep_bad)
 
     for lv in levels:
         exe = os.path.join(workdir, f"s{seed}{lv}{exe_ext}")
-        comp = subprocess.run([oc_bin, lv, "-I", root_dir, src, "-o", exe],
-                              capture_output=True, text=True, timeout=120)
-        if comp.returncode != 0:
-            res[lv] = "COMPILE_FAIL: " + (comp.stderr or comp.stdout)[:300]
-            continue
-        try:
-            proc = subprocess.run([exe], capture_output=True, text=True, timeout=20)
-            res[lv] = f"rc={proc.returncode}\n{proc.stdout}"
-        except subprocess.TimeoutExpired:
-            res[lv] = "TIMEOUT"
-        try:
-            os.remove(exe)
-        except OSError:
-            pass
+        res[lv] = compile_and_run(oc_bin, root_dir, lv, src, exe)
+
+    fsrc = os.path.join(workdir, f"s{seed}_fmt.oct")
+    if check_fmt:
+        lv = levels[0] if levels else "-O0"
+        exe = os.path.join(workdir, f"s{seed}_fmt{exe_ext}")
+        res["fmt" + lv] = format_and_run(oc_bin, root_dir, lv, src, fsrc, exe)
 
     vals = set(res.values())
-    ok = len(vals) == 1 and not next(iter(vals)).startswith(("COMPILE_FAIL", "TIMEOUT"))
+    ok = len(vals) == 1 and not next(iter(vals)).startswith(("COMPILE_FAIL", "TIMEOUT", "FMT_"))
     if ok or not keep_bad:
-        for p in (src, csrc):
+        for p in (src, csrc, fsrc):
             try:
                 os.remove(p)
             except OSError:
@@ -81,6 +106,9 @@ def main():
                     help="Parallel worker count")
     ap.add_argument("--workdir", default=None,
                     help="Directory for temporary files (default: temp dir, removed on exit)")
+    ap.add_argument("--fmt", action="store_true",
+                    help="Also run each program through `oc fmt`: the result must not change "
+                         "under a second `oc fmt` and must behave the same")
     ap.add_argument("-v", "--verbose", action="store_true",
                     help="Print full mismatch details")
     args = ap.parse_args()
@@ -104,7 +132,8 @@ def main():
         seeds = range(args.start, args.start + args.count)
         with ThreadPoolExecutor(max_workers=args.jobs) as ex:
             bad = [r for r in ex.map(
-                lambda s: run_seed(s, oc_bin, root_dir, workdir, levels, args.cc, exe_ext, keep_bad),
+                lambda s: run_seed(s, oc_bin, root_dir, workdir, levels, args.cc, exe_ext, keep_bad,
+                                   args.fmt),
                 seeds,
             ) if r is not None]
 
@@ -115,7 +144,7 @@ def main():
                 if res[a] != res[b]:
                     cat[f"{a}!={b}"] += 1
             for lv, v in res.items():
-                if v.startswith(("COMPILE_FAIL", "TIMEOUT")):
+                if v.startswith(("COMPILE_FAIL", "TIMEOUT", "FMT_")):
                     cat[f"{lv}:{v[:60]}"] += 1
 
         if args.verbose or bad:

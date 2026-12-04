@@ -27,17 +27,25 @@ pub struct Soa2[A, B] {
 
     pub fn push(mut self, av: A, bv: B) -> bool {
         if not self.reserve(self.a.len() + 1) {
-            comptime if @needs_deinit(A) { av.deinit() }
-            comptime if @needs_deinit(B) { bv.deinit() }
+            comptime if @needs_deinit(A) {
+                av.deinit()
+            }
+            comptime if @needs_deinit(B) {
+                bv.deinit()
+            }
             return false
         }
         if not self.a.push(av) {
-            comptime if @needs_deinit(B) { bv.deinit() }
+            comptime if @needs_deinit(B) {
+                bv.deinit()
+            }
             return false
         }
         if not self.b.push(bv) {
             if let popped = self.a.pop() {
-                comptime if @needs_deinit(A) { popped.deinit() }
+                comptime if @needs_deinit(A) {
+                    popped.deinit()
+                }
             }
             return false
         }
@@ -52,7 +60,9 @@ pub struct Soa2[A, B] {
             if let bv = self.b.pop() {
                 return (av, bv)
             }
-            comptime if @needs_deinit(A) { av.deinit() }
+            comptime if @needs_deinit(A) {
+                av.deinit()
+            }
         }
         return null
     }
@@ -108,11 +118,7 @@ pub struct Soa3[A, B, C] {
     c: vec.Vec[C],
 
     pub fn new() -> Soa3[A, B, C] {
-        return Soa3[A, B, C] {
-            a: vec.Vec[A].new(),
-            b: vec.Vec[B].new(),
-            c: vec.Vec[C].new(),
-        }
+        return Soa3[A, B, C] { a: vec.Vec[A].new(), b: vec.Vec[B].new(), c: vec.Vec[C].new() }
     }
 
     pub fn new_in(al: *dyn mem.Allocator) -> Soa3[A, B, C] {
@@ -137,29 +143,47 @@ pub struct Soa3[A, B, C] {
 
     pub fn push(mut self, av: A, bv: B, cv: C) -> bool {
         if not self.reserve(self.a.len() + 1) {
-            comptime if @needs_deinit(A) { av.deinit() }
-            comptime if @needs_deinit(B) { bv.deinit() }
-            comptime if @needs_deinit(C) { cv.deinit() }
+            comptime if @needs_deinit(A) {
+                av.deinit()
+            }
+            comptime if @needs_deinit(B) {
+                bv.deinit()
+            }
+            comptime if @needs_deinit(C) {
+                cv.deinit()
+            }
             return false
         }
         if not self.a.push(av) {
-            comptime if @needs_deinit(B) { bv.deinit() }
-            comptime if @needs_deinit(C) { cv.deinit() }
+            comptime if @needs_deinit(B) {
+                bv.deinit()
+            }
+            comptime if @needs_deinit(C) {
+                cv.deinit()
+            }
             return false
         }
         if not self.b.push(bv) {
             if let pa = self.a.pop() {
-                comptime if @needs_deinit(A) { pa.deinit() }
+                comptime if @needs_deinit(A) {
+                    pa.deinit()
+                }
             }
-            comptime if @needs_deinit(C) { cv.deinit() }
+            comptime if @needs_deinit(C) {
+                cv.deinit()
+            }
             return false
         }
         if not self.c.push(cv) {
             if let pb = self.b.pop() {
-                comptime if @needs_deinit(B) { pb.deinit() }
+                comptime if @needs_deinit(B) {
+                    pb.deinit()
+                }
             }
             if let pa = self.a.pop() {
-                comptime if @needs_deinit(A) { pa.deinit() }
+                comptime if @needs_deinit(A) {
+                    pa.deinit()
+                }
             }
             return false
         }
@@ -175,9 +199,13 @@ pub struct Soa3[A, B, C] {
                 if let cv = self.c.pop() {
                     return (av, bv, cv)
                 }
-                comptime if @needs_deinit(B) { bv.deinit() }
+                comptime if @needs_deinit(B) {
+                    bv.deinit()
+                }
             }
-            comptime if @needs_deinit(A) { av.deinit() }
+            comptime if @needs_deinit(A) {
+                av.deinit()
+            }
         }
         return null
     }

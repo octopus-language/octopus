@@ -80,6 +80,7 @@ add_library(oc_core STATIC
     src/frontend/token.c
     src/frontend/lexer.c
     src/frontend/ast.c
+    src/frontend/ast_eq.c
     src/frontend/parser.c
     src/frontend/loader.c
     src/sema/type.c
@@ -111,6 +112,7 @@ add_library(oc_core STATIC
     src/backend/x64_obj.c
     src/backend/driver.c
     src/tools/test_runner.c
+    src/tools/fmt.c
 )
 
 target_include_directories(oc_core PUBLIC
@@ -152,6 +154,7 @@ if(BUILD_TESTING)
         tests/test_interfaces.c
         tests/test_systems.c
         tests/test_std.c
+        tests/test_fmt.c
     )
     target_link_libraries(oc_tests PRIVATE oc_core oc_warnings)
     oc_reserve_stack(oc_tests)
