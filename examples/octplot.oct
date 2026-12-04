@@ -1,0 +1,1604 @@
+// OctPlot - Expression Evaluator & Terminal Function Plotter
+//
+// A self-contained example program demonstrating Octopus capabilities with zero `unsafe`:
+//   - Compile-time evaluation & introspection (`comptime`, `comptime assert`, `@type_name`,
+//     `@has_method`, `@field_count`, `@needs_deinit`, `@target_os`)
+//   - Scoped deterministic memory (`with`, `mem.Arena`, `mem.FixedBuffer`, `*dyn mem.Allocator`)
+//   - Move-only ownership (`deinit(take self)`) for `Ast`, `Vec`, `HashMap`, `Soa2`, `ByteBuf`, `File`
+//   - Interfaces & dispatch (`Iterator[T]`, `fmt.Format`, `Eq`, `Ord`, `*mut dyn io.Writer`)
+//   - Generics with interface bounds (`[T: Ord]`) and `@derive(Eq, Hash)`
+//   - Tagged unions (`enum`), closed error sets (`error`), exhaustive `match`, `try` / `catch`
+//   - Structure-of-Arrays (`std.soa.Soa2`), sorting (`std.sort`), file I/O (`std.fs`)
+//   - Built-in unit tests (`@test` + `std.testing`)
+//
+// Build & run:
+//   oc exclude/test/octplot.oct -o exclude/test/octplot.exe
+//   ./exclude/test/octplot.exe
+//   ./exclude/test/octplot.exe "r = 5; pi * r^2"
+//   ./exclude/test/octplot.exe --plot "sin(2*x) * exp(-abs(x) * 0.25)" --range -6 6
+//
+// Run built-in tests:
+//   oc test exclude/test/octplot.oct
+
+import std.fmt as fmt
+import std.fs as fs
+import std.io as io
+import std.map as map
+import std.mem as mem
+import std.soa as soa
+import std.sort as sort
+import std.str as strings
+import std.testing as testing
+import std.vec as vec
+
+// ============================================================================
+// 1. Compile-Time Math Constants & Introspection
+// ============================================================================
+
+const PI: f64 = 3.14159265358979323846
+const TAU: f64 = 6.28318530717958647692
+const HALF_PI: f64 = 1.57079632679489661923
+const E: f64 = 2.71828182845904523536
+const LN2: f64 = 0.69314718055994530942
+const PHI: f64 = 1.61803398874989484820
+
+const DEFAULT_PLOT_W: usize = 64
+const DEFAULT_PLOT_H: usize = 19
+
+fn factorial_i64(n: i64) -> i64 {
+    if n <= 1 {
+        return 1
+    }
+    return n * factorial_i64(n - 1)
+}
+
+// Computed at compile time with checked integer arithmetic:
+const FACT_3: i64 = comptime factorial_i64(3)
+const FACT_5: i64 = comptime factorial_i64(5)
+const FACT_7: i64 = comptime factorial_i64(7)
+const FACT_9: i64 = comptime factorial_i64(9)
+const FACT_11: i64 = comptime factorial_i64(11)
+const FACT_13: i64 = comptime factorial_i64(13)
+const FACT_15: i64 = comptime factorial_i64(15)
+const FACT_17: i64 = comptime factorial_i64(17)
+const FACT_19: i64 = comptime factorial_i64(19)
+
+// ============================================================================
+// 2. Pure-Octopus Math Library (Zero FFI, Zero `unsafe`)
+// ============================================================================
+
+fn m_abs(x: f64) -> f64 {
+    return if x < 0.0 { -x } else { x }
+}
+
+fn m_floor(x: f64) -> f64 {
+    let i: i64 = x as i64
+    let f: f64 = i as f64
+    if x < f {
+        return f - 1.0
+    }
+    return f
+}
+
+fn m_ceil(x: f64) -> f64 {
+    let i: i64 = x as i64
+    let f: f64 = i as f64
+    if x > f {
+        return f + 1.0
+    }
+    return f
+}
+
+fn m_fmod(a: f64, b: f64) -> f64 {
+    let q: f64 = (a / b) as i64 as f64
+    return a - q * b
+}
+
+fn m_sqrt(x: f64) -> f64 ! CalcError {
+    if x < 0.0 {
+        return CalcError.DomainError
+    }
+    if x == 0.0 {
+        return 0.0
+    }
+    var g: f64 = if x >= 1.0 { x * 0.5 } else { 1.0 }
+    for _ in 0..24 {
+        g = 0.5 * (g + x / g)
+    }
+    return g
+}
+
+// Range-reduced sin(x) using comptime-computed odd factorial denominators.
+fn m_sin(x: f64) -> f64 {
+    var r: f64 = m_fmod(x, TAU)
+    if r > PI {
+        r = r - TAU
+    } else if r < -PI {
+        r = r + TAU
+    }
+    if r > HALF_PI {
+        r = PI - r
+    } else if r < -HALF_PI {
+        r = -PI - r
+    }
+    let x2: f64 = r * r
+    let x3: f64 = r * x2
+    let x5: f64 = x3 * x2
+    let x7: f64 = x5 * x2
+    let x9: f64 = x7 * x2
+    let x11: f64 = x9 * x2
+    let x13: f64 = x11 * x2
+    let x15: f64 = x13 * x2
+    let x17: f64 = x15 * x2
+    let x19: f64 = x17 * x2
+    return r -
+        x3 / (FACT_3 as f64) +
+        x5 / (FACT_5 as f64) -
+        x7 / (FACT_7 as f64) +
+        x9 / (FACT_9 as f64) -
+        x11 / (FACT_11 as f64) +
+        x13 / (FACT_13 as f64) -
+        x15 / (FACT_15 as f64) +
+        x17 / (FACT_17 as f64) -
+        x19 / (FACT_19 as f64)
+}
+
+fn m_cos(x: f64) -> f64 {
+    return m_sin(x + HALF_PI)
+}
+
+fn m_tan(x: f64) -> f64 ! CalcError {
+    let c: f64 = m_cos(x)
+    if m_abs(c) < 1.0e-12 {
+        return CalcError.DivisionByZero
+    }
+    return m_sin(x) / c
+}
+
+// exp(x) via argument reduction x = k * ln(2) + r, |r| <= ln(2)/2
+fn m_exp(x: f64) -> f64 {
+    if x > 700.0 {
+        return 1.0e300
+    }
+    if x < -700.0 {
+        return 0.0
+    }
+    let kf: f64 = m_floor(x / LN2 + 0.5)
+    let k: i64 = kf as i64
+    let r: f64 = x - kf * LN2
+
+    var term: f64 = 1.0
+    var sum: f64 = 1.0
+    for i in 1..18 {
+        term = term * r / (i as f64)
+        sum = sum + term
+    }
+
+    var scale: f64 = 1.0
+    if k > 0 {
+        for _ in 0..k {
+            scale = scale * 2.0
+        }
+    } else if k < 0 {
+        let neg_k: i64 = -k
+        for _ in 0..neg_k {
+            scale = scale * 0.5
+        }
+    }
+    return sum * scale
+}
+
+// ln(x) via scaling to [0.75, 1.5] and atanh series: ln(m) = 2 * (y + y^3/3 + y^5/5 + ...)
+fn m_ln(x: f64) -> f64 ! CalcError {
+    if x <= 0.0 {
+        return CalcError.DomainError
+    }
+    var m: f64 = x
+    var k: i64 = 0
+    while m > 1.5 {
+        m = m * 0.5
+        k += 1
+    }
+    while m < 0.75 {
+        m = m * 2.0
+        k -= 1
+    }
+    let y: f64 = (m - 1.0) / (m + 1.0)
+    let y2: f64 = y * y
+    var pow_y: f64 = y
+    var sum: f64 = 0.0
+    for i in 0..16 {
+        let denom: f64 = (2 * i + 1) as f64
+        sum = sum + pow_y / denom
+        pow_y = pow_y * y2
+    }
+    return 2.0 * sum + (k as f64) * LN2
+}
+
+fn m_pow(base: f64, exp: f64) -> f64 ! CalcError {
+    // Fast exact path for small integer exponents (works for negative bases too).
+    let rounded: f64 = m_floor(exp + 0.5)
+    if m_abs(exp - rounded) < 1.0e-12 and m_abs(rounded) <= 1000.0 {
+        let n: i64 = rounded as i64
+        if n == 0 {
+            return 1.0
+        }
+        if base == 0.0 and n < 0 {
+            return CalcError.DivisionByZero
+        }
+        var p: i64 = if n < 0 { -n } else { n }
+        var acc: f64 = 1.0
+        var b: f64 = base
+        while p > 0 {
+            if (p & 1) == 1 {
+                acc = acc * b
+            }
+            b = b * b
+            p = p >> 1
+        }
+        return if n < 0 { 1.0 / acc } else { acc }
+    }
+    if base < 0.0 {
+        return CalcError.DomainError
+    }
+    if base == 0.0 {
+        if exp <= 0.0 {
+            return CalcError.DomainError
+        }
+        return 0.0
+    }
+    let l: f64 = try m_ln(base)
+    return m_exp(exp * l)
+}
+
+// ============================================================================
+// 3. Errors, Tokens & Lexer (`Iterator[TokenSpan]`)
+// ============================================================================
+
+error CalcError {
+    UnexpectedChar,
+    UnexpectedToken,
+    UnexpectedEof,
+    ExpectedRParen,
+    UnknownIdent,
+    UnknownFn,
+    WrongArity,
+    DivisionByZero,
+    DomainError,
+    EmptyInput,
+    OutOfMemory,
+}
+
+fn error_description(e: CalcError) -> str {
+    return match e {
+        CalcError.UnexpectedChar => "unexpected character in expression"
+        CalcError.UnexpectedToken => "unexpected token"
+        CalcError.UnexpectedEof => "unexpected end of expression"
+        CalcError.ExpectedRParen => "expected closing ')'"
+        CalcError.UnknownIdent => "unknown variable or constant"
+        CalcError.UnknownFn => "unknown function name"
+        CalcError.WrongArity => "wrong number of arguments to function"
+        CalcError.DivisionByZero => "division or modulo by zero"
+        CalcError.DomainError => "math domain error (e.g. sqrt or ln of invalid input)"
+        CalcError.EmptyInput => "empty expression"
+        CalcError.OutOfMemory => "allocator ran out of memory"
+    }
+}
+
+struct EvalDiag {
+    err: CalcError,
+    pos: usize,
+}
+
+impl fmt.Format for EvalDiag {
+    fn format(self, w: *mut dyn io.Writer) -> bool {
+        return fmt.write(w, "{} at col {}: {}", (@error_name(self.err), self.pos + 1, error_description(self.err)))
+    }
+}
+
+enum Token {
+    Number(f64),
+    Ident(str),
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Caret,
+    LParen,
+    RParen,
+    Comma,
+    Equal,
+    Semi,
+    BadChar(u8),
+}
+
+struct TokenSpan {
+    tok: Token,
+    pos: usize,
+}
+
+fn is_digit(b: u8) -> bool {
+    return b >= '0' and b <= '9'
+}
+
+fn is_ident_start(b: u8) -> bool {
+    return (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or b == '_'
+}
+
+fn is_ident_cont(b: u8) -> bool {
+    return is_ident_start(b) or is_digit(b)
+}
+
+struct Lexer {
+    src: str,
+    pos: usize,
+
+    pub fn new(src: str) -> Lexer {
+        return Lexer { src: src, pos: 0 }
+    }
+
+    fn skip_ws(mut self) {
+        while self.pos < self.src.len {
+            let b: u8 = self.src[self.pos]
+            if b == ' ' or b == '\t' or b == '\r' or b == '\n' {
+                self.pos += 1
+            } else {
+                break
+            }
+        }
+    }
+
+    fn lex_number(mut self) -> f64 {
+        var val: f64 = 0.0
+        while self.pos < self.src.len and is_digit(self.src[self.pos]) {
+            val = val * 10.0 + ((self.src[self.pos] - '0') as f64)
+            self.pos += 1
+        }
+        if self.pos < self.src.len and self.src[self.pos] == '.' {
+            self.pos += 1
+            var place: f64 = 0.1
+            while self.pos < self.src.len and is_digit(self.src[self.pos]) {
+                val = val + ((self.src[self.pos] - '0') as f64) * place
+                place = place * 0.1
+                self.pos += 1
+            }
+        }
+        if self.pos < self.src.len and (self.src[self.pos] == 'e' or self.src[self.pos] == 'E') {
+            let save: usize = self.pos
+            self.pos += 1
+            var neg: bool = false
+            if self.pos < self.src.len and (self.src[self.pos] == '+' or self.src[self.pos] == '-') {
+                neg = self.src[self.pos] == '-'
+                self.pos += 1
+            }
+            if self.pos < self.src.len and is_digit(self.src[self.pos]) {
+                var exp_val: i64 = 0
+                while self.pos < self.src.len and is_digit(self.src[self.pos]) {
+                    if exp_val < 300 {
+                        exp_val = exp_val * 10 + ((self.src[self.pos] - '0') as i64)
+                    }
+                    self.pos += 1
+                }
+                var factor: f64 = 1.0
+                for _ in 0..exp_val {
+                    factor = factor * 10.0
+                }
+                val = if neg { val / factor } else { val * factor }
+            } else {
+                self.pos = save
+            }
+        }
+        return val
+    }
+}
+
+// Implementing built-in `Iterator[TokenSpan]` lets `Lexer` work in `for` and `while let` loops.
+impl Iterator[TokenSpan] for Lexer {
+    fn next(mut self) -> ?TokenSpan {
+        self.skip_ws()
+        if self.pos >= self.src.len {
+            return null
+        }
+        let start: usize = self.pos
+        let b: u8 = self.src[self.pos]
+
+        if is_digit(b) or (b == '.' and self.pos + 1 < self.src.len and is_digit(self.src[self.pos + 1])) {
+            let num: f64 = self.lex_number()
+            return TokenSpan { tok: Token.Number(num), pos: start }
+        }
+        if is_ident_start(b) {
+            self.pos += 1
+            while self.pos < self.src.len and is_ident_cont(self.src[self.pos]) {
+                self.pos += 1
+            }
+            return TokenSpan { tok: Token.Ident(self.src[start..self.pos]), pos: start }
+        }
+
+        self.pos += 1
+        let tok: Token = match b {
+            '+' => Token.Plus
+            '-' => Token.Minus
+            '*' => Token.Star
+            '/' => Token.Slash
+            '%' => Token.Percent
+            '^' => Token.Caret
+            '(' => Token.LParen
+            ')' => Token.RParen
+            ',' => Token.Comma
+            '=' => Token.Equal
+            ';' => Token.Semi
+            _ => Token.BadChar(b)
+        }
+        return TokenSpan { tok: tok, pos: start }
+    }
+}
+
+fn parse_float_str(s: str) -> ?f64 {
+    let trimmed: str = strings.trim(s)
+    if trimmed.len == 0 {
+        return null
+    }
+    var sign: f64 = 1.0
+    var slice: str = trimmed
+    if slice[0] == '-' {
+        sign = -1.0
+        slice = slice[1..]
+    } else if slice[0] == '+' {
+        slice = slice[1..]
+    }
+    var lex = Lexer.new(slice)
+    let parsed: ?f64 = {
+        let first = lex.next() orelse { return null }
+        match first.tok {
+            Token.Number(v) => sign * v
+            _ => null
+        }
+    }
+    let val: f64 = parsed orelse { return null }
+    if lex.next() != null {
+        return null
+    }
+    return val
+}
+
+// ============================================================================
+// 4. Arena-Backed AST & Recursive-Descent Parser
+// ============================================================================
+
+@derive(Eq, Hash)
+enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Pow,
+}
+
+enum Expr {
+    Num(f64),
+    Var(str),
+    Neg(usize),
+    Binary(BinOp, usize, usize),
+    Call1(str, usize),
+    Call2(str, usize, usize),
+    Call3(str, (usize, usize, usize)),
+    Assign(str, usize),
+    Seq(usize, usize),
+}
+
+// Move-only AST owning a flat node pool (which can be backed by a scoped `mem.Arena`).
+struct Ast {
+    nodes: vec.Vec[Expr],
+    root: usize,
+
+    pub fn new_in(al: *dyn mem.Allocator) -> Ast {
+        return Ast {
+            nodes: vec.Vec[Expr].new_in(al),
+            root: 0,
+        }
+    }
+
+    pub fn add(mut self, node: Expr) -> usize ! CalcError {
+        let idx: usize = self.nodes.len()
+        if not self.nodes.push(node) {
+            return CalcError.OutOfMemory
+        }
+        return idx
+    }
+
+    pub fn get(self, idx: usize) -> Expr {
+        let slice = self.nodes.as_slice()
+        return slice[idx]
+    }
+
+    pub fn node_count(self) -> usize {
+        return self.nodes.len()
+    }
+
+    pub fn deinit(take self) {
+        self.nodes.deinit()
+    }
+}
+
+struct Parser {
+    tokens: []TokenSpan,
+    pos: usize,
+    err_pos: usize,
+
+    fn peek(self) -> ?TokenSpan {
+        if self.pos < self.tokens.len {
+            return self.tokens[self.pos]
+        }
+        return null
+    }
+
+    fn peek_at(self, offset: usize) -> ?TokenSpan {
+        let idx: usize = self.pos + offset
+        if idx < self.tokens.len {
+            return self.tokens[idx]
+        }
+        return null
+    }
+
+    fn cur_pos(self) -> usize {
+        if let ts = self.peek() {
+            return ts.pos
+        }
+        if self.tokens.len > 0 {
+            return self.tokens[self.tokens.len - 1].pos + 1
+        }
+        return 0
+    }
+
+    fn fail(mut self, err: CalcError) -> CalcError {
+        self.err_pos = self.cur_pos()
+        return err
+    }
+
+    fn parse_program(mut self, ast: *mut Ast) -> usize ! CalcError {
+        if self.tokens.len == 0 {
+            return self.fail(CalcError.EmptyInput)
+        }
+        var root: usize = try self.parse_stmt(ast)
+        while let ts = self.peek() {
+            match ts.tok {
+                Token.Semi => {
+                    self.pos += 1
+                    if self.peek() == null {
+                        break
+                    }
+                    let next_stmt: usize = try self.parse_stmt(ast)
+                    root = try ast.add(Expr.Seq(root, next_stmt))
+                }
+                _ => return self.fail(CalcError.UnexpectedToken)
+            }
+        }
+        return root
+    }
+
+    fn parse_stmt(mut self, ast: *mut Ast) -> usize ! CalcError {
+        if let first = self.peek() {
+            match first.tok {
+                Token.Ident(name) => {
+                    if let second = self.peek_at(1) {
+                        match second.tok {
+                            Token.Equal => {
+                                self.pos += 2
+                                let rhs: usize = try self.parse_add(ast)
+                                return try ast.add(Expr.Assign(name, rhs))
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        return try self.parse_add(ast)
+    }
+
+    fn parse_add(mut self, ast: *mut Ast) -> usize ! CalcError {
+        var left: usize = try self.parse_mul(ast)
+        while let ts = self.peek() {
+            let op: ?BinOp = match ts.tok {
+                Token.Plus => BinOp.Add
+                Token.Minus => BinOp.Sub
+                _ => null
+            }
+            if let bin = op {
+                self.pos += 1
+                let right: usize = try self.parse_mul(ast)
+                left = try ast.add(Expr.Binary(bin, left, right))
+            } else {
+                break
+            }
+        }
+        return left
+    }
+
+    fn parse_mul(mut self, ast: *mut Ast) -> usize ! CalcError {
+        var left: usize = try self.parse_unary(ast)
+        while let ts = self.peek() {
+            let op: ?BinOp = match ts.tok {
+                Token.Star => BinOp.Mul
+                Token.Slash => BinOp.Div
+                Token.Percent => BinOp.Mod
+                _ => null
+            }
+            if let bin = op {
+                self.pos += 1
+                let right: usize = try self.parse_unary(ast)
+                left = try ast.add(Expr.Binary(bin, left, right))
+            } else {
+                break
+            }
+        }
+        return left
+    }
+
+    fn parse_unary(mut self, ast: *mut Ast) -> usize ! CalcError {
+        if let ts = self.peek() {
+            match ts.tok {
+                Token.Minus => {
+                    self.pos += 1
+                    let inner: usize = try self.parse_unary(ast)
+                    return try ast.add(Expr.Neg(inner))
+                }
+                Token.Plus => {
+                    self.pos += 1
+                    return try self.parse_unary(ast)
+                }
+                _ => {}
+            }
+        }
+        return try self.parse_pow(ast)
+    }
+
+    // Right-associative exponentiation: 2^3^2 == 2^(3^2) == 512.
+    fn parse_pow(mut self, ast: *mut Ast) -> usize ! CalcError {
+        let base: usize = try self.parse_primary(ast)
+        if let ts = self.peek() {
+            match ts.tok {
+                Token.Caret => {
+                    self.pos += 1
+                    let exp: usize = try self.parse_unary(ast)
+                    return try ast.add(Expr.Binary(BinOp.Pow, base, exp))
+                }
+                _ => {}
+            }
+        }
+        return base
+    }
+
+    fn parse_primary(mut self, ast: *mut Ast) -> usize ! CalcError {
+        let ts = self.peek() orelse { return self.fail(CalcError.UnexpectedEof) }
+        match ts.tok {
+            Token.Number(n) => {
+                self.pos += 1
+                return try ast.add(Expr.Num(n))
+            }
+            Token.Ident(name) => {
+                self.pos += 1
+                if let next = self.peek() {
+                    match next.tok {
+                        Token.LParen => {
+                            self.pos += 1
+                            return try self.parse_call(ast, name)
+                        }
+                        _ => {}
+                    }
+                }
+                return try ast.add(Expr.Var(name))
+            }
+            Token.LParen => {
+                self.pos += 1
+                let inner: usize = try self.parse_add(ast)
+                let close = self.peek() orelse { return self.fail(CalcError.ExpectedRParen) }
+                match close.tok {
+                    Token.RParen => {
+                        self.pos += 1
+                        return inner
+                    }
+                    _ => return self.fail(CalcError.ExpectedRParen)
+                }
+            }
+            Token.BadChar(_) => return self.fail(CalcError.UnexpectedChar)
+            _ => return self.fail(CalcError.UnexpectedToken)
+        }
+    }
+
+    fn parse_call(mut self, ast: *mut Ast, name: str) -> usize ! CalcError {
+        var args: [3]usize = [0; 3]
+        var count: usize = 0
+
+        if let next = self.peek() {
+            match next.tok {
+                Token.RParen => {
+                    self.pos += 1
+                    return self.fail(CalcError.WrongArity)
+                }
+                _ => {}
+            }
+        }
+
+        loop {
+            if count >= 3 {
+                return self.fail(CalcError.WrongArity)
+            }
+            args[count] = try self.parse_add(ast)
+            count += 1
+
+            let sep = self.peek() orelse { return self.fail(CalcError.ExpectedRParen) }
+            match sep.tok {
+                Token.Comma => {
+                    self.pos += 1
+                }
+                Token.RParen => {
+                    self.pos += 1
+                    break
+                }
+                _ => return self.fail(CalcError.ExpectedRParen)
+            }
+        }
+
+        if count == 1 {
+            return try ast.add(Expr.Call1(name, args[0]))
+        }
+        if count == 2 {
+            return try ast.add(Expr.Call2(name, args[0], args[1]))
+        }
+        return try ast.add(Expr.Call3(name, (args[0], args[1], args[2])))
+    }
+}
+
+fn parse_into(src: str, ast: *mut Ast, al: *dyn mem.Allocator, err_pos_out: *mut usize) -> void ! CalcError {
+    with toks = vec.Vec[TokenSpan].new_in(al) {
+        var lex = Lexer.new(src)
+        for span in lex {
+            if not toks.push(span) {
+                return CalcError.OutOfMemory
+            }
+        }
+        var p = Parser { tokens: toks.as_slice(), pos: 0, err_pos: 0 }
+        let root = p.parse_program(ast) catch |e| {
+            err_pos_out.* = p.err_pos
+            return e
+        }
+        ast.root = root
+    }
+}
+
+// ============================================================================
+// 5. Evaluator & Built-In Environment (`std.map.HashMap`)
+// ============================================================================
+
+fn seed_env(env: *mut map.HashMap[str, f64]) -> bool {
+    return env.insert("pi", PI) and
+        env.insert("tau", TAU) and
+        env.insert("e", E) and
+        env.insert("phi", PHI)
+}
+
+fn eval_call1(name: str, a: f64) -> f64 ! CalcError {
+    if name == "sin" { return m_sin(a) }
+    if name == "cos" { return m_cos(a) }
+    if name == "tan" { return try m_tan(a) }
+    if name == "abs" { return m_abs(a) }
+    if name == "sqrt" { return try m_sqrt(a) }
+    if name == "exp" { return m_exp(a) }
+    if name == "ln" { return try m_ln(a) }
+    if name == "floor" { return m_floor(a) }
+    if name == "ceil" { return m_ceil(a) }
+    if name == "sinc" {
+        if m_abs(a) < 1.0e-9 { return 1.0 }
+        return m_sin(a) / a
+    }
+    if name == "min" or name == "max" or name == "hypot" or name == "pow" or name == "clamp" or name == "lerp" {
+        return CalcError.WrongArity
+    }
+    return CalcError.UnknownFn
+}
+
+fn eval_call2(name: str, a: f64, b: f64) -> f64 ! CalcError {
+    if name == "min" { return if a < b { a } else { b } }
+    if name == "max" { return if a > b { a } else { b } }
+    if name == "pow" { return try m_pow(a, b) }
+    if name == "hypot" { return try m_sqrt(a * a + b * b) }
+    if name == "sin" or name == "cos" or name == "tan" or name == "abs" or name == "sqrt" or
+        name == "exp" or name == "ln" or name == "floor" or name == "ceil" or name == "sinc" or
+        name == "clamp" or name == "lerp" {
+        return CalcError.WrongArity
+    }
+    return CalcError.UnknownFn
+}
+
+fn eval_call3(name: str, a: f64, b: f64, c: f64) -> f64 ! CalcError {
+    if name == "clamp" {
+        if a < b { return b }
+        if a > c { return c }
+        return a
+    }
+    if name == "lerp" {
+        return a + (b - a) * c
+    }
+    if name == "sin" or name == "cos" or name == "min" or name == "max" or name == "pow" or name == "hypot" {
+        return CalcError.WrongArity
+    }
+    return CalcError.UnknownFn
+}
+
+fn eval_node(ast: *Ast, idx: usize, env: *mut map.HashMap[str, f64]) -> f64 ! CalcError {
+    match ast.get(idx) {
+        Expr.Num(v) => return v
+        Expr.Var(name) => {
+            if let vp = env.get(&name) {
+                return vp.*
+            }
+            return CalcError.UnknownIdent
+        }
+        Expr.Neg(inner) => {
+            return -(try eval_node(ast, inner, env))
+        }
+        Expr.Binary(op, lhs, rhs) => {
+            let a: f64 = try eval_node(ast, lhs, env)
+            let b: f64 = try eval_node(ast, rhs, env)
+            return match op {
+                BinOp.Add => a + b
+                BinOp.Sub => a - b
+                BinOp.Mul => a * b
+                BinOp.Div => {
+                    if b == 0.0 { return CalcError.DivisionByZero }
+                    a / b
+                }
+                BinOp.Mod => {
+                    if b == 0.0 { return CalcError.DivisionByZero }
+                    m_fmod(a, b)
+                }
+                BinOp.Pow => try m_pow(a, b)
+            }
+        }
+        Expr.Call1(name, a_idx) => {
+            let a: f64 = try eval_node(ast, a_idx, env)
+            return try eval_call1(name, a)
+        }
+        Expr.Call2(name, a_idx, b_idx) => {
+            let a: f64 = try eval_node(ast, a_idx, env)
+            let b: f64 = try eval_node(ast, b_idx, env)
+            return try eval_call2(name, a, b)
+        }
+        Expr.Call3(name, triple) => {
+            let (a_idx, b_idx, c_idx) = triple
+            let a: f64 = try eval_node(ast, a_idx, env)
+            let b: f64 = try eval_node(ast, b_idx, env)
+            let c: f64 = try eval_node(ast, c_idx, env)
+            return try eval_call3(name, a, b, c)
+        }
+        Expr.Assign(name, rhs_idx) => {
+            let v: f64 = try eval_node(ast, rhs_idx, env)
+            if not env.insert(name, v) {
+                return CalcError.OutOfMemory
+            }
+            return v
+        }
+        Expr.Seq(first, second) => {
+            let _ = try eval_node(ast, first, env)
+            return try eval_node(ast, second, env)
+        }
+    }
+}
+
+fn eval_expr_in(src: str, env: *mut map.HashMap[str, f64], err_pos: *mut usize) -> f64 ! CalcError {
+    with arena = mem.Arena.new(16384) {
+        with ast = Ast.new_in(&arena) {
+            try parse_into(src, &mut ast, &arena, err_pos)
+            return try eval_node(&ast, ast.root, env)
+        }
+    }
+}
+
+// ============================================================================
+// 6. Generic Analytics (`std.sort`, `std.soa`, `Ord`, `fmt.Format`)
+// ============================================================================
+
+struct OrderedF64 {
+    val: f64,
+}
+
+impl Eq for OrderedF64 {
+    fn eq(self, other: *OrderedF64) -> bool {
+        return self.val == other.val
+    }
+}
+
+impl Ord for OrderedF64 {
+    fn cmp(self, other: *OrderedF64) -> Ordering {
+        if self.val < other.val { return Ordering.Less }
+        if self.val > other.val { return Ordering.Greater }
+        return Ordering.Equal
+    }
+}
+
+// Generic helper using interface bound `T: Ord` to find min and max in a single pass.
+fn find_extrema[T: Ord](xs: []T) -> ?(usize, usize) {
+    if xs.len == 0 {
+        return null
+    }
+    var min_i: usize = 0
+    var max_i: usize = 0
+    for i in 1..xs.len {
+        if xs[i] < xs[min_i] { min_i = i }
+        if xs[i] > xs[max_i] { max_i = i }
+    }
+    return (min_i, max_i)
+}
+
+struct Point {
+    x: f64,
+    y: f64,
+}
+
+impl fmt.Format for Point {
+    fn format(self, w: *mut dyn io.Writer) -> bool {
+        return fmt.write(w, "(x={}, y={})", (round3(self.x), round3(self.y)))
+    }
+}
+
+struct PlotConfig {
+    x_min: f64 = -6.0,
+    x_max: f64 = 6.0,
+    width: usize = DEFAULT_PLOT_W,
+    height: usize = DEFAULT_PLOT_H,
+}
+
+struct PlotStats {
+    min_pt: Point,
+    max_pt: Point,
+    mean: f64,
+    median: f64,
+    integral: f64,
+    roots: usize,
+    samples: usize,
+    arena_bytes: usize,
+}
+
+impl fmt.Format for PlotStats {
+    fn format(self, w: *mut dyn io.Writer) -> bool {
+        let ok1: bool = fmt.write(w, "  min: {}   max: {}\n", (self.min_pt, self.max_pt))
+        let ok2: bool = fmt.write(
+            w,
+            "  mean: {}   median: {}   integral: {}   roots: {}   (arena: {} B)\n",
+            (round3(self.mean), round3(self.median), round3(self.integral), self.roots, self.arena_bytes),
+        )
+        return ok1 and ok2
+    }
+}
+
+fn round3(x: f64) -> f64 {
+    let scaled: f64 = x * 1000.0
+    let rounded: f64 = if scaled >= 0.0 {
+        m_floor(scaled + 0.5)
+    } else {
+        m_ceil(scaled - 0.5)
+    }
+    let out: f64 = rounded / 1000.0
+    return if m_abs(out) < 0.0005 { 0.0 } else { out }
+}
+
+// Formats a right-aligned Y-axis tick label into a stack-only `mem.FixedBuffer` (zero heap!).
+fn write_padded_num(w: *mut dyn io.Writer, val: f64, col_width: usize) -> bool {
+    var stack_mem: [128]u8 = [0; 128]
+    var fb = mem.FixedBuffer.new(&mut stack_mem)
+    with tmp = vec.ByteBuf.new_in(&fb) {
+        {
+            let tw: *mut dyn io.Writer = &mut tmp
+            let _ = fmt.write(tw, "{}", round3(val))
+        }
+        let s: str = tmp.as_str()
+        if s.len < col_width {
+            for _ in 0..(col_width - s.len) {
+                if not fmt.write_byte(w, ' ') { return false }
+            }
+        }
+        return fmt.write_str(w, s)
+    }
+}
+
+// ============================================================================
+// 7. Terminal ASCII Function Plotter (SoA + Arena + Dynamic `io.Writer`)
+// ============================================================================
+
+fn render_plot(
+    w: *mut dyn io.Writer,
+    expr_src: str,
+    cfg: PlotConfig,
+    err_pos: *mut usize,
+) -> PlotStats ! CalcError {
+    let width: usize = if cfg.width < 16 { 16 } else if cfg.width > 120 { 120 } else { cfg.width }
+    let height: usize = if cfg.height < 7 { 7 } else if cfg.height > 41 { 41 } else { cfg.height }
+
+    // Everything for parsing, sampling (SoA), sorting, and canvas rendering lives in one
+    // scoped Arena. When `with` exits, the entire Arena is freed in one deterministic step.
+    with arena = mem.Arena.new(65536) {
+        with ast = Ast.new_in(&arena) {
+            try parse_into(expr_src, &mut ast, &arena, err_pos)
+
+            with env = map.HashMap[str, f64].new_in(&arena) {
+                if not seed_env(&mut env) {
+                    return CalcError.OutOfMemory
+                }
+
+                // Store sampled (x, y) coordinates in Structure-of-Arrays layout!
+                with samples = soa.Soa2[f64, f64].new_in(&arena) {
+                    with sortable = vec.Vec[OrderedF64].new_in(&arena) {
+                        let span_x: f64 = cfg.x_max - cfg.x_min
+                        let step_x: f64 = span_x / ((width - 1) as f64)
+
+                        for col in 0..width {
+                            let x: f64 = cfg.x_min + (col as f64) * step_x
+                            if not env.insert("x", x) {
+                                return CalcError.OutOfMemory
+                            }
+                            let y: f64 = try eval_node(&ast, ast.root, &mut env)
+                            if not samples.push(x, y) {
+                                return CalcError.OutOfMemory
+                            }
+                            if not sortable.push(OrderedF64 { val: y }) {
+                                return CalcError.OutOfMemory
+                            }
+                        }
+
+                        let xs: []f64 = samples.as_a()
+                        let ys: []f64 = samples.as_b()
+
+                        // Generic extrema lookup via `Ord`
+                        let (min_idx, max_idx) = find_extrema(sortable.as_slice()) orelse {
+                            return CalcError.EmptyInput
+                        }
+                        var y_min: f64 = ys[min_idx]
+                        var y_max: f64 = ys[max_idx]
+                        let min_pt = Point { x: xs[min_idx], y: y_min }
+                        let max_pt = Point { x: xs[max_idx], y: y_max }
+
+                        // Compute mean, trapezoidal integral, and zero-crossing roots
+                        var sum_y: f64 = 0.0
+                        var integral: f64 = 0.0
+                        var root_count: usize = 0
+                        for i in 0..width {
+                            sum_y = sum_y + ys[i]
+                            if i + 1 < width {
+                                integral = integral + 0.5 * (ys[i] + ys[i + 1]) * (xs[i + 1] - xs[i])
+                                let a: f64 = ys[i]
+                                let b: f64 = ys[i + 1]
+                                if (a < 0.0 and b > 0.0) or (a > 0.0 and b < 0.0) or m_abs(a) < 1.0e-6 {
+                                    root_count += 1
+                                }
+                            }
+                        }
+                        let mean: f64 = sum_y / (width as f64)
+
+                        // Sort a copy of Y values with `std.sort.sort` to compute median
+                        sort.sort(sortable.as_mut_slice())
+                        let sorted_ys = sortable.as_slice()
+                        let mid: usize = width / 2
+                        let median: f64 = if width % 2 == 1 {
+                            sorted_ys[mid].val
+                        } else {
+                            0.5 * (sorted_ys[mid - 1].val + sorted_ys[mid].val)
+                        }
+
+                        // Pad Y bounds slightly so flat functions (e.g. y = 2) still render cleanly
+                        if m_abs(y_max - y_min) < 1.0e-9 {
+                            y_min = y_min - 1.0
+                            y_max = y_max + 1.0
+                        } else {
+                            let pad: f64 = (y_max - y_min) * 0.06
+                            y_min = y_min - pad
+                            y_max = y_max + pad
+                        }
+                        let y_span: f64 = y_max - y_min
+
+                        // Allocate a 2D ASCII canvas inside the same Arena
+                        let total_cells: usize = width * height
+                        with grid = vec.Vec[u8].with_capacity_in(total_cells, &arena) {
+                            for _ in 0..total_cells {
+                                if not grid.push(' ') {
+                                    return CalcError.OutOfMemory
+                                }
+                            }
+                            let cells: []mut u8 = grid.as_mut_slice()
+
+                            // Locate X=0 and Y=0 axes inside the viewport
+                            var x_axis_row: ?usize = null
+                            if y_min <= 0.0 and y_max >= 0.0 {
+                                let frac: f64 = (y_max - 0.0) / y_span
+                                let r: usize = m_floor(frac * ((height - 1) as f64) + 0.5) as usize
+                                if r < height {
+                                    x_axis_row = r
+                                    for c in 0..width {
+                                        cells[r * width + c] = '-'
+                                    }
+                                }
+                            }
+
+                            var y_axis_col: ?usize = null
+                            if cfg.x_min <= 0.0 and cfg.x_max >= 0.0 {
+                                let frac: f64 = (0.0 - cfg.x_min) / span_x
+                                let c: usize = m_floor(frac * ((width - 1) as f64) + 0.5) as usize
+                                if c < width {
+                                    y_axis_col = c
+                                    for r in 0..height {
+                                        cells[r * width + c] = '|'
+                                    }
+                                }
+                            }
+
+                            if let ar = x_axis_row {
+                                if let ac = y_axis_col {
+                                    cells[ar * width + ac] = '+'
+                                }
+                            }
+
+                            // Plot each sampled point, choosing slope glyph & highlighting roots
+                            for col in 0..width {
+                                let y: f64 = ys[col]
+                                let norm: f64 = (y_max - y) / y_span
+                                var r_i: i64 = m_floor(norm * ((height - 1) as f64) + 0.5) as i64
+                                if r_i < 0 { r_i = 0 }
+                                if r_i >= (height as i64) { r_i = (height as i64) - 1 }
+                                let row: usize = r_i as usize
+
+                                let is_root: bool = if col + 1 < width {
+                                    let next_y: f64 = ys[col + 1]
+                                    (y < 0.0 and next_y > 0.0) or (y > 0.0 and next_y < 0.0) or m_abs(y) < 1.0e-6
+                                } else {
+                                    m_abs(y) < 1.0e-6
+                                }
+
+                                let glyph: u8 = if is_root {
+                                    'o'
+                                } else if col > 0 and col + 1 < width {
+                                    let dy: f64 = ys[col + 1] - ys[col - 1]
+                                    let slope_thresh: f64 = y_span * 0.04
+                                    if dy > slope_thresh { '/' } else if dy < -slope_thresh { '\\' } else { '*' }
+                                } else {
+                                    '*'
+                                }
+                                cells[row * width + col] = glyph
+                            }
+
+                            // Emit header & bordered canvas to any `*mut dyn io.Writer`
+                            let _ = fmt.write(
+                                w,
+                                "  f(x) = {}   x in [{}, {}]   ({} AST nodes)\n",
+                                (expr_src, round3(cfg.x_min), round3(cfg.x_max), ast.node_count()),
+                            )
+
+                            let _ = fmt.write_str(w, "          +")
+                            for _ in 0..width { let _ = fmt.write_byte(w, '-') }
+                            let _ = fmt.write_str(w, "+\n")
+
+                            let mid_row: usize = height / 2
+                            for row in 0..height {
+                                if row == 0 {
+                                    let _ = write_padded_num(w, y_max, 9)
+                                } else if row == mid_row {
+                                    let _ = write_padded_num(w, 0.5 * (y_min + y_max), 9)
+                                } else if row == height - 1 {
+                                    let _ = write_padded_num(w, y_min, 9)
+                                } else {
+                                    let _ = fmt.write_str(w, "         ")
+                                }
+                                let _ = fmt.write_str(w, " |")
+                                let row_start: usize = row * width
+                                let _ = fmt.write_bytes(w, cells[row_start..(row_start + width)])
+                                let _ = fmt.write_str(w, "|\n")
+                            }
+
+                            let _ = fmt.write_str(w, "          +")
+                            for _ in 0..width { let _ = fmt.write_byte(w, '-') }
+                            let _ = fmt.write_str(w, "+\n")
+
+                            // X-axis footer labels (left, center, right aligned using stack FixedBuffer)
+                            var lbl_mem: [192]u8 = [0; 192]
+                            var lbl_fb = mem.FixedBuffer.new(&mut lbl_mem)
+                            with left_s = vec.ByteBuf.new_in(&lbl_fb) {
+                                with mid_s = vec.ByteBuf.new_in(&lbl_fb) {
+                                    with right_s = vec.ByteBuf.new_in(&lbl_fb) {
+                                        {
+                                            let lw: *mut dyn io.Writer = &mut left_s
+                                            let _ = fmt.write(lw, "{}", round3(cfg.x_min))
+                                        }
+                                        {
+                                            let mw: *mut dyn io.Writer = &mut mid_s
+                                            let _ = fmt.write(mw, "{}", round3(0.5 * (cfg.x_min + cfg.x_max)))
+                                        }
+                                        {
+                                            let rw: *mut dyn io.Writer = &mut right_s
+                                            let _ = fmt.write(rw, "{}", round3(cfg.x_max))
+                                        }
+                                        let ls: str = left_s.as_str()
+                                        let ms: str = mid_s.as_str()
+                                        let rs: str = right_s.as_str()
+                                        let total_w: usize = width + 2
+                                        let mid_start: usize = if total_w > ms.len { (total_w - ms.len) / 2 } else { 0 }
+                                        let gap1: usize = if mid_start > ls.len { mid_start - ls.len } else { 1 }
+                                        let after_mid: usize = ls.len + gap1 + ms.len
+                                        let gap2: usize = if total_w > after_mid + rs.len { total_w - after_mid - rs.len } else { 1 }
+
+                                        let _ = fmt.write_str(w, "          ")
+                                        let _ = fmt.write_str(w, ls)
+                                        for _ in 0..gap1 { let _ = fmt.write_byte(w, ' ') }
+                                        let _ = fmt.write_str(w, ms)
+                                        for _ in 0..gap2 { let _ = fmt.write_byte(w, ' ') }
+                                        let _ = fmt.write_str(w, rs)
+                                        let _ = fmt.write_byte(w, '\n')
+                                    }
+                                }
+                            }
+
+                            let stats = PlotStats {
+                                min_pt: min_pt,
+                                max_pt: max_pt,
+                                mean: mean,
+                                median: median,
+                                integral: integral,
+                                roots: root_count,
+                                samples: width,
+                                arena_bytes: arena.used(),
+                            }
+                            let _ = fmt.write(w, "{}", stats)
+                            return stats
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 8. Pretty Error Printing & Showcase / CLI Modes
+// ============================================================================
+
+fn print_eval_error(expr_src: str, err: CalcError, pos: usize) {
+    let diag = EvalDiag { err: err, pos: pos }
+    fmt.eprint("error: {}\n", diag)
+    fmt.eprint("  {}\n  ", expr_src)
+    var caret_col: usize = pos
+    if caret_col > expr_src.len {
+        caret_col = expr_src.len
+    }
+    for _ in 0..caret_col {
+        io.eprint(" ")
+    }
+    io.eprintln("^")
+}
+
+fn check_comptime_invariants() {
+    comptime assert(@needs_deinit(Ast), "Ast must be a move-only owning type")
+    comptime assert(not @needs_deinit(Point), "Point must be a plain value type")
+    comptime assert(@has_method(Ast, "deinit"), "Ast must define deinit")
+    comptime assert(@has_method(Lexer, "new"), "Lexer must define new")
+    comptime assert(@has_method(Ast, "node_count"), "Ast must define node_count")
+    comptime assert(@field_count(CalcError) == 11, "CalcError variant count check")
+    comptime assert(@field_count(BinOp) == 6, "BinOp variant count check")
+    comptime assert(FACT_5 == 120 and FACT_7 == 5040, "comptime factorial sanity")
+}
+
+fn run_showcase() -> i32 {
+    fmt.println("===========================================================================", ())
+    fmt.println("  OctPlot - Expression Evaluator & ASCII Function Plotter (Pure Octopus)", ())
+    fmt.println("  target={} | ast={} ({} B) | token={} ({} B) | unsafe=0", (
+        @target_os(),
+        @type_name(Ast),
+        sizeof(Ast),
+        @type_name(Token),
+        sizeof(Token),
+    ))
+    fmt.println("===========================================================================\n", ())
+
+    // 1) Quick expression evaluation showcase
+    fmt.println("[1] Expression Evaluator (recursive-descent + Arena AST + HashMap env):", ())
+    let demos: [4]str = [
+        "2 + 3 * 4^2 - (10 / 2)",
+        "phi^2 - phi - 1",
+        "r = 5; area = pi * r^2; area",
+        "hypot(3, 4) + lerp(10, 20, 0.25)",
+    ]
+    with env = map.HashMap[str, f64].new() {
+        let _ = seed_env(&mut env)
+        for expr in demos {
+            var err_pos: usize = 0
+            let val = eval_expr_in(expr, &mut env, &mut err_pos) catch |e| {
+                print_eval_error(expr, e, err_pos)
+                return 1
+            }
+            fmt.println("  {}  =>  {}", (expr, round3(val)))
+        }
+    }
+
+    // 2) Plot a damped oscillation wave to stdout via `*mut dyn io.Writer`
+    fmt.println("\n[2] Damped Wave Plot (SoA2[f64, f64] + Arena + std.sort median):", ())
+    var out = io.Stdout.new()
+    let w: *mut dyn io.Writer = &mut out
+    var err_pos: usize = 0
+
+    let wave_cfg = PlotConfig { x_min: -6.0, x_max: 6.0, width: 64, height: 17 }
+    let _ = render_plot(w, "sin(2 * x) * exp(-abs(x) * 0.22)", wave_cfg, &mut err_pos) catch |e| {
+        print_eval_error("sin(2 * x) * exp(-abs(x) * 0.22)", e, err_pos)
+        return 1
+    }
+
+    // 3) Plot a cubic polynomial with 3 distinct roots (`o` marks roots)
+    fmt.println("\n[3] Cubic Polynomial with Root Detection ('o' marks zero crossings):", ())
+    let cubic_cfg = PlotConfig { x_min: -4.2, x_max: 4.5, width: 64, height: 15 }
+    let _ = render_plot(w, "0.14 * (x + 3) * (x - 0.5) * (x - 3.5)", cubic_cfg, &mut err_pos) catch |e| {
+        print_eval_error("0.14 * (x + 3) * (x - 0.5) * (x - 3.5)", e, err_pos)
+        return 1
+    }
+
+    fmt.println("\nTry your own:", ())
+    fmt.println("  octplot \"sin(pi / 6) + sqrt(144)\"", ())
+    fmt.println("  octplot --plot \"cos(x) + 0.35 * sin(3 * x)\" --range -6.28 6.28", ())
+    fmt.println("  octplot --plot \"sinc(x)\" --range -12 12 --out wave.txt", ())
+    fmt.println("  octplot --help", ())
+    return 0
+}
+
+fn print_usage() {
+    io.println("OctPlot - Expression Evaluator & ASCII Function Plotter")
+    io.println("")
+    io.println("Usage:")
+    io.println("  octplot                                   Run built-in demo showcase")
+    io.println("  octplot \"<expr>\"                          Evaluate an expression or statements")
+    io.println("  octplot --file <path>                     Evaluate expressions line-by-line from file")
+    io.println("  octplot --plot \"<f(x)>\" [options]         Plot f(x) in the terminal")
+    io.println("")
+    io.println("Plot options:")
+    io.println("  --range <min> <max>                       Set X domain (default: -6 6)")
+    io.println("  --size <width> <height>                   Set canvas size (default: 64 19)")
+    io.println("  --out <path>                              Also save the rendered plot to a file")
+    io.println("")
+    io.println("Built-ins:")
+    io.println("  Constants: pi, tau, e, phi")
+    io.println("  1-arg fns: sin, cos, tan, abs, sqrt, exp, ln, floor, ceil, sinc")
+    io.println("  2-arg fns: min, max, pow, hypot")
+    io.println("  3-arg fns: clamp(x, lo, hi), lerp(a, b, t)")
+}
+
+fn run_file(path: str) -> i32 {
+    with data = fs.read_file(path) catch |e| {
+        fmt.eprint("error: cannot read '{}': {}\n", (path, @error_name(e)))
+        return 1
+    } {
+        let content: str = data.as_str()
+        with env = map.HashMap[str, f64].new() {
+            let _ = seed_env(&mut env)
+            var line_no: usize = 0
+            for raw_line in strings.lines(content) {
+                line_no += 1
+                let line: str = strings.trim(raw_line)
+                if line.len == 0 or line[0] == '#' {
+                    continue
+                }
+                var err_pos: usize = 0
+                let val = eval_expr_in(line, &mut env, &mut err_pos) catch |e| {
+                    fmt.eprint("{}:{}: ", (path, line_no))
+                    print_eval_error(line, e, err_pos)
+                    return 1
+                }
+                fmt.println("{}  =>  {}", (line, val))
+            }
+        }
+    }
+    return 0
+}
+
+fn main(args: []str) -> i32 {
+    check_comptime_invariants()
+
+    if args.len <= 1 {
+        return run_showcase()
+    }
+
+    let first: str = args[1]
+    if first == "-h" or first == "--help" {
+        print_usage()
+        return 0
+    }
+
+    if first == "--file" {
+        if args.len < 3 {
+            io.eprintln("error: --file requires a path")
+            return 2
+        }
+        return run_file(args[2])
+    }
+
+    if first == "--plot" {
+        if args.len < 3 {
+            io.eprintln("error: --plot requires an expression in x")
+            return 2
+        }
+        let expr: str = args[2]
+        var cfg = PlotConfig {}
+        var out_path: ?str = null
+
+        var i: usize = 3
+        while i < args.len {
+            let flag: str = args[i]
+            if flag == "--range" and i + 2 < args.len {
+                cfg.x_min = parse_float_str(args[i + 1]) orelse {
+                    fmt.eprint("error: invalid range min '{}'\n", args[i + 1])
+                    return 2
+                }
+                cfg.x_max = parse_float_str(args[i + 2]) orelse {
+                    fmt.eprint("error: invalid range max '{}'\n", args[i + 2])
+                    return 2
+                }
+                if cfg.x_max <= cfg.x_min {
+                    io.eprintln("error: --range requires min < max")
+                    return 2
+                }
+                i += 3
+            } else if flag == "--size" and i + 2 < args.len {
+                let w_u = strings.parse_u64(args[i + 1]) orelse {
+                    fmt.eprint("error: invalid width '{}'\n", args[i + 1])
+                    return 2
+                }
+                let h_u = strings.parse_u64(args[i + 2]) orelse {
+                    fmt.eprint("error: invalid height '{}'\n", args[i + 2])
+                    return 2
+                }
+                cfg.width = w_u as usize
+                cfg.height = h_u as usize
+                i += 3
+            } else if flag == "--out" and i + 1 < args.len {
+                out_path = args[i + 1]
+                i += 2
+            } else {
+                fmt.eprint("error: unknown or incomplete option '{}'\n", flag)
+                return 2
+            }
+        }
+
+        // Render once into a `ByteBuf` (via `*mut dyn io.Writer`), then write to stdout
+        // and optionally to `--out <path>`!
+        with rendered = vec.ByteBuf.new() {
+            var err_pos: usize = 0
+            {
+                let bw: *mut dyn io.Writer = &mut rendered
+                let _ = render_plot(bw, expr, cfg, &mut err_pos) catch |e| {
+                    print_eval_error(expr, e, err_pos)
+                    return 1
+                }
+            }
+            io.print(rendered.as_str())
+
+            if let path = out_path {
+                with file = fs.File.create(path) catch |e| {
+                    fmt.eprint("error: could not create '{}': {}\n", (path, @error_name(e)))
+                    return 1
+                } {
+                    file.write_all(rendered.as_slice()) catch |e| {
+                        fmt.eprint("error: failed writing '{}': {}\n", (path, @error_name(e)))
+                        return 1
+                    }
+                    fmt.println("Saved plot to {}", path)
+                }
+            }
+        }
+        return 0
+    }
+
+    // Default: evaluate each CLI argument as an expression in a shared environment
+    with env = map.HashMap[str, f64].new() {
+        let _ = seed_env(&mut env)
+        for i in 1..args.len {
+            let expr: str = args[i]
+            var err_pos: usize = 0
+            let val = eval_expr_in(expr, &mut env, &mut err_pos) catch |e| {
+                print_eval_error(expr, e, err_pos)
+                return 1
+            }
+            fmt.println("{}", val)
+        }
+    }
+    return 0
+}
+
+// ============================================================================
+// 9. Built-In Unit Tests (`oc test exclude/test/octplot.oct`)
+// ============================================================================
+
+fn expect_close(actual: f64, expected: f64, eps: f64) {
+    testing.expect_msg(m_abs(actual - expected) <= eps, "floating-point values differ beyond tolerance")
+}
+
+@test
+fn test_lexer_iterator() {
+    var lex = Lexer.new("x = 3.5 + sin(2e1)")
+    var count: usize = 0
+    for _ in lex {
+        count += 1
+    }
+    testing.expect_eq(count, 8 as usize)
+}
+
+@test
+fn test_precedence_and_power() {
+    with env = map.HashMap[str, f64].new() {
+        let _ = seed_env(&mut env)
+        var pos: usize = 0
+        let a: !f64 = eval_expr_in("2 + 3 * 4", &mut env, &mut pos)
+        expect_close(testing.expect_ok(a), 14.0, 1.0e-9)
+
+        // Right-associative exponentiation: 2^3^2 == 2^9 == 512
+        let b: !f64 = eval_expr_in("2 ^ 3 ^ 2", &mut env, &mut pos)
+        expect_close(testing.expect_ok(b), 512.0, 1.0e-9)
+
+        // Unary minus binds looser than ^: -2^2 == -4
+        let c: !f64 = eval_expr_in("-2^2 + 10", &mut env, &mut pos)
+        expect_close(testing.expect_ok(c), 6.0, 1.0e-9)
+    }
+}
+
+@test
+fn test_variables_and_math_builtins() {
+    with env = map.HashMap[str, f64].new() {
+        let _ = seed_env(&mut env)
+        var pos: usize = 0
+
+        let r1: !f64 = eval_expr_in("a = 3; b = 4; hypot(a, b)", &mut env, &mut pos)
+        expect_close(testing.expect_ok(r1), 5.0, 1.0e-9)
+
+        let r2: !f64 = eval_expr_in("sin(pi / 2) + cos(0)", &mut env, &mut pos)
+        expect_close(testing.expect_ok(r2), 2.0, 1.0e-9)
+
+        let r3: !f64 = eval_expr_in("ln(exp(2.5))", &mut env, &mut pos)
+        expect_close(testing.expect_ok(r3), 2.5, 1.0e-9)
+
+        let r4: !f64 = eval_expr_in("clamp(15, 0, 10) + lerp(0, 100, 0.25)", &mut env, &mut pos)
+        expect_close(testing.expect_ok(r4), 35.0, 1.0e-9)
+    }
+}
+
+@test
+fn test_error_handling() {
+    with env = map.HashMap[str, f64].new() {
+        let _ = seed_env(&mut env)
+        var pos: usize = 0
+
+        let div0: !f64 = eval_expr_in("10 / (5 - 5)", &mut env, &mut pos)
+        testing.expect_str_eq(@error_name(testing.expect_err(div0)), "DivisionByZero")
+
+        let dom: !f64 = eval_expr_in("sqrt(-4)", &mut env, &mut pos)
+        testing.expect_str_eq(@error_name(testing.expect_err(dom)), "DomainError")
+
+        let unk: !f64 = eval_expr_in("nope(1)", &mut env, &mut pos)
+        testing.expect_str_eq(@error_name(testing.expect_err(unk)), "UnknownFn")
+
+        let paren: !f64 = eval_expr_in("(1 + 2", &mut env, &mut pos)
+        testing.expect_str_eq(@error_name(testing.expect_err(paren)), "ExpectedRParen")
+    }
+}
+
+@test
+fn test_plot_renderer_and_stats() {
+    with buf = vec.ByteBuf.new() {
+        var pos: usize = 0
+        let cfg = PlotConfig { x_min: -2.0, x_max: 2.0, width: 41, height: 11 }
+        let stats_res: !PlotStats = {
+            let bw: *mut dyn io.Writer = &mut buf
+            render_plot(bw, "x^2 - 1", cfg, &mut pos)
+        }
+        let stats = testing.expect_ok(stats_res)
+        expect_close(stats.min_pt.y, -1.0, 1.0e-6)
+        expect_close(stats.max_pt.y, 3.0, 1.0e-6)
+        testing.expect(stats.roots >= 2)
+        testing.expect(stats.arena_bytes > 0)
+        testing.expect(strings.contains(buf.as_str(), "f(x) = x^2 - 1"))
+    }
+}
