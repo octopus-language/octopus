@@ -219,6 +219,7 @@ typedef struct {
     bool comptime_consts_ready; /* Pass 2 reached constants whose value needs comptime calls */
     bool allow_iface_type;      /* Resolving a bound / `impl` header: an interface is expected */
     bool sig_allows_self;       /* Resolving an interface or impl method signature */
+    OcType *call_expected;      /* Expected type of the call being checked (return-type inference) */
 } OcSemaCtx;
 
 /* Side-table helpers (sema.c) */

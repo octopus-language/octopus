@@ -909,8 +909,20 @@ static bool try_check_impl_static_call(OcSemaCtx *ctx, const OcExpr *expr, OcTyp
     return true;
 }
 
+static OcExprInfo check_call_expr_impl(OcSemaCtx *ctx, const OcExpr *expr);
+
+/* The expected type is kept in the context while the call is checked, so that generic
+   arguments the call's arguments leave open can be inferred from the result type
+   (`let p: Point = make()`). Nested calls set and restore their own. */
 static OcExprInfo check_call_expr(OcSemaCtx *ctx, const OcExpr *expr, OcType *expected) {
-    OC_UNUSED(expected);
+    OcType *saved = ctx->call_expected;
+    ctx->call_expected = expected;
+    OcExprInfo info = check_call_expr_impl(ctx, expr);
+    ctx->call_expected = saved;
+    return info;
+}
+
+static OcExprInfo check_call_expr_impl(OcSemaCtx *ctx, const OcExpr *expr) {
     OcTypeTable *tt = &ctx->res->types;
     const OcExpr *callee = expr->as.call.callee;
     size_t argc = expr->as.call.arg_count;

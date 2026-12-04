@@ -338,8 +338,18 @@ static void test_generics_core_e2e(OcTestCtx *ctx) {
         "    if not strings.eq(@type_name(Box[i64]), \"Box[i64]\") { return 12 }\n"
         "    if not strings.eq(@type_name(FixedBuf[u8, 4]), \"FixedBuf[u8, 4]\") { return 13 }\n"
         "    if CT_MAX != 30 or CT_ADD != 42 { return 14 }\n"
+        "    // generic arguments inferred from the expected result type\n"
+        "    let none_i: ?i64 = nothing()\n"
+        "    if none_i != null { return 15 }\n"
+        "    let empty: []u8 = no_items()\n"
+        "    if empty.len != 0 { return 16 }\n"
+        "    let small: u8 = ident(200)\n"
+        "    if small != 200 { return 17 }\n"
         "    return 0\n"
-        "}\n";
+        "}\n"
+        "fn nothing[T]() -> ?T { return null }\n"
+        "fn no_items[T]() -> []T { return [] }\n"
+        "fn ident[T](x: T) -> T { return x }\n";
 
     const char *spaths[1] = { OC_SOURCE_DIR };
     OcOptLevel levels[] = { OC_OPT_O0, OC_OPT_O1 };

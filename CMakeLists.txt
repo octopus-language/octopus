@@ -55,6 +55,18 @@ if(OC_SANITIZE)
     endif()
 endif()
 
+# The checker and the IR lowerer recurse over the syntax tree, so deeply nested expressions and
+# generic instantiation chains need stack. Windows reserves only 1 MB for the main thread
+# (unoptimized MSVC builds, and ASan builds, use several times the stack per call of an optimized
+# build), so reserve 8 MB there, the usual default on Linux.
+function(oc_reserve_stack target)
+    if(MSVC)
+        target_link_options(${target} PRIVATE /STACK:8388608)
+    elseif(WIN32)
+        target_link_options(${target} PRIVATE -Wl,--stack,8388608)
+    endif()
+endfunction()
+
 # Core compiler library (reused by both the `oc` CLI and unit tests)
 find_package(Threads REQUIRED)
 
@@ -109,6 +121,7 @@ add_executable(oc
 )
 
 target_link_libraries(oc PRIVATE oc_core oc_warnings)
+oc_reserve_stack(oc)
 
 # Unit tests via CTest
 include(CTest)
@@ -128,6 +141,7 @@ if(BUILD_TESTING)
         tests/test_interfaces.c
     )
     target_link_libraries(oc_tests PRIVATE oc_core oc_warnings)
+    oc_reserve_stack(oc_tests)
     target_include_directories(oc_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     target_compile_definitions(oc_tests PRIVATE OC_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 

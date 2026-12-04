@@ -1163,19 +1163,54 @@ static OcSymbol *infer_and_instantiate_callable(OcSemaCtx *ctx,
     }
     size_t expected_argc = tmpl->as.fn_decl.param_count - first_non_self;
 
+    /* Read before the arguments are checked: their own calls replace it while they run. */
+    OcType *ret_hint = ctx->call_expected;
+
     OcGenericArgVal *vals = (OcGenericArgVal *)calloc(gparam_count, sizeof(OcGenericArgVal));
     uint8_t *states = (uint8_t *)calloc(gparam_count, sizeof(uint8_t));
     OC_ASSERT(vals != NULL && states != NULL);
 
+    /* What the expected result type says about each parameter ("hint" bindings). */
+    uint8_t *hstates = (uint8_t *)calloc(gparam_count, sizeof(uint8_t));
+    OcGenericArgVal *hvals = (OcGenericArgVal *)calloc(gparam_count, sizeof(OcGenericArgVal));
+    OC_ASSERT(hvals != NULL && hstates != NULL);
+    if (ret_hint != NULL && tmpl->as.fn_decl.ret_type != NULL &&
+        !oc_type_is_error(ret_hint) && ret_hint->kind != OC_TY_UNTYPED_INT &&
+        ret_hint->kind != OC_TY_UNTYPED_FLOAT && ret_hint->kind != OC_TY_NULL) {
+        unify_type_pattern(ctx, tmpl->as.fn_decl.ret_type, ret_hint,
+                           gparams, gparam_count, parent_scope, hvals, hstates);
+    }
+
     for (size_t i = 0; i < argc; i++) {
-        out_arg_infos[i] = oc_sema_check_expr_rvalue(ctx, call_expr->as.call.args[i], NULL);
+        const OcExpr *arg = call_expr->as.call.args[i];
+        const OcParam *p = i < expected_argc ? &tmpl->as.fn_decl.params[first_non_self + i] : NULL;
+        /* A call passed where a bare `T` is expected learns `T` from the hint, so
+           `let q: Point = id(make())` infers both calls. Other arguments are checked as is. */
+        OcType *arg_hint = NULL;
+        if (p != NULL && arg->kind == OC_EXPR_CALL && p->type != NULL &&
+            p->type->kind == OC_TYPE_NAMED && p->type->as.named.segment_count == 1u) {
+            size_t idx = find_generic_param_idx(gparams, gparam_count,
+                                                p->type->as.named.segments[0].name);
+            if (idx != SIZE_MAX && hstates[idx] == INFER_BOUND) arg_hint = hvals[idx].type;
+        }
+        out_arg_infos[i] = oc_sema_check_expr_rvalue(ctx, arg, arg_hint);
         out_arg_checked[i] = true;
-        if (i < expected_argc) {
-            const OcParam *p = &tmpl->as.fn_decl.params[first_non_self + i];
+        if (p != NULL) {
             unify_type_pattern(ctx, p->type, out_arg_infos[i].type,
                                gparams, gparam_count, parent_scope, vals, states);
         }
     }
+
+    /* Arguments come first. A parameter they leave open, or bind only to an untyped literal,
+       is taken from the type the call's result is expected to have. */
+    for (size_t i = 0; i < gparam_count; i++) {
+        if (states[i] != INFER_BOUND && hstates[i] == INFER_BOUND) {
+            vals[i] = hvals[i];
+            states[i] = INFER_BOUND;
+        }
+    }
+    free(hvals);
+    free(hstates);
 
     bool all_bound = true;
     for (size_t i = 0; i < gparam_count; i++) {
@@ -1185,6 +1220,11 @@ static OcSymbol *infer_and_instantiate_callable(OcSemaCtx *ctx,
                           "'; specify it explicitly with '" OC_STR_FMT "[...]'",
                           OC_STR_ARG(gparams[i].name.name), OC_STR_ARG(base_name),
                           OC_STR_ARG(base_name));
+            if (all_bound && ret_hint == NULL && tmpl->as.fn_decl.ret_type != NULL) {
+                oc_sema_note(ctx, call_expr->span,
+                             "help: the type the result is used as also counts, for example "
+                             "'let x: Type = " OC_STR_FMT "(...)'", OC_STR_ARG(base_name));
+            }
             all_bound = false;
         } else if (states[i] == INFER_WEAK) {
             vals[i].type = oc_sema_default_type(ctx, vals[i].type);

@@ -932,6 +932,65 @@ static void test_interfaces_use_errors(OcTestCtx *ctx) {
         "'@derive' supports 'Eq', 'Ord' and 'Hash'", NULL));
 }
 
+static void test_interfaces_return_type_inference_e2e(OcTestCtx *ctx) {
+    /* Generic arguments the call's arguments leave open come from the expected result type:
+       bindings, returns, arguments, fields, assignments, static methods and nested calls. */
+    const char *code =
+        "interface Default { fn default() -> Self }\n"
+        "struct Pt { x: i64, y: i64 }\n"
+        "impl Default for Pt { fn default() -> Self { return Pt { x: 1, y: 2 } } }\n"
+        "impl Default for i64 { fn default() -> Self { return 7 } }\n"
+        "struct Box[T] {\n"
+        "    v: T,\n"
+        "    pub fn of[U: Default]() -> Box[U] { return Box[U] { v: U.default() } }\n"
+        "}\n"
+        "struct Holder { p: Pt }\n"
+        "fn make[T: Default]() -> T { return T.default() }\n"
+        "fn id[T](x: T) -> T { return x }\n"
+        "fn pair_sum(a: Pt, b: i64) -> i64 { return a.x + a.y + b }\n"
+        "fn opt[T: Default]() -> ?T { return T.default() }\n"
+        "fn give() -> Pt { return make() }\n"
+        "fn main() -> i32 {\n"
+        "    let p: Pt = make()\n"
+        "    if p.x != 1 or p.y != 2 { return 1 }\n"
+        "    if give().y != 2 { return 2 }\n"
+        "    if pair_sum(make(), make()) != 10 { return 3 }\n"
+        "    let h = Holder { p: make() }\n"
+        "    if h.p.x != 1 { return 4 }\n"
+        "    let b: Box[i64] = Box[i64].of()\n"
+        "    if b.v != 7 { return 5 }\n"
+        "    let q: Pt = id(make())\n"
+        "    if q.y != 2 { return 6 }\n"
+        "    var n: i64 = 0\n"
+        "    n = make()\n"
+        "    if n != 7 { return 7 }\n"
+        "    let o: ?Pt = opt()\n"
+        "    if let v = o { if v.x != 1 { return 8 } } else { return 9 }\n"
+        "    return 0\n"
+        "}\n";
+    OC_EXPECT(ctx, run_expect_zero(ctx, "retinfer", code));
+
+    OC_EXPECT(ctx, expect_sema_error(
+        "interface Default { fn default() -> Self }\n"
+        "fn make[T: Default]() -> T { return T.default() }\n"
+        "fn main() -> i32 {\n"
+        "    let a = make()\n"
+        "    return 0\n"
+        "}\n",
+        "cannot infer generic argument 'T' for 'make'",
+        "help: the type the result is used as also counts"));
+    OC_EXPECT(ctx, expect_sema_error(
+        "interface Default { fn default() -> Self }\n"
+        "fn make[T: Default]() -> T { return T.default() }\n"
+        "struct NoDef { a: i64 }\n"
+        "fn main() -> i32 {\n"
+        "    let b: NoDef = make()\n"
+        "    return 0\n"
+        "}\n",
+        "type 'NoDef' does not implement interface 'Default'",
+        "required by the bound 'T: Default'"));
+}
+
 void oc_register_interface_tests(OcTestCtx *ctx) {
     oc_run_test(ctx, "interfaces.parse", test_interfaces_parse);
     oc_run_test(ctx, "interfaces.static_dispatch_e2e", test_interfaces_static_dispatch_e2e);
@@ -942,4 +1001,5 @@ void oc_register_interface_tests(OcTestCtx *ctx) {
     oc_run_test(ctx, "interfaces.cross_module", test_interfaces_cross_module);
     oc_run_test(ctx, "interfaces.declaration_errors", test_interfaces_declaration_errors);
     oc_run_test(ctx, "interfaces.use_errors", test_interfaces_use_errors);
+    oc_run_test(ctx, "interfaces.return_type_inference_e2e", test_interfaces_return_type_inference_e2e);
 }
