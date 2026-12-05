@@ -8,6 +8,7 @@ Core standard library modules written in Octopus under `std/`.
 import std.io
 import std.os
 import std.fs
+import std.process
 import std.mem
 import std.vec
 import std.map
@@ -62,8 +63,32 @@ pub error FsError {
 | `write_file` | `fn write_file(path: str, bytes: []u8) -> void ! FsError` |
 | `remove_file` | `fn remove_file(path: str) -> void ! FsError` |
 | `exists` | `fn exists(path: str) -> bool` |
+| `is_dir` | `fn is_dir(path: str) -> bool` |
+| `real_path` | `fn real_path(path: str) -> vec.ByteBuf ! FsError` (absolute and canonical: `.`/`..` and symbolic links resolved; on Windows also letter case and junctions; the file must exist) |
+| `list_dir` | `fn list_dir(path: str) -> DirList ! FsError` (entries sorted by name byte by byte, without `.` and `..`) |
 | `to_cstr` | `fn to_cstr(s: str, buf: []mut u8) -> ?[]u8` (rejects embedded NULs and overflow) |
 | `cstr_bytes` | `fn cstr_bytes(bytes: []u8) -> []u8` (prefix before the first NUL byte) |
+
+#### `DirList` (move-only, from `list_dir`)
+| Method | Signature |
+| --- | --- |
+| `len` | `fn len(self) -> usize` |
+| `name` | `fn name(self, i: usize) -> str` (the entry's name, not a full path) |
+| `is_dir` | `fn is_dir(self, i: usize) -> bool` |
+| `deinit` | `fn deinit(take self)` |
+
+### `std.process`
+---
+Running other programs and waiting for their exit status ([std/process.oct](../std/process.oct)). Both functions flush C stdio buffers first, so earlier output appears before the child's.
+
+```octopus
+pub error ProcessError { NotFound, InvalidArgument, OutOfMemory, Failed }
+```
+
+| Function | Signature |
+| --- | --- |
+| `run` | `fn run(argv: []str) -> i32 ! ProcessError` (runs `argv[0]`, searched for in `PATH`, with no shell, so arguments need no quoting; on POSIX a program that cannot start exits with 127) |
+| `shell` | `fn shell(cmd: str) -> i32 ! ProcessError` (runs `cmd` through `cmd.exe` or `/bin/sh`) |
 
 ### `std.io`
 ---

@@ -2200,6 +2200,18 @@ static void safety_check_match(OcSemaCtx *ctx, const OcStmt *stmt, OcSafeYield *
     oc_flow_free(&merged_flow);
 }
 
+/* `break` / `continue` leave the loop body's scopes: the borrows their locals hold end there,
+ * as they do when a block ends normally (oc_flow_release_scope_borrows). */
+static void safety_release_jump_borrows(OcSemaCtx *ctx, OcFlowState *flow, uint32_t min_depth) {
+    size_t n = oc_min_size(flow->count, ctx->fn.local_count);
+    for (size_t i = 0; i < n; i++) {
+        if (ctx->fn.locals[i] != NULL && ctx->fn.locals[i]->scope_depth >= min_depth) {
+            flow->vars[i].holds_borrow = false;
+            flow->vars[i].origin.loans = NULL;
+        }
+    }
+}
+
 static void safety_check_stmt(OcSemaCtx *ctx, const OcStmt *stmt, OcSafeYield *sy) {
     if (stmt == NULL) return;
 
@@ -2306,6 +2318,7 @@ static void safety_check_stmt(OcSemaCtx *ctx, const OcStmt *stmt, OcSafeYield *s
                 oc_flow_init(&cur_copy);
                 oc_flow_copy(&cur_copy, &ctx->fn.flow);
                 cur_copy.terminated = false;
+                safety_release_jump_borrows(ctx, &cur_copy, tr->scope_depth);
                 size_t cn = oc_min_size(cur_copy.count, ctx->fn.local_count);
                 for (size_t i = 0; i < cn; i++) {
                     if (ctx->fn.locals[i] != NULL && ctx->fn.locals[i]->scope_depth < tr->scope_depth) {
@@ -2348,6 +2361,7 @@ static void safety_check_stmt(OcSemaCtx *ctx, const OcStmt *stmt, OcSafeYield *s
                 oc_flow_init(&cur_copy);
                 oc_flow_copy(&cur_copy, &ctx->fn.flow);
                 cur_copy.terminated = false;
+                safety_release_jump_borrows(ctx, &cur_copy, tr->scope_depth);
                 if (!tr->has_continue) {
                     oc_flow_copy(&tr->continue_flow, &cur_copy);
                     tr->has_continue = true;

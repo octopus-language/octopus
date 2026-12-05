@@ -92,6 +92,7 @@ add_library(oc_core STATIC
     src/sema/sema_narrow.c
     src/sema/sema_safety.c
     src/sema/sema_builtin.c
+    src/sema/sema_dump.c
     src/sema/sema_const.c
     src/sema/sema_call.c
     src/sema/sema_expr.c
@@ -141,6 +142,7 @@ include(CTest)
 if(BUILD_TESTING)
     add_executable(oc_tests
         tests/test_main.c
+        tests/corpus.c
         tests/test_common.c
         tests/test_lexer.c
         tests/test_parser.c
@@ -184,4 +186,44 @@ if(BUILD_TESTING)
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/OcDiscoverTests.cmake"
         VERBATIM)
     set_property(DIRECTORY APPEND PROPERTY TEST_INCLUDE_FILES "${OC_TEST_INCLUDE_FILE}")
+
+    # The compiler written in Octopus (compiler/) must always build with this `oc`: every
+    # module gets a `selfhost.check.<module>` test. Its unit tests live in compiler/tests/,
+    # mirroring the source tree (compiler/tests/common/source_test.oct tests
+    # compiler/common/source.oct), and run with `oc test` as `selfhost.unit.<module>`.
+    set(OC_SELF_WORK "${CMAKE_CURRENT_BINARY_DIR}/test_work/selfhost")
+    file(MAKE_DIRECTORY "${OC_SELF_WORK}")
+    file(GLOB_RECURSE OC_SELF_MODULES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/compiler/*.oct")
+    foreach(oc_self_file IN LISTS OC_SELF_MODULES)
+        file(RELATIVE_PATH oc_self_rel "${CMAKE_CURRENT_SOURCE_DIR}/compiler" "${oc_self_file}")
+        if(oc_self_rel MATCHES "^tests/")
+            if(oc_self_rel MATCHES "_test\\.oct$")
+                string(REGEX REPLACE "^tests/(.*)_test\\.oct$" "\\1" oc_self_name "${oc_self_rel}")
+                string(REPLACE "/" "." oc_self_name "${oc_self_name}")
+                add_test(NAME selfhost.unit.${oc_self_name}
+                    COMMAND oc test -I "${CMAKE_CURRENT_SOURCE_DIR}" "${oc_self_file}"
+                    WORKING_DIRECTORY "${OC_SELF_WORK}")
+            endif()
+        else()
+            string(REGEX REPLACE "\\.oct$" "" oc_self_name "${oc_self_rel}")
+            string(REPLACE "/" "." oc_self_name "${oc_self_name}")
+            add_test(NAME selfhost.check.${oc_self_name}
+                COMMAND oc --check -I "${CMAKE_CURRENT_SOURCE_DIR}" "${oc_self_file}"
+                WORKING_DIRECTORY "${OC_SELF_WORK}")
+        endif()
+    endforeach()
 endif()
+
+# `oc-self`: the compiler written in Octopus, built by the `oc` above (not part of `all`;
+# build it with `cmake --build <dir> --target oc_self`)
+file(GLOB_RECURSE OC_SELF_SOURCES CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/compiler/*.oct" "${CMAKE_CURRENT_SOURCE_DIR}/std/*.oct")
+set(OC_SELF_EXE "${CMAKE_CURRENT_BINARY_DIR}/oc-self${CMAKE_EXECUTABLE_SUFFIX}")
+add_custom_command(OUTPUT "${OC_SELF_EXE}"
+    COMMAND oc -O1 -I "${CMAKE_CURRENT_SOURCE_DIR}" -o "${OC_SELF_EXE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/compiler/main.oct"
+    DEPENDS oc ${OC_SELF_SOURCES}
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+    COMMENT "Building oc-self from compiler/"
+    VERBATIM)
+add_custom_target(oc_self DEPENDS "${OC_SELF_EXE}")

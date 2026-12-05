@@ -1,0 +1,2 @@
+# Intended output differences between the C compiler and the compiler in compiler/.
+# One per line: <corpus path> <mode> <reason>. Lines starting with '#' are comments.

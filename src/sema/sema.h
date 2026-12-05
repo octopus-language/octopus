@@ -242,6 +242,9 @@ const OcOpCall *oc_sema_op_call(const OcSemaResult *res, const OcExpr *bin_expr)
 const OcVtableInfo *oc_sema_dyn_coercion(const OcSemaResult *res, const OcExpr *expr);
 const OcForIter *oc_sema_for_iter(const OcSemaResult *res, const OcStmt *for_stmt);
 
+/* `--dump-types`: every type and resolution sema recorded, in a stable text form (sema_dump.c) */
+void oc_sema_dump_types(const OcProgram *prog, const OcSemaResult *res, OcStrBuf *out);
+
 void oc_sema_format_unsafe_audit(const OcSemaResult *res, OcStrBuf *out);
 void oc_sema_print_unsafe_audit(const OcSemaResult *res, FILE *stream);
 

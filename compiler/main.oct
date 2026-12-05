@@ -1,0 +1,58 @@
+// The Octopus compiler, written in Octopus. It mirrors the C compiler in src/ module by
+// module and produces the same output; see compiler/README.md.
+
+import std.io
+import compiler.common.source
+
+// `oc --help`, line by line (the same text the C compiler prints)
+const USAGE: [25]str = [
+    // one entry per line of output
+    "Usage: oc [options] <source.oct>",
+    "       oc test [options] <source.oct>",
+    "       oc fmt [--check | --stdout] <path>...",
+    "",
+    "The Octopus Programming Language Compiler",
+    "",
+    "Options:",
+    "  -o <path>           Write output binary, object (-c), or assembly (-S) to <path>",
+    "  -I <dir>            Add a module import search directory (repeatable)",
+    "  -l <name>           Link the C library <name> (repeatable; also '@link(\"name\")')",
+    "  -O0, -O1            Set optimization level (default: -O0)",
+    "  -c                  Emit native object file (.obj / .o) without linking",
+    "  -S                  Emit x86-64 assembly (.s) instead of linking a binary",
+    "  -g                  Emit debug line information",
+    "  --target <abi>      Target ABI: win64 or sysv (default: host)",
+    "  --check             Type-check and verify IR without emitting a binary",
+    "  --dump-tokens       Print the lexed token stream and exit",
+    "  --dump-ast          Print the parsed AST and exit",
+    "  --dump-types        Print the types and resolutions from type checking and exit",
+    "  --dump-ir           Print the lowered/optimized SSA IR and exit",
+    "  --dump-asm          Print generated x86-64 assembly and exit",
+    "  --audit-unsafe      Report every unsafe block and extern FFI boundary",
+    "  -h, --help          Show this help message",
+    "  -V, --version       Print compiler version",
+    "",
+]
+
+fn main(args: []str) -> i32 {
+    for i in 1..args.len {
+        if args[i] == "-h" or args[i] == "--help" {
+            for n in 0..USAGE.len - 1 {
+                io.print(USAGE[n])
+                io.print("\n")
+            }
+            io.flush()
+            return 0
+        }
+    }
+    // Check that a source file loads; compiling it comes as the modules are ported
+    if args.len == 2 {
+        var f = source.load(args[1]) catch |e| {
+            io.eprintln(source.file_error_str(e))
+            return 1
+        }
+        f.deinit()
+    }
+    io.eprintln("oc: this build of the compiler cannot compile programs yet")
+    return 1
+}

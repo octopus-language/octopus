@@ -389,7 +389,7 @@ static void repo_visit(const char *name, bool is_dir, void *user) {
 }
 
 static void walk_repo(OcTestCtx *ctx, bool check_formatted) {
-    static const char *const dirs[] = { "std", "examples", "bench" };
+    static const char *const dirs[] = { "std", "examples", "bench", "compiler" };
     RepoWalk w;
     memset(&w, 0, sizeof w);
     w.ctx = ctx;

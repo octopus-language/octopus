@@ -384,6 +384,12 @@ finish_node:
     return nid;
 }
 
+static OcProgramLoadHook g_load_hook = NULL;
+
+void oc_program_set_load_hook(OcProgramLoadHook hook) {
+    g_load_hook = hook;
+}
+
 bool oc_program_load(const char *entry_path, const OcLoadOptions *opts,
                      OcDiagEngine *diag, OcProgram *out_prog) {
     OC_ASSERT(entry_path != NULL && out_prog != NULL);
@@ -428,6 +434,9 @@ bool oc_program_load(const char *entry_path, const OcLoadOptions *opts,
     free(lc.nodes);
     free(lc.topo_order);
     oc_strbuf_free(&rdir);
+    if (g_load_hook != NULL) {
+        g_load_hook(out_prog);
+    }
     return !lc.had_error && !oc_diag_has_errors(diag);
 }
 

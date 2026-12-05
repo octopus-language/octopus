@@ -142,9 +142,19 @@ static char *dup_cstr(const char *s) {
     return copy;
 }
 
+static OcSourceMemoryHook g_memory_hook = NULL;
+
+void oc_source_set_memory_hook(OcSourceMemoryHook hook) {
+    g_memory_hook = hook;
+}
+
 OcFileError oc_source_from_memory(const char *virtual_path, OcStr content, OcSourceFile *out_file) {
     OC_ASSERT(virtual_path != NULL);
     OC_ASSERT(out_file != NULL);
+
+    if (g_memory_hook != NULL) {
+        g_memory_hook(virtual_path, content);
+    }
 
     memset(out_file, 0, sizeof(*out_file));
 

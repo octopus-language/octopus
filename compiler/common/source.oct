@@ -1,0 +1,215 @@
+// Source files: loading, line tables, and offset to line/column lookup. Spans are byte ranges
+// into a file's text; a `SourceMap` owns every loaded file and names it by a `FileId`.
+
+import std.fs
+import std.vec
+
+// Half-open byte range [start, end) inside a source file
+pub struct Span {
+    pub start: u32,
+    pub end: u32,
+}
+
+// A span from `start` to `end`; an `end` before `start` gives an empty span at `start`
+pub fn span(start: u32, end: u32) -> Span {
+    return Span { start: start, end: if end >= start { end } else { start } }
+}
+
+// The smallest span covering both
+pub fn merge(a: Span, b: Span) -> Span {
+    return Span {
+        start: if a.start < b.start { a.start } else { b.start },
+        end: if a.end > b.end { a.end } else { b.end },
+    }
+}
+
+// A 1-based line and 1-based byte column
+pub struct LineCol {
+    pub line: u32,
+    pub col: u32,
+}
+
+pub error FileError {
+    NotFound,
+    Io,
+    TooLarge,
+    OutOfMemory,
+}
+
+// The text diagnostics print for a load failure
+pub fn file_error_str(e: FileError) -> str {
+    return match e {
+        FileError.NotFound => "file not found"
+        FileError.Io => "I/O error while reading file"
+        FileError.TooLarge => "file exceeds maximum supported size"
+        FileError.OutOfMemory => "out of memory"
+    }
+}
+
+// Offsets stay below u32 max so a span fits in 8 bytes
+const MAX_SOURCE_SIZE: usize = 0xFFFF_FFFE
+
+// One source file: its path as given, its bytes, and where each line starts
+pub struct SourceFile {
+    path: vec.ByteBuf,
+    content: vec.ByteBuf,
+    line_offsets: vec.Vec[u32], // byte offset of the start of each line; never empty
+
+    pub fn path(self) -> str {
+        return self.path.as_str()
+    }
+
+    pub fn text(self) -> str {
+        return self.content.as_str()
+    }
+
+    pub fn len(self) -> u32 {
+        return self.content.len() as u32
+    }
+
+    pub fn line_count(self) -> u32 {
+        return self.line_offsets.len() as u32
+    }
+
+    // The line and column of byte `offset` (clamped to the end of the file)
+    pub fn line_col(self, offset: u32) -> LineCol {
+        let at = if offset > self.len() { self.len() } else { offset }
+        let starts = self.line_offsets.as_slice()
+        // The last line whose start is at or before `at`
+        var lo: usize = 0
+        var hi: usize = starts.len
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2
+            if starts[mid] <= at {
+                lo = mid
+            } else {
+                hi = mid
+            }
+        }
+        return LineCol { line: lo as u32 + 1, col: at - starts[lo] + 1 }
+    }
+
+    // The text of 1-based line `line` without its line break ("" if there is no such line)
+    pub fn line_text(self, line: u32) -> str {
+        if line == 0 or line > self.line_count() {
+            return ""
+        }
+        let starts = self.line_offsets.as_slice()
+        let idx = (line - 1) as usize
+        let start = starts[idx] as usize
+        var end: usize = if idx + 1 < starts.len {
+            starts[idx + 1] as usize
+        } else {
+            self.content.len()
+        }
+        let text = self.content.as_str()
+        if end > start and text[end - 1] == '\n' {
+            end -= 1
+        }
+        if end > start and text[end - 1] == '\r' {
+            end -= 1
+        }
+        return text[start..end]
+    }
+
+    pub fn deinit(take self) {
+        self.path.deinit()
+        self.content.deinit()
+        self.line_offsets.deinit()
+    }
+}
+
+fn build(path: str, content: vec.ByteBuf) -> SourceFile ! FileError {
+    var file = SourceFile {
+        path: vec.ByteBuf.new(),
+        content: content,
+        line_offsets: vec.Vec[u32].new(),
+    }
+    if file.content.len() > MAX_SOURCE_SIZE {
+        file.deinit()
+        return FileError.TooLarge
+    }
+    var ok = file.path.push_str(path) and file.line_offsets.push(0)
+    {
+        let bytes = file.content.as_slice()
+        for i, b in bytes {
+            if b == '\n' {
+                ok = ok and file.line_offsets.push(i as u32 + 1)
+            }
+        }
+    }
+    if not ok {
+        file.deinit()
+        return FileError.OutOfMemory
+    }
+    return file
+}
+
+// Reads the file at `path`
+pub fn load(path: str) -> SourceFile ! FileError {
+    var content = vec.ByteBuf.new()
+    var f = fs.File.open(path) catch |e| {
+        content.deinit()
+        return match e {
+            fs.FsError.NotFound => FileError.NotFound
+            fs.FsError.OutOfMemory => FileError.OutOfMemory
+            _ => FileError.Io
+        }
+    }
+    let _ = f.read_to_end(&mut content) catch |e| {
+        f.deinit()
+        content.deinit()
+        return match e {
+            fs.FsError.OutOfMemory => FileError.OutOfMemory
+            _ => FileError.Io
+        }
+    }
+    f.deinit()
+    return build(path, content)
+}
+
+// A source file holding `text`, named `path` in diagnostics
+pub fn from_memory(path: str, text: str) -> SourceFile ! FileError {
+    var content = vec.ByteBuf.new()
+    if not content.push_str(text) {
+        content.deinit()
+        return FileError.OutOfMemory
+    }
+    return build(path, content)
+}
+
+// Names a file in a `SourceMap`
+@derive(Eq, Hash)
+pub struct FileId {
+    pub v: u32,
+}
+
+// Every source file of a compilation, addressed by `FileId`
+pub struct SourceMap {
+    files: vec.Vec[SourceFile],
+
+    pub fn new() -> SourceMap {
+        return SourceMap { files: vec.Vec[SourceFile].new() }
+    }
+
+    // Takes ownership of `file`; null when memory runs out (the file is then freed)
+    pub fn add(mut self, file: SourceFile) -> ?FileId {
+        let id = FileId { v: self.files.len() as u32 }
+        if not self.files.push(file) {
+            return null
+        }
+        return id
+    }
+
+    pub fn get(self, id: FileId) -> ?*SourceFile {
+        return self.files.get(id.v as usize)
+    }
+
+    pub fn len(self) -> usize {
+        return self.files.len()
+    }
+
+    pub fn deinit(take self) {
+        self.files.deinit()
+    }
+}

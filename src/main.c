@@ -30,6 +30,7 @@ typedef struct {
     size_t link_lib_count;
     bool dump_tokens;
     bool dump_ast;
+    bool dump_types;
     bool dump_ir;
     bool dump_asm;
     bool emit_asm;
@@ -63,6 +64,7 @@ static void print_usage(FILE *stream) {
             "  --check             Type-check and verify IR without emitting a binary\n"
             "  --dump-tokens       Print the lexed token stream and exit\n"
             "  --dump-ast          Print the parsed AST and exit\n"
+            "  --dump-types        Print the types and resolutions from type checking and exit\n"
             "  --dump-ir           Print the lowered/optimized SSA IR and exit\n"
             "  --dump-asm          Print generated x86-64 assembly and exit\n"
             "  --audit-unsafe      Report every unsafe block and extern FFI boundary\n"
@@ -90,6 +92,10 @@ static bool parse_args(int argc, char **argv, OcCliOptions *opts, OcDiagEngine *
         }
         if (strcmp(arg, "--dump-ast") == 0) {
             opts->dump_ast = true;
+            continue;
+        }
+        if (strcmp(arg, "--dump-types") == 0) {
+            opts->dump_types = true;
             continue;
         }
         if (strcmp(arg, "--dump-ir") == 0) {
@@ -316,14 +322,23 @@ int main(int argc, char **argv) {
     OcIrModule ir;
     memset(&ir, 0, sizeof(ir));
     bool ran_ir = false;
-    if (ran_sema && !oc_diag_has_errors(&diag)) {
+    if (ran_sema && !oc_diag_has_errors(&diag) && !opts.dump_types) {
         if (oc_ir_lower_program(&prog, &sema, &diag, &ir)) {
             oc_ir_optimize_module(&ir, opts.opt_level, NULL, &diag);
         }
         ran_ir = true;
     }
 
-    if (opts.audit_unsafe && ran_sema) {
+    if (opts.dump_types) {
+        oc_diag_print_all(&diag, stderr);
+        if (ran_sema) {
+            OcStrBuf types_buf;
+            oc_strbuf_init(&types_buf);
+            oc_sema_dump_types(&prog, &sema, &types_buf);
+            fwrite(oc_strbuf_cstr(&types_buf), 1u, types_buf.len, stdout);
+            oc_strbuf_free(&types_buf);
+        }
+    } else if (opts.audit_unsafe && ran_sema) {
         oc_diag_print_all(&diag, stderr);
         oc_sema_print_unsafe_audit(&sema, stdout);
     } else if (opts.dump_ir && ran_ir && !oc_diag_has_errors(&diag)) {

@@ -330,6 +330,78 @@ static void test_std_fs_and_io_e2e(OcTestCtx *ctx) {
         "}\n", "stdout-ok\n", "stderr-ok\n"));
 }
 
+/* --- std.process, fs.is_dir / list_dir / real_path --- */
+
+static void test_std_process_and_dirs_e2e(OcTestCtx *ctx) {
+    OC_EXPECT(ctx, std_run_both(ctx, "proc_dirs",
+        "import std.fs as fs\n"
+        "import std.process as process\n"
+        "import std.io as io\n"
+        "import std.vec as vec\n"
+        "fn main(args: []str) -> i32 {\n"
+        "    if args.len == 3 and args[1] == \"child\" {\n"
+        "        if args[2] != \"a \\\"b\\\" c\\\\\" { return 40 }\n"
+        "        return 7\n"
+        "    }\n"
+        "    // run: the arguments arrive unchanged (spaces, quotes, a trailing backslash)\n"
+        "    let code = process.run([args[0], \"child\", \"a \\\"b\\\" c\\\\\"]) catch |_| { return 1 }\n"
+        "    if code != 7 { return 2 }\n"
+        "    let missing = process.run([\"oc-surely-missing-program-xyz\"]) catch |e| {\n"
+        "        match e {\n"
+        "            process.ProcessError.NotFound => 127,\n"
+        "            _ => 0,\n"
+        "        }\n"
+        "    }\n"
+        "    if missing != 127 { return 3 }\n"
+        "    let sh = process.shell(\"exit 3\") catch |_| { return 4 }\n"
+        "    if sh != 3 { return 5 }\n"
+        "    // directories\n"
+        "    fs.write_file(\"oc_std_dir_b.txt\", \"b\" as []u8) catch |_| { return 6 }\n"
+        "    fs.write_file(\"oc_std_dir_a.txt\", \"a\" as []u8) catch |_| { return 7 }\n"
+        "    if not fs.is_dir(\".\") or fs.is_dir(\"oc_std_dir_a.txt\") or fs.is_dir(\"oc-missing-dir\") {\n"
+        "        return 8\n"
+        "    }\n"
+        "    var list = fs.list_dir(\".\") catch |_| { return 9 }\n"
+        "    var at_a: usize = list.len()\n"
+        "    var at_b: usize = list.len()\n"
+        "    for i in 0..list.len() {\n"
+        "        let name = list.name(i)\n"
+        "        if name == \".\" or name == \"..\" { at_a = 0; at_b = 0; break }\n"
+        "        if i > 0 and not (list.name(i - 1) < name) { at_a = 0; at_b = 0; break }\n"
+        "        if name == \"oc_std_dir_a.txt\" and not list.is_dir(i) { at_a = i }\n"
+        "        if name == \"oc_std_dir_b.txt\" and not list.is_dir(i) { at_b = i }\n"
+        "    }\n"
+        "    list.deinit()\n"
+        "    if at_a >= at_b { return 10 }\n"
+        "    var rp = fs.real_path(\"oc_std_dir_a.txt\") catch |_| { return 11 }\n"
+        "    var absolute = false\n"
+        "    var tail = false\n"
+        "    {\n"
+        "        let p = rp.as_str()\n"
+        "        absolute = p.len > 2 and (p[0] == '/' or p[1] == ':' or p[0] == '\\\\')\n"
+        "        tail = p.len > 16 and p[p.len - 16..p.len] == \"oc_std_dir_a.txt\"\n"
+        "    }\n"
+        "    rp.deinit()\n"
+        "    if not absolute or not tail { return 12 }\n"
+        "    var not_found = false\n"
+        "    let gone = fs.real_path(\"oc-missing-dir/x.txt\") catch |_| {\n"
+        "        not_found = true\n"
+        "        vec.ByteBuf.new()\n"
+        "    }\n"
+        "    gone.deinit()\n"
+        "    if not not_found { return 13 }\n"
+        "    let bad = fs.list_dir(\"oc-missing-dir\") catch |_| {\n"
+        "        fs.remove_file(\"oc_std_dir_a.txt\") catch |_| { return 14 }\n"
+        "        fs.remove_file(\"oc_std_dir_b.txt\") catch |_| { return 15 }\n"
+        "        io.print(\"ok\\n\")\n"
+        "        io.flush()\n"
+        "        return 0\n"
+        "    }\n"
+        "    bad.deinit()\n"
+        "    return 16\n"
+        "}\n", "ok\n", NULL));
+}
+
 /* --- std.fmt --- */
 
 static void test_std_fmt_e2e(OcTestCtx *ctx) {
@@ -700,6 +772,7 @@ static void test_std_testing_and_filter(OcTestCtx *ctx) {
 void oc_register_std_tests(OcTestCtx *ctx) {
     oc_run_test(ctx, "std.allocators_e2e", test_std_allocators_e2e);
     oc_run_test(ctx, "std.fs_and_io_e2e", test_std_fs_and_io_e2e);
+    oc_run_test(ctx, "std.process_and_dirs_e2e", test_std_process_and_dirs_e2e);
     oc_run_test(ctx, "std.fmt_e2e", test_std_fmt_e2e);
     oc_run_test(ctx, "std.map_e2e", test_std_map_e2e);
     oc_run_test(ctx, "std.sort_and_soa_e2e", test_std_sort_and_soa_e2e);

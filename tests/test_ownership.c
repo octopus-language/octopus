@@ -1536,6 +1536,38 @@ static void test_ownership_stores_and_reborrows_allowed_e2e(OcTestCtx *ctx) {
         "    return (a + b) as i32\n"
         "}\n",
           5 },
+        /* A loop-body borrow ends when `break` leaves the body */
+        { "allowed_break_borrow",
+        "import std.vec as vec\n"
+        "fn main() -> i32 {\n"
+        "    var b = vec.ByteBuf.new()\n"
+        "    let _ = b.push_str(\"hi\")\n"
+        "    var n: usize = 0\n"
+        "    for i in 0..4 {\n"
+        "        let s = b.as_str()\n"
+        "        if i == 2 { break }\n"
+        "        n += s.len\n"
+        "    }\n"
+        "    b.deinit()\n"
+        "    return n as i32\n"
+        "}\n",
+          4 },
+        /* ... and when `continue` does: the next iteration may change the buffer */
+        { "allowed_continue_borrow",
+        "import std.vec as vec\n"
+        "fn main() -> i32 {\n"
+        "    var b = vec.ByteBuf.new()\n"
+        "    defer b.deinit()\n"
+        "    var i: i32 = 0\n"
+        "    while i < 3 {\n"
+        "        let _ = b.push('x')\n"
+        "        i += 1\n"
+        "        let s = b.as_str()\n"
+        "        if s.len == 1 { continue }\n"
+        "    }\n"
+        "    return b.len() as i32\n"
+        "}\n",
+          3 },
     };
     for (size_t i = 0; i < OC_ARRAY_LEN(cases); i++) {
         int ec = -1;

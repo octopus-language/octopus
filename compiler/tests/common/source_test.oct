@@ -1,0 +1,72 @@
+import std.testing as t
+import compiler.common.source
+
+fn test_span_make_and_merge() {
+    let s = source.span(5, 3)
+    t.expect_eq(s.start, 5 as u32)
+    t.expect_eq(s.end, 5 as u32)
+    let m = source.merge(source.span(4, 9), source.span(2, 6))
+    t.expect_eq(m.start, 2 as u32)
+    t.expect_eq(m.end, 9 as u32)
+}
+
+fn test_line_col_and_line_text() {
+    var f = source.from_memory("a.oct", "ab\ncd\r\n\nlast") catch |_| { t.fail("from_memory") }
+    defer f.deinit()
+    t.expect_eq(f.line_count(), 4 as u32)
+    t.expect_str_eq(f.path(), "a.oct")
+    let a = f.line_col(0)
+    t.expect_eq(a.line, 1 as u32)
+    t.expect_eq(a.col, 1 as u32)
+    // The newline belongs to its line
+    let nl = f.line_col(2)
+    t.expect_eq(nl.line, 1 as u32)
+    t.expect_eq(nl.col, 3 as u32)
+    let d = f.line_col(4)
+    t.expect_eq(d.line, 2 as u32)
+    t.expect_eq(d.col, 2 as u32)
+    // Past the end clamps to the end
+    let end = f.line_col(1000)
+    t.expect_eq(end.line, 4 as u32)
+    t.expect_eq(end.col, 5 as u32)
+    t.expect_str_eq(f.line_text(1), "ab")
+    t.expect_str_eq(f.line_text(2), "cd")
+    t.expect_str_eq(f.line_text(3), "")
+    t.expect_str_eq(f.line_text(4), "last")
+    t.expect_str_eq(f.line_text(0), "")
+    t.expect_str_eq(f.line_text(5), "")
+}
+
+fn test_empty_file_has_one_line() {
+    var f = source.from_memory("empty.oct", "") catch |_| { t.fail("from_memory") }
+    defer f.deinit()
+    t.expect_eq(f.line_count(), 1 as u32)
+    let lc = f.line_col(0)
+    t.expect_eq(lc.line, 1 as u32)
+    t.expect_eq(lc.col, 1 as u32)
+}
+
+fn test_load_missing_file() {
+    var not_found = false
+    let f = source.load("compiler/common/no-such-file.oct") catch |e| {
+        not_found = e == source.FileError.NotFound
+        t.expect_str_eq(source.file_error_str(e), "file not found")
+        source.from_memory("x", "") catch |_| { t.fail("from_memory") }
+    }
+    f.deinit()
+    t.expect_true(not_found)
+}
+
+fn test_source_map() {
+    var map = source.SourceMap.new()
+    defer map.deinit()
+    let a = source.from_memory("a.oct", "x") catch |_| { t.fail("from_memory") }
+    let b = source.from_memory("b.oct", "y\nz") catch |_| { t.fail("from_memory") }
+    let ia = map.add(a) orelse { t.fail("add") }
+    let ib = map.add(b) orelse { t.fail("add") }
+    t.expect_eq(map.len(), 2 as usize)
+    t.expect_true(ia != ib)
+    let fb = map.get(ib) orelse { t.fail("get") }
+    t.expect_str_eq(fb.path(), "b.oct")
+    t.expect_eq(fb.line_count(), 2 as u32)
+}

@@ -18,6 +18,57 @@ extern "C" fn fflush(f: ?[*]mut u8) -> i32
 extern "C" fn remove(path: [*]u8) -> i32
 extern "C" fn _errno() -> [*]i32
 extern "C" fn __errno_location() -> [*]i32
+extern "C" fn malloc(size: usize) -> ?[*]mut u8
+extern "C" fn free(ptr: ?[*]mut u8)
+extern "C" fn strlen(s: [*]u8) -> usize
+
+// Windows
+extern "C" fn GetFileAttributesA(path: [*]u8) -> u32
+extern "C" fn FindFirstFileA(pattern: [*]u8, data: [*]mut u8) -> isize
+extern "C" fn FindNextFileA(handle: isize, data: [*]mut u8) -> i32
+extern "C" fn FindClose(handle: isize) -> i32
+extern "C" fn MultiByteToWideChar(
+    code_page: u32,
+    flags: u32,
+    src: [*]u8,
+    src_len: i32,
+    dst: ?[*]mut u16,
+    dst_len: i32,
+) -> i32
+extern "C" fn WideCharToMultiByte(
+    code_page: u32,
+    flags: u32,
+    wide: [*]u16,
+    wide_len: i32,
+    out: ?[*]mut u8,
+    out_len: i32,
+    default_char: ?[*]u8,
+    used_default: ?*mut i32,
+) -> i32
+extern "C" fn CreateFileW(
+    path: [*]u16,
+    access: u32,
+    share: u32,
+    security: ?[*]u8,
+    disposition: u32,
+    flags: u32,
+    template: isize,
+) -> isize
+extern "C" fn GetFinalPathNameByHandleW(
+    handle: isize,
+    out: ?[*]mut u16,
+    len: u32,
+    flags: u32,
+) -> u32
+extern "C" fn CloseHandle(handle: isize) -> i32
+extern "C" fn _fullpath(out: ?[*]mut u8, path: [*]u8, len: usize) -> ?[*]mut u8
+
+// POSIX
+extern "C" fn stat(path: [*]u8, out: [*]mut u8) -> i32
+extern "C" fn opendir(path: [*]u8) -> ?[*]mut u8
+extern "C" fn readdir(dir: [*]mut u8) -> ?[*]u8
+extern "C" fn closedir(dir: [*]mut u8) -> i32
+extern "C" fn realpath(path: [*]u8, out: ?[*]mut u8) -> ?[*]mut u8
 
 pub error FsError {
     NotFound,
@@ -249,5 +300,331 @@ pub fn remove_file(path: str) -> void ! FsError {
 pub fn exists(path: str) -> bool {
     let f = File.open(path) catch |_| { return false }
     f.deinit()
+    return true
+}
+
+// Whether `path` names an existing directory
+pub fn is_dir(path: str) -> bool {
+    var pbuf: [4096]u8 = [0; 4096]
+    let cpath = to_cstr(path, &mut pbuf) orelse { return false }
+    if path.len == 0 {
+        return false
+    }
+    comptime if @target_os() == "windows" {
+        let attrs = unsafe { GetFileAttributesA(cpath.ptr) }
+        return attrs != 0xFFFF_FFFF and (attrs & 0x10) != 0
+    } else {
+        // `struct stat` on x86-64 Linux: 144 bytes, `st_mode` at offset 24
+        var st: [144]u8 = [0; 144]
+        let out: []mut u8 = &mut st
+        if unsafe { stat(cpath.ptr, out.ptr) } != 0 {
+            return false
+        }
+        let mode = read_u32(&st, 24)
+        return (mode & 0o170000) == 0o040000
+    }
+}
+
+fn read_u32(b: []u8, at: usize) -> u32 {
+    return (b[at] as u32) | ((b[at + 1] as u32) << 8) | ((b[at + 2] as u32) << 16) |
+        ((b[at + 3] as u32) << 24)
+}
+
+struct DirEntryPos {
+    start: u32,
+    len: u32,
+    is_dir: bool,
+}
+
+// The entries of a directory (never `.` or `..`), sorted by name byte by byte. Get one from
+// `list_dir`.
+pub struct DirList {
+    text: vec.ByteBuf, // every name, back to back
+    entries: vec.Vec[DirEntryPos],
+
+    // The number of entries
+    pub fn len(self) -> usize {
+        return self.entries.len()
+    }
+
+    // The name of entry `i` (not a full path)
+    pub fn name(self, i: usize) -> str {
+        if let e = self.entries.get(i) {
+            let at = e.start as usize
+            return self.text.as_str()[at..at + e.len as usize]
+        }
+        return ""
+    }
+
+    // Whether entry `i` is a directory
+    pub fn is_dir(self, i: usize) -> bool {
+        if let e = self.entries.get(i) {
+            return e.is_dir
+        }
+        return false
+    }
+
+    pub fn deinit(take self) {
+        self.text.deinit()
+        self.entries.deinit()
+    }
+}
+
+fn entry_name(text: str, e: DirEntryPos) -> str {
+    let at = e.start as usize
+    return text[at..at + e.len as usize]
+}
+
+// Sorts `xs` by name (a stable merge sort through `tmp`, which must be as long as `xs`)
+fn sort_entries(text: str, xs: []mut DirEntryPos, tmp: []mut DirEntryPos) {
+    let n = xs.len
+    var width: usize = 1
+    while width < n {
+        var lo: usize = 0
+        while lo < n {
+            let mid = if lo + width < n { lo + width } else { n }
+            let hi = if lo + 2 * width < n { lo + 2 * width } else { n }
+            var i = lo
+            var j = mid
+            var k = lo
+            while k < hi {
+                if i < mid and
+                        (j >= hi or not (entry_name(text, xs[j]) < entry_name(text, xs[i]))) {
+                    tmp[k] = xs[i]
+                    i += 1
+                } else {
+                    tmp[k] = xs[j]
+                    j += 1
+                }
+                k += 1
+            }
+            lo = hi
+        }
+        for m in 0..n {
+            xs[m] = tmp[m]
+        }
+        width *= 2
+    }
+}
+
+fn push_entry(list: *mut DirList, name: []u8, is_dir: bool) -> bool {
+    if name.len == 0 or (name.len == 1 and name[0] == '.') or
+            (name.len == 2 and name[0] == '.' and name[1] == '.') {
+        return true
+    }
+    let at = list.text.len()
+    if not list.text.push_bytes(name) {
+        return false
+    }
+    return list.entries.push(DirEntryPos { start: at as u32, len: name.len as u32, is_dir: is_dir })
+}
+
+// The entries of the directory at `path`, sorted by name
+pub fn list_dir(path: str) -> DirList ! FsError {
+    if path.len == 0 or path.len + 3 > MAX_PATH {
+        return FsError.InvalidPath
+    }
+    var list = DirList { text: vec.ByteBuf.new(), entries: vec.Vec[DirEntryPos].new() }
+    var ok = true
+    comptime if @target_os() == "windows" {
+        // `<path>\*`, then FindFirstFileA / FindNextFileA over WIN32_FIND_DATAA (320 bytes:
+        // the attributes at offset 0, the NUL-terminated name at offset 44)
+        var pattern = vec.ByteBuf.new()
+        let last = path[path.len - 1]
+        let _ = pattern.push_str(path)
+        if last != '\\' and last != '/' {
+            let _ = pattern.push('\\')
+        }
+        let _ = pattern.push('*')
+        let _ = pattern.push(0)
+        var data: [320]u8 = [0; 320]
+        let dp: []mut u8 = &mut data
+        let h = unsafe { FindFirstFileA(pattern.as_slice().ptr, dp.ptr) }
+        pattern.deinit()
+        if h == -1 {
+            list.deinit()
+            return FsError.NotFound
+        }
+        loop {
+            let name = cstr_bytes(dp[44..304])
+            let dir = (read_u32(dp, 0) & 0x10) != 0
+            if not push_entry(&mut list, name, dir) {
+                ok = false
+                break
+            }
+            if unsafe { FindNextFileA(h, dp.ptr) } == 0 {
+                break
+            }
+        }
+        let _ = unsafe { FindClose(h) }
+    } else {
+        var pbuf: [4096]u8 = [0; 4096]
+        let cpath = to_cstr(path, &mut pbuf) orelse {
+            list.deinit()
+            return FsError.InvalidPath
+        }
+        let opened = unsafe { opendir(cpath.ptr) }
+        let d = opened orelse {
+            let e = last_error()
+            list.deinit()
+            return e
+        }
+        var full = vec.ByteBuf.new()
+        loop {
+            let ent = unsafe { readdir(d) }
+            let e = ent orelse { break }
+            // `struct dirent` on x86-64 Linux: the NUL-terminated name at offset 19
+            let name = unsafe { cstr_bytes(e[19..275]) }
+            full.clear()
+            let _ = full.push_str(path)
+            let _ = full.push('/')
+            let _ = full.push_bytes(name)
+            if not push_entry(&mut list, name, is_dir(full.as_str())) {
+                ok = false
+                break
+            }
+        }
+        full.deinit()
+        let _ = unsafe { closedir(d) }
+    }
+    if not ok {
+        list.deinit()
+        return FsError.OutOfMemory
+    }
+
+    let n = list.entries.len()
+    var tmp = vec.Vec[DirEntryPos].new()
+    for _ in 0..n {
+        if not tmp.push(DirEntryPos { start: 0, len: 0, is_dir: false }) {
+            tmp.deinit()
+            list.deinit()
+            return FsError.OutOfMemory
+        }
+    }
+    sort_entries(list.text.as_str(), list.entries.as_mut_slice(), tmp.as_mut_slice())
+    tmp.deinit()
+    return list
+}
+
+// The absolute, canonical form of `path`, naming the same file: `.`, `..` and symbolic links
+// are resolved, and on Windows the letter case and junctions as the file system records them.
+// The file must exist.
+pub fn real_path(path: str) -> vec.ByteBuf ! FsError {
+    var pbuf: [4096]u8 = [0; 4096]
+    let cpath = to_cstr(path, &mut pbuf) orelse { return FsError.InvalidPath }
+    if path.len == 0 {
+        return FsError.InvalidPath
+    }
+    var out = vec.ByteBuf.new()
+    comptime if @target_os() == "windows" {
+        if windows_final_path(cpath, &mut out) {
+            return out
+        }
+        // Fallback (a path the ANSI code page can't express): the lexical full path
+        out.clear()
+        let full = unsafe { _fullpath(null, cpath.ptr, 0) }
+        let p = full orelse {
+            out.deinit()
+            return FsError.NotFound
+        }
+        let _ = out.push_bytes(unsafe { p[0..strlen(p)] })
+        unsafe {
+            free(p)
+        }
+        if not exists(out.as_str()) {
+            out.deinit()
+            return FsError.NotFound
+        }
+        return out
+    } else {
+        let resolved = unsafe { realpath(cpath.ptr, null) }
+        let p = resolved orelse {
+            out.deinit()
+            return last_error()
+        }
+        let pushed = out.push_bytes(unsafe { p[0..strlen(p)] })
+        unsafe {
+            free(p)
+        }
+        if not pushed {
+            out.deinit()
+            return FsError.OutOfMemory
+        }
+        return out
+    }
+}
+
+// GetFinalPathNameByHandleW on the file `cpath` (ANSI code page, like `fopen`), with the
+// `\\?\` prefix removed (`\\?\UNC\server\share` becomes `\\server\share`)
+fn windows_final_path(cpath: []u8, out: *mut vec.ByteBuf) -> bool {
+    let wlen = unsafe { MultiByteToWideChar(0, 0, cpath.ptr, -1, null, 0) }
+    if wlen <= 0 {
+        return false
+    }
+    let wraw = unsafe { malloc(wlen as usize * 2) }
+    let wmem = wraw orelse { return false }
+    let wpath = unsafe { wmem as [*]mut u16 }
+    let _ = unsafe { MultiByteToWideChar(0, 0, cpath.ptr, -1, wpath, wlen) }
+    // FILE_SHARE_READ | WRITE | DELETE, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS (directories too)
+    let h = unsafe { CreateFileW(wpath as [*]u16, 0, 7, null, 3, 0x0200_0000, 0) }
+    unsafe {
+        free(wmem)
+    }
+    if h == -1 {
+        return false
+    }
+    var ok = false
+    let n = unsafe { GetFinalPathNameByHandleW(h, null, 0, 0) }
+    if n > 0 {
+        let fraw = unsafe { malloc((n as usize + 1) * 2) }
+        if let fmem = fraw {
+            let wfinal = unsafe { fmem as [*]mut u16 }
+            if unsafe { GetFinalPathNameByHandleW(h, wfinal, n + 1, 0) } > 0 {
+                let w = unsafe { wfinal as [*]u16 }
+                var skip: usize = 0
+                var unc = false
+                if wide_starts_with(w, "\\\\?\\UNC\\") {
+                    skip = 8
+                    unc = true
+                } else if wide_starts_with(w, "\\\\?\\") {
+                    skip = 4
+                }
+                let rest = unsafe { w[skip..skip + 1].ptr }
+                let len = unsafe { WideCharToMultiByte(0, 0, rest, -1, null, 0, null, null) }
+                if len > 1 {
+                    let craw = unsafe { malloc(len as usize) }
+                    if let cmem = craw {
+                        let got = unsafe {
+                            WideCharToMultiByte(0, 0, rest, -1, cmem, len, null, null)
+                        }
+                        if got > 1 {
+                            if unc {
+                                let _ = out.push_str("\\\\")
+                            }
+                            ok = out.push_bytes(unsafe { cmem[0..(got - 1) as usize] })
+                        }
+                        unsafe {
+                            free(cmem)
+                        }
+                    }
+                }
+            }
+            unsafe {
+                free(fmem)
+            }
+        }
+    }
+    let _ = unsafe { CloseHandle(h) }
+    return ok
+}
+
+// Whether the NUL-terminated wide string `w` starts with the ASCII text `prefix`
+fn wide_starts_with(w: [*]u16, prefix: str) -> bool {
+    for i in 0..prefix.len {
+        let c = unsafe { w[i] }
+        if c != prefix[i] as u16 {
+            return false
+        }
+    }
     return true
 }

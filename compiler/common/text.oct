@@ -1,0 +1,63 @@
+// Small helpers for writing text into a `ByteBuf`, covering what the C compiler gets from
+// printf widths (`%4u`, `%-16s`, `%*u`). Each returns false when memory runs out.
+
+import std.vec
+
+// Appends the decimal digits of `n`
+pub fn push_u64(out: *mut vec.ByteBuf, n: u64) -> bool {
+    var digits: [20]u8 = [0; 20]
+    var count: usize = 0
+    var cur = n
+    while cur > 0 or count == 0 {
+        digits[count] = (48 + cur % 10) as u8
+        count += 1
+        cur = cur / 10
+    }
+    var ok = true
+    var i = count
+    while i > 0 {
+        i -= 1
+        ok = ok and out.push(digits[i])
+    }
+    return ok
+}
+
+// How many decimal digits `n` has (at least 1)
+pub fn digit_count(n: u64) -> usize {
+    var count: usize = 1
+    var cur = n
+    while cur >= 10 {
+        cur = cur / 10
+        count += 1
+    }
+    return count
+}
+
+// Appends `count` copies of `b`
+pub fn push_repeat(out: *mut vec.ByteBuf, b: u8, count: usize) -> bool {
+    var ok = true
+    for _ in 0..count {
+        ok = ok and out.push(b)
+    }
+    return ok
+}
+
+// `n` right-aligned in `width` columns, like printf's `%4u` (never truncated)
+pub fn pad_left(out: *mut vec.ByteBuf, n: u64, width: usize) -> bool {
+    let digits = digit_count(n)
+    let pad: usize = if digits < width { width - digits } else { 0 }
+    return push_repeat(out, ' ', pad) and push_u64(out, n)
+}
+
+// `s` left-aligned in `width` columns, like printf's `%-16s` (never truncated)
+pub fn pad_right(out: *mut vec.ByteBuf, s: str, width: usize) -> bool {
+    let pad: usize = if s.len < width { width - s.len } else { 0 }
+    return out.push_str(s) and push_repeat(out, ' ', pad)
+}
+
+// `n` left-aligned in `width` columns, like printf's `%-3u`
+pub fn pad_u64_right(out: *mut vec.ByteBuf, n: u64, width: usize) -> bool {
+    let digits = digit_count(n)
+    let pad: usize = if digits < width { width - digits } else { 0 }
+    return push_u64(out, n) and push_repeat(out, ' ', pad)
+}

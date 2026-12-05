@@ -1,0 +1,141 @@
+import std.testing as t
+import std.vec
+import compiler.common.source
+import compiler.frontend.token
+
+fn expect_kw(s: str, k: token.TokenKind) {
+    t.expect_msg(token.keyword_lookup(s) == k, s)
+    let name = token.kind_name(k)
+    t.expect_msg(name.len > 3 and name[0..3] == "KW_", name)
+}
+
+// Every keyword the C lexer knows maps to its kind
+fn test_every_keyword() {
+    expect_kw("fn", token.TokenKind.KwFn)
+    expect_kw("let", token.TokenKind.KwLet)
+    expect_kw("var", token.TokenKind.KwVar)
+    expect_kw("const", token.TokenKind.KwConst)
+    expect_kw("struct", token.TokenKind.KwStruct)
+    expect_kw("enum", token.TokenKind.KwEnum)
+    expect_kw("error", token.TokenKind.KwError)
+    expect_kw("type", token.TokenKind.KwType)
+    expect_kw("import", token.TokenKind.KwImport)
+    expect_kw("pub", token.TokenKind.KwPub)
+    expect_kw("extern", token.TokenKind.KwExtern)
+    expect_kw("if", token.TokenKind.KwIf)
+    expect_kw("else", token.TokenKind.KwElse)
+    expect_kw("match", token.TokenKind.KwMatch)
+    expect_kw("for", token.TokenKind.KwFor)
+    expect_kw("in", token.TokenKind.KwIn)
+    expect_kw("while", token.TokenKind.KwWhile)
+    expect_kw("loop", token.TokenKind.KwLoop)
+    expect_kw("break", token.TokenKind.KwBreak)
+    expect_kw("continue", token.TokenKind.KwContinue)
+    expect_kw("return", token.TokenKind.KwReturn)
+    expect_kw("defer", token.TokenKind.KwDefer)
+    expect_kw("errdefer", token.TokenKind.KwErrDefer)
+    expect_kw("with", token.TokenKind.KwWith)
+    expect_kw("true", token.TokenKind.KwTrue)
+    expect_kw("false", token.TokenKind.KwFalse)
+    expect_kw("null", token.TokenKind.KwNull)
+    expect_kw("self", token.TokenKind.KwSelf)
+    expect_kw("mut", token.TokenKind.KwMut)
+    expect_kw("as", token.TokenKind.KwAs)
+    expect_kw("try", token.TokenKind.KwTry)
+    expect_kw("catch", token.TokenKind.KwCatch)
+    expect_kw("orelse", token.TokenKind.KwOrElse)
+    expect_kw("unsafe", token.TokenKind.KwUnsafe)
+    expect_kw("comptime", token.TokenKind.KwComptime)
+    expect_kw("sizeof", token.TokenKind.KwSizeOf)
+    expect_kw("alignof", token.TokenKind.KwAlignOf)
+    expect_kw("and", token.TokenKind.KwAnd)
+    expect_kw("or", token.TokenKind.KwOr)
+    expect_kw("not", token.TokenKind.KwNot)
+    expect_kw("assert", token.TokenKind.KwAssert)
+    expect_kw("unreachable", token.TokenKind.KwUnreachable)
+}
+
+fn test_non_keywords_are_identifiers() {
+    let words: [12]str = [
+        // one per line
+        "fnx",
+        "f",
+        "",
+        "x",
+        "Fn",
+        "FN",
+        "in_",
+        "self_",
+        "returns",
+        "unreachabl",
+        "unreachablee",
+        "int",
+    ]
+    for w in words {
+        t.expect_msg(token.keyword_lookup(w) == token.TokenKind.Ident, w)
+    }
+}
+
+fn test_kind_names_match_c() {
+    t.expect_str_eq(token.kind_name(token.TokenKind.Eof), "EOF")
+    t.expect_str_eq(token.kind_name(token.TokenKind.DocComment), "DOC_COMMENT")
+    t.expect_str_eq(token.kind_name(token.TokenKind.KwErrDefer), "KW_ERRDEFER")
+    t.expect_str_eq(token.kind_name(token.TokenKind.DotDotEq), "DOT_DOT_EQ")
+    t.expect_str_eq(token.kind_name(token.TokenKind.GtGtEq), "GT_GT_EQ")
+}
+
+fn tok(kind: token.TokenKind, start: u32, end: u32) -> token.Token {
+    return token.Token { kind: kind, span: source.span(start, end) }
+}
+
+// Gives the same text as C `oc --dump-tokens` on the same source
+fn test_dump_matches_c() {
+    var src = source.from_memory("d.oct", "fn main() {\n\tlet x = 1\n}") catch |_| {
+        t.fail("from_memory")
+    }
+    defer src.deinit()
+    let toks: [13]token.Token = [
+        // one per line
+        tok(token.TokenKind.KwFn, 0, 2),
+        tok(token.TokenKind.Ident, 3, 7),
+        tok(token.TokenKind.LParen, 7, 8),
+        tok(token.TokenKind.RParen, 8, 9),
+        tok(token.TokenKind.LBrace, 10, 11),
+        tok(token.TokenKind.Newline, 11, 12),
+        tok(token.TokenKind.KwLet, 13, 16),
+        tok(token.TokenKind.Ident, 17, 18),
+        tok(token.TokenKind.Eq, 19, 20),
+        tok(token.TokenKind.IntLit, 21, 22),
+        tok(token.TokenKind.Newline, 22, 23),
+        tok(token.TokenKind.RBrace, 23, 24),
+        tok(token.TokenKind.Eof, 24, 24),
+    ]
+    var out = vec.ByteBuf.new()
+    defer out.deinit()
+    for k in toks {
+        t.expect_true(token.dump(k, &src, &mut out))
+    }
+    // Copied from `oc --dump-tokens` on the same text
+    let expected: [13]str = [
+        // one per line
+        "   1:1   KW_FN            `fn`",
+        "   1:4   IDENT            `main`",
+        "   1:8   LPAREN           `(`",
+        "   1:9   RPAREN           `)`",
+        "   1:11  LBRACE           `{`",
+        "   1:12  NEWLINE          \"\\n\"",
+        "   2:2   KW_LET           `let`",
+        "   2:6   IDENT            `x`",
+        "   2:8   EQ               `=`",
+        "   2:10  INT_LIT          `1`",
+        "   2:11  NEWLINE          \"\\n\"",
+        "   3:1   RBRACE           `}`",
+        "   3:2   EOF              \"\"",
+    ]
+    var want = vec.ByteBuf.new()
+    defer want.deinit()
+    for line in expected {
+        t.expect_true(want.push_str(line) and want.push('\n'))
+    }
+    t.expect_str_eq(out.as_str(), want.as_str())
+}

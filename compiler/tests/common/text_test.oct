@@ -1,0 +1,18 @@
+import std.testing as t
+import std.vec
+import compiler.common.text
+
+fn test_numbers_and_padding() {
+    var out = vec.ByteBuf.new()
+    defer out.deinit()
+    t.expect_true(text.push_u64(&mut out, 0) and out.push('|'))
+    t.expect_true(text.push_u64(&mut out, 18446744073709551615) and out.push('|'))
+    t.expect_true(text.pad_left(&mut out, 7, 4) and out.push('|'))
+    t.expect_true(text.pad_left(&mut out, 12345, 4) and out.push('|'))
+    t.expect_true(text.pad_u64_right(&mut out, 9, 3) and out.push('|'))
+    t.expect_true(text.pad_right(&mut out, "ab", 5) and out.push('|'))
+    t.expect_true(text.pad_right(&mut out, "toolong", 3) and out.push('|'))
+    t.expect_str_eq(out.as_str(), "0|18446744073709551615|   7|12345|9  |ab   |toolong|")
+    t.expect_eq(text.digit_count(0), 1 as usize)
+    t.expect_eq(text.digit_count(120), 3 as usize)
+}

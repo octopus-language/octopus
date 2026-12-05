@@ -1,0 +1,210 @@
+// Child processes: run a program and wait for its exit status.
+//
+//     let code = try process.run(["gcc", "main.o", "-o", "main"])
+//     let code = try process.shell("gcc main.o -o main")   // through the system shell
+
+import std.sys
+import std.vec
+
+extern "C" fn system(cmd: [*]u8) -> i32
+
+// Windows
+extern "C" fn _spawnvp(mode: i32, cmd: [*]u8, argv: [*]?[*]u8) -> isize
+extern "C" fn _errno() -> [*]i32
+
+// POSIX
+extern "C" fn fork() -> i32
+extern "C" fn execvp(file: [*]u8, argv: [*]?[*]u8) -> i32
+extern "C" fn _exit(code: i32)
+extern "C" fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32
+
+pub error ProcessError {
+    NotFound, // the program could not be found
+    InvalidArgument, // an argument contains a NUL byte, or there is no program name
+    OutOfMemory,
+    Failed,
+}
+
+// The exit status a POSIX wait status describes: the program's exit code, or 128 plus the
+// signal number when a signal ended it (the shell convention).
+fn decode_wait_status(status: i32) -> i32 {
+    let sig = status & 0x7f
+    if sig == 0 {
+        return (status >> 8) & 0xff
+    }
+    return 128 + sig
+}
+
+// Appends `s` and a NUL byte; false if `s` holds a NUL byte or memory runs out
+fn push_cstr(out: *mut vec.ByteBuf, s: str) -> bool {
+    for i in 0..s.len {
+        if s[i] == 0 {
+            return false
+        }
+    }
+    return out.push_str(s) and out.push(0)
+}
+
+fn needs_quotes(a: str) -> bool {
+    if a.len == 0 {
+        return true
+    }
+    for i in 0..a.len {
+        let c = a[i]
+        if c == ' ' or c == '\t' or c == '\n' or c == 11 or c == '"' {
+            return true
+        }
+    }
+    return false
+}
+
+fn push_backslashes(out: *mut vec.ByteBuf, n: usize) {
+    for _ in 0..n {
+        let _ = out.push('\\')
+    }
+}
+
+// Appends `a` quoted the way the Windows C runtime splits a command line back into
+// arguments: backslashes are literal except before a quote, where they are doubled.
+fn push_windows_arg(out: *mut vec.ByteBuf, a: str) {
+    if not needs_quotes(a) {
+        let _ = out.push_str(a)
+        return
+    }
+    let _ = out.push('"')
+    var i: usize = 0
+    while i < a.len {
+        var slashes: usize = 0
+        while i < a.len and a[i] == '\\' {
+            slashes += 1
+            i += 1
+        }
+        if i == a.len {
+            push_backslashes(out, slashes * 2)
+            break
+        }
+        if a[i] == '"' {
+            push_backslashes(out, slashes * 2 + 1)
+        } else {
+            push_backslashes(out, slashes)
+        }
+        let _ = out.push(a[i])
+        i += 1
+    }
+    let _ = out.push('"')
+}
+
+// Runs `cmd` through the system shell (`cmd.exe` on Windows, `/bin/sh` elsewhere) and
+// returns its exit status. Prefer `run`, which needs no quoting.
+pub fn shell(cmd: str) -> i32 ! ProcessError {
+    var buf = vec.ByteBuf.new()
+    defer buf.deinit()
+    if not push_cstr(&mut buf, cmd) {
+        return ProcessError.InvalidArgument
+    }
+    let _ = unsafe { sys.fflush(null) }
+    let raw = unsafe { system(buf.as_slice().ptr) }
+    if raw == -1 {
+        return ProcessError.Failed
+    }
+    comptime if @target_os() == "windows" {
+        return raw
+    } else {
+        return decode_wait_status(raw)
+    }
+}
+
+// Runs the program `argv[0]` (searched for in `PATH`) with the arguments `argv[1..]`,
+// waits for it, and returns its exit status. No shell is involved, so arguments need no
+// quoting. On POSIX a program that cannot be started exits with status 127.
+pub fn run(argv: []str) -> i32 ! ProcessError {
+    if argv.len == 0 or argv[0].len == 0 {
+        return ProcessError.InvalidArgument
+    }
+
+    // Every argument as a C string in one buffer, then an array of pointers into it
+    var text = vec.ByteBuf.new()
+    defer text.deinit()
+    var starts = vec.Vec[usize].new()
+    defer starts.deinit()
+    for a in argv {
+        if not starts.push(text.len()) {
+            return ProcessError.OutOfMemory
+        }
+        comptime if @target_os() == "windows" {
+            for i in 0..a.len {
+                if a[i] == 0 {
+                    return ProcessError.InvalidArgument
+                }
+            }
+            push_windows_arg(&mut text, a)
+            if not text.push(0) {
+                return ProcessError.OutOfMemory
+            }
+        } else {
+            if not push_cstr(&mut text, a) {
+                return ProcessError.InvalidArgument
+            }
+        }
+    }
+    var program = vec.ByteBuf.new()
+    defer program.deinit()
+    if not push_cstr(&mut program, argv[0]) {
+        return ProcessError.InvalidArgument
+    }
+
+    let raw = unsafe { sys.malloc((argv.len + 1) * sizeof(usize)) }
+    let mem = raw orelse { return ProcessError.OutOfMemory }
+    let ptrs = unsafe { mem as [*]mut ?[*]u8 }
+    let bytes = text.as_slice()
+    for i, s in starts.as_slice() {
+        unsafe {
+            ptrs[i] = bytes[s..].ptr
+        }
+    }
+    unsafe {
+        ptrs[argv.len] = null
+    }
+    let argp = unsafe { ptrs as [*]?[*]u8 }
+    let _ = unsafe { sys.fflush(null) }
+
+    var result: i32 = 0
+    var failed = false
+    var not_found = false
+    comptime if @target_os() == "windows" {
+        let code = unsafe { _spawnvp(0, program.as_slice().ptr, argp) }
+        if code == -1 {
+            failed = true
+            not_found = unsafe { _errno()[0] } == 2
+        } else {
+            result = code as i32
+        }
+    } else {
+        let pid = unsafe { fork() }
+        if pid < 0 {
+            failed = true
+        } else if pid == 0 {
+            unsafe {
+                let _ = execvp(program.as_slice().ptr, argp)
+                _exit(127)
+            }
+        } else {
+            var status: i32 = 0
+            if unsafe { waitpid(pid, &mut status, 0) } < 0 {
+                failed = true
+            } else {
+                result = decode_wait_status(status)
+            }
+        }
+    }
+    unsafe {
+        sys.free(mem)
+    }
+    if not_found {
+        return ProcessError.NotFound
+    }
+    if failed {
+        return ProcessError.Failed
+    }
+    return result
+}

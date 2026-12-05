@@ -1,0 +1,139 @@
+import std.testing as t
+import std.vec
+import compiler.common.diag
+import compiler.common.source
+
+const MISMATCH: str = "mismatched types in return statement: expected 'i32', found 'bool'"
+
+// Formats one error at `span` in a file holding `content`, and checks it against `expected`
+// (lines copied from C `oc --check` on the same file)
+fn expect_formats(path: str, content: str, span: source.Span, msg: str, expected: [3]str) {
+    var map = source.SourceMap.new()
+    defer map.deinit()
+    let file = source.from_memory(path, content) catch |_| { t.fail("from_memory") }
+    let id = map.add(file) orelse { t.fail("add") }
+    var engine = diag.DiagEngine.new()
+    defer engine.deinit()
+    engine.report(diag.Severity.Error, id, span, msg)
+    var out = vec.ByteBuf.new()
+    defer out.deinit()
+    t.expect_true(engine.format_all(&map, &mut out))
+    var want = vec.ByteBuf.new()
+    defer want.deinit()
+    for line in expected {
+        t.expect_true(want.push_str(line) and want.push('\n'))
+    }
+    t.expect_str_eq(out.as_str(), want.as_str())
+}
+
+// (a) not about a place in a file: just the header
+fn test_without_file() {
+    var map = source.SourceMap.new()
+    defer map.deinit()
+    var engine = diag.DiagEngine.new()
+    defer engine.deinit()
+    engine.report(
+        diag.Severity.Error,
+        null,
+        source.span(0, 0),
+        "could not open 'nope.oct': file not found",
+    )
+    var out = vec.ByteBuf.new()
+    defer out.deinit()
+    t.expect_true(engine.format_all(&map, &mut out))
+    t.expect_str_eq(out.as_str(), "error: could not open 'nope.oct': file not found\n")
+}
+
+// (b) in the middle of a line
+fn test_mid_line() {
+    let expected: [3]str = [
+        // one per line
+        "b.oct:2:12: error: mismatched types in return statement: expected 'i32', found 'bool'",
+        "  2 |     return true",
+        "    |            ^~~~",
+    ]
+    expect_formats(
+        "b.oct",
+        "fn main() -> i32 {\n    return true\n}\n",
+        source.span(30, 34),
+        MISMATCH,
+        expected,
+    )
+}
+
+// (c) tabs before the column are repeated on the caret line
+fn test_leading_tabs() {
+    let expected: [3]str = [
+        // one per line
+        "c.oct:2:10: error: mismatched types in return statement: expected 'i32', found 'bool'",
+        "  2 | \t\treturn true",
+        "    | \t\t       ^~~~",
+    ]
+    expect_formats(
+        "c.oct",
+        "fn main() -> i32 {\n\t\treturn true\n}\n",
+        source.span(28, 32),
+        MISMATCH,
+        expected,
+    )
+}
+
+// (d) a span running onto the next line is clamped to the end of its first line
+fn test_span_past_end_of_line() {
+    let expected: [3]str = [
+        // one per line
+        "d.oct:2:19: error: mismatched types in variable initialization: expected 'bool', found '{integer}'",
+        "  2 |     let x: bool = 1 +",
+        "    |                   ^~~",
+    ]
+    let content = "fn main() -> i32 {\n    let x: bool = 1 +\n        2\n    return 0\n}\n"
+    let msg = "mismatched types in variable initialization: expected 'bool', found '{integer}'"
+    expect_formats("d.oct", content, source.span(37, 50), msg, expected)
+}
+
+// (e) line 120 gets a 3-digit gutter
+fn test_wide_gutter() {
+    var content = vec.ByteBuf.new()
+    defer content.deinit()
+    var ok = content.push_str("fn main() -> i32 {\n")
+    for _ in 0..118 {
+        ok = ok and content.push_str("    // pad\n")
+    }
+    ok = ok and content.push_str("    return true\n}\n")
+    t.expect_true(ok)
+    let expected: [3]str = [
+        // one per line
+        "e.oct:120:12: error: mismatched types in return statement: expected 'i32', found 'bool'",
+        " 120 |     return true",
+        "     |            ^~~~",
+    ]
+    expect_formats("e.oct", content.as_str(), source.span(1328, 1332), MISMATCH, expected)
+}
+
+fn test_counts_append_and_clear() {
+    var a = diag.DiagEngine.new()
+    defer a.deinit()
+    a.report(diag.Severity.Warning, null, source.span(0, 0), "w")
+    a.report(diag.Severity.Note, null, source.span(0, 0), "n")
+    t.expect_false(a.has_errors())
+    t.expect_eq(a.warning_count, 1 as usize)
+
+    var b = diag.DiagEngine.new()
+    defer b.deinit()
+    b.report(diag.Severity.Error, null, source.span(1, 2), "first")
+    b.append(&a)
+    t.expect_true(b.has_errors())
+    t.expect_eq(b.len(), 3 as usize)
+    t.expect_eq(b.warning_count, 1 as usize)
+    {
+        let d = b.get(1) orelse { t.fail("get") }
+        t.expect_str_eq(b.message(d.*), "w")
+        let d0 = b.get(0) orelse { t.fail("get") }
+        t.expect_str_eq(b.message(d0.*), "first")
+        t.expect_eq(d0.span.end, 2 as u32)
+    }
+
+    b.clear()
+    t.expect_eq(b.len(), 0 as usize)
+    t.expect_false(b.has_errors())
+}

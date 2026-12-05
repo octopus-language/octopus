@@ -29,6 +29,11 @@ const char *oc_file_error_str(OcFileError err);
 
 OcFileError oc_source_load(const char *path, OcSourceFile *out_file);
 OcFileError oc_source_from_memory(const char *virtual_path, OcStr content, OcSourceFile *out_file);
+
+/* Optional observer called with every source `oc_source_from_memory` creates. NULL (the
+ * default) turns it off. The test suite uses it to export the programs it compiles. */
+typedef void (*OcSourceMemoryHook)(const char *virtual_path, OcStr content);
+void oc_source_set_memory_hook(OcSourceMemoryHook hook);
 void oc_source_free(OcSourceFile *file);
 
 /* Resolves `path` to an absolute, canonical path naming the same file (symlinks and

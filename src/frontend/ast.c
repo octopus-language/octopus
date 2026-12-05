@@ -1,5 +1,6 @@
 #include "frontend/ast.h"
 
+#include <inttypes.h>
 #include <string.h>
 
 void oc_module_init(OcModule *mod, const OcSourceFile *source) {
@@ -77,10 +78,22 @@ const char *oc_assign_op_str(OcAssignOp op) {
     return "?";
 }
 
+/* --- AST Dump ---
+ *
+ * One node per line, children indented by two spaces. Every item, statement, expression,
+ * match arm, field, variant and attribute line ends with its byte span (`@start..end`).
+ * The dump prints every field `oc_ast_module_equal` compares, so two parsers agree on a
+ * module exactly when their dumps are identical (identifier and type-node spans are left
+ * out; diagnostics cover them). */
+
 static void print_indent(FILE *out, int depth) {
     for (int i = 0; i < depth; i++) {
         fputs("  ", out);
     }
+}
+
+static void end_line(FILE *out, OcSpan span) {
+    fprintf(out, " @%" PRIu32 "..%" PRIu32 "\n", span.start, span.end);
 }
 
 static void dump_expr(const OcExpr *expr, FILE *out, int depth);
@@ -88,6 +101,7 @@ static void dump_stmt(const OcStmt *stmt, FILE *out, int depth);
 static void dump_item(const OcItem *item, FILE *out, int depth);
 
 static void dump_type_inline(const OcTypeNode *ty, FILE *out);
+static void dump_expr_inline(const OcExpr *expr, FILE *out);
 
 static void dump_generic_params_inline(const OcGenericParam *gp, size_t count, FILE *out) {
     if (count == 0) return;
@@ -95,7 +109,7 @@ static void dump_generic_params_inline(const OcGenericParam *gp, size_t count, F
     for (size_t i = 0; i < count; i++) {
         if (i > 0) fputs(", ", out);
         if (gp[i].kind == OC_GPARAM_CONST) {
-            fprintf(out, OC_STR_FMT ": ", OC_STR_ARG(gp[i].name.name));
+            fprintf(out, "const " OC_STR_FMT ": ", OC_STR_ARG(gp[i].name.name));
             dump_type_inline(gp[i].value_type, out);
         } else {
             fprintf(out, OC_STR_FMT, OC_STR_ARG(gp[i].name.name));
@@ -115,12 +129,10 @@ static void dump_generic_args_inline(const OcGenericArg *args, size_t count, FIL
         if (i > 0) fputs(", ", out);
         if (args[i].is_type) {
             dump_type_inline(args[i].type_node, out);
-        } else if (args[i].expr_node != NULL && args[i].expr_node->kind == OC_EXPR_IDENT) {
-            fprintf(out, OC_STR_FMT, OC_STR_ARG(args[i].expr_node->as.ident.name));
-        } else if (args[i].expr_node != NULL && args[i].expr_node->kind == OC_EXPR_INT_LIT) {
-            fprintf(out, OC_STR_FMT, OC_STR_ARG(args[i].expr_node->as.lit_text));
         } else {
-            fputs("...", out);
+            fputs("expr(", out);
+            dump_expr_inline(args[i].expr_node, out);
+            fputc(')', out);
         }
     }
     fputc(']', out);
@@ -159,11 +171,7 @@ static void dump_type_inline(const OcTypeNode *ty, FILE *out) {
             break;
         case OC_TYPE_ARRAY:
             fputc('[', out);
-            if (ty->as.array.len_expr != NULL && ty->as.array.len_expr->kind == OC_EXPR_INT_LIT) {
-                fprintf(out, OC_STR_FMT, OC_STR_ARG(ty->as.array.len_expr->as.lit_text));
-            } else {
-                fputs("...", out);
-            }
+            dump_expr_inline(ty->as.array.len_expr, out);
             fputc(']', out);
             dump_type_inline(ty->as.array.elem, out);
             break;
@@ -205,6 +213,160 @@ static void dump_type_inline(const OcTypeNode *ty, FILE *out) {
     }
 }
 
+static void dump_exprs_inline(OcExpr *const *exprs, size_t count, FILE *out) {
+    for (size_t i = 0; i < count; i++) {
+        if (i > 0) fputs(", ", out);
+        dump_expr_inline(exprs[i], out);
+    }
+}
+
+/* A compact one-line form for expressions inside types, generic arguments and patterns.
+ * Every composite is parenthesized, so the tree shape is unambiguous. */
+static void dump_expr_inline(const OcExpr *expr, FILE *out) {
+    if (expr == NULL) {
+        fputs("<none>", out);
+        return;
+    }
+    switch (expr->kind) {
+        case OC_EXPR_INT_LIT:
+        case OC_EXPR_FLOAT_LIT:
+        case OC_EXPR_CHAR_LIT:
+        case OC_EXPR_STRING_LIT:
+            fprintf(out, OC_STR_FMT, OC_STR_ARG(expr->as.lit_text));
+            break;
+        case OC_EXPR_BOOL_LIT:
+            fputs(expr->as.bool_val ? "true" : "false", out);
+            break;
+        case OC_EXPR_NULL_LIT:
+            fputs("null", out);
+            break;
+        case OC_EXPR_SELF:
+            fputs("self", out);
+            break;
+        case OC_EXPR_UNREACHABLE:
+            fputs("unreachable", out);
+            break;
+        case OC_EXPR_IDENT:
+            fprintf(out, OC_STR_FMT, OC_STR_ARG(expr->as.ident.name));
+            break;
+        case OC_EXPR_UNARY:
+            fprintf(out, "(%s ", oc_unary_op_str(expr->as.unary.op));
+            dump_expr_inline(expr->as.unary.operand, out);
+            fputc(')', out);
+            break;
+        case OC_EXPR_BINARY:
+            fputc('(', out);
+            dump_expr_inline(expr->as.binary.lhs, out);
+            fprintf(out, " %s ", oc_binary_op_str(expr->as.binary.op));
+            dump_expr_inline(expr->as.binary.rhs, out);
+            fputc(')', out);
+            break;
+        case OC_EXPR_CAST:
+            fputc('(', out);
+            dump_expr_inline(expr->as.cast_expr.expr, out);
+            fputs(" as ", out);
+            dump_type_inline(expr->as.cast_expr.target_type, out);
+            fputc(')', out);
+            break;
+        case OC_EXPR_CALL:
+            dump_expr_inline(expr->as.call.callee, out);
+            fputc('(', out);
+            dump_exprs_inline(expr->as.call.args, expr->as.call.arg_count, out);
+            fputc(')', out);
+            break;
+        case OC_EXPR_INDEX:
+            dump_expr_inline(expr->as.index.target, out);
+            fputc('[', out);
+            dump_expr_inline(expr->as.index.index, out);
+            fputc(']', out);
+            break;
+        case OC_EXPR_GENERIC_INST:
+            dump_expr_inline(expr->as.generic_inst.target, out);
+            dump_generic_args_inline(expr->as.generic_inst.args, expr->as.generic_inst.arg_count, out);
+            break;
+        case OC_EXPR_FIELD:
+            dump_expr_inline(expr->as.field.target, out);
+            fprintf(out, "." OC_STR_FMT, OC_STR_ARG(expr->as.field.field.name));
+            break;
+        case OC_EXPR_DEREF:
+            dump_expr_inline(expr->as.deref.target, out);
+            fputs(".*", out);
+            break;
+        case OC_EXPR_RANGE:
+            fputc('(', out);
+            if (expr->as.range.start != NULL) dump_expr_inline(expr->as.range.start, out);
+            fputs(expr->as.range.inclusive ? "..=" : "..", out);
+            if (expr->as.range.end != NULL) dump_expr_inline(expr->as.range.end, out);
+            fputc(')', out);
+            break;
+        case OC_EXPR_ARRAY_LIT:
+            fputc('[', out);
+            dump_exprs_inline(expr->as.array_lit.elems, expr->as.array_lit.elem_count, out);
+            fputc(']', out);
+            break;
+        case OC_EXPR_TUPLE:
+            fputs("tuple(", out);
+            dump_exprs_inline(expr->as.array_lit.elems, expr->as.array_lit.elem_count, out);
+            fputc(')', out);
+            break;
+        case OC_EXPR_ARRAY_REPEAT:
+            fputc('[', out);
+            dump_expr_inline(expr->as.array_repeat.value, out);
+            fputs("; ", out);
+            dump_expr_inline(expr->as.array_repeat.count, out);
+            fputc(']', out);
+            break;
+        case OC_EXPR_STRUCT_LIT:
+            dump_type_inline(expr->as.struct_lit.type_path, out);
+            fputs(" {", out);
+            for (size_t i = 0; i < expr->as.struct_lit.field_count; i++) {
+                fprintf(out, "%s" OC_STR_FMT ": ", i > 0 ? ", " : " ",
+                        OC_STR_ARG(expr->as.struct_lit.fields[i].name.name));
+                dump_expr_inline(expr->as.struct_lit.fields[i].value, out);
+            }
+            fputs(" }", out);
+            break;
+        case OC_EXPR_ORELSE:
+            fputc('(', out);
+            dump_expr_inline(expr->as.orelse_expr.lhs, out);
+            fputs(" orelse ", out);
+            dump_expr_inline(expr->as.orelse_expr.fallback, out);
+            fputc(')', out);
+            break;
+        case OC_EXPR_SIZEOF:
+        case OC_EXPR_ALIGNOF:
+            fputs(expr->kind == OC_EXPR_SIZEOF ? "@sizeof(" : "@alignof(", out);
+            dump_type_inline(expr->as.type_query.type_arg, out);
+            fputc(')', out);
+            break;
+        case OC_EXPR_COMPTIME:
+            fputs("(comptime ", out);
+            dump_expr_inline(expr->as.comptime_expr.expr, out);
+            fputc(')', out);
+            break;
+        case OC_EXPR_BUILTIN:
+            fprintf(out, "@" OC_STR_FMT "(", OC_STR_ARG(expr->as.builtin.name.name));
+            if (expr->as.builtin.type_arg != NULL) {
+                dump_type_inline(expr->as.builtin.type_arg, out);
+                if (expr->as.builtin.arg_count > 0) fputs(", ", out);
+            }
+            dump_exprs_inline(expr->as.builtin.args, expr->as.builtin.arg_count, out);
+            fputc(')', out);
+            break;
+        case OC_EXPR_GROUP:
+            fputs("group(", out);
+            dump_expr_inline(expr->as.group.inner, out);
+            fputc(')', out);
+            break;
+        case OC_EXPR_CATCH:
+            fputs("<catch>", out);
+            break;
+        case OC_EXPR_STMT:
+            fputs("<stmt-expr>", out);
+            break;
+    }
+}
+
 static void dump_pattern_inline(const OcPattern *pat, FILE *out) {
     if (pat == NULL) {
         fputs("<null-pat>", out);
@@ -215,38 +377,14 @@ static void dump_pattern_inline(const OcPattern *pat, FILE *out) {
             fputc('_', out);
             break;
         case OC_PAT_LIT:
-            if (pat->as.lit_expr != NULL) {
-                switch (pat->as.lit_expr->kind) {
-                    case OC_EXPR_INT_LIT:
-                    case OC_EXPR_FLOAT_LIT:
-                    case OC_EXPR_CHAR_LIT:
-                    case OC_EXPR_STRING_LIT:
-                        fprintf(out, OC_STR_FMT, OC_STR_ARG(pat->as.lit_expr->as.lit_text));
-                        break;
-                    case OC_EXPR_BOOL_LIT:
-                        fputs(pat->as.lit_expr->as.bool_val ? "true" : "false", out);
-                        break;
-                    case OC_EXPR_NULL_LIT:
-                        fputs("null", out);
-                        break;
-                    case OC_EXPR_UNARY:
-                        fputs(oc_unary_op_str(pat->as.lit_expr->as.unary.op), out);
-                        if (pat->as.lit_expr->as.unary.operand != NULL) {
-                            fprintf(out, OC_STR_FMT,
-                                    OC_STR_ARG(pat->as.lit_expr->as.unary.operand->as.lit_text));
-                        }
-                        break;
-                    default:
-                        fputs("<lit>", out);
-                        break;
-                }
-            }
+            dump_expr_inline(pat->as.lit_expr, out);
             break;
         case OC_PAT_PATH:
             for (size_t i = 0; i < pat->as.path.segment_count; i++) {
                 if (i > 0) fputc('.', out);
                 fprintf(out, OC_STR_FMT, OC_STR_ARG(pat->as.path.segments[i].name));
             }
+            dump_generic_args_inline(pat->as.path.generic_args, pat->as.path.generic_arg_count, out);
             if (pat->as.path.binding_count > 0) {
                 fputc('(', out);
                 for (size_t i = 0; i < pat->as.path.binding_count; i++) {
@@ -268,77 +406,96 @@ static void dump_expr(const OcExpr *expr, FILE *out, int depth) {
 
     switch (expr->kind) {
         case OC_EXPR_INT_LIT:
-            fprintf(out, "IntLit(" OC_STR_FMT ")\n", OC_STR_ARG(expr->as.lit_text));
+            fprintf(out, "IntLit(" OC_STR_FMT ")", OC_STR_ARG(expr->as.lit_text));
+            end_line(out, expr->span);
             break;
         case OC_EXPR_FLOAT_LIT:
-            fprintf(out, "FloatLit(" OC_STR_FMT ")\n", OC_STR_ARG(expr->as.lit_text));
+            fprintf(out, "FloatLit(" OC_STR_FMT ")", OC_STR_ARG(expr->as.lit_text));
+            end_line(out, expr->span);
             break;
         case OC_EXPR_CHAR_LIT:
-            fprintf(out, "CharLit(" OC_STR_FMT ")\n", OC_STR_ARG(expr->as.lit_text));
+            fprintf(out, "CharLit(" OC_STR_FMT ")", OC_STR_ARG(expr->as.lit_text));
+            end_line(out, expr->span);
             break;
         case OC_EXPR_STRING_LIT:
-            fprintf(out, "StringLit(" OC_STR_FMT ")\n", OC_STR_ARG(expr->as.lit_text));
+            fprintf(out, "StringLit(" OC_STR_FMT ")", OC_STR_ARG(expr->as.lit_text));
+            end_line(out, expr->span);
             break;
         case OC_EXPR_BOOL_LIT:
-            fprintf(out, "BoolLit(%s)\n", expr->as.bool_val ? "true" : "false");
+            fprintf(out, "BoolLit(%s)", expr->as.bool_val ? "true" : "false");
+            end_line(out, expr->span);
             break;
         case OC_EXPR_NULL_LIT:
-            fputs("NullLit\n", out);
+            fputs("NullLit", out);
+            end_line(out, expr->span);
             break;
         case OC_EXPR_SELF:
-            fputs("Self\n", out);
+            fputs("Self", out);
+            end_line(out, expr->span);
             break;
         case OC_EXPR_IDENT:
-            fprintf(out, "Ident(" OC_STR_FMT ")\n", OC_STR_ARG(expr->as.ident.name));
+            fprintf(out, "Ident(" OC_STR_FMT ")", OC_STR_ARG(expr->as.ident.name));
+            end_line(out, expr->span);
             break;
         case OC_EXPR_UNARY:
-            fprintf(out, "Unary(%s)\n", oc_unary_op_str(expr->as.unary.op));
+            fprintf(out, "Unary(%s)", oc_unary_op_str(expr->as.unary.op));
+            end_line(out, expr->span);
             dump_expr(expr->as.unary.operand, out, depth + 1);
             break;
         case OC_EXPR_BINARY:
-            fprintf(out, "Binary(%s)\n", oc_binary_op_str(expr->as.binary.op));
+            fprintf(out, "Binary(%s)", oc_binary_op_str(expr->as.binary.op));
+            end_line(out, expr->span);
             dump_expr(expr->as.binary.lhs, out, depth + 1);
             dump_expr(expr->as.binary.rhs, out, depth + 1);
             break;
         case OC_EXPR_CAST:
             fputs("Cast(as ", out);
             dump_type_inline(expr->as.cast_expr.target_type, out);
-            fputs(")\n", out);
+            fputs(")", out);
+            end_line(out, expr->span);
             dump_expr(expr->as.cast_expr.expr, out, depth + 1);
             break;
         case OC_EXPR_CALL:
-            fputs("Call\n", out);
+            fputs("Call", out);
+            end_line(out, expr->span);
             dump_expr(expr->as.call.callee, out, depth + 1);
             for (size_t i = 0; i < expr->as.call.arg_count; i++) {
                 dump_expr(expr->as.call.args[i], out, depth + 1);
             }
             break;
         case OC_EXPR_INDEX:
-            fputs("Index\n", out);
+            fputs("Index", out);
+            end_line(out, expr->span);
             dump_expr(expr->as.index.target, out, depth + 1);
             dump_expr(expr->as.index.index, out, depth + 1);
             break;
         case OC_EXPR_GENERIC_INST:
             fputs("GenericInst", out);
             dump_generic_args_inline(expr->as.generic_inst.args, expr->as.generic_inst.arg_count, out);
-            fputc('\n', out);
+            end_line(out, expr->span);
             dump_expr(expr->as.generic_inst.target, out, depth + 1);
             break;
         case OC_EXPR_FIELD:
-            fprintf(out, "Field(." OC_STR_FMT ")\n", OC_STR_ARG(expr->as.field.field.name));
+            fprintf(out, "Field(." OC_STR_FMT ")", OC_STR_ARG(expr->as.field.field.name));
+            end_line(out, expr->span);
             dump_expr(expr->as.field.target, out, depth + 1);
             break;
         case OC_EXPR_DEREF:
-            fputs("Deref(.*)\n", out);
+            fputs("Deref(.*)", out);
+            end_line(out, expr->span);
             dump_expr(expr->as.deref.target, out, depth + 1);
             break;
         case OC_EXPR_RANGE:
-            fprintf(out, "Range(%s)\n", expr->as.range.inclusive ? "..=" : "..");
-            dump_expr(expr->as.range.start, out, depth + 1);
-            dump_expr(expr->as.range.end, out, depth + 1);
+            fprintf(out, "Range(%s%s%s)", expr->as.range.start != NULL ? "start " : "",
+                    expr->as.range.inclusive ? "..=" : "..",
+                    expr->as.range.end != NULL ? " end" : "");
+            end_line(out, expr->span);
+            if (expr->as.range.start != NULL) dump_expr(expr->as.range.start, out, depth + 1);
+            if (expr->as.range.end != NULL) dump_expr(expr->as.range.end, out, depth + 1);
             break;
         case OC_EXPR_ARRAY_LIT:
-            fprintf(out, "ArrayLit(%zu)\n", expr->as.array_lit.elem_count);
+            fprintf(out, "ArrayLit(%zu)", expr->as.array_lit.elem_count);
+            end_line(out, expr->span);
             for (size_t i = 0; i < expr->as.array_lit.elem_count; i++) {
                 dump_expr(expr->as.array_lit.elems[i], out, depth + 1);
             }
@@ -346,26 +503,30 @@ static void dump_expr(const OcExpr *expr, FILE *out, int depth) {
         case OC_EXPR_STRUCT_LIT:
             fputs("StructLit(", out);
             dump_type_inline(expr->as.struct_lit.type_path, out);
-            fputs(")\n", out);
+            fputs(")", out);
+            end_line(out, expr->span);
             for (size_t i = 0; i < expr->as.struct_lit.field_count; i++) {
+                const OcFieldInit *f = &expr->as.struct_lit.fields[i];
                 print_indent(out, depth + 1);
-                fprintf(out, "FieldInit(" OC_STR_FMT ")\n",
-                        OC_STR_ARG(expr->as.struct_lit.fields[i].name.name));
-                dump_expr(expr->as.struct_lit.fields[i].value, out, depth + 2);
+                fprintf(out, "FieldInit(" OC_STR_FMT ")", OC_STR_ARG(f->name.name));
+                end_line(out, f->span);
+                dump_expr(f->value, out, depth + 2);
             }
             break;
         case OC_EXPR_ORELSE:
-            fputs("OrElse\n", out);
+            fputs("OrElse", out);
+            end_line(out, expr->span);
             dump_expr(expr->as.orelse_expr.lhs, out, depth + 1);
             dump_expr(expr->as.orelse_expr.fallback, out, depth + 1);
             break;
         case OC_EXPR_CATCH:
             if (expr->as.catch_expr.has_binding) {
-                fprintf(out, "Catch(|" OC_STR_FMT "|)\n",
+                fprintf(out, "Catch(|" OC_STR_FMT "|)",
                         OC_STR_ARG(expr->as.catch_expr.err_binding.name));
             } else {
-                fputs("Catch\n", out);
+                fputs("Catch", out);
             }
+            end_line(out, expr->span);
             dump_expr(expr->as.catch_expr.lhs, out, depth + 1);
             if (expr->as.catch_expr.handler_block != NULL) {
                 dump_stmt(expr->as.catch_expr.handler_block, out, depth + 1);
@@ -374,17 +535,15 @@ static void dump_expr(const OcExpr *expr, FILE *out, int depth) {
             }
             break;
         case OC_EXPR_SIZEOF:
-            fputs("SizeOf(", out);
-            dump_type_inline(expr->as.type_query.type_arg, out);
-            fputs(")\n", out);
-            break;
         case OC_EXPR_ALIGNOF:
-            fputs("AlignOf(", out);
+            fputs(expr->kind == OC_EXPR_SIZEOF ? "SizeOf(" : "AlignOf(", out);
             dump_type_inline(expr->as.type_query.type_arg, out);
-            fputs(")\n", out);
+            fputs(")", out);
+            end_line(out, expr->span);
             break;
         case OC_EXPR_COMPTIME:
-            fputs("Comptime\n", out);
+            fputs("Comptime", out);
+            end_line(out, expr->span);
             dump_expr(expr->as.comptime_expr.expr, out, depth + 1);
             break;
         case OC_EXPR_BUILTIN:
@@ -393,29 +552,35 @@ static void dump_expr(const OcExpr *expr, FILE *out, int depth) {
                 fputs(", ", out);
                 dump_type_inline(expr->as.builtin.type_arg, out);
             }
-            fputs(")\n", out);
+            fputs(")", out);
+            end_line(out, expr->span);
             for (size_t i = 0; i < expr->as.builtin.arg_count; i++) {
                 dump_expr(expr->as.builtin.args[i], out, depth + 1);
             }
             break;
         case OC_EXPR_GROUP:
-            fputs("Group\n", out);
+            fputs("Group", out);
+            end_line(out, expr->span);
             dump_expr(expr->as.group.inner, out, depth + 1);
             break;
         case OC_EXPR_STMT:
-            fputs("StmtExpr\n", out);
+            fputs("StmtExpr", out);
+            end_line(out, expr->span);
             dump_stmt(expr->as.stmt_expr.stmt, out, depth + 1);
             break;
         case OC_EXPR_UNREACHABLE:
-            fputs("Unreachable\n", out);
+            fputs("Unreachable", out);
+            end_line(out, expr->span);
             break;
         case OC_EXPR_ARRAY_REPEAT:
-            fputs("ArrayRepeat\n", out);
+            fputs("ArrayRepeat", out);
+            end_line(out, expr->span);
             dump_expr(expr->as.array_repeat.value, out, depth + 1);
             dump_expr(expr->as.array_repeat.count, out, depth + 1);
             break;
         case OC_EXPR_TUPLE:
-            fprintf(out, "Tuple(%zu)\n", expr->as.array_lit.elem_count);
+            fprintf(out, "Tuple(%zu)", expr->as.array_lit.elem_count);
+            end_line(out, expr->span);
             for (size_t i = 0; i < expr->as.array_lit.elem_count; i++) {
                 dump_expr(expr->as.array_lit.elems[i], out, depth + 1);
             }
@@ -429,10 +594,14 @@ static void dump_stmt(const OcStmt *stmt, FILE *out, int depth) {
         fputs("<null-stmt>\n", out);
         return;
     }
+    if (stmt->label.name.len > 0) {
+        fprintf(out, OC_STR_FMT ": ", OC_STR_ARG(stmt->label.name));
+    }
 
     switch (stmt->kind) {
         case OC_STMT_BLOCK:
-            fputs("Block\n", out);
+            fputs("Block", out);
+            end_line(out, stmt->span);
             for (size_t i = 0; i < stmt->as.block.stmt_count; i++) {
                 dump_stmt(stmt->as.block.stmts[i], out, depth + 1);
             }
@@ -447,24 +616,27 @@ static void dump_stmt(const OcStmt *stmt, FILE *out, int depth) {
                 fputs(": ", out);
                 dump_type_inline(stmt->as.binding.type_ann, out);
             }
-            fputs(")\n", out);
+            if (stmt->as.binding.tuple_arity > 0) {
+                fprintf(out, ", tuple %" PRIu32, stmt->as.binding.tuple_arity);
+            }
+            fputs(")", out);
+            end_line(out, stmt->span);
             if (stmt->as.binding.init != NULL) {
                 dump_expr(stmt->as.binding.init, out, depth + 1);
             }
             break;
         }
         case OC_STMT_RETURN:
-            fputs("Return\n", out);
+            fputs("Return", out);
+            end_line(out, stmt->span);
             if (stmt->as.ret.value != NULL) {
                 dump_expr(stmt->as.ret.value, out, depth + 1);
             }
             break;
         case OC_STMT_DEFER:
-            fputs("Defer\n", out);
-            dump_stmt(stmt->as.defer_stmt.body, out, depth + 1);
-            break;
         case OC_STMT_ERRDEFER:
-            fputs("ErrDefer\n", out);
+            fputs(stmt->kind == OC_STMT_DEFER ? "Defer" : "ErrDefer", out);
+            end_line(out, stmt->span);
             dump_stmt(stmt->as.defer_stmt.body, out, depth + 1);
             break;
         case OC_STMT_BREAK:
@@ -473,13 +645,14 @@ static void dump_stmt(const OcStmt *stmt, FILE *out, int depth) {
             if (stmt->as.jump.label.name.len > 0) {
                 fprintf(out, "(" OC_STR_FMT ")", OC_STR_ARG(stmt->as.jump.label.name));
             }
-            fputs("\n", out);
+            end_line(out, stmt->span);
             if (stmt->as.jump.value != NULL) {
                 dump_expr(stmt->as.jump.value, out, depth + 1);
             }
             break;
         case OC_STMT_ASSERT:
-            fputs("Assert\n", out);
+            fputs("Assert", out);
+            end_line(out, stmt->span);
             dump_expr(stmt->as.assert_stmt.cond, out, depth + 1);
             if (stmt->as.assert_stmt.msg != NULL) {
                 dump_expr(stmt->as.assert_stmt.msg, out, depth + 1);
@@ -487,11 +660,11 @@ static void dump_stmt(const OcStmt *stmt, FILE *out, int depth) {
             break;
         case OC_STMT_IF:
             if (stmt->as.if_stmt.is_if_let) {
-                fprintf(out, "IfLet(" OC_STR_FMT ")\n",
-                        OC_STR_ARG(stmt->as.if_stmt.binding_name.name));
+                fprintf(out, "IfLet(" OC_STR_FMT ")", OC_STR_ARG(stmt->as.if_stmt.binding_name.name));
             } else {
-                fputs("If\n", out);
+                fputs("If", out);
             }
+            end_line(out, stmt->span);
             dump_expr(stmt->as.if_stmt.cond, out, depth + 1);
             dump_stmt(stmt->as.if_stmt.then_block, out, depth + 1);
             if (stmt->as.if_stmt.else_branch != NULL) {
@@ -502,38 +675,44 @@ static void dump_stmt(const OcStmt *stmt, FILE *out, int depth) {
             break;
         case OC_STMT_WHILE:
             if (stmt->as.while_stmt.is_while_let) {
-                fprintf(out, "WhileLet(" OC_STR_FMT ")\n",
+                fprintf(out, "WhileLet(" OC_STR_FMT ")",
                         OC_STR_ARG(stmt->as.while_stmt.binding_name.name));
             } else {
-                fputs("While\n", out);
+                fputs("While", out);
             }
+            end_line(out, stmt->span);
             dump_expr(stmt->as.while_stmt.cond, out, depth + 1);
             dump_stmt(stmt->as.while_stmt.body, out, depth + 1);
             break;
         case OC_STMT_FOR:
             if (stmt->as.for_stmt.has_index) {
-                fprintf(out, "For(" OC_STR_FMT ", " OC_STR_FMT ")\n",
+                fprintf(out, "For(" OC_STR_FMT ", " OC_STR_FMT ")",
                         OC_STR_ARG(stmt->as.for_stmt.index_var.name),
                         OC_STR_ARG(stmt->as.for_stmt.iter_var.name));
             } else {
-                fprintf(out, "For(" OC_STR_FMT ")\n", OC_STR_ARG(stmt->as.for_stmt.iter_var.name));
+                fprintf(out, "For(" OC_STR_FMT ")", OC_STR_ARG(stmt->as.for_stmt.iter_var.name));
             }
+            end_line(out, stmt->span);
             dump_expr(stmt->as.for_stmt.iterable, out, depth + 1);
             dump_stmt(stmt->as.for_stmt.body, out, depth + 1);
             break;
         case OC_STMT_LOOP:
-            fputs("Loop\n", out);
+            fputs("Loop", out);
+            end_line(out, stmt->span);
             dump_stmt(stmt->as.loop_stmt.body, out, depth + 1);
             break;
         case OC_STMT_MATCH:
-            fputs("Match\n", out);
+            fputs("Match", out);
+            end_line(out, stmt->span);
             dump_expr(stmt->as.match_stmt.subject, out, depth + 1);
             for (size_t i = 0; i < stmt->as.match_stmt.arm_count; i++) {
                 const OcMatchArm *arm = &stmt->as.match_stmt.arms[i];
                 print_indent(out, depth + 1);
                 fputs("Arm(", out);
                 dump_pattern_inline(arm->pattern, out);
-                fputs(")\n", out);
+                fputs(arm->body_block != NULL ? ") block" : arm->body_stmt != NULL ? ") stmt" : ") expr",
+                      out);
+                end_line(out, arm->span);
                 if (arm->body_block != NULL) {
                     dump_stmt(arm->body_block, out, depth + 2);
                 } else if (arm->body_stmt != NULL) {
@@ -544,16 +723,19 @@ static void dump_stmt(const OcStmt *stmt, FILE *out, int depth) {
             }
             break;
         case OC_STMT_UNSAFE:
-            fputs("Unsafe\n", out);
+            fputs("Unsafe", out);
+            end_line(out, stmt->span);
             dump_stmt(stmt->as.unsafe_stmt.body, out, depth + 1);
             break;
         case OC_STMT_WITH:
-            fprintf(out, "With(" OC_STR_FMT ")\n", OC_STR_ARG(stmt->as.with_stmt.binding_name.name));
+            fprintf(out, "With(" OC_STR_FMT ")", OC_STR_ARG(stmt->as.with_stmt.binding_name.name));
+            end_line(out, stmt->span);
             dump_expr(stmt->as.with_stmt.init, out, depth + 1);
             dump_stmt(stmt->as.with_stmt.body, out, depth + 1);
             break;
         case OC_STMT_COMPTIME_IF:
-            fputs("ComptimeIf\n", out);
+            fputs("ComptimeIf", out);
+            end_line(out, stmt->span);
             dump_expr(stmt->as.comptime_if.cond, out, depth + 1);
             dump_stmt(stmt->as.comptime_if.then_block, out, depth + 1);
             if (stmt->as.comptime_if.else_branch != NULL) {
@@ -563,19 +745,58 @@ static void dump_stmt(const OcStmt *stmt, FILE *out, int depth) {
             }
             break;
         case OC_STMT_COMPTIME_ASSERT:
-            fputs("ComptimeAssert\n", out);
+            fputs("ComptimeAssert", out);
+            if (stmt->as.comptime_assert.has_msg) {
+                fprintf(out, "(" OC_STR_FMT ")", OC_STR_ARG(stmt->as.comptime_assert.msg));
+            }
+            end_line(out, stmt->span);
             dump_expr(stmt->as.comptime_assert.cond, out, depth + 1);
             break;
         case OC_STMT_ASSIGN:
-            fprintf(out, "Assign(%s)\n", oc_assign_op_str(stmt->as.assign.op));
+            fprintf(out, "Assign(%s)", oc_assign_op_str(stmt->as.assign.op));
+            end_line(out, stmt->span);
             dump_expr(stmt->as.assign.lhs, out, depth + 1);
             dump_expr(stmt->as.assign.rhs, out, depth + 1);
             break;
         case OC_STMT_EXPR:
-            fputs("ExprStmt\n", out);
+            fputs("ExprStmt", out);
+            end_line(out, stmt->span);
             dump_expr(stmt->as.expr_stmt.expr, out, depth + 1);
             break;
     }
+}
+
+static void dump_fn_header(const OcItem *item, const char *vis, FILE *out) {
+    const char *kind = item->kind == OC_ITEM_EXTERN_FN ? "ExternFn" : "Fn";
+    fprintf(out, "%s%s%s", vis, item->as.fn_decl.is_export ? "export " : "", kind);
+    if (item->as.fn_decl.abi.len > 0) {
+        fprintf(out, "[abi " OC_STR_FMT "]", OC_STR_ARG(item->as.fn_decl.abi));
+    }
+    fprintf(out, "(" OC_STR_FMT, OC_STR_ARG(item->as.fn_decl.name.name));
+    dump_generic_params_inline(item->as.fn_decl.generic_params, item->as.fn_decl.generic_param_count, out);
+    fputs("(", out);
+    for (size_t i = 0; i < item->as.fn_decl.param_count; i++) {
+        const OcParam *p = &item->as.fn_decl.params[i];
+        if (i > 0) fputs(", ", out);
+        if (p->is_self) {
+            if (p->self_kind == OC_SELF_TAKE) fputs("take self", out);
+            else if (p->self_kind == OC_SELF_MUT_REF) fputs("mut self", out);
+            else fputs("self", out);
+            if (p->type != NULL) {
+                fputs(": ", out);
+                dump_type_inline(p->type, out);
+            }
+        } else {
+            fprintf(out, "%s" OC_STR_FMT ": ", p->is_mut ? "mut " : "", OC_STR_ARG(p->name.name));
+            dump_type_inline(p->type, out);
+        }
+    }
+    if (item->as.fn_decl.is_variadic) {
+        fputs(item->as.fn_decl.param_count > 0 ? ", ..." : "...", out);
+    }
+    fputs(") -> ", out);
+    dump_type_inline(item->as.fn_decl.ret_type, out);
+    fputs(")", out);
 }
 
 static void dump_item(const OcItem *item, FILE *out, int depth) {
@@ -583,9 +804,14 @@ static void dump_item(const OcItem *item, FILE *out, int depth) {
         return;
     }
 
+    for (size_t i = 0; i < item->doc_count; i++) {
+        print_indent(out, depth);
+        fprintf(out, "Doc(" OC_STR_FMT ")\n", OC_STR_ARG(item->doc_comments[i]));
+    }
     for (size_t i = 0; i < item->attr_count; i++) {
         print_indent(out, depth);
-        fprintf(out, "Attr(@" OC_STR_FMT ")\n", OC_STR_ARG(item->attrs[i].name.name));
+        fprintf(out, "Attr(@" OC_STR_FMT ")", OC_STR_ARG(item->attrs[i].name.name));
+        end_line(out, item->attrs[i].span);
         for (size_t j = 0; j < item->attrs[i].arg_count; j++) {
             dump_expr(item->attrs[i].args[j], out, depth + 1);
         }
@@ -604,52 +830,37 @@ static void dump_item(const OcItem *item, FILE *out, int depth) {
             if (item->as.import_decl.has_alias) {
                 fprintf(out, " as " OC_STR_FMT, OC_STR_ARG(item->as.import_decl.alias.name));
             }
-            fputs(")\n", out);
+            fputs(")", out);
+            end_line(out, item->span);
             break;
 
         case OC_ITEM_FN:
         case OC_ITEM_EXTERN_FN:
-            if (item->kind == OC_ITEM_EXTERN_FN) {
-                fprintf(out, "%sExternFn(" OC_STR_FMT, vis, OC_STR_ARG(item->as.fn_decl.name.name));
-            } else {
-                fprintf(out, "%sFn(" OC_STR_FMT, vis, OC_STR_ARG(item->as.fn_decl.name.name));
-            }
-            dump_generic_params_inline(item->as.fn_decl.generic_params,
-                                       item->as.fn_decl.generic_param_count, out);
-            fputs("(", out);
-            for (size_t i = 0; i < item->as.fn_decl.param_count; i++) {
-                const OcParam *p = &item->as.fn_decl.params[i];
-                if (i > 0) fputs(", ", out);
-                if (p->is_self) {
-                    if (p->self_kind == OC_SELF_TAKE) fputs("take self", out);
-                    else if (p->self_kind == OC_SELF_MUT_REF) fputs("mut self", out);
-                    else fputs("self", out);
-                } else {
-                    fprintf(out, OC_STR_FMT ": ", OC_STR_ARG(p->name.name));
-                    dump_type_inline(p->type, out);
-                }
-            }
-            fputs(") -> ", out);
-            dump_type_inline(item->as.fn_decl.ret_type, out);
-            fputs(")\n", out);
+            dump_fn_header(item, vis, out);
+            end_line(out, item->span);
             if (item->as.fn_decl.body != NULL) {
                 dump_stmt(item->as.fn_decl.body, out, depth + 1);
             }
             break;
 
         case OC_ITEM_STRUCT:
-            fprintf(out, "%s%sStruct(" OC_STR_FMT,
-                    vis, item->as.struct_decl.is_extern ? "extern " : "",
+            fprintf(out, "%s%s%s(" OC_STR_FMT, vis, item->as.struct_decl.is_extern ? "extern " : "",
+                    item->as.struct_decl.is_union ? "Union" : "Struct",
                     OC_STR_ARG(item->as.struct_decl.name.name));
             dump_generic_params_inline(item->as.struct_decl.generic_params,
                                        item->as.struct_decl.generic_param_count, out);
-            fputs(")\n", out);
+            fputs(")", out);
+            end_line(out, item->span);
             for (size_t i = 0; i < item->as.struct_decl.field_count; i++) {
+                const OcStructField *f = &item->as.struct_decl.fields[i];
                 print_indent(out, depth + 1);
-                fprintf(out, "Field(" OC_STR_FMT ": ",
-                        OC_STR_ARG(item->as.struct_decl.fields[i].name.name));
-                dump_type_inline(item->as.struct_decl.fields[i].type, out);
-                fputs(")\n", out);
+                fprintf(out, "%sField(" OC_STR_FMT ": ", f->is_pub ? "pub " : "", OC_STR_ARG(f->name.name));
+                dump_type_inline(f->type, out);
+                fputs(f->default_value != NULL ? " = default)" : ")", out);
+                end_line(out, f->span);
+                if (f->default_value != NULL) {
+                    dump_expr(f->default_value, out, depth + 2);
+                }
             }
             for (size_t i = 0; i < item->as.struct_decl.method_count; i++) {
                 dump_item(item->as.struct_decl.methods[i], out, depth + 1);
@@ -660,7 +871,12 @@ static void dump_item(const OcItem *item, FILE *out, int depth) {
             fprintf(out, "%sEnum(" OC_STR_FMT, vis, OC_STR_ARG(item->as.enum_decl.name.name));
             dump_generic_params_inline(item->as.enum_decl.generic_params,
                                        item->as.enum_decl.generic_param_count, out);
-            fputs(")\n", out);
+            if (item->as.enum_decl.backing_type != NULL) {
+                fputs(": ", out);
+                dump_type_inline(item->as.enum_decl.backing_type, out);
+            }
+            fputs(")", out);
+            end_line(out, item->span);
             for (size_t i = 0; i < item->as.enum_decl.variant_count; i++) {
                 const OcEnumVariant *v = &item->as.enum_decl.variants[i];
                 print_indent(out, depth + 1);
@@ -673,16 +889,20 @@ static void dump_item(const OcItem *item, FILE *out, int depth) {
                     }
                     fputc(')', out);
                 }
-                fputs(")\n", out);
+                fputs(v->value != NULL ? " = value)" : ")", out);
+                end_line(out, v->span);
+                if (v->value != NULL) {
+                    dump_expr(v->value, out, depth + 2);
+                }
             }
             break;
 
         case OC_ITEM_ERROR:
-            fprintf(out, "%sError(" OC_STR_FMT ")\n", vis, OC_STR_ARG(item->as.error_decl.name.name));
+            fprintf(out, "%sError(" OC_STR_FMT ")", vis, OC_STR_ARG(item->as.error_decl.name.name));
+            end_line(out, item->span);
             for (size_t i = 0; i < item->as.error_decl.variant_count; i++) {
                 print_indent(out, depth + 1);
-                fprintf(out, "Variant(" OC_STR_FMT ")\n",
-                        OC_STR_ARG(item->as.error_decl.variants[i].name));
+                fprintf(out, "Variant(" OC_STR_FMT ")\n", OC_STR_ARG(item->as.error_decl.variants[i].name));
             }
             break;
 
@@ -694,36 +914,39 @@ static void dump_item(const OcItem *item, FILE *out, int depth) {
                 fputs(": ", out);
                 dump_type_inline(item->as.const_decl.type_ann, out);
             }
-            fputs(")\n", out);
+            fputs(")", out);
+            end_line(out, item->span);
             dump_expr(item->as.const_decl.value, out, depth + 1);
             break;
 
         case OC_ITEM_TYPE_ALIAS:
-            fprintf(out, "%sTypeAlias(" OC_STR_FMT " = ",
-                    vis, OC_STR_ARG(item->as.type_alias.name.name));
+            fprintf(out, "%sTypeAlias(" OC_STR_FMT " = ", vis, OC_STR_ARG(item->as.type_alias.name.name));
             dump_type_inline(item->as.type_alias.target, out);
-            fputs(")\n", out);
+            fputs(")", out);
+            end_line(out, item->span);
             break;
 
         case OC_ITEM_INTERFACE:
             fprintf(out, "%sInterface(" OC_STR_FMT, vis, OC_STR_ARG(item->as.interface_decl.name.name));
             dump_generic_params_inline(item->as.interface_decl.generic_params,
                                        item->as.interface_decl.generic_param_count, out);
-            fputs(")\n", out);
+            fputs(")", out);
+            end_line(out, item->span);
             for (size_t i = 0; i < item->as.interface_decl.method_count; i++) {
                 dump_item(item->as.interface_decl.methods[i], out, depth + 1);
             }
             break;
 
         case OC_ITEM_IMPL:
-            fputs("Impl", out);
+            fprintf(out, "%sImpl", vis);
             dump_generic_params_inline(item->as.impl_decl.generic_params,
                                        item->as.impl_decl.generic_param_count, out);
             fputc('(', out);
             dump_type_inline(item->as.impl_decl.iface, out);
             fputs(" for ", out);
             dump_type_inline(item->as.impl_decl.target, out);
-            fputs(")\n", out);
+            fputs(")", out);
+            end_line(out, item->span);
             for (size_t i = 0; i < item->as.impl_decl.method_count; i++) {
                 dump_item(item->as.impl_decl.methods[i], out, depth + 1);
             }

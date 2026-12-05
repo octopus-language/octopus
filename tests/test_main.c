@@ -1,3 +1,4 @@
+#include "corpus.h"
 #include "test_harness.h"
 
 /* Usage: oc_tests              run every test
@@ -15,7 +16,10 @@ int main(int argc, char **argv) {
         return 2;
     }
 
-    if (!ctx.list_only) printf("Running Octopus compiler unit tests...\n");
+    if (!ctx.list_only) {
+        oc_corpus_init(&ctx);
+        printf("Running Octopus compiler unit tests...\n");
+    }
     oc_register_common_tests(&ctx);
     oc_register_lexer_tests(&ctx);
     oc_register_parser_tests(&ctx);
