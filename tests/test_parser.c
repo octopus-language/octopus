@@ -442,6 +442,14 @@ static void test_parser_error_recovery(OcTestCtx *ctx) {
     OC_EXPECT_EQ_U64(ctx, pf.mod.items[1]->as.fn_decl.body->as.block.stmt_count, 1u);
 
     free_fixture(&pf);
+
+    /* `{ field: ... }` after something that is not a type path is not a struct literal:
+     * an error, not a parser that loops forever */
+    ok = parse_fixture("fn f() {\n    let x = g().h { a: 1 }\n    let y = v[0]() { b: 2 }\n}\n", &pf);
+    OC_EXPECT(ctx, !ok);
+    OC_EXPECT(ctx, pf.diag.error_count >= 2u);
+    OC_EXPECT_EQ_U64(ctx, pf.mod.item_count, 1u);
+    free_fixture(&pf);
 }
 
 void oc_register_parser_tests(OcTestCtx *ctx) {

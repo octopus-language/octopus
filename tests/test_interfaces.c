@@ -970,6 +970,27 @@ static void test_interfaces_return_type_inference_e2e(OcTestCtx *ctx) {
         "}\n";
     OC_EXPECT(ctx, run_expect_zero(ctx, "retinfer", code));
 
+    /* A bound on a struct field's or a signature's generic arguments is met by an impl
+       declared in the same module, wherever the impl appears */
+    OC_EXPECT(ctx, run_expect_zero(ctx, "bound_in_field",
+        "interface Key { fn of(i: u32) -> Self\n fn raw(self) -> u32 }\n"
+        "struct Table[K: Key] {\n"
+        "    n: u32,\n"
+        "    pub fn next(self) -> K { return K.of(self.n) }\n"
+        "}\n"
+        "struct Holder { t: Table[NodeKey] }\n"
+        "fn first(t: Table[NodeKey]) -> u32 { return t.next().raw() }\n"
+        "struct NodeKey { v: u32 }\n"
+        "impl Key for NodeKey {\n"
+        "    fn of(i: u32) -> NodeKey { return NodeKey { v: i } }\n"
+        "    fn raw(self) -> u32 { return self.v }\n"
+        "}\n"
+        "fn main() -> i32 {\n"
+        "    let h = Holder { t: Table[NodeKey] { n: 5 } }\n"
+        "    if first(h.t) != 5 { return 1 }\n"
+        "    return 0\n"
+        "}\n"));
+
     OC_EXPECT(ctx, expect_sema_error(
         "interface Default { fn default() -> Self }\n"
         "fn make[T: Default]() -> T { return T.default() }\n"

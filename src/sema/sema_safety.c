@@ -183,7 +183,7 @@ static void safety_apply_coerce_origin(OcSemaCtx *ctx, const OcExpr *expr,
  * memory (through a parameter, `self`, or a pointer whose target is unknown) requires the
  * stored reference to outlive the function. */
 
-#define OC_LEAF_MAX 48u
+#define OC_LEAF_MAX 256u
 
 typedef struct {
     const OcType *key;  /* What the reference points to (`str` → `u8`, `*[N]T` → `T`) */
@@ -230,7 +230,7 @@ static bool leaf_seen(OcLeafSet *s, const void *p) {
 /* The references a value of type `t` contains; `through_refs` also adds those reachable
  * through them (the places a store into `t` can reach) */
 static void collect_leaves(OcSemaCtx *ctx, OcLeafSet *s, const OcType *t, bool through_refs, uint32_t depth) {
-    if (t == NULL || s->any) return;
+    if (t == NULL || s->any || !oc_type_can_hold_ref(t)) return;
     if (depth > 32u) {
         s->any = true;
         return;

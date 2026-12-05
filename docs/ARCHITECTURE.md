@@ -51,7 +51,7 @@ Source (.oct)
 **`--target <abi>`** | Target ABI: `win64` or `sysv` (default: host).\
 **`--check`** | Type-check and verify IR without emitting code.\
 **`--audit-unsafe`** | Report every `unsafe` block and `extern` FFI boundary across all loaded modules.\
-**`--dump-tokens` / `--dump-ast` / `--dump-types` / `--dump-ir` / `--dump-asm`** | Inspect compiler stages. Each dump is complete and deterministic, so two builds of the compiler can be compared stage by stage: `--dump-ast` prints every syntax field with byte spans, and `--dump-types` prints every type and resolution type checking recorded (including generic instances, impls, vtables and error codes).
+**`--dump-tokens` / `--dump-ast` / `--dump-modules` / `--dump-types` / `--dump-ir` / `--dump-asm`** | Inspect compiler stages. Each dump is complete and deterministic, so two builds of the compiler can be compared stage by stage: `--dump-ast` prints every syntax field with byte spans, `--dump-modules` prints the loaded module graph in topological order, and `--dump-types` prints every type and resolution type checking recorded (including generic instances, impls, vtables and error codes).
 
 ### C Conventions
 ---

@@ -7,6 +7,7 @@ import std.mem as mem
 extern "C" fn malloc(size: usize) -> ?[*]mut u8
 extern "C" fn realloc(ptr: ?[*]mut u8, size: usize) -> ?[*]mut u8
 extern "C" fn free(ptr: ?[*]mut u8)
+extern "C" fn memcpy(dst: [*]mut u8, src: [*]u8, n: usize) -> [*]mut u8
 
 const MAX_USIZE: usize = 0xFFFFFFFFFFFFFFFF
 
@@ -119,6 +120,16 @@ pub struct Vec[T] {
     }
 
     pub fn push(mut self, value: T) -> bool {
+        // Room left: store without going through `reserve`
+        if self.len < self.cap {
+            if let ptr = self.data {
+                unsafe {
+                    ptr[self.len] = value
+                }
+                self.len += 1
+                return true
+            }
+        }
         if not self.reserve(self.len + 1) {
             comptime if @needs_deinit(T) {
                 value.deinit()
@@ -227,6 +238,25 @@ pub struct Vec[T] {
         return []
     }
 
+    // Shortens the vector to its first `n` elements (deinitializing the rest); no effect when
+    // it holds `n` or fewer
+    pub fn truncate(mut self, n: usize) {
+        if n >= self.len {
+            return
+        }
+        comptime if @needs_deinit(T) {
+            if let ptr = self.data {
+                for i in n..self.len {
+                    unsafe {
+                        let elem: T = ptr[i]
+                        elem.deinit()
+                    }
+                }
+            }
+        }
+        self.len = n
+    }
+
     pub fn clear(mut self) {
         comptime if @needs_deinit(T) {
             if let ptr = self.data {
@@ -301,6 +331,15 @@ pub struct ByteBuf {
     }
 
     pub fn push(mut self, b: u8) -> bool {
+        if self.buf.len < self.buf.cap {
+            if let ptr = self.buf.data {
+                unsafe {
+                    ptr[self.buf.len] = b
+                }
+                self.buf.len += 1
+                return true
+            }
+        }
         return self.buf.push(b)
     }
 
@@ -319,10 +358,8 @@ pub struct ByteBuf {
             return false
         }
         if let ptr = self.buf.data {
-            for i in 0..bytes.len {
-                unsafe {
-                    ptr[self.buf.len + i] = bytes[i]
-                }
+            unsafe {
+                let _ = memcpy(ptr + self.buf.len, bytes.ptr, bytes.len)
             }
             self.buf.len += bytes.len
             return true

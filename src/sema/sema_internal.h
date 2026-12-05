@@ -447,6 +447,10 @@ void oc_sema_collect_impl(OcSemaCtx *ctx, const OcItem *item);
 void oc_sema_collect_derives(OcSemaCtx *ctx, const OcItem *item);
 /* Pass 2: interface signatures, impl headers & members, bounds of generic items */
 void oc_sema_resolve_interfaces(OcSemaCtx *ctx);
+/* Resolves and indexes the module's impl headers (target and interface), so that bounds on
+ * struct fields and signatures can find them; idempotent */
+void oc_sema_resolve_impl_headers(OcSemaCtx *ctx);
+/* The headers (if not done yet), then every impl's members against its interface */
 void oc_sema_resolve_impls(OcSemaCtx *ctx);
 /* Pass 3: impl method bodies */
 void oc_sema_check_impl_bodies(OcSemaCtx *ctx);

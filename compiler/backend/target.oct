@@ -1,0 +1,26 @@
+// Target ABIs: Windows x64 (PE/COFF) and System V AMD64 (ELF).
+
+pub enum Target: u8 {
+    Win64, // Windows x64 PE/COFF ABI
+    Sysv, // System V AMD64 ELF ABI (Linux/Unix)
+}
+
+// The ABI of the machine the compiler runs on
+pub fn host_default() -> Target {
+    comptime if @target_os() == "windows" {
+        return Target.Win64
+    } else {
+        return Target.Sysv
+    }
+}
+
+// The ABI named on the command line (`--target`), or null for an unknown name
+pub fn parse(name: str) -> ?Target {
+    if name == "win64" or name == "windows" or name == "x86_64-windows" {
+        return Target.Win64
+    }
+    if name == "sysv" or name == "linux" or name == "x86_64-linux" {
+        return Target.Sysv
+    }
+    return null
+}

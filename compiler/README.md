@@ -16,7 +16,8 @@ compiler supports.
 | `ir/` | `src/ir/` | SSA IR, lowering, verifier, optimizer |
 | `backend/` | `src/backend/` | x86-64 code generation, register allocation, object files, linking |
 | `tools/` | `src/tools/` | `oc test`, `oc fmt` |
-| `main.oct` | `src/main.c` | The command line |
+| `main.oct`, `cli.oct` | `src/main.c` | The command line: the driver, and option parsing with the usage text |
+| `version.oct` | `CMakeLists.txt` | The version `--version` prints (configuring checks it matches the project's) |
 | `tests/` | | Unit tests, mirroring the tree above: `tests/common/source_test.oct` tests `common/source.oct`. Run one with `oc test -I . compiler/tests/common/source_test.oct`. |
 
 ## Conventions

@@ -1,0 +1,1042 @@
+// `--dump-ast`: one node per line, children indented by two spaces. Every item, statement,
+// expression, match arm, field, variant and attribute line ends with its byte span
+// (` @start..end`). Types, generic arguments and patterns print inline on their owner's line.
+// Text from the source prints up to any NUL byte, as C's `%.*s` does.
+
+import std.vec
+import compiler.common.source
+import compiler.common.text
+import compiler.frontend.ast
+
+struct Dumper {
+    m: *ast.Module,
+    src: str,
+    out: *mut vec.ByteBuf,
+
+    fn put(self, s: str) {
+        if not self.out.push_str(s) {
+            @panic("out of memory")
+        }
+    }
+
+    fn put_byte(self, b: u8) {
+        if not self.out.push(b) {
+            @panic("out of memory")
+        }
+    }
+
+    // Source text, up to any NUL byte
+    fn put_text(self, s: str) {
+        if not text.push_until_nul(self.out, s) {
+            @panic("out of memory")
+        }
+    }
+
+    fn put_name(self, n: ast.Name) {
+        self.put_text(self.m.text(n, self.src))
+    }
+
+    fn put_span_text(self, sp: source.Span) {
+        self.put_text(self.src[sp.start as usize..sp.end as usize])
+    }
+
+    fn put_u64(self, n: u64) {
+        if not text.push_u64(self.out, n) {
+            @panic("out of memory")
+        }
+    }
+
+    fn indent(self, depth: usize) {
+        if not text.push_repeat(self.out, ' ', depth * 2) {
+            @panic("out of memory")
+        }
+    }
+
+    fn end_line(self, sp: source.Span) {
+        self.put(" @")
+        self.put_u64(sp.start as u64)
+        self.put("..")
+        self.put_u64(sp.end as u64)
+        self.put_byte('\n')
+    }
+
+    fn segments(self, segs: ast.List) {
+        for i, seg in self.m.idents.get(segs) {
+            if i > 0 {
+                self.put_byte('.')
+            }
+            self.put_name(seg.name)
+        }
+    }
+
+    // --- Inline forms ---
+
+    fn generic_params_inline(self, list: ast.List) {
+        if list.len == 0 {
+            return
+        }
+        self.put_byte('[')
+        for i, gp in self.m.generic_params.get(list) {
+            if i > 0 {
+                self.put(", ")
+            }
+            if gp.kind == ast.GenericParamKind.Const {
+                self.put("const ")
+                self.put_name(gp.name.name)
+                self.put(": ")
+                self.type_inline(gp.value_type)
+            } else {
+                self.put_name(gp.name.name)
+                for b, bound in self.m.type_lists.get(gp.bounds) {
+                    self.put(if b == 0 { ": " } else { " + " })
+                    self.type_inline(bound)
+                }
+            }
+        }
+        self.put_byte(']')
+    }
+
+    fn generic_args_inline(self, list: ast.List) {
+        if list.len == 0 {
+            return
+        }
+        self.put_byte('[')
+        for i, arg in self.m.generic_args.get(list) {
+            if i > 0 {
+                self.put(", ")
+            }
+            if arg.is_type {
+                self.type_inline(arg.type_node)
+            } else {
+                self.put("expr(")
+                self.expr_inline(arg.expr_node)
+                self.put_byte(')')
+            }
+        }
+        self.put_byte(']')
+    }
+
+    fn type_list_inline(self, list: ast.List) {
+        for i, t in self.m.type_lists.get(list) {
+            if i > 0 {
+                self.put(", ")
+            }
+            self.type_inline(t)
+        }
+    }
+
+    // A type on one line; none prints as `void`
+    fn type_inline(self, ty: ?ast.TypeId) {
+        let id = ty orelse {
+            self.put("void")
+            return
+        }
+        match self.m.type_node(id).kind {
+            ast.TypeKind.Named(segs) => self.segments(segs)
+            ast.TypeKind.Instance(segs, args) => {
+                self.segments(segs)
+                self.generic_args_inline(args)
+            }
+            ast.TypeKind.Ptr(elem, is_mut) => {
+                self.put(if is_mut { "*mut " } else { "*" })
+                self.type_inline(elem)
+            }
+            ast.TypeKind.ManyPtr(elem, is_mut) => {
+                self.put(if is_mut { "[*]mut " } else { "[*]" })
+                self.type_inline(elem)
+            }
+            ast.TypeKind.Slice(elem, is_mut) => {
+                self.put(if is_mut { "[]mut " } else { "[]" })
+                self.type_inline(elem)
+            }
+            ast.TypeKind.Array(elem, len) => {
+                self.put_byte('[')
+                self.expr_inline(len)
+                self.put_byte(']')
+                self.type_inline(elem)
+            }
+            ast.TypeKind.Optional(inner) => {
+                self.put_byte('?')
+                self.type_inline(inner)
+            }
+            ast.TypeKind.ErrorUnion(ok, err) => {
+                if let e = err {
+                    self.type_inline(ok)
+                    self.put(" ! ")
+                    self.type_inline(e)
+                } else {
+                    self.put_byte('!')
+                    self.type_inline(ok)
+                }
+            }
+            ast.TypeKind.Fn(params, ret, c_abi) => {
+                self.put(if c_abi { "extern \"C\" fn(" } else { "fn(" })
+                self.type_list_inline(params)
+                self.put(") -> ")
+                self.type_inline(ret)
+            }
+            ast.TypeKind.Dyn(iface) => {
+                self.put("dyn ")
+                self.type_inline(iface)
+            }
+            ast.TypeKind.Tuple(elems) => {
+                self.put_byte('(')
+                self.type_list_inline(elems)
+                self.put(if elems.len == 1 { ",)" } else { ")" })
+            }
+        }
+    }
+
+    fn exprs_inline(self, list: ast.List) {
+        for i, e in self.m.expr_lists.get(list) {
+            if i > 0 {
+                self.put(", ")
+            }
+            self.expr_inline(e)
+        }
+    }
+
+    // A compact one-line form for expressions inside types, generic arguments and patterns;
+    // every composite is parenthesized, so the tree shape is unambiguous
+    fn expr_inline(self, expr: ?ast.ExprId) {
+        let id = expr orelse {
+            self.put("<none>")
+            return
+        }
+        let e = self.m.expr(id)
+        let span = e.span
+        match e.kind {
+            ast.ExprKind.IntLit => self.put_span_text(span)
+            ast.ExprKind.FloatLit => self.put_span_text(span)
+            ast.ExprKind.CharLit => self.put_span_text(span)
+            ast.ExprKind.StringLit => self.put_span_text(span)
+            ast.ExprKind.BoolLit(v) => self.put(if v { "true" } else { "false" })
+            ast.ExprKind.NullLit => self.put("null")
+            ast.ExprKind.SelfValue => self.put("self")
+            ast.ExprKind.Unreachable => self.put("unreachable")
+            ast.ExprKind.Ident(id) => self.put_name(id.name)
+            ast.ExprKind.Unary(op, operand) => {
+                self.put_byte('(')
+                self.put(ast.unary_op_str(op))
+                self.put_byte(' ')
+                self.expr_inline(operand)
+                self.put_byte(')')
+            }
+            ast.ExprKind.Binary(op, lhs, rhs) => {
+                self.put_byte('(')
+                self.expr_inline(lhs)
+                self.put_byte(' ')
+                self.put(ast.binary_op_str(op))
+                self.put_byte(' ')
+                self.expr_inline(rhs)
+                self.put_byte(')')
+            }
+            ast.ExprKind.Cast(inner, ty) => {
+                self.put_byte('(')
+                self.expr_inline(inner)
+                self.put(" as ")
+                self.type_inline(ty)
+                self.put_byte(')')
+            }
+            ast.ExprKind.Call(callee, args) => {
+                self.expr_inline(callee)
+                self.put_byte('(')
+                self.exprs_inline(args)
+                self.put_byte(')')
+            }
+            ast.ExprKind.Index(target, index) => {
+                self.expr_inline(target)
+                self.put_byte('[')
+                self.expr_inline(index)
+                self.put_byte(']')
+            }
+            ast.ExprKind.GenericInst(target, args) => {
+                self.expr_inline(target)
+                self.generic_args_inline(args)
+            }
+            ast.ExprKind.Field(target, field) => {
+                self.expr_inline(target)
+                self.put_byte('.')
+                self.put_name(field.name)
+            }
+            ast.ExprKind.Deref(target) => {
+                self.expr_inline(target)
+                self.put(".*")
+            }
+            ast.ExprKind.Range(start, end, inclusive) => {
+                self.put_byte('(')
+                if let s = start {
+                    self.expr_inline(s)
+                }
+                self.put(if inclusive { "..=" } else { ".." })
+                if let x = end {
+                    self.expr_inline(x)
+                }
+                self.put_byte(')')
+            }
+            ast.ExprKind.ArrayLit(elems) => {
+                self.put_byte('[')
+                self.exprs_inline(elems)
+                self.put_byte(']')
+            }
+            ast.ExprKind.Tuple(elems) => {
+                self.put("tuple(")
+                self.exprs_inline(elems)
+                self.put_byte(')')
+            }
+            ast.ExprKind.ArrayRepeat(value, count) => {
+                self.put_byte('[')
+                self.expr_inline(value)
+                self.put("; ")
+                self.expr_inline(count)
+                self.put_byte(']')
+            }
+            ast.ExprKind.StructLit(ty, fields) => {
+                self.type_inline(ty)
+                self.put(" {")
+                for i, f in self.m.field_inits.get(fields) {
+                    self.put(if i > 0 { ", " } else { " " })
+                    self.put_name(f.name.name)
+                    self.put(": ")
+                    self.expr_inline(f.value)
+                }
+                self.put(" }")
+            }
+            ast.ExprKind.OrElse(lhs, fallback) => {
+                self.put_byte('(')
+                self.expr_inline(lhs)
+                self.put(" orelse ")
+                self.expr_inline(fallback)
+                self.put_byte(')')
+            }
+            ast.ExprKind.SizeOf(ty) => {
+                self.put("@sizeof(")
+                self.type_inline(ty)
+                self.put_byte(')')
+            }
+            ast.ExprKind.AlignOf(ty) => {
+                self.put("@alignof(")
+                self.type_inline(ty)
+                self.put_byte(')')
+            }
+            ast.ExprKind.Comptime(inner) => {
+                self.put("(comptime ")
+                self.expr_inline(inner)
+                self.put_byte(')')
+            }
+            ast.ExprKind.Builtin(name, ty, args) => {
+                self.put_byte('@')
+                self.put_name(name.name)
+                self.put_byte('(')
+                if let t = ty {
+                    self.type_inline(t)
+                    if args.len > 0 {
+                        self.put(", ")
+                    }
+                }
+                self.exprs_inline(args)
+                self.put_byte(')')
+            }
+            ast.ExprKind.Group(inner) => {
+                self.put("group(")
+                self.expr_inline(inner)
+                self.put_byte(')')
+            }
+            ast.ExprKind.Catch(c) => self.put("<catch>")
+            ast.ExprKind.Stmt(s) => self.put("<stmt-expr>")
+        }
+    }
+
+    fn pattern_inline(self, pat: ast.Pattern) {
+        match pat.kind {
+            ast.PatternKind.Wildcard => self.put_byte('_')
+            ast.PatternKind.Lit(e) => self.expr_inline(e)
+            ast.PatternKind.Path(segs, gargs, bindings) => {
+                self.segments(segs)
+                self.generic_args_inline(gargs)
+                if bindings.len > 0 {
+                    self.put_byte('(')
+                    for i, b in self.m.idents.get(bindings) {
+                        if i > 0 {
+                            self.put(", ")
+                        }
+                        self.put_name(b.name)
+                    }
+                    self.put_byte(')')
+                }
+            }
+        }
+    }
+
+    // --- Tree forms ---
+
+    fn exprs(self, list: ast.List, depth: usize) {
+        for e in self.m.expr_lists.get(list) {
+            self.expr(e, depth)
+        }
+    }
+
+    fn expr(self, expr: ?ast.ExprId, depth: usize) {
+        self.indent(depth)
+        let id = expr orelse {
+            self.put("<null-expr>\n")
+            return
+        }
+        let e = self.m.expr(id)
+        let span = e.span
+        let d = depth + 1
+        match e.kind {
+            ast.ExprKind.IntLit => {
+                self.put("IntLit(")
+                self.put_span_text(span)
+                self.put_byte(')')
+                self.end_line(span)
+            }
+            ast.ExprKind.FloatLit => {
+                self.put("FloatLit(")
+                self.put_span_text(span)
+                self.put_byte(')')
+                self.end_line(span)
+            }
+            ast.ExprKind.CharLit => {
+                self.put("CharLit(")
+                self.put_span_text(span)
+                self.put_byte(')')
+                self.end_line(span)
+            }
+            ast.ExprKind.StringLit => {
+                self.put("StringLit(")
+                self.put_span_text(span)
+                self.put_byte(')')
+                self.end_line(span)
+            }
+            ast.ExprKind.BoolLit(v) => {
+                self.put(if v { "BoolLit(true)" } else { "BoolLit(false)" })
+                self.end_line(span)
+            }
+            ast.ExprKind.NullLit => {
+                self.put("NullLit")
+                self.end_line(span)
+            }
+            ast.ExprKind.SelfValue => {
+                self.put("Self")
+                self.end_line(span)
+            }
+            ast.ExprKind.Ident(name) => {
+                self.put("Ident(")
+                self.put_name(name.name)
+                self.put_byte(')')
+                self.end_line(span)
+            }
+            ast.ExprKind.Unary(op, operand) => {
+                self.put("Unary(")
+                self.put(ast.unary_op_str(op))
+                self.put_byte(')')
+                self.end_line(span)
+                self.expr(operand, d)
+            }
+            ast.ExprKind.Binary(op, lhs, rhs) => {
+                self.put("Binary(")
+                self.put(ast.binary_op_str(op))
+                self.put_byte(')')
+                self.end_line(span)
+                self.expr(lhs, d)
+                self.expr(rhs, d)
+            }
+            ast.ExprKind.Cast(inner, ty) => {
+                self.put("Cast(as ")
+                self.type_inline(ty)
+                self.put_byte(')')
+                self.end_line(span)
+                self.expr(inner, d)
+            }
+            ast.ExprKind.Call(callee, args) => {
+                self.put("Call")
+                self.end_line(span)
+                self.expr(callee, d)
+                self.exprs(args, d)
+            }
+            ast.ExprKind.Index(target, index) => {
+                self.put("Index")
+                self.end_line(span)
+                self.expr(target, d)
+                self.expr(index, d)
+            }
+            ast.ExprKind.GenericInst(target, args) => {
+                self.put("GenericInst")
+                self.generic_args_inline(args)
+                self.end_line(span)
+                self.expr(target, d)
+            }
+            ast.ExprKind.Field(target, field) => {
+                self.put("Field(.")
+                self.put_name(field.name)
+                self.put_byte(')')
+                self.end_line(span)
+                self.expr(target, d)
+            }
+            ast.ExprKind.Deref(target) => {
+                self.put("Deref(.*)")
+                self.end_line(span)
+                self.expr(target, d)
+            }
+            ast.ExprKind.Range(start, end, inclusive) => {
+                self.put("Range(")
+                if start != null {
+                    self.put("start ")
+                }
+                self.put(if inclusive { "..=" } else { ".." })
+                if end != null {
+                    self.put(" end")
+                }
+                self.put_byte(')')
+                self.end_line(span)
+                if let s = start {
+                    self.expr(s, d)
+                }
+                if let x = end {
+                    self.expr(x, d)
+                }
+            }
+            ast.ExprKind.ArrayLit(elems) => {
+                self.put("ArrayLit(")
+                self.put_u64(elems.len as u64)
+                self.put_byte(')')
+                self.end_line(span)
+                self.exprs(elems, d)
+            }
+            ast.ExprKind.StructLit(ty, fields) => {
+                self.put("StructLit(")
+                self.type_inline(ty)
+                self.put_byte(')')
+                self.end_line(span)
+                for f in self.m.field_inits.get(fields) {
+                    self.indent(d)
+                    self.put("FieldInit(")
+                    self.put_name(f.name.name)
+                    self.put_byte(')')
+                    self.end_line(f.span)
+                    self.expr(f.value, d + 1)
+                }
+            }
+            ast.ExprKind.OrElse(lhs, fallback) => {
+                self.put("OrElse")
+                self.end_line(span)
+                self.expr(lhs, d)
+                self.expr(fallback, d)
+            }
+            ast.ExprKind.Catch(c) => {
+                if let b = c.binding {
+                    self.put("Catch(|")
+                    self.put_name(b.name)
+                    self.put("|)")
+                } else {
+                    self.put("Catch")
+                }
+                self.end_line(span)
+                self.expr(c.lhs, d)
+                if let blk = c.handler_block {
+                    self.stmt(blk, d)
+                } else {
+                    self.expr(c.handler_expr, d)
+                }
+            }
+            ast.ExprKind.SizeOf(ty) => {
+                self.put("SizeOf(")
+                self.type_inline(ty)
+                self.put_byte(')')
+                self.end_line(span)
+            }
+            ast.ExprKind.AlignOf(ty) => {
+                self.put("AlignOf(")
+                self.type_inline(ty)
+                self.put_byte(')')
+                self.end_line(span)
+            }
+            ast.ExprKind.Comptime(inner) => {
+                self.put("Comptime")
+                self.end_line(span)
+                self.expr(inner, d)
+            }
+            ast.ExprKind.Builtin(name, ty, args) => {
+                self.put("Builtin(@")
+                self.put_name(name.name)
+                if let t = ty {
+                    self.put(", ")
+                    self.type_inline(t)
+                }
+                self.put_byte(')')
+                self.end_line(span)
+                self.exprs(args, d)
+            }
+            ast.ExprKind.Group(inner) => {
+                self.put("Group")
+                self.end_line(span)
+                self.expr(inner, d)
+            }
+            ast.ExprKind.Stmt(s) => {
+                self.put("StmtExpr")
+                self.end_line(span)
+                self.stmt(s, d)
+            }
+            ast.ExprKind.Unreachable => {
+                self.put("Unreachable")
+                self.end_line(span)
+            }
+            ast.ExprKind.ArrayRepeat(value, count) => {
+                self.put("ArrayRepeat")
+                self.end_line(span)
+                self.expr(value, d)
+                self.expr(count, d)
+            }
+            ast.ExprKind.Tuple(elems) => {
+                self.put("Tuple(")
+                self.put_u64(elems.len as u64)
+                self.put_byte(')')
+                self.end_line(span)
+                self.exprs(elems, d)
+            }
+        }
+    }
+
+    fn binding(self, kw: str, b: ast.Binding, span: source.Span, depth: usize) {
+        self.put(kw)
+        self.put_byte('(')
+        self.put_name(b.name.name)
+        if let t = b.type_ann {
+            self.put(": ")
+            self.type_inline(t)
+        }
+        if b.tuple_arity > 0 {
+            self.put(", tuple ")
+            self.put_u64(b.tuple_arity as u64)
+        }
+        self.put_byte(')')
+        self.end_line(span)
+        if let init = b.init {
+            self.expr(init, depth + 1)
+        }
+    }
+
+    fn else_branch(self, branch: ?ast.StmtId, depth: usize) {
+        if let b = branch {
+            self.indent(depth)
+            self.put("Else\n")
+            self.stmt(b, depth + 1)
+        }
+    }
+
+    fn stmt(self, stmt: ?ast.StmtId, depth: usize) {
+        self.indent(depth)
+        let id = stmt orelse {
+            self.put("<null-stmt>\n")
+            return
+        }
+        let s = self.m.stmt(id)
+        let span = s.span
+        if not s.label.name.is_empty() {
+            self.put_name(s.label.name)
+            self.put(": ")
+        }
+        let d = depth + 1
+        match s.kind {
+            ast.StmtKind.Block(stmts) => {
+                self.put("Block")
+                self.end_line(span)
+                for child in self.m.stmt_lists.get(stmts) {
+                    self.stmt(child, d)
+                }
+            }
+            ast.StmtKind.Let(b) => self.binding("Let", b, span, depth)
+            ast.StmtKind.Var(b) => self.binding("Var", b, span, depth)
+            ast.StmtKind.Const(b) => self.binding("Const", b, span, depth)
+            ast.StmtKind.Return(value) => {
+                self.put("Return")
+                self.end_line(span)
+                if let v = value {
+                    self.expr(v, d)
+                }
+            }
+            ast.StmtKind.Defer(body) => {
+                self.put("Defer")
+                self.end_line(span)
+                self.stmt(body, d)
+            }
+            ast.StmtKind.ErrDefer(body) => {
+                self.put("ErrDefer")
+                self.end_line(span)
+                self.stmt(body, d)
+            }
+            ast.StmtKind.Break(label, value) => {
+                self.put("Break")
+                if not label.name.is_empty() {
+                    self.put_byte('(')
+                    self.put_name(label.name)
+                    self.put_byte(')')
+                }
+                self.end_line(span)
+                if let v = value {
+                    self.expr(v, d)
+                }
+            }
+            ast.StmtKind.Continue(label) => {
+                self.put("Continue")
+                if not label.name.is_empty() {
+                    self.put_byte('(')
+                    self.put_name(label.name)
+                    self.put_byte(')')
+                }
+                self.end_line(span)
+            }
+            ast.StmtKind.Assert(cond, msg) => {
+                self.put("Assert")
+                self.end_line(span)
+                self.expr(cond, d)
+                if let m = msg {
+                    self.expr(m, d)
+                }
+            }
+            ast.StmtKind.If(x) => {
+                if x.is_let {
+                    self.put("IfLet(")
+                    self.put_name(x.binding.name)
+                    self.put_byte(')')
+                } else {
+                    self.put("If")
+                }
+                self.end_line(span)
+                self.expr(x.cond, d)
+                self.stmt(x.then_block, d)
+                self.else_branch(x.else_branch, depth)
+            }
+            ast.StmtKind.While(w) => {
+                if w.is_let {
+                    self.put("WhileLet(")
+                    self.put_name(w.binding.name)
+                    self.put_byte(')')
+                } else {
+                    self.put("While")
+                }
+                self.end_line(span)
+                self.expr(w.cond, d)
+                self.stmt(w.body, d)
+            }
+            ast.StmtKind.For(f) => {
+                self.put("For(")
+                if f.has_index {
+                    self.put_name(f.index_var.name)
+                    self.put(", ")
+                }
+                self.put_name(f.iter_var.name)
+                self.put_byte(')')
+                self.end_line(span)
+                self.expr(f.iterable, d)
+                self.stmt(f.body, d)
+            }
+            ast.StmtKind.Loop(body) => {
+                self.put("Loop")
+                self.end_line(span)
+                self.stmt(body, d)
+            }
+            ast.StmtKind.Match(subject, arms) => {
+                self.put("Match")
+                self.end_line(span)
+                self.expr(subject, d)
+                for arm in self.m.arms.get(arms) {
+                    self.indent(d)
+                    self.put("Arm(")
+                    self.pattern_inline(arm.pattern)
+                    if arm.body_block != null {
+                        self.put(") block")
+                    } else if arm.body_stmt != null {
+                        self.put(") stmt")
+                    } else {
+                        self.put(") expr")
+                    }
+                    self.end_line(arm.span)
+                    if let blk = arm.body_block {
+                        self.stmt(blk, d + 1)
+                    } else if let st = arm.body_stmt {
+                        self.stmt(st, d + 1)
+                    } else {
+                        self.expr(arm.body_expr, d + 1)
+                    }
+                }
+            }
+            ast.StmtKind.Unsafe(body) => {
+                self.put("Unsafe")
+                self.end_line(span)
+                self.stmt(body, d)
+            }
+            ast.StmtKind.With(binding, init, body) => {
+                self.put("With(")
+                self.put_name(binding.name)
+                self.put_byte(')')
+                self.end_line(span)
+                self.expr(init, d)
+                self.stmt(body, d)
+            }
+            ast.StmtKind.ComptimeIf(cond, then_block, else_branch) => {
+                self.put("ComptimeIf")
+                self.end_line(span)
+                self.expr(cond, d)
+                self.stmt(then_block, d)
+                self.else_branch(else_branch, depth)
+            }
+            ast.StmtKind.ComptimeAssert(cond, msg) => {
+                self.put("ComptimeAssert")
+                if let m = msg {
+                    self.put_byte('(')
+                    self.put_name(m)
+                    self.put_byte(')')
+                }
+                self.end_line(span)
+                self.expr(cond, d)
+            }
+            ast.StmtKind.Assign(op, lhs, rhs) => {
+                self.put("Assign(")
+                self.put(ast.assign_op_str(op))
+                self.put_byte(')')
+                self.end_line(span)
+                self.expr(lhs, d)
+                self.expr(rhs, d)
+            }
+            ast.StmtKind.Expr(e) => {
+                self.put("ExprStmt")
+                self.end_line(span)
+                self.expr(e, d)
+            }
+        }
+    }
+
+    fn fn_header(self, f: ast.FnDecl, is_extern: bool, vis: str) {
+        self.put(vis)
+        if f.is_export {
+            self.put("export ")
+        }
+        self.put(if is_extern { "ExternFn" } else { "Fn" })
+        if not f.abi.is_empty() {
+            self.put("[abi ")
+            self.put_name(f.abi)
+            self.put_byte(']')
+        }
+        self.put_byte('(')
+        self.put_name(f.name.name)
+        self.generic_params_inline(f.generic_params)
+        self.put_byte('(')
+        for i, p in self.m.params.get(f.params) {
+            if i > 0 {
+                self.put(", ")
+            }
+            if p.self_kind != ast.SelfKind.NotSelf {
+                if p.self_kind == ast.SelfKind.Take {
+                    self.put("take self")
+                } else if p.self_kind == ast.SelfKind.MutRef {
+                    self.put("mut self")
+                } else {
+                    self.put("self")
+                }
+                if let t = p.type_ann {
+                    self.put(": ")
+                    self.type_inline(t)
+                }
+            } else {
+                if p.is_mut {
+                    self.put("mut ")
+                }
+                self.put_name(p.name.name)
+                self.put(": ")
+                self.type_inline(p.type_ann)
+            }
+        }
+        if f.is_variadic {
+            self.put(if f.params.len > 0 { ", ..." } else { "..." })
+        }
+        self.put(") -> ")
+        self.type_inline(f.ret_type)
+        self.put_byte(')')
+    }
+
+    fn items(self, list: ast.List, depth: usize) {
+        for it in self.m.item_lists.get(list) {
+            self.item(it, depth)
+        }
+    }
+
+    fn item(self, id: ast.ItemId, depth: usize) {
+        let it = self.m.item(id)
+        let span = it.span
+        for doc in self.m.names.get(it.docs) {
+            self.indent(depth)
+            self.put("Doc(")
+            self.put_name(doc)
+            self.put(")\n")
+        }
+        for a in self.m.attrs.get(it.attrs) {
+            self.indent(depth)
+            self.put("Attr(@")
+            self.put_name(a.name.name)
+            self.put_byte(')')
+            self.end_line(a.span)
+            self.exprs(a.args, depth + 1)
+        }
+
+        self.indent(depth)
+        let vis = if it.is_pub { "pub " } else { "" }
+        let d = depth + 1
+        match it.kind {
+            ast.ItemKind.Import(imp) => {
+                self.put(vis)
+                self.put("Import(")
+                self.segments(imp.path)
+                if let alias = imp.alias {
+                    self.put(" as ")
+                    self.put_name(alias.name)
+                }
+                self.put_byte(')')
+                self.end_line(span)
+            }
+            ast.ItemKind.Fn(f) => {
+                self.fn_header(f, false, vis)
+                self.end_line(span)
+                if let body = f.body {
+                    self.stmt(body, d)
+                }
+            }
+            ast.ItemKind.ExternFn(f) => {
+                self.fn_header(f, true, vis)
+                self.end_line(span)
+                if let body = f.body {
+                    self.stmt(body, d)
+                }
+            }
+            ast.ItemKind.Struct(s) => {
+                self.put(vis)
+                if s.is_extern {
+                    self.put("extern ")
+                }
+                self.put(if s.is_union { "Union(" } else { "Struct(" })
+                self.put_name(s.name.name)
+                self.generic_params_inline(s.generic_params)
+                self.put_byte(')')
+                self.end_line(span)
+                for f in self.m.fields.get(s.fields) {
+                    self.indent(d)
+                    if f.is_pub {
+                        self.put("pub ")
+                    }
+                    self.put("Field(")
+                    self.put_name(f.name.name)
+                    self.put(": ")
+                    self.type_inline(f.type_ann)
+                    self.put(if f.default_value != null { " = default)" } else { ")" })
+                    self.end_line(f.span)
+                    if let v = f.default_value {
+                        self.expr(v, d + 1)
+                    }
+                }
+                self.items(s.methods, d)
+            }
+            ast.ItemKind.Enum(e) => {
+                self.put(vis)
+                self.put("Enum(")
+                self.put_name(e.name.name)
+                self.generic_params_inline(e.generic_params)
+                if let b = e.backing_type {
+                    self.put(": ")
+                    self.type_inline(b)
+                }
+                self.put_byte(')')
+                self.end_line(span)
+                for v in self.m.variants.get(e.variants) {
+                    self.indent(d)
+                    self.put("Variant(")
+                    self.put_name(v.name.name)
+                    if v.payloads.len > 0 {
+                        self.put_byte('(')
+                        self.type_list_inline(v.payloads)
+                        self.put_byte(')')
+                    }
+                    self.put(if v.value != null { " = value)" } else { ")" })
+                    self.end_line(v.span)
+                    if let value = v.value {
+                        self.expr(value, d + 1)
+                    }
+                }
+            }
+            ast.ItemKind.Error(e) => {
+                self.put(vis)
+                self.put("Error(")
+                self.put_name(e.name.name)
+                self.put_byte(')')
+                self.end_line(span)
+                for v in self.m.idents.get(e.variants) {
+                    self.indent(d)
+                    self.put("Variant(")
+                    self.put_name(v.name)
+                    self.put(")\n")
+                }
+            }
+            ast.ItemKind.Const(c) => {
+                self.put(vis)
+                self.const_decl("Const(", c, span, d)
+            }
+            ast.ItemKind.Var(c) => {
+                self.put(vis)
+                self.const_decl("GlobalVar(", c, span, d)
+            }
+            ast.ItemKind.TypeAlias(t) => {
+                self.put(vis)
+                self.put("TypeAlias(")
+                self.put_name(t.name.name)
+                self.put(" = ")
+                self.type_inline(t.target)
+                self.put_byte(')')
+                self.end_line(span)
+            }
+            ast.ItemKind.Interface(i) => {
+                self.put(vis)
+                self.put("Interface(")
+                self.put_name(i.name.name)
+                self.generic_params_inline(i.generic_params)
+                self.put_byte(')')
+                self.end_line(span)
+                self.items(i.methods, d)
+            }
+            ast.ItemKind.Impl(i) => {
+                self.put(vis)
+                self.put("Impl")
+                self.generic_params_inline(i.generic_params)
+                self.put_byte('(')
+                self.type_inline(i.iface)
+                self.put(" for ")
+                self.type_inline(i.target)
+                self.put_byte(')')
+                self.end_line(span)
+                self.items(i.methods, d)
+            }
+        }
+    }
+
+    fn const_decl(self, head: str, c: ast.ConstDecl, span: source.Span, depth: usize) {
+        self.put(head)
+        self.put_name(c.name.name)
+        if let t = c.type_ann {
+            self.put(": ")
+            self.type_inline(t)
+        }
+        self.put_byte(')')
+        self.end_line(span)
+        self.expr(c.value, depth)
+    }
+}
+
+// Appends the dump of `m` to `out`; `src` is the module's source text and `path` the name
+// the header line prints
+pub fn dump_module(m: *ast.Module, src: str, path: str, out: *mut vec.ByteBuf) {
+    let dumper = Dumper { m: m, src: src, out: out }
+    dumper.put("Module(")
+    dumper.put(path)
+    dumper.put(")\n")
+    dumper.items(m.items, 1)
+}

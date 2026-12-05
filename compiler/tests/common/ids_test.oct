@@ -1,0 +1,61 @@
+import std.testing as t
+import std.vec
+import compiler.common.ids
+
+@derive(Eq, Hash)
+struct NodeId {
+    v: u32,
+}
+
+impl ids.Id for NodeId {
+    fn from_index(i: u32) -> NodeId {
+        return NodeId { v: i }
+    }
+
+    fn index(self) -> u32 {
+        return self.v
+    }
+}
+
+struct Node {
+    value: i64,
+    parent: ?NodeId,
+}
+
+fn test_add_get_and_order() {
+    var nodes = ids.Store[NodeId, Node].new()
+    defer nodes.deinit()
+    t.expect_true(nodes.is_empty())
+    let root = nodes.add(Node { value: 1, parent: null })
+    let child = nodes.add(Node { value: 2, parent: root })
+    t.expect_eq(root.v, 0 as u32)
+    t.expect_eq(child.v, 1 as u32)
+    t.expect_true(nodes.next_id() == NodeId { v: 2 })
+    t.expect_eq(nodes.len(), 2 as usize)
+    {
+        let c = nodes.get(child)
+        t.expect_eq(c.value, 2 as i64)
+        let p = c.parent orelse { t.fail("parent") }
+        t.expect_true(p == root)
+    }
+    {
+        let r = nodes.get_mut(root)
+        r.value = 10
+    }
+    t.expect_eq(nodes.get(root).value, 10 as i64)
+    var sum: i64 = 0
+    for n in nodes.as_slice() {
+        sum += n.value
+    }
+    t.expect_eq(sum, 12 as i64)
+}
+
+// Values that own memory are freed with the store
+fn test_owning_values() {
+    var bufs = ids.Store[NodeId, vec.ByteBuf].new()
+    defer bufs.deinit()
+    var b = vec.ByteBuf.new()
+    t.expect_true(b.push_str("hello"))
+    let id = bufs.add(b)
+    t.expect_str_eq(bufs.get(id).as_str(), "hello")
+}

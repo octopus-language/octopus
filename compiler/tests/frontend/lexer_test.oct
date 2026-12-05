@@ -1,0 +1,85 @@
+import std.testing as t
+import std.vec
+import compiler.common.diag
+import compiler.common.source
+import compiler.frontend.lexer
+import compiler.frontend.token
+
+// The kinds `text` lexes to, as their dump names separated by spaces, plus the error count
+fn kinds(text: str, errors: usize) -> vec.ByteBuf {
+    var d = diag.DiagEngine.new()
+    defer d.deinit()
+    var toks = vec.Vec[token.Token].new()
+    defer toks.deinit()
+    t.expect_true(lexer.tokenize(text, source.FileId { v: 0 }, &mut d, &mut toks))
+    t.expect_eq(d.error_count, errors)
+    var out = vec.ByteBuf.new()
+    for i, tok in toks.as_slice() {
+        if i > 0 {
+            t.expect_true(out.push(' '))
+        }
+        t.expect_true(out.push_str(token.kind_name(tok.kind)))
+    }
+    return out
+}
+
+fn expect_kinds(text: str, errors: usize, expected: str) {
+    let got = kinds(text, errors)
+    t.expect_str_eq(got.as_str(), expected)
+    got.deinit()
+}
+
+fn test_newlines_are_tokens_except_in_brackets() {
+    expect_kinds("\n\na\n\n\nb\n", 0, "IDENT NEWLINE IDENT NEWLINE EOF")
+    expect_kinds("f(a,\n b)\n", 0, "IDENT LPAREN IDENT COMMA IDENT RPAREN NEWLINE EOF")
+    expect_kinds(
+        "x[\n1]\r\ny\rz",
+        0,
+        "IDENT LBRACKET INT_LIT RBRACKET NEWLINE IDENT NEWLINE IDENT EOF",
+    )
+}
+
+fn test_comments() {
+    expect_kinds("a // note\nb", 0, "IDENT NEWLINE IDENT EOF")
+    expect_kinds("/// doc\n//// not doc\n", 0, "DOC_COMMENT NEWLINE EOF")
+    expect_kinds("a /* x /* nested */ y */ b", 0, "IDENT IDENT EOF")
+    expect_kinds("a /* open", 1, "IDENT ERROR EOF")
+}
+
+fn test_numbers() {
+    expect_kinds("0x1F 0b101 0o17 1_000", 0, "INT_LIT INT_LIT INT_LIT INT_LIT EOF")
+    expect_kinds("1.5 2e10 3.0e-2", 0, "FLOAT_LIT FLOAT_LIT FLOAT_LIT EOF")
+    expect_kinds("0..10 x.0", 0, "INT_LIT DOT_DOT INT_LIT IDENT DOT INT_LIT EOF")
+    expect_kinds("1_ 0xg 1e 123abc", 4, "ERROR ERROR ERROR ERROR EOF")
+}
+
+fn test_strings_and_chars() {
+    expect_kinds("\"a\\n\\x41\\u{1F600}\" 'b' '\\''", 0, "STRING_LIT CHAR_LIT CHAR_LIT EOF")
+    expect_kinds("\"bad \\q\" '' 'ab'", 3, "ERROR ERROR ERROR EOF")
+    expect_kinds("\"open", 1, "ERROR EOF")
+}
+
+fn test_operators_take_the_longest_match() {
+    expect_kinds(
+        "<<= >>= ..= .* +% -> => != &&",
+        0,
+        "LT_LT_EQ GT_GT_EQ DOT_DOT_EQ DOT_STAR PLUS_PERCENT ARROW FAT_ARROW BANG_EQ AMP_AMP EOF",
+    )
+}
+
+fn test_bad_bytes_and_bom() {
+    expect_kinds("$ \x80", 2, "ERROR ERROR EOF")
+    expect_kinds("\xEF\xBB\xBFfn", 0, "KW_FN EOF")
+}
+
+fn test_error_messages() {
+    var d = diag.DiagEngine.new()
+    defer d.deinit()
+    var toks = vec.Vec[token.Token].new()
+    defer toks.deinit()
+    t.expect_true(lexer.tokenize("$\x01", source.FileId { v: 0 }, &mut d, &mut toks))
+    let a = d.get(0) orelse { t.fail("first") }
+    t.expect_str_eq(d.message(a.*), "unexpected character '$'")
+    let b = d.get(1) orelse { t.fail("second") }
+    t.expect_str_eq(d.message(b.*), "unexpected byte 0x01")
+}

@@ -1437,7 +1437,11 @@ static OcExpr *parse_postfix(OcParser *p, OcExpr *lhs, bool allow_struct_lit) {
             (lhs->kind == OC_EXPR_IDENT || lhs->kind == OC_EXPR_FIELD ||
              lhs->kind == OC_EXPR_INDEX || lhs->kind == OC_EXPR_GENERIC_INST) &&
             looks_like_struct_lit_body(p)) {
-            lhs = parse_struct_lit(p, lhs);
+            OcExpr *lit = parse_struct_lit(p, lhs);
+            if (lit == lhs) {
+                break; /* `f().g {`: not a type path, so the `{` does not start a literal */
+            }
+            lhs = lit;
             continue;
         }
 

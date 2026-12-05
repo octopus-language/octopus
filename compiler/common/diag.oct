@@ -116,17 +116,17 @@ pub struct DiagEngine {
         let label = severity_label(d.severity)
         let msg = self.message(d)
         let id = d.file orelse {
-            return out.push_str(label) and out.push_str(": ") and out.push_str(msg) and
+            return out.push_str(label) and out.push_str(": ") and text.push_until_nul(out, msg) and
                 out.push('\n')
         }
         let file = map.get(id) orelse {
-            return out.push_str(label) and out.push_str(": ") and out.push_str(msg) and
+            return out.push_str(label) and out.push_str(": ") and text.push_until_nul(out, msg) and
                 out.push('\n')
         }
         let lc = file.line_col(d.span.start)
         var ok = out.push_str(file.path()) and out.push(':') and text.push_u64(out, lc.line as u64)
         ok = ok and out.push(':') and text.push_u64(out, lc.col as u64) and out.push_str(": ")
-        ok = ok and out.push_str(label) and out.push_str(": ") and out.push_str(msg) and
+        ok = ok and out.push_str(label) and out.push_str(": ") and text.push_until_nul(out, msg) and
             out.push('\n')
 
         // The source line: " 12 | let x = 1", with a gutter at least 2 digits wide
@@ -136,7 +136,7 @@ pub struct DiagEngine {
             gutter = 2
         }
         ok = ok and out.push(' ') and text.pad_left(out, lc.line as u64, gutter)
-        ok = ok and out.push_str(" | ") and out.push_str(line) and out.push('\n')
+        ok = ok and out.push_str(" | ") and text.push_until_nul(out, line) and out.push('\n')
 
         // The caret line: tabs before the column are kept so the caret lines up
         ok = ok and text.push_repeat(out, ' ', gutter + 1) and out.push_str(" | ")

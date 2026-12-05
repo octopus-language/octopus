@@ -2,7 +2,8 @@
 //
 // Standard output goes through the C library's buffered `stdout`: it is flushed when the
 // program exits (also through `std.os.exit`), before a panic message, before anything is
-// written to standard error or read from standard input, and by `flush()`.
+// written to standard error or read from standard input, and by `flush()`. A large write
+// flushes that buffer and then goes straight to the file descriptor, so order is kept.
 
 extern "C" fn putchar(c: i32) -> i32
 extern "C" fn printf(fmt: [*]u8, ...) -> i32
@@ -18,8 +19,38 @@ pub fn putc(b: u8) {
     }
 }
 
+// Writes `bytes` straight to file descriptor `fd`, retrying short writes. False on an error.
+fn write_fd(fd: i32, bytes: []u8) -> bool {
+    var rest: []u8 = bytes
+    while rest.len > 0 {
+        let chunk: usize = if rest.len > 0x40000000 { 0x40000000 } else { rest.len }
+        var got: i64 = 0
+        unsafe {
+            comptime if @target_os() == "windows" {
+                got = _write(fd, rest.ptr, chunk as u32) as i64
+            } else {
+                got = write(fd, rest.ptr, chunk) as i64
+            }
+        }
+        if got <= 0 {
+            return false
+        }
+        rest = rest[got as usize..]
+    }
+    return true
+}
+
+// Writes larger than this skip the C buffer (after flushing it) and go straight to the file
+// descriptor: the same bytes, written several times faster
+const DIRECT_WRITE_MIN: usize = 16384
+
 // Appends `bytes` to the standard output buffer
 pub fn write_stdout(bytes: []u8) {
+    if bytes.len >= DIRECT_WRITE_MIN {
+        flush()
+        let _ = write_fd(1, bytes)
+        return
+    }
     var start: usize = 0
     while start < bytes.len {
         // `%.*s` stops at a NUL byte, and its length is an `int`: write NULs one by one and
@@ -45,23 +76,7 @@ pub fn write_stdout(bytes: []u8) {
 // false if the write fails.
 pub fn write_stderr(bytes: []u8) -> bool {
     flush()
-    var rest: []u8 = bytes
-    while rest.len > 0 {
-        let chunk: usize = if rest.len > 0x40000000 { 0x40000000 } else { rest.len }
-        var got: i64 = 0
-        unsafe {
-            comptime if @target_os() == "windows" {
-                got = _write(2, rest.ptr, chunk as u32) as i64
-            } else {
-                got = write(2, rest.ptr, chunk) as i64
-            }
-        }
-        if got <= 0 {
-            return false
-        }
-        rest = rest[got as usize..]
-    }
-    return true
+    return write_fd(2, bytes)
 }
 
 // Reads up to `buf.len` bytes of standard input (after flushing standard output); returns

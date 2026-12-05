@@ -1,0 +1,18 @@
+// Linking: runs the system C compiler on the emitted object. For now this holds the check on
+// library names, which the command line uses.
+
+// Whether `name` is acceptable after `-l` or in `@link`: letters, digits, '_', '-', '.' and
+// '+', not empty and not starting with '-'
+pub fn link_lib_name_ok(name: str) -> bool {
+    if name.len == 0 or name[0] == '-' {
+        return false
+    }
+    for c in name {
+        let ok = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or
+            c == '_' or c == '-' or c == '.' or c == '+'
+        if not ok {
+            return false
+        }
+    }
+    return true
+}

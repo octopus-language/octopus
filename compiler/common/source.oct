@@ -67,6 +67,12 @@ pub struct SourceFile {
         return self.content.len() as u32
     }
 
+    // The byte offset where each line starts (never empty), for callers that walk lines
+    // themselves
+    pub fn line_starts(self) -> []u32 {
+        return self.line_offsets.as_slice()
+    }
+
     pub fn line_count(self) -> u32 {
         return self.line_offsets.len() as u32
     }

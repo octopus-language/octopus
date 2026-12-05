@@ -776,7 +776,7 @@ static void resolve_impl_header(OcSemaCtx *ctx, OcImplInfo *impl) {
  * error names the field instead of pointing into generated code */
 static void check_derive_fields(OcSemaCtx *ctx, OcImplInfo *impl);
 
-void oc_sema_resolve_impls(OcSemaCtx *ctx) {
+void oc_sema_resolve_impl_headers(OcSemaCtx *ctx) {
     size_t n = ctx->env->res->impl_count;
     for (size_t i = 0; i < n; i++) {
         OcImplInfo *impl = ctx->env->res->impls[i];
@@ -790,6 +790,11 @@ void oc_sema_resolve_impls(OcSemaCtx *ctx) {
             index_impl(ctx, impl, i);
         }
     }
+}
+
+void oc_sema_resolve_impls(OcSemaCtx *ctx) {
+    oc_sema_resolve_impl_headers(ctx);
+    size_t n = ctx->env->res->impl_count;
     for (size_t i = 0; i < n; i++) {
         OcImplInfo *impl = ctx->env->res->impls[i];
         if (impl->def_module_scope != ctx->mod.scope || impl->is_generic || impl->bad ||

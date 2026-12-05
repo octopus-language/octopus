@@ -2,57 +2,165 @@
 // module and produces the same output; see compiler/README.md.
 
 import std.io
+import std.vec
+import compiler.cli
+import compiler.common.diag
 import compiler.common.source
+import compiler.frontend.ast
+import compiler.frontend.ast_dump
+import compiler.frontend.lexer
+import compiler.frontend.loader
+import compiler.frontend.parser
+import compiler.frontend.token
+import compiler.version
 
-// `oc --help`, line by line (the same text the C compiler prints)
-const USAGE: [25]str = [
-    // one entry per line of output
-    "Usage: oc [options] <source.oct>",
-    "       oc test [options] <source.oct>",
-    "       oc fmt [--check | --stdout] <path>...",
-    "",
-    "The Octopus Programming Language Compiler",
-    "",
-    "Options:",
-    "  -o <path>           Write output binary, object (-c), or assembly (-S) to <path>",
-    "  -I <dir>            Add a module import search directory (repeatable)",
-    "  -l <name>           Link the C library <name> (repeatable; also '@link(\"name\")')",
-    "  -O0, -O1            Set optimization level (default: -O0)",
-    "  -c                  Emit native object file (.obj / .o) without linking",
-    "  -S                  Emit x86-64 assembly (.s) instead of linking a binary",
-    "  -g                  Emit debug line information",
-    "  --target <abi>      Target ABI: win64 or sysv (default: host)",
-    "  --check             Type-check and verify IR without emitting a binary",
-    "  --dump-tokens       Print the lexed token stream and exit",
-    "  --dump-ast          Print the parsed AST and exit",
-    "  --dump-types        Print the types and resolutions from type checking and exit",
-    "  --dump-ir           Print the lowered/optimized SSA IR and exit",
-    "  --dump-asm          Print generated x86-64 assembly and exit",
-    "  --audit-unsafe      Report every unsafe block and extern FFI boundary",
-    "  -h, --help          Show this help message",
-    "  -V, --version       Print compiler version",
-    "",
-]
+// Writes every diagnostic to standard error
+fn print_diags(d: *diag.DiagEngine, map: *source.SourceMap) {
+    var out = vec.ByteBuf.new()
+    let _ = d.format_all(map, &mut out)
+    io.eprint(out.as_str())
+    out.deinit()
+}
+
+fn print_usage(to_stderr: bool) {
+    var out = vec.ByteBuf.new()
+    let _ = cli.push_usage(&mut out)
+    if to_stderr {
+        io.eprint(out.as_str())
+    } else {
+        io.print(out.as_str())
+        io.flush()
+    }
+    out.deinit()
+}
+
+// `--dump-tokens` / `--dump-ast`: lexes (and, for the AST, parses) `input`, prints the
+// diagnostics to standard error and the tokens or the tree to standard output
+fn dump_front(
+    input: str,
+    want_ast: bool,
+    d: *mut diag.DiagEngine,
+    map: *mut source.SourceMap,
+) -> i32 {
+    let file = source.load(input) catch |e| {
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push_str("could not open '") and msg.push_str(input) and msg.push_str("': ") and
+            msg.push_str(source.file_error_str(e))
+        d.report(diag.Severity.Error, null, source.span(0, 0), msg.as_str())
+        msg.deinit()
+        print_diags(d, map)
+        return 1
+    }
+    let id = map.add(file) orelse { @panic("out of memory") }
+    var tokens = vec.Vec[token.Token].new()
+    defer tokens.deinit()
+    var out = vec.ByteBuf.new()
+    defer out.deinit()
+    {
+        let src = map.get(id) orelse { unreachable }
+        if not lexer.tokenize(src.text(), id, d, &mut tokens) {
+            @panic("out of memory")
+        }
+        if want_ast {
+            var m = ast.Module.new(id)
+            defer m.deinit()
+            let _ = parser.parse(src.text(), id, tokens.as_slice(), d, &mut m)
+            var tree = vec.ByteBuf.new()
+            defer tree.deinit()
+            ast_dump.dump_module(&m, src.text(), src.path(), &mut tree)
+            print_diags(d, map)
+            io.print(tree.as_str())
+            io.flush()
+            return if d.has_errors() { 1 } else { 0 }
+        }
+        if not token.dump_all(tokens.as_slice(), src, &mut out) {
+            @panic("out of memory")
+        }
+    }
+    print_diags(d, map)
+    io.print(out.as_str())
+    io.flush()
+    return if d.has_errors() { 1 } else { 0 }
+}
+
+fn ends_with(s: str, suffix: str) -> bool {
+    return s.len >= suffix.len and s[s.len - suffix.len..s.len] == suffix
+}
 
 fn main(args: []str) -> i32 {
-    for i in 1..args.len {
-        if args[i] == "-h" or args[i] == "--help" {
-            for n in 0..USAGE.len - 1 {
-                io.print(USAGE[n])
-                io.print("\n")
-            }
-            io.flush()
-            return 0
-        }
+    var d = diag.DiagEngine.new()
+    defer d.deinit()
+    var map = source.SourceMap.new()
+    defer map.deinit()
+
+    if args.len >= 2 and (args[1] == "test" or args[1] == "fmt") {
+        d.report(
+            diag.Severity.Error,
+            null,
+            source.span(0, 0),
+            "this subcommand is not available in this build yet",
+        )
+        print_diags(&d, &map)
+        return 1
     }
-    // Check that a source file loads; compiling it comes as the modules are ported
-    if args.len == 2 {
-        var f = source.load(args[1]) catch |e| {
-            io.eprintln(source.file_error_str(e))
-            return 1
-        }
-        f.deinit()
+
+    var opts = cli.Options.new()
+    defer opts.deinit()
+    let bad = cli.parse(args, &mut opts)
+    if let msg = bad {
+        d.report(diag.Severity.Error, null, source.span(0, 0), msg.as_str())
+        msg.deinit()
+        print_diags(&d, &map)
+        return 1
     }
-    io.eprintln("oc: this build of the compiler cannot compile programs yet")
+    if opts.show_help {
+        print_usage(false)
+        return 0
+    }
+    if opts.show_version {
+        io.print("octopus ")
+        io.print(version.VERSION)
+        io.print("\n")
+        io.flush()
+        return 0
+    }
+    let input = opts.input_path orelse {
+        print_usage(true)
+        return 1
+    }
+    if not ends_with(input, ".oct") {
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push_str("input file '") and msg.push_str(input) and
+            msg.push_str("' does not have a '.oct' extension")
+        d.report(diag.Severity.Warning, null, source.span(0, 0), msg.as_str())
+        msg.deinit()
+    }
+
+    if opts.dump_tokens or opts.dump_ast {
+        return dump_front(input, not opts.dump_tokens, &mut d, &mut map)
+    }
+
+    if opts.dump_modules {
+        var prog = loader.Program.new()
+        defer prog.deinit()
+        let load_opts = loader.LoadOptions { search_paths: opts.search_paths.as_slice() }
+        let _ = loader.load(input, load_opts, &mut map, &mut d, &mut prog)
+        var out = vec.ByteBuf.new()
+        defer out.deinit()
+        loader.dump_program(&prog, &mut out)
+        print_diags(&d, &map)
+        io.print(out.as_str())
+        io.flush()
+        return if d.has_errors() { 1 } else { 0 }
+    }
+
+    // The stages after the lexer come as they are ported
+    d.report(
+        diag.Severity.Error,
+        null,
+        source.span(0, 0),
+        "this build of the compiler cannot compile programs yet",
+    )
+    print_diags(&d, &map)
     return 1
 }

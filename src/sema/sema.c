@@ -696,6 +696,10 @@ static void pass2_resolve_signatures(OcSemaCtx *ctx) {
     /* 2a': Interface declarations and the bounds of generic declarations */
     oc_sema_resolve_interfaces(ctx);
 
+    /* 2a'': Impl headers, before struct fields and signatures whose generic arguments must
+     * satisfy bounds (`Store[NodeId, T]` with `impl Id for NodeId` in the same module) */
+    oc_sema_resolve_impl_headers(ctx);
+
     /* 2b: Resolve structs (fields + method signatures), enums, and functions */
     for (size_t i = 0; i < ctx->mod.ast->item_count; i++) {
         const OcItem *item = ctx->mod.ast->items[i];
@@ -771,7 +775,7 @@ static void pass2_resolve_signatures(OcSemaCtx *ctx) {
         }
     }
 
-    /* 2c'': Impl headers (coherence, orphan rule) and members (against their interface) */
+    /* 2c'': Impl members (against their interface) */
     oc_sema_resolve_impls(ctx);
 
     /* 2d: Resolve top-level constants in declaration order, after struct and enum members exist

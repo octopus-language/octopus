@@ -30,6 +30,7 @@ typedef struct {
     size_t link_lib_count;
     bool dump_tokens;
     bool dump_ast;
+    bool dump_modules;
     bool dump_types;
     bool dump_ir;
     bool dump_asm;
@@ -64,6 +65,7 @@ static void print_usage(FILE *stream) {
             "  --check             Type-check and verify IR without emitting a binary\n"
             "  --dump-tokens       Print the lexed token stream and exit\n"
             "  --dump-ast          Print the parsed AST and exit\n"
+            "  --dump-modules      Print the loaded module graph and exit\n"
             "  --dump-types        Print the types and resolutions from type checking and exit\n"
             "  --dump-ir           Print the lowered/optimized SSA IR and exit\n"
             "  --dump-asm          Print generated x86-64 assembly and exit\n"
@@ -92,6 +94,10 @@ static bool parse_args(int argc, char **argv, OcCliOptions *opts, OcDiagEngine *
         }
         if (strcmp(arg, "--dump-ast") == 0) {
             opts->dump_ast = true;
+            continue;
+        }
+        if (strcmp(arg, "--dump-modules") == 0) {
+            opts->dump_modules = true;
             continue;
         }
         if (strcmp(arg, "--dump-types") == 0) {
@@ -311,6 +317,15 @@ int main(int argc, char **argv) {
     };
     OcProgram prog;
     bool loaded = oc_program_load(opts.input_path, &load_opts, &diag, &prog);
+
+    if (opts.dump_modules) {
+        oc_diag_print_all(&diag, stderr);
+        oc_program_dump(&prog, stdout);
+        int exit_code = oc_diag_has_errors(&diag) ? 1 : 0;
+        oc_program_destroy(&prog);
+        oc_diag_destroy(&diag);
+        return exit_code;
+    }
 
     OcSemaResult sema;
     bool ran_sema = false;

@@ -1,0 +1,155 @@
+import std.testing as t
+import std.vec
+import compiler.common.diag
+import compiler.common.source
+import compiler.frontend.ast
+import compiler.frontend.ast_dump
+import compiler.frontend.lexer
+import compiler.frontend.parser
+import compiler.frontend.token
+
+fn contains(haystack: str, needle: str) -> bool {
+    if needle.len == 0 {
+        return true
+    }
+    if needle.len > haystack.len {
+        return false
+    }
+    for i in 0..haystack.len - needle.len + 1 {
+        if haystack[i..i + needle.len] == needle {
+            return true
+        }
+    }
+    return false
+}
+
+// Parses `text`, verifies `ok` and the error count, and asserts every `needle` appears in the dump
+fn expect_dump_has(text: str, expect_ok: bool, errors: usize, needles: []str) {
+    var d = diag.DiagEngine.new()
+    defer d.deinit()
+    var toks = vec.Vec[token.Token].new()
+    defer toks.deinit()
+    t.expect_true(lexer.tokenize(text, source.FileId { v: 0 }, &mut d, &mut toks))
+    var m = ast.Module.new(source.FileId { v: 0 })
+    defer m.deinit()
+    let ok = parser.parse(text, source.FileId { v: 0 }, toks.as_slice(), &mut d, &mut m)
+    var out = vec.ByteBuf.new()
+    defer out.deinit()
+    ast_dump.dump_module(&m, text, "test.oct", &mut out)
+    t.expect_eq(ok, expect_ok)
+    t.expect_eq(d.error_count, errors)
+    let s = out.as_str()
+    for needle in needles {
+        t.expect_true(contains(s, needle))
+    }
+}
+
+fn test_items_and_types() {
+    let src = "/// doc line\n@align(16)\npub struct Box[T: Eq + Hash, const N: usize] {\n    pub data: [N]T,\n    fn len(self) -> usize { return N }\n}\nimport std.io as io\nextern \"C\" fn printf(fmt: [*]u8, ...) -> i32\nenum Color: u8 {\n    Red = 1,\n    Rgb(u8, u8, u8),\n}\nerror E { Bad }\ntype Alias = (i32, ?*mut dyn Eq)\nconst K: i32 = 1 + 2 * 3\n"
+    let expected: [14]str = [
+        // one line per assertion
+        "Module(test.oct)\n",
+        "  Doc(/// doc line)\n",
+        "  Attr(@align) @",
+        "  pub Struct(Box[T: Eq + Hash, const N: usize]) @",
+        "    pub Field(data: [N]T) @",
+        "    Fn(len(self) -> usize) @",
+        "  Import(std.io as io) @",
+        "  ExternFn[abi \"C\"](printf(fmt: [*]u8, ...) -> i32) @",
+        "  Enum(Color: u8) @",
+        "    Variant(Red = value) @",
+        "    Variant(Rgb(u8, u8, u8)) @",
+        "  Error(E) @",
+        "  TypeAlias(Alias = (i32, ?*mut dyn Eq)) @",
+        "  Const(K: i32) @",
+    ]
+    expect_dump_has(src, true, 0, expected[0..expected.len])
+}
+
+fn test_precedence_and_expressions() {
+    let src = "fn f(a: i32, b: i32) -> i32 {\n    let x = a + b * 2 +% 3\n    let y = (x as i64) orelse 0\n    let z = try g[*i32, 4](&mut x).* catch |e| { return 0 }\n    return x\n}\n"
+    let expected: [11]str = [
+        // `a + b * 2 +% 3` groups as `(a + (b * 2)) +% 3`
+        "        Binary(+%) @",
+        "          Binary(+) @",
+        "            Binary(*) @",
+        "        OrElse @",
+        "          Group @",
+        "            Cast(as i64) @",
+        "        Catch(|e|) @",
+        "          Unary(try) @",
+        "            Deref(.*) @",
+        "              Call @",
+        "                GenericInst[*i32, expr(4)] @",
+    ]
+    expect_dump_has(src, true, 0, expected[0..expected.len])
+}
+
+fn test_statements_control_flow_and_desugaring() {
+    let src = "fn f(xs: []i32, opt: ?i32) {\n    let (a, b) = (1, 2)\n    outer: for i, x in xs {\n        if let v = opt {\n            continue outer\n        } else {\n            break outer\n        }\n    }\n    match opt {\n        0 => return\n        _ => { assert(true, \"ok\") }\n    }\n    comptime if sizeof(i32) == 4 {\n        comptime assert(alignof(i32) == 4, \"four\")\n    }\n    let cb = fn(v: i32) -> i32 { return v + 1 }\n}\n"
+    let expected: [16]str = [
+        // tuple destructuring, loops, match, comptime, lifted fn literal
+        "      Let(__oc_tuple_0, tuple 2) @",
+        "      Let(a) @",
+        "        Field(.0) @",
+        "      Let(b) @",
+        "        Field(.1) @",
+        "      outer: For(i, x) @",
+        "          IfLet(v) @",
+        "              Continue(outer) @",
+        "              Break(outer) @",
+        "      Match @",
+        "        Arm(0) stmt @",
+        "        Arm(_) block @",
+        "      ComptimeIf @",
+        "          ComptimeAssert(\"four\") @",
+        "  Fn(__oc_fnlit_0(v: i32) -> i32) @",
+        "        Ident(__oc_fnlit_0) @",
+    ]
+    expect_dump_has(src, true, 0, expected[0..expected.len])
+}
+
+fn test_parse_errors_and_recovery() {
+    var d = diag.DiagEngine.new()
+    defer d.deinit()
+    var toks = vec.Vec[token.Token].new()
+    defer toks.deinit()
+    let src = "fn bad(x: i32 {\n    return x +\n}\nfn good() -> i32 { return 1 }\n"
+    t.expect_true(lexer.tokenize(src, source.FileId { v: 0 }, &mut d, &mut toks))
+    var m = ast.Module.new(source.FileId { v: 0 })
+    defer m.deinit()
+    let ok = parser.parse(src, source.FileId { v: 0 }, toks.as_slice(), &mut d, &mut m)
+    var dump = vec.ByteBuf.new()
+    defer dump.deinit()
+    ast_dump.dump_module(&m, src, "err.oct", &mut dump)
+    // Recovery still parses `fn good`
+    t.expect_true(contains(dump.as_str(), "  Fn(good() -> i32) @"))
+    t.expect_false(ok)
+    t.expect_true(d.error_count > 0)
+}
+
+fn test_nesting_limit() {
+    var src = vec.ByteBuf.new()
+    defer src.deinit()
+    t.expect_true(src.push_str("fn f() -> i32 { return "))
+    for _ in 0..520 {
+        t.expect_true(src.push('('))
+    }
+    t.expect_true(src.push('1'))
+    for _ in 0..520 {
+        t.expect_true(src.push(')'))
+    }
+    t.expect_true(src.push_str(" }\n"))
+
+    var d = diag.DiagEngine.new()
+    defer d.deinit()
+    var toks = vec.Vec[token.Token].new()
+    defer toks.deinit()
+    t.expect_true(lexer.tokenize(src.as_str(), source.FileId { v: 0 }, &mut d, &mut toks))
+    var m = ast.Module.new(source.FileId { v: 0 })
+    defer m.deinit()
+    let ok = parser.parse(src.as_str(), source.FileId { v: 0 }, toks.as_slice(), &mut d, &mut m)
+    t.expect_false(ok)
+    let first = d.get(0) orelse { t.fail("expected nesting error") }
+    t.expect_true(contains(d.message(first.*), "nesting"))
+}

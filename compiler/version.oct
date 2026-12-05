@@ -1,0 +1,4 @@
+// The compiler's version, printed by `oc --version`. It must equal the project version in
+// CMakeLists.txt; configuring the build checks this.
+
+pub const VERSION: str = "0.1.0"

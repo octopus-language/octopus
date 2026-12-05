@@ -212,10 +212,49 @@ if(BUILD_TESTING)
                 WORKING_DIRECTORY "${OC_SELF_WORK}")
         endif()
     endforeach()
+
+    # Build oc-self, then check it answers command lines exactly as `oc` does
+    find_package(Python3 COMPONENTS Interpreter)
+    add_test(NAME selfhost.build
+        COMMAND ${CMAKE_COMMAND} --build "${CMAKE_CURRENT_BINARY_DIR}" --target oc_self)
+    set_tests_properties(selfhost.build PROPERTIES FIXTURES_SETUP oc_self_built)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME selfhost.cli
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/selfhost/compare.py"
+                --ref "$<TARGET_FILE:oc>" --new "${CMAKE_CURRENT_BINARY_DIR}/oc-self${CMAKE_EXECUTABLE_SUFFIX}"
+                --mode cli "${CMAKE_CURRENT_SOURCE_DIR}/tests/selfhost/cli_cases.txt")
+        set_tests_properties(selfhost.cli PROPERTIES FIXTURES_REQUIRED oc_self_built)
+        # Frontend dumps of the repository's own sources (the full corpus is tests/selfhost/)
+        add_test(NAME selfhost.tokens
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/selfhost/compare.py"
+                --ref "$<TARGET_FILE:oc>" --new "${CMAKE_CURRENT_BINARY_DIR}/oc-self${CMAKE_EXECUTABLE_SUFFIX}"
+                --mode tokens "${CMAKE_CURRENT_SOURCE_DIR}/std" "${CMAKE_CURRENT_SOURCE_DIR}/examples"
+                "${CMAKE_CURRENT_SOURCE_DIR}/bench" "${CMAKE_CURRENT_SOURCE_DIR}/compiler")
+        set_tests_properties(selfhost.tokens PROPERTIES FIXTURES_REQUIRED oc_self_built)
+        add_test(NAME selfhost.ast
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/selfhost/compare.py"
+                --ref "$<TARGET_FILE:oc>" --new "${CMAKE_CURRENT_BINARY_DIR}/oc-self${CMAKE_EXECUTABLE_SUFFIX}"
+                --mode ast "${CMAKE_CURRENT_SOURCE_DIR}/std" "${CMAKE_CURRENT_SOURCE_DIR}/examples"
+                "${CMAKE_CURRENT_SOURCE_DIR}/bench" "${CMAKE_CURRENT_SOURCE_DIR}/compiler")
+        set_tests_properties(selfhost.ast PROPERTIES FIXTURES_REQUIRED oc_self_built)
+        add_test(NAME selfhost.modules
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/selfhost/compare.py"
+                --ref "$<TARGET_FILE:oc>" --new "${CMAKE_CURRENT_BINARY_DIR}/oc-self${CMAKE_EXECUTABLE_SUFFIX}"
+                --mode modules "${CMAKE_CURRENT_SOURCE_DIR}/std" "${CMAKE_CURRENT_SOURCE_DIR}/examples"
+                "${CMAKE_CURRENT_SOURCE_DIR}/bench" "${CMAKE_CURRENT_SOURCE_DIR}/compiler")
+        set_tests_properties(selfhost.modules PROPERTIES FIXTURES_REQUIRED oc_self_built)
+    endif()
 endif()
 
 # `oc-self`: the compiler written in Octopus, built by the `oc` above (not part of `all`;
-# build it with `cmake --build <dir> --target oc_self`)
+# build it with `cmake --build <dir> --target oc_self`). Its version must match the project's.
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/compiler/version.oct" OC_SELF_VERSION_LINE
+    REGEX "^pub const VERSION: str = \"[^\"]*\"$")
+string(REGEX REPLACE "^.*\"([^\"]*)\"$" "\\1" OC_SELF_VERSION "${OC_SELF_VERSION_LINE}")
+if(NOT OC_SELF_VERSION STREQUAL PROJECT_VERSION)
+    message(FATAL_ERROR "compiler/version.oct says '${OC_SELF_VERSION}' but the project version is "
+        "'${PROJECT_VERSION}': update compiler/version.oct")
+endif()
 file(GLOB_RECURSE OC_SELF_SOURCES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/compiler/*.oct" "${CMAKE_CURRENT_SOURCE_DIR}/std/*.oct")
 set(OC_SELF_EXE "${CMAKE_CURRENT_BINARY_DIR}/oc-self${CMAKE_EXECUTABLE_SUFFIX}")

@@ -1,0 +1,73 @@
+// Typed ids and the stores they index. Trees and tables keep their values in a `Store` and
+// refer to each other by small typed ids rather than pointers, so an `ExprId` can't be used
+// where a `TypeId` is expected and nothing dangles when a store grows.
+//
+// An id type is a struct holding the index, implementing `Id`:
+//
+//     @derive(Eq, Hash)
+//     pub struct ExprId { pub v: u32 }
+//
+//     impl ids.Id for ExprId {
+//         fn from_index(i: u32) -> ExprId { return ExprId { v: i } }
+//         fn index(self) -> u32 { return self.v }
+//     }
+
+import std.vec
+
+pub interface Id {
+    fn from_index(i: u32) -> Self
+    fn index(self) -> u32
+}
+
+// Values of type `T`, addressed by ids of type `I` in the order they were added. A store only
+// grows: an id stays valid for the store's lifetime.
+pub struct Store[I: Id, T] {
+    items: vec.Vec[T],
+
+    pub fn new() -> Store[I, T] {
+        return Store[I, T] { items: vec.Vec[T].new() }
+    }
+
+    // Adds `value` and returns its id. Running out of memory, or out of ids, is fatal.
+    pub fn add(mut self, value: T) -> I {
+        let n = self.items.len()
+        if n >= 0xFFFF_FFFF {
+            @panic("too many items in one store")
+        }
+        if not self.items.push(value) {
+            @panic("out of memory")
+        }
+        return I.from_index(n as u32)
+    }
+
+    // The value `id` names; an id from another store is a bug, and panics if out of range
+    pub fn get(self, id: I) -> *T {
+        return self.items.get(id.index() as usize) orelse { @panic("invalid id") }
+    }
+
+    pub fn get_mut(mut self, id: I) -> *mut T {
+        return self.items.get_mut(id.index() as usize) orelse { @panic("invalid id") }
+    }
+
+    // The id the next `add` will return
+    pub fn next_id(self) -> I {
+        return I.from_index(self.items.len() as u32)
+    }
+
+    pub fn len(self) -> usize {
+        return self.items.len()
+    }
+
+    pub fn is_empty(self) -> bool {
+        return self.items.len() == 0
+    }
+
+    // Every value, in id order: `as_slice()[i]` has id `from_index(i)`
+    pub fn as_slice(self) -> []T {
+        return self.items.as_slice()
+    }
+
+    pub fn deinit(take self) {
+        self.items.deinit()
+    }
+}

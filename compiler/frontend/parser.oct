@@ -1,0 +1,2838 @@
+// The parser: tokens to a `Module`. A Pratt parser for expressions and recursive descent for
+// everything else, with the C parser's error recovery, so a broken file still yields a tree
+// and the same diagnostics. Lists are collected on per-kind scratch stacks and copied into the
+// module's pools when complete, so nested lists never interleave.
+
+import std.vec
+import compiler.common.diag
+import compiler.common.source
+import compiler.common.text
+import compiler.frontend.ast
+import compiler.frontend.token
+
+const MAX_DEPTH: u32 = 512
+const MAX_LABELS: usize = 64
+const MAX_PENDING: usize = 32
+
+// Binding powers of the infix operators
+const BP_ORELSE_CATCH: u8 = 10
+const BP_CMP: u8 = 40
+const BP_RANGE: u8 = 50
+const BP_UNARY: u8 = 130
+
+const F_STMT_SYNC: u8 = 1 // a statement can start here (error recovery stops)
+const F_ITEM_SYNC: u8 = 2 // an item can start here
+const F_ASSIGN: u8 = 4 // an assignment operator
+
+// Binding power of each token as an infix operator (0: not one), indexed by token kind
+const INFIX_BP: [102]u8 = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 120, 0, 10, 10, 0, 0, 0, 0, 30, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 50,
+    50, 0, 0, 0, 0, 0, 100, 0, 100, 100, 0, 100, 110, 0, 110, 110, 0, 110, 0, 80, 30, 0, 60, 20, 0,
+    70, 0, 0, 0, 40, 0, 40, 40, 40, 90, 0, 40, 40, 90, 0,
+]
+
+// F_* flags of each token kind
+const TOKEN_FLAGS: [102]u8 = [
+    1, 0, 0, 2, 0, 0, 0, 0, 0, 3, 1, 3, 3, 3, 3, 3, 3, 3, 3, 3, 1, 0, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1,
+    1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 2, 0, 4, 0, 0, 4, 0, 0, 4, 0, 0, 4, 0, 4, 0, 0, 4, 0, 0, 4, 0, 4, 0, 0, 0, 4, 0, 0, 0,
+    0, 4, 0, 0, 0, 4,
+]
+
+fn binary_op(k: token.TokenKind) -> ast.BinaryOp {
+    return match k {
+        token.TokenKind.Plus => ast.BinaryOp.Add
+        token.TokenKind.Minus => ast.BinaryOp.Sub
+        token.TokenKind.Star => ast.BinaryOp.Mul
+        token.TokenKind.Slash => ast.BinaryOp.Div
+        token.TokenKind.Percent => ast.BinaryOp.Mod
+        token.TokenKind.PlusPercent => ast.BinaryOp.WrapAdd
+        token.TokenKind.MinusPercent => ast.BinaryOp.WrapSub
+        token.TokenKind.StarPercent => ast.BinaryOp.WrapMul
+        token.TokenKind.LtLt => ast.BinaryOp.Shl
+        token.TokenKind.GtGt => ast.BinaryOp.Shr
+        token.TokenKind.Amp => ast.BinaryOp.BitAnd
+        token.TokenKind.Caret => ast.BinaryOp.BitXor
+        token.TokenKind.Pipe => ast.BinaryOp.BitOr
+        token.TokenKind.EqEq => ast.BinaryOp.Eq
+        token.TokenKind.BangEq => ast.BinaryOp.Neq
+        token.TokenKind.Lt => ast.BinaryOp.Lt
+        token.TokenKind.LtEq => ast.BinaryOp.Le
+        token.TokenKind.Gt => ast.BinaryOp.Gt
+        token.TokenKind.GtEq => ast.BinaryOp.Ge
+        token.TokenKind.KwAnd => ast.BinaryOp.LogAnd
+        token.TokenKind.AmpAmp => ast.BinaryOp.LogAnd
+        _ => ast.BinaryOp.LogOr
+    }
+}
+
+fn assign_op(k: token.TokenKind) -> ast.AssignOp {
+    return match k {
+        token.TokenKind.PlusEq => ast.AssignOp.Add
+        token.TokenKind.MinusEq => ast.AssignOp.Sub
+        token.TokenKind.StarEq => ast.AssignOp.Mul
+        token.TokenKind.SlashEq => ast.AssignOp.Div
+        token.TokenKind.PercentEq => ast.AssignOp.Mod
+        token.TokenKind.AmpEq => ast.AssignOp.BitAnd
+        token.TokenKind.PipeEq => ast.AssignOp.BitOr
+        token.TokenKind.CaretEq => ast.AssignOp.BitXor
+        token.TokenKind.LtLtEq => ast.AssignOp.Shl
+        token.TokenKind.GtGtEq => ast.AssignOp.Shr
+        _ => ast.AssignOp.Assign
+    }
+}
+
+fn is_primitive_value_type_name(s: str) -> bool {
+    return s == "i8" or s == "i16" or s == "i32" or s == "i64" or s == "isize" or s == "u8" or
+        s == "u16" or s == "u32" or s == "u64" or s == "usize" or s == "bool"
+}
+
+fn is_primitive_type_name(s: str) -> bool {
+    return is_primitive_value_type_name(s) or s == "f32" or s == "f64" or s == "str" or
+        s == "void" or s == "noreturn" or s == "anyerror"
+}
+
+// Builtins whose first argument is a type
+fn builtin_takes_type(s: str) -> bool {
+    return s == "type_name" or s == "field_count" or s == "has_field" or s == "field_offset" or
+        s == "field_size" or s == "has_method" or s == "is_int" or s == "is_float" or
+        s == "is_struct" or s == "is_enum" or s == "is_ptr" or s == "is_slice" or
+        s == "needs_deinit" or s == "bit_cast"
+}
+
+fn ident_of(t: token.Token) -> ast.Ident {
+    return ast.Ident { name: ast.source_name(t.span), span: t.span }
+}
+
+fn empty_ident(sp: source.Span) -> ast.Ident {
+    return ast.Ident { name: ast.empty_name(), span: sp }
+}
+
+fn no_span() -> source.Span {
+    return source.Span { start: 0, end: 0 }
+}
+
+fn spush[T](v: *mut vec.Vec[T], x: T) {
+    if not v.push(x) {
+        @panic("out of memory")
+    }
+}
+
+// Moves the scratch entries from `mark` up into `pool` as one list
+fn commit[T](v: *mut vec.Vec[T], mark: usize, pool: *mut ast.Pool[T]) -> ast.List {
+    let l = pool.add_all(v.as_slice()[mark..v.len()])
+    v.truncate(mark)
+    return l
+}
+
+// What a `let` / `var` / `const` statement declares
+enum BindKind {
+    Let,
+    Var,
+    Const,
+}
+
+struct Parser {
+    toks: []token.Token,
+    src: str,
+    file: source.FileId,
+    pos: usize,
+    depth: u32,
+    had_error: bool,
+    // Labels of the loops enclosing the current position, innermost last: `break name` names
+    // a label when `name` is one of these, and is a value otherwise
+    labels: [64]source.Span,
+    label_count: usize,
+    // Statements a tuple destructuring adds after itself (see parse_tuple_binding)
+    pending: vec.Vec[ast.StmtId],
+    tuple_tmp_count: u32,
+    // Function literals, lifted to hidden module-level functions (see parse_fn_literal)
+    lifted: vec.Vec[ast.ItemId],
+    fn_lit_count: u32,
+    synth_fn_name: ?ast.Name, // set: parse_fn_item takes this name instead of reading one
+    m: *mut ast.Module,
+    diags: diag.DiagEngine,
+    // Scratch stacks for lists being built
+    s_exprs: vec.Vec[ast.ExprId],
+    s_stmts: vec.Vec[ast.StmtId],
+    s_types: vec.Vec[ast.TypeId],
+    s_items: vec.Vec[ast.ItemId],
+    s_idents: vec.Vec[ast.Ident],
+    s_names: vec.Vec[ast.Name],
+    s_gargs: vec.Vec[ast.GenericArg],
+    s_gparams: vec.Vec[ast.GenericParam],
+    s_inits: vec.Vec[ast.FieldInit],
+    s_arms: vec.Vec[ast.MatchArm],
+    s_params: vec.Vec[ast.Param],
+    s_fields: vec.Vec[ast.StructField],
+    s_variants: vec.Vec[ast.EnumVariant],
+    s_attrs: vec.Vec[ast.Attr],
+
+    // --- Token cursor ---
+
+    fn peek(self) -> token.Token {
+        return self.toks[self.pos]
+    }
+
+    fn kind(self) -> token.TokenKind {
+        return self.toks[self.pos].kind
+    }
+
+    fn peek_at(self, off: usize) -> token.Token {
+        if off >= self.toks.len - self.pos {
+            return self.toks[self.toks.len - 1]
+        }
+        return self.toks[self.pos + off]
+    }
+
+    fn kind_at(self, off: usize) -> token.TokenKind {
+        return self.peek_at(off).kind
+    }
+
+    fn prev_tok(self) -> token.Token {
+        return if self.pos > 0 { self.toks[self.pos - 1] } else { self.toks[0] }
+    }
+
+    fn is_eof(self) -> bool {
+        return self.kind() == token.TokenKind.Eof
+    }
+
+    fn advance(mut self) -> token.Token {
+        let t = self.toks[self.pos]
+        if self.pos + 1 < self.toks.len {
+            self.pos += 1
+        }
+        return t
+    }
+
+    fn eat(mut self, k: token.TokenKind) -> bool {
+        if self.kind() == k {
+            let _ = self.advance()
+            return true
+        }
+        return false
+    }
+
+    fn skip_newlines(mut self) {
+        while self.kind() == token.TokenKind.Newline {
+            let _ = self.advance()
+        }
+    }
+
+    fn skip_terminators(mut self) {
+        while self.kind() == token.TokenKind.Newline or self.kind() == token.TokenKind.Semi {
+            let _ = self.advance()
+        }
+    }
+
+    fn tok_text(self, t: token.Token) -> str {
+        return self.src[t.span.start as usize..t.span.end as usize]
+    }
+
+    fn name_text(self, n: ast.Name) -> str {
+        return self.m.text(n, self.src)
+    }
+
+    // --- Diagnostics ---
+
+    fn report(mut self, sp: source.Span, msg: str) {
+        self.diags.report(diag.Severity.Error, self.file, sp, msg)
+    }
+
+    fn error_at(mut self, sp: source.Span, msg: str) {
+        self.had_error = true
+        self.report(sp, msg)
+    }
+
+    fn error_expected(mut self, expected: str) {
+        let got = self.peek()
+        self.had_error = true
+        var msg = vec.ByteBuf.new()
+        var ok = msg.push_str("expected ") and msg.push_str(expected)
+        if got.kind == token.TokenKind.Eof {
+            ok = ok and msg.push_str(", found end of file")
+        } else if got.kind == token.TokenKind.Newline {
+            ok = ok and msg.push_str(", found newline")
+        } else {
+            ok = ok and msg.push_str(", found '") and
+                text.push_until_nul(&mut msg, self.tok_text(got)) and msg.push_str("'")
+        }
+        if not ok {
+            @panic("out of memory")
+        }
+        self.diags.report(diag.Severity.Error, self.file, got.span, msg.as_str())
+        msg.deinit()
+    }
+
+    fn expect(mut self, k: token.TokenKind, desc: str) -> bool {
+        if self.eat(k) {
+            return true
+        }
+        self.error_expected(desc)
+        return false
+    }
+
+    // The identifier at the cursor; on error, one with an empty name (an identifier token never
+    // has one) at the span of the token found instead
+    fn expect_ident(mut self) -> ast.Ident {
+        let t = self.peek()
+        if t.kind != token.TokenKind.Ident {
+            self.error_expected("identifier")
+            return empty_ident(t.span)
+        }
+        let _ = self.advance()
+        return ident_of(t)
+    }
+
+    // A statement ends at ';', a newline, or before '}' / the end of the file
+    fn expect_term(mut self) {
+        let k = self.kind()
+        if k == token.TokenKind.Semi or k == token.TokenKind.Newline {
+            let _ = self.advance()
+            return
+        }
+        if k == token.TokenKind.RBrace or k == token.TokenKind.Eof {
+            return
+        }
+        self.error_expected("newline or ';'")
+    }
+
+    fn enter_depth(mut self) -> bool {
+        if self.depth >= MAX_DEPTH {
+            self.error_at(self.peek().span, "maximum nesting depth exceeded")
+            return false
+        }
+        self.depth += 1
+        return true
+    }
+
+    fn leave_depth(mut self) {
+        self.depth -= 1
+    }
+
+    // --- Error recovery ---
+
+    fn synchronize_stmt(mut self) {
+        if self.is_eof() {
+            return
+        }
+        if self.kind() != token.TokenKind.RBrace {
+            let _ = self.advance()
+        }
+        while not self.is_eof() {
+            let prev = self.prev_tok().kind
+            if prev == token.TokenKind.Semi or prev == token.TokenKind.Newline {
+                return
+            }
+            if (TOKEN_FLAGS[self.kind() as usize] & F_STMT_SYNC) != 0 {
+                return
+            }
+            let _ = self.advance()
+        }
+    }
+
+    fn synchronize_item(mut self) {
+        if self.is_eof() {
+            return
+        }
+        let _ = self.advance()
+        while not self.is_eof() {
+            if (TOKEN_FLAGS[self.kind() as usize] & F_ITEM_SYNC) != 0 {
+                return
+            }
+            let _ = self.advance()
+        }
+    }
+
+    // --- Nodes ---
+
+    fn add_expr(mut self, kind: ast.ExprKind, sp: source.Span) -> ast.ExprId {
+        return self.m.exprs.add(ast.Expr { kind: kind, span: sp })
+    }
+
+    fn add_type(mut self, kind: ast.TypeKind, sp: source.Span) -> ast.TypeId {
+        return self.m.types.add(ast.TypeNode { kind: kind, span: sp })
+    }
+
+    fn add_stmt(mut self, kind: ast.StmtKind, sp: source.Span) -> ast.StmtId {
+        return self.m.stmts.add(ast.Stmt { kind: kind, span: sp, label: empty_ident(no_span()) })
+    }
+
+    fn add_labeled(mut self, kind: ast.StmtKind, sp: source.Span, label: ast.Ident) -> ast.StmtId {
+        return self.m.stmts.add(ast.Stmt { kind: kind, span: sp, label: label })
+    }
+
+    fn add_item(mut self, kind: ast.ItemKind, is_pub: bool, sp: source.Span) -> ast.ItemId {
+        return self.m.item_store.add(
+            ast.Item {
+                kind: kind,
+                is_pub: is_pub,
+                span: sp,
+                docs: ast.empty_list(),
+                attrs: ast.empty_list(),
+            },
+        )
+    }
+
+    fn espan(self, e: ?ast.ExprId, dflt: source.Span) -> source.Span {
+        if let x = e {
+            return self.m.expr(x).span
+        }
+        return dflt
+    }
+
+    fn tspan(self, t: ?ast.TypeId, dflt: source.Span) -> source.Span {
+        if let x = t {
+            return self.m.type_node(x).span
+        }
+        return dflt
+    }
+
+    fn sspan(self, s: ?ast.StmtId, dflt: source.Span) -> source.Span {
+        if let x = s {
+            return self.m.stmt(x).span
+        }
+        return dflt
+    }
+
+    // --- Generics ---
+
+    // Whether the next generic argument must be parsed as a type (rather than an expression
+    // that sema can read as a type or a constant); looks ahead without consuming tokens
+    fn looks_like_type_arg(self, in_type_pos: bool) -> bool {
+        let t = self.peek()
+        let k = t.kind
+        if k == token.TokenKind.Star or k == token.TokenKind.Question or k == token.TokenKind.KwFn {
+            return true
+        }
+        if k == token.TokenKind.KwExtern and self.kind_at(1) == token.TokenKind.StringLit and
+                self.kind_at(2) == token.TokenKind.KwFn {
+            return true // extern "C" fn(...)
+        }
+        if k == token.TokenKind.LParen {
+            if self.kind_at(1) == token.TokenKind.RParen {
+                return true // `()`: the unit tuple type
+            }
+            // A tuple type `(A, B)` / `(A,)`: a comma at the top level of balanced parens
+            var depth: usize = 1
+            var off: usize = 1
+            while depth > 0 {
+                let tk = self.kind_at(off)
+                if tk == token.TokenKind.Eof {
+                    return false
+                }
+                if tk == token.TokenKind.LParen or tk == token.TokenKind.LBracket {
+                    depth += 1
+                } else if tk == token.TokenKind.RParen or tk == token.TokenKind.RBracket {
+                    depth -= 1
+                } else if tk == token.TokenKind.Comma and depth == 1 {
+                    return true
+                }
+                off += 1
+            }
+            return false
+        }
+        if k == token.TokenKind.LBracket {
+            let k1 = self.kind_at(1)
+            if k1 == token.TokenKind.RBracket or k1 == token.TokenKind.Star {
+                return true // []T, []mut T, [*]T, [*]mut T
+            }
+            // Past the balanced `[ ... ]`: `[N]T` (an array type) or `[a, b]` (an array literal)
+            var depth: usize = 1
+            var off: usize = 1
+            while depth > 0 {
+                let tk = self.kind_at(off)
+                if tk == token.TokenKind.Eof {
+                    return false
+                }
+                if tk == token.TokenKind.LBracket {
+                    depth += 1
+                } else if tk == token.TokenKind.RBracket {
+                    depth -= 1
+                }
+                off += 1
+            }
+            let after = self.kind_at(off)
+            return after != token.TokenKind.Comma and after != token.TokenKind.RBracket and
+                after != token.TokenKind.RParen and after != token.TokenKind.Eof
+        }
+        if k == token.TokenKind.Bang {
+            let next = self.peek_at(1)
+            if next.kind == token.TokenKind.KwTrue or next.kind == token.TokenKind.KwFalse {
+                return false
+            }
+            if in_type_pos or next.kind == token.TokenKind.Star or
+                    next.kind == token.TokenKind.Question or
+                    next.kind == token.TokenKind.LBracket or next.kind == token.TokenKind.KwFn {
+                return true
+            }
+            return next.kind == token.TokenKind.Ident and
+                is_primitive_type_name(self.tok_text(next))
+        }
+        if k == token.TokenKind.Ident {
+            // An error union type `T ! E`: IDENT ('.' IDENT)* ('[' ... ']')? '!'
+            var off: usize = 1
+            while self.kind_at(off) == token.TokenKind.Dot and
+                    self.kind_at(off + 1) == token.TokenKind.Ident {
+                off += 2
+            }
+            if self.kind_at(off) == token.TokenKind.LBracket {
+                var depth: usize = 1
+                off += 1
+                while depth > 0 {
+                    let tk = self.kind_at(off)
+                    if tk == token.TokenKind.Eof {
+                        return false
+                    }
+                    if tk == token.TokenKind.LBracket {
+                        depth += 1
+                    } else if tk == token.TokenKind.RBracket {
+                        depth -= 1
+                    }
+                    off += 1
+                }
+            }
+            if self.kind_at(off) == token.TokenKind.Bang {
+                return true
+            }
+        }
+        return false
+    }
+
+    fn parse_generic_arg(mut self, in_type_pos: bool) -> ast.GenericArg {
+        let start_sp = self.peek().span
+        if self.looks_like_type_arg(in_type_pos) {
+            let tn = self.parse_type()
+            return ast.GenericArg {
+                is_type: true,
+                type_node: tn,
+                expr_node: null,
+                span: self.tspan(tn, start_sp),
+            }
+        }
+        let ex = self.parse_expr_bp(1, true)
+        return ast.GenericArg {
+            is_type: false,
+            type_node: null,
+            expr_node: ex,
+            span: self.espan(ex, start_sp),
+        }
+    }
+
+    // After `[`: the arguments up to `]`
+    fn parse_generic_arg_list(mut self, in_type_pos: bool) -> ast.List {
+        let mark = self.s_gargs.len()
+        self.skip_newlines()
+        if self.kind() == token.TokenKind.RBracket {
+            self.error_at(self.peek().span, "generic argument list cannot be empty")
+            let _ = self.advance()
+            return ast.empty_list()
+        }
+        while not self.is_eof() and self.kind() != token.TokenKind.RBracket {
+            let before = self.pos
+            let ga = self.parse_generic_arg(in_type_pos)
+            spush(&mut self.s_gargs, ga)
+            self.skip_newlines()
+            if not self.eat(token.TokenKind.Comma) {
+                break
+            }
+            self.skip_newlines()
+            if self.pos == before {
+                break
+            }
+        }
+        let _ = self.expect(token.TokenKind.RBracket, "']'")
+        return commit(&mut self.s_gargs, mark, &mut self.m.generic_args)
+    }
+
+    fn parse_generic_params(mut self) -> ast.List {
+        if not self.eat(token.TokenKind.LBracket) {
+            return ast.empty_list()
+        }
+        let mark = self.s_gparams.len()
+        self.skip_newlines()
+        if self.kind() == token.TokenKind.RBracket {
+            self.error_at(self.peek().span, "generic parameter list cannot be empty")
+            let _ = self.advance()
+            return ast.empty_list()
+        }
+        while not self.is_eof() and self.kind() != token.TokenKind.RBracket {
+            let first = self.peek()
+            var gp = ast.GenericParam {
+                kind: ast.GenericParamKind.Type,
+                name: empty_ident(no_span()),
+                value_type: null,
+                bounds: ast.empty_list(),
+                span: first.span,
+            }
+            if self.eat(token.TokenKind.KwConst) {
+                gp.kind = ast.GenericParamKind.Const
+                gp.name = self.expect_ident()
+                if gp.name.name.is_empty() {
+                    break
+                }
+                let _ = self.expect(token.TokenKind.Colon, "':'")
+                gp.value_type = self.parse_type()
+                gp.span = source.merge(first.span, self.tspan(gp.value_type, gp.name.span))
+            } else {
+                gp.name = self.expect_ident()
+                if gp.name.name.is_empty() {
+                    break
+                }
+                var end_sp = gp.name.span
+                if self.eat(token.TokenKind.Colon) {
+                    let nt = self.peek()
+                    if nt.kind == token.TokenKind.Ident and
+                            is_primitive_value_type_name(self.tok_text(nt)) and
+                            self.kind_at(1) != token.TokenKind.Dot and
+                            self.kind_at(1) != token.TokenKind.LBracket {
+                        gp.kind = ast.GenericParamKind.Const
+                        gp.value_type = self.parse_type()
+                        end_sp = self.tspan(gp.value_type, end_sp)
+                    } else {
+                        // Interface bounds: `T: Ord`, `T: Hash + Eq`, `T: Iterator[i64]`
+                        let bmark = self.s_types.len()
+                        loop {
+                            let bt = self.parse_primary_type() orelse { break }
+                            spush(&mut self.s_types, bt)
+                            end_sp = self.m.type_node(bt).span
+                            if not self.eat(token.TokenKind.Plus) {
+                                break
+                            }
+                        }
+                        gp.bounds = commit(&mut self.s_types, bmark, &mut self.m.type_lists)
+                    }
+                }
+                gp.span = source.merge(first.span, end_sp)
+            }
+            spush(&mut self.s_gparams, gp)
+            self.skip_newlines()
+            if not self.eat(token.TokenKind.Comma) {
+                break
+            }
+            self.skip_newlines()
+        }
+        let _ = self.expect(token.TokenKind.RBracket, "']'")
+        return commit(&mut self.s_gparams, mark, &mut self.m.generic_params)
+    }
+
+    // --- Types ---
+
+    fn parse_primary_type(mut self) -> ?ast.TypeId {
+        if not self.enter_depth() {
+            return null
+        }
+        let res = self.primary_type_inner()
+        self.leave_depth()
+        return res
+    }
+
+    // Each construct is parsed by its own small function: the code generator gives every
+    // temporary of a function its own stack slot, and these functions recurse through each
+    // other once per nesting level, so their frames bound how deep the input can nest.
+    fn primary_type_inner(mut self) -> ?ast.TypeId {
+        let t = self.peek()
+        let k = t.kind
+        if k == token.TokenKind.Question or k == token.TokenKind.Bang or k == token.TokenKind.Star {
+            return self.type_prefixed(t)
+        }
+        if k == token.TokenKind.LParen {
+            return self.type_tuple(t)
+        }
+        if k == token.TokenKind.LBracket {
+            return self.type_bracketed(t)
+        }
+        if k == token.TokenKind.KwExtern and self.kind_at(1) == token.TokenKind.StringLit and
+                self.kind_at(2) == token.TokenKind.KwFn {
+            return self.type_extern_fn()
+        }
+        if k == token.TokenKind.KwFn {
+            return self.type_fn(t, false)
+        }
+        if k == token.TokenKind.Ident {
+            if self.tok_text(t) == "dyn" and self.kind_at(1) == token.TokenKind.Ident {
+                return self.type_dyn(t)
+            }
+            return self.type_path()
+        }
+        self.error_expected("type")
+        return null
+    }
+
+    // `?T`, `!T` (an error union with the error type inferred) and `*T` / `*mut T`
+    fn type_prefixed(mut self, t: token.Token) -> ?ast.TypeId {
+        let _ = self.advance()
+        let is_mut = t.kind == token.TokenKind.Star and self.eat(token.TokenKind.KwMut)
+        let inner = self.parse_type() orelse { return null }
+        let sp = source.merge(t.span, self.m.type_node(inner).span)
+        if t.kind == token.TokenKind.Question {
+            return self.add_type(ast.TypeKind.Optional(inner), sp)
+        }
+        if t.kind == token.TokenKind.Bang {
+            return self.add_type(ast.TypeKind.ErrorUnion(inner, null), sp)
+        }
+        return self.add_type(ast.TypeKind.Ptr(inner, is_mut), sp)
+    }
+
+    // `(A, B)` is a tuple type, `(A,)` a one-element tuple and `(A)` just `A`
+    fn type_tuple(mut self, t: token.Token) -> ?ast.TypeId {
+        let _ = self.advance()
+        let mark = self.s_types.len()
+        var trailing_comma = false
+        while not self.is_eof() and self.kind() != token.TokenKind.RParen {
+            let e = self.parse_type() orelse { break }
+            spush(&mut self.s_types, e)
+            trailing_comma = self.eat(token.TokenKind.Comma)
+            if not trailing_comma {
+                break
+            }
+        }
+        let _ = self.expect(token.TokenKind.RParen, "')'")
+        if self.s_types.len() - mark == 1 and not trailing_comma {
+            let only = self.s_types.as_slice()[mark]
+            self.s_types.truncate(mark)
+            return only
+        }
+        let elems = commit(&mut self.s_types, mark, &mut self.m.type_lists)
+        return self.add_type(ast.TypeKind.Tuple(elems), source.merge(t.span, self.prev_tok().span))
+    }
+
+    // `[]T`, `[*]T` (each with an optional `mut`) and `[N]T`
+    fn type_bracketed(mut self, t: token.Token) -> ?ast.TypeId {
+        let _ = self.advance()
+        var is_slice = false
+        var is_many = false
+        var len_expr: ?ast.ExprId = null
+        if self.eat(token.TokenKind.RBracket) {
+            is_slice = true
+        } else if self.eat(token.TokenKind.Star) {
+            let _ = self.expect(token.TokenKind.RBracket, "']'")
+            is_many = true
+        } else {
+            len_expr = self.parse_expr()
+            let _ = self.expect(token.TokenKind.RBracket, "']'")
+        }
+        let is_mut = (is_slice or is_many) and self.eat(token.TokenKind.KwMut)
+        let elem = self.parse_type() orelse { return null }
+        let sp = source.merge(t.span, self.m.type_node(elem).span)
+        if is_slice {
+            return self.add_type(ast.TypeKind.Slice(elem, is_mut), sp)
+        }
+        if is_many {
+            return self.add_type(ast.TypeKind.ManyPtr(elem, is_mut), sp)
+        }
+        return self.add_type(ast.TypeKind.Array(elem, len_expr), sp)
+    }
+
+    // `extern "C" fn(...)`: a pointer to a function with the C calling convention
+    fn type_extern_fn(mut self) -> ?ast.TypeId {
+        let _ = self.advance()
+        let abi_tok = self.advance()
+        if self.tok_text(abi_tok) != "\"C\"" {
+            self.error_at(
+                abi_tok.span,
+                "only the \"C\" ABI is supported for function pointer types",
+            )
+        }
+        return self.type_fn(self.peek(), true)
+    }
+
+    fn type_fn(mut self, t: token.Token, c_abi: bool) -> ?ast.TypeId {
+        let _ = self.advance()
+        let _ = self.expect(token.TokenKind.LParen, "'('")
+        let mark = self.s_types.len()
+        while not self.is_eof() and self.kind() != token.TokenKind.RParen {
+            let pt = self.parse_type() orelse { break }
+            spush(&mut self.s_types, pt)
+            if not self.eat(token.TokenKind.Comma) {
+                break
+            }
+        }
+        let _ = self.expect(token.TokenKind.RParen, "')'")
+        var ret: ?ast.TypeId = null
+        var end_span = self.prev_tok().span
+        if self.eat(token.TokenKind.Arrow) {
+            ret = self.parse_type()
+            end_span = self.tspan(ret, end_span)
+        }
+        let params = commit(&mut self.s_types, mark, &mut self.m.type_lists)
+        return self.add_type(ast.TypeKind.Fn(params, ret, c_abi), source.merge(t.span, end_span))
+    }
+
+    // `dyn Iface` (a contextual keyword): an interface object, used behind a pointer
+    fn type_dyn(mut self, t: token.Token) -> ?ast.TypeId {
+        let _ = self.advance()
+        let iface = self.parse_primary_type() orelse { return null }
+        return self.add_type(
+            ast.TypeKind.Dyn(iface),
+            source.merge(t.span, self.m.type_node(iface).span),
+        )
+    }
+
+    // `a.b.T` or `a.b.T[args]`
+    fn type_path(mut self) -> ?ast.TypeId {
+        let mark = self.s_idents.len()
+        let first = self.expect_ident()
+        spush(&mut self.s_idents, first)
+        var end_span = first.span
+        while self.eat(token.TokenKind.Dot) {
+            let seg = self.expect_ident()
+            if seg.name.is_empty() {
+                break
+            }
+            spush(&mut self.s_idents, seg)
+            end_span = seg.span
+        }
+        if self.eat(token.TokenKind.LBracket) {
+            let args = self.parse_generic_arg_list(true)
+            let segs = commit(&mut self.s_idents, mark, &mut self.m.idents)
+            return self.add_type(
+                ast.TypeKind.Instance(segs, args),
+                source.merge(first.span, self.prev_tok().span),
+            )
+        }
+        let segs = commit(&mut self.s_idents, mark, &mut self.m.idents)
+        return self.add_type(ast.TypeKind.Named(segs), source.merge(first.span, end_span))
+    }
+
+    fn parse_type(mut self) -> ?ast.TypeId {
+        let base = self.parse_primary_type() orelse { return null }
+        // Suffix error union: T ! ErrType
+        if self.eat(token.TokenKind.Bang) {
+            let err_ty = self.parse_primary_type() orelse { return base }
+            return self.add_type(
+                ast.TypeKind.ErrorUnion(base, err_ty),
+                source.merge(self.m.type_node(base).span, self.m.type_node(err_ty).span),
+            )
+        }
+        return base
+    }
+
+    // --- Expressions ---
+
+    fn parse_expr(mut self) -> ?ast.ExprId {
+        return self.parse_expr_bp(1, true)
+    }
+
+    fn parse_expr_no_struct(mut self) -> ?ast.ExprId {
+        return self.parse_expr_bp(1, false)
+    }
+
+    // Whether the current `{` starts a struct literal: `{}` or `{ ident: ... }`
+    fn looks_like_struct_lit_body(self) -> bool {
+        if self.kind() != token.TokenKind.LBrace {
+            return false
+        }
+        var i: usize = 1
+        while self.kind_at(i) == token.TokenKind.Newline {
+            i += 1
+        }
+        let first = self.kind_at(i)
+        if first == token.TokenKind.RBrace {
+            return true
+        }
+        return first == token.TokenKind.Ident and self.kind_at(i + 1) == token.TokenKind.Colon
+    }
+
+    // Pushes the names of an Ident or Field chain (`a.b.Vec2`) onto the ident scratch
+    fn collect_path_segments(mut self, e: ast.ExprId) -> bool {
+        let kind = self.m.expr(e).kind
+        return match kind {
+            ast.ExprKind.Ident(id) => {
+                spush(&mut self.s_idents, id)
+                true
+            }
+            ast.ExprKind.Field(target, field) => {
+                if not self.collect_path_segments(target) {
+                    false
+                } else {
+                    spush(&mut self.s_idents, field)
+                    true
+                }
+            }
+            _ => false
+        }
+    }
+
+    // `path { field: value, ... }`; returns `path` itself when it is not a type path
+    fn parse_struct_lit(mut self, path: ast.ExprId) -> ast.ExprId {
+        let mark = self.s_idents.len()
+        let pe = self.m.expr(path).kind
+        let path_span = self.m.expr(path).span
+        var type_path = ast.TypeId { v: 0 }
+        match pe {
+            ast.ExprKind.Index(target, index) => {
+                if not self.collect_path_segments(target) {
+                    self.s_idents.truncate(mark)
+                    return path
+                }
+                let segs = commit(&mut self.s_idents, mark, &mut self.m.idents)
+                let gmark = self.s_gargs.len()
+                spush(
+                    &mut self.s_gargs,
+                    ast.GenericArg {
+                        is_type: false,
+                        type_node: null,
+                        expr_node: index,
+                        span: self.espan(index, path_span),
+                    },
+                )
+                let args = commit(&mut self.s_gargs, gmark, &mut self.m.generic_args)
+                type_path = self.add_type(ast.TypeKind.Instance(segs, args), path_span)
+            }
+            ast.ExprKind.GenericInst(target, args) => {
+                if not self.collect_path_segments(target) {
+                    self.s_idents.truncate(mark)
+                    return path
+                }
+                let segs = commit(&mut self.s_idents, mark, &mut self.m.idents)
+                type_path = self.add_type(ast.TypeKind.Instance(segs, args), path_span)
+            }
+            _ => {
+                if not self.collect_path_segments(path) {
+                    self.s_idents.truncate(mark)
+                    return path
+                }
+                let segs = commit(&mut self.s_idents, mark, &mut self.m.idents)
+                type_path = self.add_type(ast.TypeKind.Named(segs), path_span)
+            }
+        }
+
+        let _ = self.expect(token.TokenKind.LBrace, "'{'")
+        self.skip_newlines()
+        let fmark = self.s_inits.len()
+        while not self.is_eof() and self.kind() != token.TokenKind.RBrace {
+            let fname = self.expect_ident()
+            if fname.name.is_empty() {
+                self.synchronize_stmt()
+                break
+            }
+            let _ = self.expect(token.TokenKind.Colon, "':'")
+            self.skip_newlines()
+            let fval = self.parse_expr()
+            spush(
+                &mut self.s_inits,
+                ast.FieldInit {
+                    name: fname,
+                    value: fval,
+                    span: source.merge(fname.span, self.espan(fval, fname.span)),
+                },
+            )
+            if self.eat(token.TokenKind.Comma) {
+                self.skip_newlines()
+            } else if self.kind() == token.TokenKind.Newline {
+                self.skip_newlines()
+            } else {
+                break
+            }
+        }
+        let _ = self.expect(token.TokenKind.RBrace, "'}'")
+        let fields = commit(&mut self.s_inits, fmark, &mut self.m.field_inits)
+        return self.add_expr(
+            ast.ExprKind.StructLit(type_path, fields),
+            source.merge(path_span, self.prev_tok().span),
+        )
+    }
+
+    // `fn(x: i32) -> i32 { return x * 2 }`: a function literal. It captures nothing, so it is
+    // lifted to a hidden module-level function and the expression names it. Its body sees the
+    // module's items, not the enclosing function's locals.
+    fn parse_fn_literal(mut self) -> ast.ExprId {
+        let t = self.peek()
+        let name = self.m.add_numbered_name("__oc_fnlit_", self.fn_lit_count as u64)
+        self.fn_lit_count += 1
+        self.synth_fn_name = name
+        // `break` / `continue` labels of enclosing loops do not reach into the literal
+        let saved_labels = self.label_count
+        self.label_count = 0
+        let item = self.parse_fn_item(false, false, ast.empty_name(), t.span, false, false)
+        self.label_count = saved_labels
+        self.synth_fn_name = null
+        let item_span = self.m.item(item).span
+        let generic = match self.m.item(item).kind {
+            ast.ItemKind.Fn(f) => f.generic_params.len > 0
+            _ => false
+        }
+        if generic {
+            self.error_at(item_span, "a function literal cannot have generic parameters")
+        }
+        spush(&mut self.lifted, item)
+        return self.add_expr(ast.ExprKind.Ident(ast.Ident { name: name, span: t.span }), item_span)
+    }
+
+    fn parse_prefix_expr(mut self, allow_struct_lit: bool) -> ?ast.ExprId {
+        let t = self.peek()
+        let k = t.kind
+        if k == token.TokenKind.Ident {
+            // A labeled `loop` used as a value: `let x = outer: loop { ... }`
+            if self.kind_at(1) == token.TokenKind.Colon and
+                    self.kind_at(2) == token.TokenKind.KwLoop {
+                return self.prefix_labeled_loop(t)
+            }
+            let _ = self.advance()
+            return self.add_expr(ast.ExprKind.Ident(ident_of(t)), t.span)
+        }
+        if k == token.TokenKind.IntLit or k == token.TokenKind.FloatLit or
+                k == token.TokenKind.CharLit or k == token.TokenKind.StringLit or
+                k == token.TokenKind.KwTrue or k == token.TokenKind.KwFalse or
+                k == token.TokenKind.KwNull or k == token.TokenKind.KwSelf or
+                k == token.TokenKind.KwUnreachable {
+            return self.prefix_literal(t)
+        }
+        if k == token.TokenKind.LParen {
+            return self.prefix_paren(t)
+        }
+        if k == token.TokenKind.Minus or k == token.TokenKind.Plus or k == token.TokenKind.Tilde or
+                k == token.TokenKind.Bang or k == token.TokenKind.KwNot or
+                k == token.TokenKind.Amp or k == token.TokenKind.KwTry {
+            return self.prefix_unary(t, allow_struct_lit)
+        }
+        if k == token.TokenKind.KwIf or k == token.TokenKind.KwMatch or
+                k == token.TokenKind.KwLoop or k == token.TokenKind.KwUnsafe or
+                k == token.TokenKind.LBrace {
+            // Control flow used as a value. A bare `{` block is not accepted where a `{` would
+            // start the body of an enclosing `if` / `while` / `for` / `match`.
+            if k == token.TokenKind.LBrace and not allow_struct_lit {
+                self.error_expected("expression")
+                return null
+            }
+            return self.prefix_control(t)
+        }
+        if k == token.TokenKind.LBracket {
+            return self.prefix_array(t)
+        }
+        if k == token.TokenKind.At {
+            return self.prefix_builtin(t)
+        }
+        if k == token.TokenKind.KwFn {
+            if self.kind_at(1) == token.TokenKind.LParen or
+                    self.kind_at(1) == token.TokenKind.LBracket {
+                return self.parse_fn_literal()
+            }
+            self.error_expected(
+                "an expression ('fn' starts a function literal: 'fn(x: i32) -> i32 { ... }')",
+            )
+            return null
+        }
+        if k == token.TokenKind.KwSizeOf or k == token.TokenKind.KwAlignOf {
+            return self.prefix_size_of(t)
+        }
+        if k == token.TokenKind.KwComptime {
+            return self.prefix_comptime(t, allow_struct_lit)
+        }
+        self.error_expected("expression")
+        return null
+    }
+
+    // A literal, `self` or `unreachable`: one token
+    fn prefix_literal(mut self, t: token.Token) -> ast.ExprId {
+        let _ = self.advance()
+        let kind = match t.kind {
+            token.TokenKind.IntLit => ast.ExprKind.IntLit
+            token.TokenKind.FloatLit => ast.ExprKind.FloatLit
+            token.TokenKind.CharLit => ast.ExprKind.CharLit
+            token.TokenKind.StringLit => ast.ExprKind.StringLit
+            token.TokenKind.KwTrue => ast.ExprKind.BoolLit(true)
+            token.TokenKind.KwFalse => ast.ExprKind.BoolLit(false)
+            token.TokenKind.KwNull => ast.ExprKind.NullLit
+            token.TokenKind.KwSelf => ast.ExprKind.SelfValue
+            _ => ast.ExprKind.Unreachable
+        }
+        return self.add_expr(kind, t.span)
+    }
+
+    fn prefix_labeled_loop(mut self, t: token.Token) -> ast.ExprId {
+        let label = ident_of(t)
+        let _ = self.advance()
+        let _ = self.advance()
+        let st = self.parse_loop_stmt(label)
+        return self.add_expr(ast.ExprKind.Stmt(st), source.merge(t.span, self.m.stmt(st).span))
+    }
+
+    // `if`, `match`, `loop`, `unsafe` or a block, used as a value
+    fn prefix_control(mut self, t: token.Token) -> ?ast.ExprId {
+        let k = t.kind
+        var st: ?ast.StmtId = null
+        if k == token.TokenKind.KwIf {
+            st = self.parse_if_stmt()
+        } else if k == token.TokenKind.KwMatch {
+            st = self.parse_match_stmt()
+        } else if k == token.TokenKind.KwLoop {
+            st = self.parse_loop_stmt(empty_ident(t.span))
+        } else if k == token.TokenKind.KwUnsafe {
+            st = self.parse_unsafe(t, true)
+        } else {
+            st = self.parse_block()
+        }
+        let s = st orelse { return null }
+        return self.add_expr(ast.ExprKind.Stmt(s), self.m.stmt(s).span)
+    }
+
+    fn prefix_size_of(mut self, t: token.Token) -> ast.ExprId {
+        let _ = self.advance()
+        let _ = self.expect(token.TokenKind.LParen, "'('")
+        let ty = self.parse_type()
+        let _ = self.expect(token.TokenKind.RParen, "')'")
+        let sp = source.merge(t.span, self.prev_tok().span)
+        if t.kind == token.TokenKind.KwSizeOf {
+            return self.add_expr(ast.ExprKind.SizeOf(ty), sp)
+        }
+        return self.add_expr(ast.ExprKind.AlignOf(ty), sp)
+    }
+
+    fn prefix_comptime(mut self, t: token.Token, allow_struct_lit: bool) -> ast.ExprId {
+        let _ = self.advance()
+        let inner = self.parse_expr_bp(BP_UNARY, allow_struct_lit)
+        return self.add_expr(
+            ast.ExprKind.Comptime(inner),
+            source.merge(t.span, self.espan(inner, t.span)),
+        )
+    }
+
+    // `@name(args)`; some builtins take a type first
+    fn prefix_builtin(mut self, t: token.Token) -> ast.ExprId {
+        let _ = self.advance()
+        let bname = self.expect_ident()
+        let _ = self.expect(token.TokenKind.LParen, "'('")
+        let takes_type = builtin_takes_type(self.name_text(bname.name))
+        var type_arg: ?ast.TypeId = null
+        let mark = self.s_exprs.len()
+        var args_allowed = true
+        if takes_type and self.kind() != token.TokenKind.RParen {
+            type_arg = self.parse_type()
+            args_allowed = self.eat(token.TokenKind.Comma)
+        }
+        if args_allowed {
+            self.parse_args(token.TokenKind.RParen)
+        }
+        let _ = self.expect(token.TokenKind.RParen, "')'")
+        let args = commit(&mut self.s_exprs, mark, &mut self.m.expr_lists)
+        return self.add_expr(
+            ast.ExprKind.Builtin(bname, type_arg, args),
+            source.merge(t.span, self.prev_tok().span),
+        )
+    }
+
+    // Comma-separated expressions up to `close` (not consumed), pushed on the expression scratch
+    fn parse_args(mut self, close: token.TokenKind) {
+        while not self.is_eof() and self.kind() != close {
+            let arg = self.parse_expr() orelse { break }
+            spush(&mut self.s_exprs, arg)
+            if not self.eat(token.TokenKind.Comma) {
+                break
+            }
+        }
+    }
+
+    // `()`, `(e)` or a tuple `(a, b)` / `(a,)`
+    fn prefix_paren(mut self, t: token.Token) -> ?ast.ExprId {
+        let _ = self.advance()
+        self.skip_newlines()
+        if self.kind() == token.TokenKind.RParen {
+            // `()`: the empty tuple (`fmt.print("hi\n", ())`)
+            let _ = self.advance()
+            return self.add_expr(
+                ast.ExprKind.Tuple(ast.empty_list()),
+                source.merge(t.span, self.prev_tok().span),
+            )
+        }
+        let inner = self.parse_expr()
+        self.skip_newlines()
+        if self.kind() == token.TokenKind.Comma {
+            return self.prefix_tuple(t, inner)
+        }
+        let _ = self.expect(token.TokenKind.RParen, "')'")
+        return self.add_expr(ast.ExprKind.Group(inner), source.merge(t.span, self.prev_tok().span))
+    }
+
+    fn prefix_tuple(mut self, t: token.Token, first: ?ast.ExprId) -> ast.ExprId {
+        let mark = self.s_exprs.len()
+        if let x = first {
+            spush(&mut self.s_exprs, x)
+        }
+        while self.eat(token.TokenKind.Comma) {
+            self.skip_newlines()
+            if self.kind() == token.TokenKind.RParen {
+                break
+            }
+            let e = self.parse_expr() orelse { break }
+            spush(&mut self.s_exprs, e)
+            self.skip_newlines()
+        }
+        let _ = self.expect(token.TokenKind.RParen, "')'")
+        let elems = commit(&mut self.s_exprs, mark, &mut self.m.expr_lists)
+        return self.add_expr(ast.ExprKind.Tuple(elems), source.merge(t.span, self.prev_tok().span))
+    }
+
+    // `[a, b]` or `[value; count]`
+    fn prefix_array(mut self, t: token.Token) -> ast.ExprId {
+        let _ = self.advance()
+        let mark = self.s_exprs.len()
+        while not self.is_eof() and self.kind() != token.TokenKind.RBracket {
+            let el = self.parse_expr() orelse { break }
+            spush(&mut self.s_exprs, el)
+            if self.s_exprs.len() - mark == 1 and self.kind() == token.TokenKind.Semi {
+                self.s_exprs.truncate(mark)
+                return self.prefix_array_repeat(t, el)
+            }
+            if not self.eat(token.TokenKind.Comma) {
+                break
+            }
+        }
+        let _ = self.expect(token.TokenKind.RBracket, "']'")
+        let elems = commit(&mut self.s_exprs, mark, &mut self.m.expr_lists)
+        return self.add_expr(
+            ast.ExprKind.ArrayLit(elems),
+            source.merge(t.span, self.prev_tok().span),
+        )
+    }
+
+    fn prefix_array_repeat(mut self, t: token.Token, el: ast.ExprId) -> ast.ExprId {
+        let _ = self.advance()
+        let count = self.parse_expr()
+        let _ = self.expect(token.TokenKind.RBracket, "']'")
+        return self.add_expr(
+            ast.ExprKind.ArrayRepeat(el, count),
+            source.merge(t.span, self.prev_tok().span),
+        )
+    }
+
+    fn prefix_unary(mut self, t: token.Token, allow_struct_lit: bool) -> ast.ExprId {
+        let _ = self.advance()
+        let k = t.kind
+        var op = ast.UnaryOp.Neg
+        if k == token.TokenKind.Plus {
+            op = ast.UnaryOp.Pos
+        } else if k == token.TokenKind.Tilde {
+            op = ast.UnaryOp.BitNot
+        } else if k == token.TokenKind.Bang or k == token.TokenKind.KwNot {
+            op = ast.UnaryOp.LogNot
+        } else if k == token.TokenKind.Amp {
+            op = if self.eat(token.TokenKind.KwMut) {
+                ast.UnaryOp.AddrMut
+            } else {
+                ast.UnaryOp.Addr
+            }
+        } else if k == token.TokenKind.KwTry {
+            op = ast.UnaryOp.Try
+        }
+        let operand = self.parse_expr_bp(BP_UNARY, allow_struct_lit)
+        return self.add_expr(
+            ast.ExprKind.Unary(op, operand),
+            source.merge(t.span, self.espan(operand, t.span)),
+        )
+    }
+
+    fn parse_postfix(mut self, start: ast.ExprId, allow_struct_lit: bool) -> ast.ExprId {
+        var lhs = start
+        loop {
+            // Fluent '.' chaining across newlines: `obj\n.method()`
+            if self.kind() == token.TokenKind.Newline and self.kind_at(1) == token.TokenKind.Dot {
+                let _ = self.advance()
+            }
+            let k = self.kind()
+            if k == token.TokenKind.LParen {
+                lhs = self.postfix_call(lhs)
+            } else if k == token.TokenKind.LBracket {
+                lhs = self.postfix_index(lhs)
+            } else if k == token.TokenKind.Dot {
+                let k1 = self.kind_at(1)
+                if k1 == token.TokenKind.IntLit or k1 == token.TokenKind.FloatLit {
+                    lhs = self.postfix_tuple_index(lhs)
+                } else {
+                    lhs = self.postfix_field(lhs)
+                }
+            } else if k == token.TokenKind.DotStar {
+                let t = self.advance()
+                lhs = self.add_expr(
+                    ast.ExprKind.Deref(lhs),
+                    source.merge(self.m.expr(lhs).span, t.span),
+                )
+            } else if allow_struct_lit and self.is_path_like(lhs) and
+                    self.looks_like_struct_lit_body() {
+                let lit = self.parse_struct_lit(lhs)
+                if lit == lhs {
+                    break // `f().g {`: not a type path, so the `{` does not start a literal
+                }
+                lhs = lit
+            } else {
+                break
+            }
+        }
+        return lhs
+    }
+
+    fn postfix_call(mut self, lhs: ast.ExprId) -> ast.ExprId {
+        let _ = self.advance()
+        let mark = self.s_exprs.len()
+        self.parse_args(token.TokenKind.RParen)
+        let _ = self.expect(token.TokenKind.RParen, "')'")
+        let args = commit(&mut self.s_exprs, mark, &mut self.m.expr_lists)
+        return self.add_expr(
+            ast.ExprKind.Call(lhs, args),
+            source.merge(self.m.expr(lhs).span, self.prev_tok().span),
+        )
+    }
+
+    // `a[i]`, `a[..end]` or generic arguments `f[T, 3]`
+    fn postfix_index(mut self, lhs: ast.ExprId) -> ast.ExprId {
+        let _ = self.advance()
+        self.skip_newlines()
+        if self.kind() == token.TokenKind.DotDot or self.kind() == token.TokenKind.DotDotEq {
+            return self.postfix_open_slice(lhs)
+        }
+        let first_arg = self.parse_generic_arg(false)
+        self.skip_newlines()
+        if not first_arg.is_type and self.kind() == token.TokenKind.RBracket {
+            let _ = self.advance()
+            return self.add_expr(
+                ast.ExprKind.Index(lhs, first_arg.expr_node),
+                source.merge(self.m.expr(lhs).span, self.prev_tok().span),
+            )
+        }
+        let mark = self.s_gargs.len()
+        spush(&mut self.s_gargs, first_arg)
+        while self.eat(token.TokenKind.Comma) {
+            self.skip_newlines()
+            if self.kind() == token.TokenKind.RBracket {
+                break
+            }
+            let next_arg = self.parse_generic_arg(false)
+            spush(&mut self.s_gargs, next_arg)
+            self.skip_newlines()
+        }
+        let _ = self.expect(token.TokenKind.RBracket, "']'")
+        let args = commit(&mut self.s_gargs, mark, &mut self.m.generic_args)
+        return self.add_expr(
+            ast.ExprKind.GenericInst(lhs, args),
+            source.merge(self.m.expr(lhs).span, self.prev_tok().span),
+        )
+    }
+
+    // `a[..]` / `a[..end]`
+    fn postfix_open_slice(mut self, lhs: ast.ExprId) -> ast.ExprId {
+        let dots = self.advance()
+        var end: ?ast.ExprId = null
+        if self.kind() != token.TokenKind.RBracket {
+            end = self.parse_expr()
+        }
+        let _ = self.expect(token.TokenKind.RBracket, "']'")
+        let rng = self.add_expr(
+            ast.ExprKind.Range(null, end, dots.kind == token.TokenKind.DotDotEq),
+            source.merge(dots.span, self.espan(end, dots.span)),
+        )
+        return self.add_expr(
+            ast.ExprKind.Index(lhs, rng),
+            source.merge(self.m.expr(lhs).span, self.prev_tok().span),
+        )
+    }
+
+    // Tuple element: `t.0`; `t.0.1` lexes its indices as one float literal
+    fn postfix_tuple_index(mut self, start: ast.ExprId) -> ast.ExprId {
+        var lhs = start
+        let _ = self.advance()
+        let nt = self.advance()
+        let base = nt.span.start as usize
+        let n = (nt.span.end - nt.span.start) as usize
+        var from: usize = 0
+        var k: usize = 0
+        while k <= n {
+            if k < n and self.src[base + k] != '.' {
+                k += 1
+                continue
+            }
+            var digits = k > from
+            for j in from..k {
+                let b = self.src[base + j]
+                if b < '0' or b > '9' {
+                    digits = false
+                }
+            }
+            if not digits {
+                self.report(nt.span, "expected a tuple element index after '.'")
+                break
+            }
+            let part_span = source.Span {
+                start: nt.span.start + from as u32,
+                end: nt.span.start + k as u32,
+            }
+            let field = ast.Ident { name: ast.source_name(part_span), span: nt.span }
+            lhs = self.add_expr(
+                ast.ExprKind.Field(lhs, field),
+                source.merge(self.m.expr(lhs).span, nt.span),
+            )
+            from = k + 1
+            k += 1
+        }
+        return lhs
+    }
+
+    fn postfix_field(mut self, lhs: ast.ExprId) -> ast.ExprId {
+        let _ = self.advance()
+        let field = self.expect_ident()
+        return self.add_expr(
+            ast.ExprKind.Field(lhs, field),
+            source.merge(self.m.expr(lhs).span, field.span),
+        )
+    }
+
+    fn is_path_like(self, e: ast.ExprId) -> bool {
+        return match self.m.expr(e).kind {
+            ast.ExprKind.Ident(id) => true
+            ast.ExprKind.Field(target, field) => true
+            ast.ExprKind.Index(target, index) => true
+            ast.ExprKind.GenericInst(target, args) => true
+            _ => false
+        }
+    }
+
+    fn parse_expr_bp(mut self, min_bp: u8, allow_struct_lit: bool) -> ?ast.ExprId {
+        if not self.enter_depth() {
+            return null
+        }
+        let first = self.parse_prefix_expr(allow_struct_lit) orelse {
+            self.leave_depth()
+            return null
+        }
+        var lhs = self.parse_postfix(first, allow_struct_lit)
+        loop {
+            let bp = INFIX_BP[self.kind() as usize]
+            if bp == 0 or bp < min_bp {
+                break
+            }
+            lhs = self.parse_infix(lhs, bp, allow_struct_lit)
+        }
+        self.leave_depth()
+        return lhs
+    }
+
+    // The operator at the cursor (binding power `bp`) and its right side, applied to `lhs`
+    fn parse_infix(mut self, lhs: ast.ExprId, bp: u8, allow_struct_lit: bool) -> ast.ExprId {
+        let op_tok = self.advance()
+        let ok = op_tok.kind
+        let is_range = ok == token.TokenKind.DotDot or ok == token.TokenKind.DotDotEq
+        // `a..` ends at a line break (an open range, valid only in slicing)
+        if not (is_range and self.at_stmt_end()) {
+            self.skip_newlines()
+        }
+        let lhs_span = self.m.expr(lhs).span
+
+        // Cast: expr as Type
+        if ok == token.TokenKind.KwAs {
+            let ty = self.parse_type()
+            return self.add_expr(
+                ast.ExprKind.Cast(lhs, ty),
+                source.merge(lhs_span, self.tspan(ty, op_tok.span)),
+            )
+        }
+        if is_range {
+            return self.infix_range(lhs, op_tok, bp, allow_struct_lit)
+        }
+        if ok == token.TokenKind.KwCatch {
+            return self.infix_catch(lhs, op_tok, bp, allow_struct_lit)
+        }
+
+        let rhs = self.parse_expr_bp(bp + 1, allow_struct_lit)
+        let sp = source.merge(lhs_span, self.espan(rhs, op_tok.span))
+        // Optional fallback: expr orelse fallback
+        if ok == token.TokenKind.KwOrElse {
+            return self.add_expr(ast.ExprKind.OrElse(lhs, rhs), sp)
+        }
+        let res = self.add_expr(ast.ExprKind.Binary(binary_op(ok), lhs, rhs), sp)
+        // Comparisons are non-associative (reject `a < b < c`)
+        if bp == BP_CMP and INFIX_BP[self.kind() as usize] == BP_CMP {
+            self.error_at(self.peek().span, "comparison operators cannot be chained")
+        }
+        return res
+    }
+
+    // Range: start..end or start..=end (non-associative); `start..` only in slicing
+    fn infix_range(
+        mut self,
+        lhs: ast.ExprId,
+        op_tok: token.Token,
+        bp: u8,
+        allow_struct_lit: bool,
+    ) -> ast.ExprId {
+        var rhs: ?ast.ExprId = null
+        if self.kind() != token.TokenKind.RBracket and not self.at_stmt_end() {
+            rhs = self.parse_expr_bp(bp + 1, allow_struct_lit)
+        }
+        let res = self.add_expr(
+            ast.ExprKind.Range(lhs, rhs, op_tok.kind == token.TokenKind.DotDotEq),
+            source.merge(self.m.expr(lhs).span, self.espan(rhs, op_tok.span)),
+        )
+        if self.kind() == token.TokenKind.DotDot or self.kind() == token.TokenKind.DotDotEq {
+            self.error_at(self.peek().span, "range operators cannot be chained")
+        }
+        return res
+    }
+
+    // Error handler: expr catch [|err|] (block | expr)
+    fn infix_catch(
+        mut self,
+        lhs: ast.ExprId,
+        op_tok: token.Token,
+        bp: u8,
+        allow_struct_lit: bool,
+    ) -> ast.ExprId {
+        var binding: ?ast.Ident = null
+        if self.eat(token.TokenKind.Pipe) {
+            let b = self.expect_ident()
+            if not b.name.is_empty() {
+                binding = b
+            }
+            let _ = self.expect(token.TokenKind.Pipe, "'|'")
+            self.skip_newlines()
+        }
+        var handler_block: ?ast.StmtId = null
+        var handler_expr: ?ast.ExprId = null
+        var end_span = op_tok.span
+        if self.kind() == token.TokenKind.LBrace {
+            handler_block = self.parse_block()
+            end_span = self.sspan(handler_block, end_span)
+        } else {
+            handler_expr = self.parse_expr_bp(bp + 1, allow_struct_lit)
+            end_span = self.espan(handler_expr, end_span)
+        }
+        return self.add_expr(
+            ast.ExprKind.Catch(
+                ast.Catch {
+                    lhs: lhs,
+                    binding: binding,
+                    handler_block: handler_block,
+                    handler_expr: handler_expr,
+                },
+            ),
+            source.merge(self.m.expr(lhs).span, end_span),
+        )
+    }
+
+    // --- Patterns ---
+
+    fn parse_pattern(mut self) -> ast.Pattern {
+        let t = self.peek()
+        let k = t.kind
+
+        // Literal patterns (including negative numbers like `-1`)
+        if k == token.TokenKind.IntLit or k == token.TokenKind.FloatLit or
+                k == token.TokenKind.CharLit or k == token.TokenKind.StringLit or
+                k == token.TokenKind.KwTrue or k == token.TokenKind.KwFalse or
+                k == token.TokenKind.KwNull or k == token.TokenKind.Minus {
+            let lit = self.parse_prefix_expr(false)
+            return ast.Pattern { kind: ast.PatternKind.Lit(lit), span: self.espan(lit, t.span) }
+        }
+
+        if k == token.TokenKind.Ident {
+            if self.tok_text(t) == "_" {
+                let _ = self.advance()
+                return ast.Pattern { kind: ast.PatternKind.Wildcard, span: t.span }
+            }
+            let mark = self.s_idents.len()
+            let first = self.expect_ident()
+            spush(&mut self.s_idents, first)
+            var end_span = first.span
+            var gargs = ast.empty_list()
+            if self.eat(token.TokenKind.LBracket) {
+                gargs = self.parse_generic_arg_list(true)
+                end_span = self.prev_tok().span
+            }
+            while self.eat(token.TokenKind.Dot) {
+                let seg = self.expect_ident()
+                if seg.name.is_empty() {
+                    break
+                }
+                spush(&mut self.s_idents, seg)
+                end_span = seg.span
+                if gargs.len == 0 and self.eat(token.TokenKind.LBracket) {
+                    gargs = self.parse_generic_arg_list(true)
+                    end_span = self.prev_tok().span
+                }
+            }
+            let segs = commit(&mut self.s_idents, mark, &mut self.m.idents)
+
+            let bmark = self.s_idents.len()
+            if self.eat(token.TokenKind.LParen) {
+                while not self.is_eof() and self.kind() != token.TokenKind.RParen {
+                    let b = self.expect_ident()
+                    if b.name.is_empty() {
+                        break
+                    }
+                    spush(&mut self.s_idents, b)
+                    if not self.eat(token.TokenKind.Comma) {
+                        break
+                    }
+                }
+                let _ = self.expect(token.TokenKind.RParen, "')'")
+                end_span = self.prev_tok().span
+            }
+            let bindings = commit(&mut self.s_idents, bmark, &mut self.m.idents)
+            return ast.Pattern {
+                kind: ast.PatternKind.Path(segs, gargs, bindings),
+                span: source.merge(first.span, end_span),
+            }
+        }
+
+        self.error_expected("pattern")
+        return ast.Pattern { kind: ast.PatternKind.Wildcard, span: t.span }
+    }
+
+    // --- Statements ---
+
+    fn parse_block(mut self) -> ?ast.StmtId {
+        if not self.enter_depth() {
+            return null
+        }
+        let open = self.peek()
+        if not self.expect(token.TokenKind.LBrace, "'{'") {
+            self.leave_depth()
+            return null
+        }
+        let mark = self.s_stmts.len()
+        self.skip_terminators()
+        while not self.is_eof() and self.kind() != token.TokenKind.RBrace {
+            let before = self.pos
+            self.pending.clear()
+            if let st = self.parse_stmt() {
+                spush(&mut self.s_stmts, st)
+                var k: usize = 0
+                while k < self.pending.len() {
+                    let extra = self.pending.as_slice()[k]
+                    spush(&mut self.s_stmts, extra)
+                    k += 1
+                }
+                self.pending.clear()
+            } else if self.pos == before {
+                self.synchronize_stmt()
+            }
+            self.skip_terminators()
+        }
+        let _ = self.expect(token.TokenKind.RBrace, "'}'")
+        let stmts = commit(&mut self.s_stmts, mark, &mut self.m.stmt_lists)
+        let blk = self.add_stmt(
+            ast.StmtKind.Block(stmts),
+            source.merge(open.span, self.prev_tok().span),
+        )
+        self.leave_depth()
+        return blk
+    }
+
+    fn binding_stmt(kind: BindKind, b: ast.Binding) -> ast.StmtKind {
+        return match kind {
+            BindKind.Let => ast.StmtKind.Let(b)
+            BindKind.Var => ast.StmtKind.Var(b)
+            BindKind.Const => ast.StmtKind.Const(b)
+        }
+    }
+
+    // `let (a, b) = e` binds a hidden temporary and queues `let a = tmp.0` ... for the
+    // enclosing block (parse_block appends `pending` after the statement)
+    fn parse_tuple_binding(mut self, kind: BindKind, kw: token.Token) -> ast.StmtId {
+        let open = self.advance()
+        let mark = self.s_idents.len()
+        while not self.is_eof() and self.kind() != token.TokenKind.RParen {
+            let id = self.expect_ident()
+            if id.name.is_empty() {
+                break
+            }
+            spush(&mut self.s_idents, id)
+            if not self.eat(token.TokenKind.Comma) {
+                break
+            }
+        }
+        let _ = self.expect(token.TokenKind.RParen, "')'")
+        var type_ann: ?ast.TypeId = null
+        if self.eat(token.TokenKind.Colon) {
+            type_ann = self.parse_type()
+        }
+        var init: ?ast.ExprId = null
+        if self.expect(token.TokenKind.Eq, "'=' initializer") {
+            self.skip_newlines()
+            init = self.parse_expr()
+        }
+        self.expect_term()
+        if kind == BindKind.Const {
+            self.report(kw.span, "'const' cannot destructure a tuple; use 'let'")
+        }
+        let tmp_name = self.m.add_numbered_name("__oc_tuple_", self.tuple_tmp_count as u64)
+        self.tuple_tmp_count += 1
+        let tmp = ast.Ident { name: tmp_name, span: open.span }
+        let count = self.s_idents.len() - mark
+        let st = self.add_stmt(
+            ast.StmtKind.Let(
+                ast.Binding {
+                    name: tmp,
+                    type_ann: type_ann,
+                    init: init,
+                    tuple_arity: count as u32,
+                },
+            ),
+            source.merge(kw.span, self.espan(init, open.span)),
+        )
+        for i in 0..count {
+            let id = self.s_idents.as_slice()[mark + i]
+            if self.name_text(id.name) == "_" {
+                continue
+            }
+            if self.pending.len() >= MAX_PENDING {
+                self.report(id.span, "too many names in one tuple destructuring")
+                break
+            }
+            let idx_name = self.m.add_numbered_name("", i as u64)
+            let base = self.add_expr(
+                ast.ExprKind.Ident(ast.Ident { name: tmp_name, span: no_span() }),
+                id.span,
+            )
+            let field = self.add_expr(
+                ast.ExprKind.Field(base, ast.Ident { name: idx_name, span: id.span }),
+                id.span,
+            )
+            let b = ast.Binding { name: id, type_ann: null, init: field, tuple_arity: 0 }
+            let bk = if kind == BindKind.Var { ast.StmtKind.Var(b) } else { ast.StmtKind.Let(b) }
+            let s = self.add_stmt(bk, id.span)
+            spush(&mut self.pending, s)
+        }
+        self.s_idents.truncate(mark)
+        return st
+    }
+
+    fn parse_binding_stmt(mut self, kind: BindKind) -> ast.StmtId {
+        let kw = self.advance()
+        if self.kind() == token.TokenKind.LParen {
+            return self.parse_tuple_binding(kind, kw)
+        }
+        let name = self.expect_ident()
+        var type_ann: ?ast.TypeId = null
+        if self.eat(token.TokenKind.Colon) {
+            type_ann = self.parse_type()
+        }
+        var init: ?ast.ExprId = null
+        if self.eat(token.TokenKind.Eq) {
+            self.skip_newlines()
+            init = self.parse_expr()
+        } else if kind == BindKind.Let or kind == BindKind.Const {
+            self.error_expected("'=' initializer")
+        }
+        let end_span = self.espan(init, self.tspan(type_ann, name.span))
+        self.expect_term()
+        return self.add_stmt(
+            Parser.binding_stmt(
+                kind,
+                ast.Binding { name: name, type_ann: type_ann, init: init, tuple_arity: 0 },
+            ),
+            source.merge(kw.span, end_span),
+        )
+    }
+
+    fn has_label(self, name: str) -> bool {
+        var i = self.label_count
+        while i > 0 {
+            let sp = self.labels[i - 1]
+            if self.src[sp.start as usize..sp.end as usize] == name {
+                return true
+            }
+            i -= 1
+        }
+        return false
+    }
+
+    // Whether the next token ends a statement (or a match arm / argument list)
+    fn at_stmt_end(self) -> bool {
+        let k = self.kind()
+        return k == token.TokenKind.Newline or k == token.TokenKind.Semi or
+            k == token.TokenKind.RBrace or k == token.TokenKind.Eof or k == token.TokenKind.Comma or
+            k == token.TokenKind.RParen
+    }
+
+    // A loop body with `label` (possibly empty) visible to `break` / `continue`
+    fn parse_loop_body(mut self, label: ast.Ident) -> ?ast.StmtId {
+        var pushed = false
+        if not label.name.is_empty() {
+            if self.has_label(self.src[label.span.start as usize..label.span.end as usize]) {
+                self.error_at(label.span, "this label shadows an enclosing loop's label")
+            }
+            if self.label_count < MAX_LABELS {
+                self.labels[self.label_count] = label.span
+                self.label_count += 1
+                pushed = true
+            }
+        }
+        let body = self.parse_block()
+        if pushed {
+            self.label_count -= 1
+        }
+        return body
+    }
+
+    fn parse_loop_stmt(mut self, label: ast.Ident) -> ast.StmtId {
+        let kw = self.advance()
+        let body = self.parse_loop_body(label)
+        let start = if label.name.is_empty() { kw.span } else { label.span }
+        let end_sp = self.sspan(body, self.prev_tok().span)
+        return self.add_labeled(ast.StmtKind.Loop(body), source.merge(start, end_sp), label)
+    }
+
+    // `for` and `while`, after an optional label
+    fn parse_labeled_loop(mut self, label: ast.Ident) -> ast.StmtId {
+        let kw = self.advance()
+        let start = if label.name.is_empty() { kw.span } else { label.span }
+        if kw.kind == token.TokenKind.KwWhile {
+            return self.parse_while(kw, label, start)
+        }
+        return self.parse_for(label, start)
+    }
+
+    fn parse_while(mut self, kw: token.Token, label: ast.Ident, start: source.Span) -> ast.StmtId {
+        var is_let = false
+        var binding = empty_ident(kw.span)
+        if self.eat(token.TokenKind.KwLet) {
+            is_let = true
+            binding = self.expect_ident()
+            let _ = self.expect(token.TokenKind.Eq, "'='")
+            self.skip_newlines()
+        }
+        let cond = self.parse_expr_no_struct()
+        let body = self.parse_loop_body(label)
+        let end_sp = self.sspan(body, self.prev_tok().span)
+        return self.add_labeled(
+            ast.StmtKind.While(
+                ast.While { is_let: is_let, binding: binding, cond: cond, body: body },
+            ),
+            source.merge(start, end_sp),
+            label,
+        )
+    }
+
+    fn parse_for(mut self, label: ast.Ident, start: source.Span) -> ast.StmtId {
+        let index_var = self.expect_ident()
+        var iter_var = index_var
+        var has_index = false
+        if self.eat(token.TokenKind.Comma) {
+            has_index = true
+            iter_var = self.expect_ident()
+        }
+        let _ = self.expect(token.TokenKind.KwIn, "'in'")
+        let iterable = self.parse_expr_no_struct()
+        let body = self.parse_loop_body(label)
+        let end_sp = self.sspan(body, self.prev_tok().span)
+        return self.add_labeled(
+            ast.StmtKind.For(
+                ast.For {
+                    has_index: has_index,
+                    index_var: index_var,
+                    iter_var: iter_var,
+                    iterable: iterable,
+                    body: body,
+                },
+            ),
+            source.merge(start, end_sp),
+            label,
+        )
+    }
+
+    fn parse_if_stmt(mut self) -> ast.StmtId {
+        let kw = self.advance()
+        var is_let = false
+        var binding = empty_ident(kw.span)
+        if self.eat(token.TokenKind.KwLet) {
+            is_let = true
+            binding = self.expect_ident()
+            let _ = self.expect(token.TokenKind.Eq, "'='")
+            self.skip_newlines()
+        }
+        let cond = self.parse_expr_no_struct()
+        let then_block = self.parse_block()
+        var else_branch: ?ast.StmtId = null
+        var end_span = self.sspan(then_block, self.prev_tok().span)
+        if self.eat(token.TokenKind.KwElse) {
+            if self.kind() == token.TokenKind.KwIf {
+                else_branch = self.parse_if_stmt()
+            } else {
+                else_branch = self.parse_block()
+            }
+            end_span = self.sspan(else_branch, end_span)
+        }
+        return self.add_stmt(
+            ast.StmtKind.If(
+                ast.If {
+                    is_let: is_let,
+                    binding: binding,
+                    cond: cond,
+                    then_block: then_block,
+                    else_branch: else_branch,
+                },
+            ),
+            source.merge(kw.span, end_span),
+        )
+    }
+
+    fn parse_match_stmt(mut self) -> ast.StmtId {
+        let kw = self.advance()
+        let subject = self.parse_expr_no_struct()
+        let _ = self.expect(token.TokenKind.LBrace, "'{'")
+        let mark = self.s_arms.len()
+        self.skip_terminators()
+        while not self.is_eof() and self.kind() != token.TokenKind.RBrace {
+            let before = self.pos
+            let arm = self.parse_match_arm()
+            spush(&mut self.s_arms, arm)
+            let _ = self.eat(token.TokenKind.Comma)
+            self.skip_terminators()
+            if self.pos == before {
+                self.synchronize_stmt()
+            }
+        }
+        let _ = self.expect(token.TokenKind.RBrace, "'}'")
+        let arms = commit(&mut self.s_arms, mark, &mut self.m.arms)
+        return self.add_stmt(
+            ast.StmtKind.Match(subject, arms),
+            source.merge(kw.span, self.prev_tok().span),
+        )
+    }
+
+    // `pattern => body`: the body is a block, a `return` / `break` / `continue`, an assignment
+    // or an expression
+    fn parse_match_arm(mut self) -> ast.MatchArm {
+        let pat = self.parse_pattern()
+        let _ = self.expect(token.TokenKind.FatArrow, "'=>'")
+        self.skip_newlines()
+        var arm = ast.MatchArm {
+            pattern: pat,
+            body_block: null,
+            body_stmt: null,
+            body_expr: null,
+            span: pat.span,
+        }
+        let next_k = self.kind()
+        if next_k == token.TokenKind.LBrace {
+            arm.body_block = self.parse_block()
+            arm.span = source.merge(pat.span, self.sspan(arm.body_block, pat.span))
+        } else if next_k == token.TokenKind.KwReturn or next_k == token.TokenKind.KwBreak or
+                next_k == token.TokenKind.KwContinue {
+            arm.body_stmt = self.parse_stmt()
+            arm.span = source.merge(pat.span, self.sspan(arm.body_stmt, pat.span))
+        } else {
+            let e = self.parse_expr()
+            let ak = self.kind()
+            if let lhs = e {
+                if (TOKEN_FLAGS[ak as usize] & F_ASSIGN) != 0 {
+                    let assign = self.parse_assign(lhs, ak)
+                    arm.body_stmt = assign
+                    arm.span = source.merge(pat.span, self.m.stmt(assign).span)
+                } else {
+                    arm.body_expr = e
+                    arm.span = source.merge(pat.span, self.m.expr(lhs).span)
+                }
+            }
+        }
+        return arm
+    }
+
+    // `lhs op= rhs`, with the cursor at the operator `ak`; the caller ends the statement
+    fn parse_assign(mut self, lhs: ast.ExprId, ak: token.TokenKind) -> ast.StmtId {
+        let _ = self.advance()
+        self.skip_newlines()
+        let rhs = self.parse_expr()
+        let lhs_span = self.m.expr(lhs).span
+        return self.add_stmt(
+            ast.StmtKind.Assign(assign_op(ak), lhs, rhs),
+            source.merge(lhs_span, self.espan(rhs, lhs_span)),
+        )
+    }
+
+    fn parse_stmt(mut self) -> ?ast.StmtId {
+        let t = self.peek()
+        let k = t.kind
+        if k == token.TokenKind.KwLet {
+            return self.parse_binding_stmt(BindKind.Let)
+        }
+        if k == token.TokenKind.KwVar {
+            return self.parse_binding_stmt(BindKind.Var)
+        }
+        if k == token.TokenKind.KwConst {
+            return self.parse_binding_stmt(BindKind.Const)
+        }
+        if k == token.TokenKind.KwIf {
+            return self.parse_if_stmt()
+        }
+        if k == token.TokenKind.KwReturn {
+            return self.stmt_return(t)
+        }
+        if k == token.TokenKind.KwWhile or k == token.TokenKind.KwFor {
+            return self.parse_labeled_loop(empty_ident(t.span))
+        }
+        if k == token.TokenKind.KwLoop {
+            return self.parse_loop_stmt(empty_ident(t.span))
+        }
+        if k == token.TokenKind.KwMatch {
+            return self.parse_match_stmt()
+        }
+        if k == token.TokenKind.KwBreak or k == token.TokenKind.KwContinue {
+            return self.stmt_break(t)
+        }
+        if k == token.TokenKind.KwDefer or k == token.TokenKind.KwErrDefer {
+            return self.stmt_defer(t)
+        }
+        if k == token.TokenKind.KwAssert {
+            return self.stmt_assert(t)
+        }
+        if k == token.TokenKind.KwUnsafe {
+            return self.parse_unsafe(t, false)
+        }
+        if k == token.TokenKind.KwWith {
+            return self.stmt_with(t)
+        }
+        if k == token.TokenKind.KwComptime {
+            let k1 = self.kind_at(1)
+            if k1 == token.TokenKind.KwIf {
+                return self.stmt_comptime_if(t)
+            }
+            if k1 == token.TokenKind.KwAssert {
+                return self.stmt_comptime_assert(t)
+            }
+            // Otherwise an expression statement (`comptime expr`)
+        }
+        if k == token.TokenKind.LBrace {
+            return self.parse_block()
+        }
+        if k == token.TokenKind.Ident and self.kind_at(1) == token.TokenKind.Colon {
+            return self.stmt_labeled(t)
+        }
+        return self.stmt_expr()
+    }
+
+    fn stmt_return(mut self, t: token.Token) -> ast.StmtId {
+        let _ = self.advance()
+        var value: ?ast.ExprId = null
+        let nk = self.kind()
+        if nk != token.TokenKind.Newline and nk != token.TokenKind.Semi and
+                nk != token.TokenKind.RBrace and nk != token.TokenKind.Eof {
+            value = self.parse_expr()
+        }
+        let end_sp = self.espan(value, t.span)
+        self.expect_term()
+        return self.add_stmt(ast.StmtKind.Return(value), source.merge(t.span, end_sp))
+    }
+
+    fn stmt_defer(mut self, t: token.Token) -> ast.StmtId {
+        let _ = self.advance()
+        let body = if self.kind() == token.TokenKind.LBrace {
+            self.parse_block()
+        } else {
+            self.parse_stmt()
+        }
+        let sp = source.merge(t.span, self.sspan(body, t.span))
+        if t.kind == token.TokenKind.KwDefer {
+            return self.add_stmt(ast.StmtKind.Defer(body), sp)
+        }
+        return self.add_stmt(ast.StmtKind.ErrDefer(body), sp)
+    }
+
+    // `break [label] [value]` / `continue [label]`
+    fn stmt_break(mut self, t: token.Token) -> ast.StmtId {
+        let k = t.kind
+        let _ = self.advance()
+        var label = empty_ident(t.span)
+        var value: ?ast.ExprId = null
+        var end_sp = t.span
+        if self.kind() == token.TokenKind.Ident and
+                (self.has_label(self.tok_text(self.peek())) or k == token.TokenKind.KwContinue) {
+            let lt = self.advance()
+            label = ident_of(lt)
+            end_sp = lt.span
+            if not self.has_label(self.tok_text(lt)) {
+                self.unknown_label(lt)
+            }
+        }
+        if k == token.TokenKind.KwBreak and not self.at_stmt_end() {
+            value = self.parse_expr()
+            end_sp = self.espan(value, end_sp)
+        }
+        self.expect_term()
+        let sp = source.merge(t.span, end_sp)
+        if k == token.TokenKind.KwBreak {
+            return self.add_stmt(ast.StmtKind.Break(label, value), sp)
+        }
+        return self.add_stmt(ast.StmtKind.Continue(label), sp)
+    }
+
+    fn unknown_label(mut self, lt: token.Token) {
+        var msg = vec.ByteBuf.new()
+        if not (msg.push_str("no enclosing loop is labeled '") and
+            msg.push_str(self.tok_text(lt)) and msg.push_str("'")) {
+            @panic("out of memory")
+        }
+        self.had_error = true
+        self.diags.report(diag.Severity.Error, self.file, lt.span, msg.as_str())
+        msg.deinit()
+    }
+
+    fn stmt_assert(mut self, t: token.Token) -> ast.StmtId {
+        let _ = self.advance()
+        let _ = self.expect(token.TokenKind.LParen, "'('")
+        self.skip_newlines()
+        let cond = self.parse_expr()
+        var msg: ?ast.ExprId = null
+        if self.eat(token.TokenKind.Comma) {
+            self.skip_newlines()
+            msg = self.parse_expr()
+        }
+        self.skip_newlines()
+        let _ = self.expect(token.TokenKind.RParen, "')'")
+        let end_sp = self.prev_tok().span
+        self.expect_term()
+        return self.add_stmt(ast.StmtKind.Assert(cond, msg), source.merge(t.span, end_sp))
+    }
+
+    // `unsafe { ... }`; as an expression, a missing body leaves the span at the keyword
+    fn parse_unsafe(mut self, t: token.Token, in_expr: bool) -> ast.StmtId {
+        let _ = self.advance()
+        let body = self.parse_block()
+        let end_sp = self.sspan(body, if in_expr { t.span } else { self.prev_tok().span })
+        return self.add_stmt(ast.StmtKind.Unsafe(body), source.merge(t.span, end_sp))
+    }
+
+    fn stmt_with(mut self, t: token.Token) -> ast.StmtId {
+        let _ = self.advance()
+        let binding = self.expect_ident()
+        let _ = self.expect(token.TokenKind.Eq, "'='")
+        self.skip_newlines()
+        let init = self.parse_expr_no_struct()
+        let body = self.parse_block()
+        let end_sp = self.sspan(body, self.prev_tok().span)
+        return self.add_stmt(ast.StmtKind.With(binding, init, body), source.merge(t.span, end_sp))
+    }
+
+    fn stmt_comptime_if(mut self, t: token.Token) -> ast.StmtId {
+        let _ = self.advance()
+        let _ = self.advance()
+        let cond = self.parse_expr_no_struct()
+        let then_block = self.parse_block()
+        var else_branch: ?ast.StmtId = null
+        if self.eat(token.TokenKind.KwElse) {
+            self.skip_newlines()
+            if self.kind() == token.TokenKind.KwComptime or self.kind() == token.TokenKind.KwIf {
+                else_branch = self.parse_stmt()
+            } else {
+                else_branch = self.parse_block()
+            }
+        }
+        let end_sp = self.sspan(else_branch, self.sspan(then_block, self.prev_tok().span))
+        return self.add_stmt(
+            ast.StmtKind.ComptimeIf(cond, then_block, else_branch),
+            source.merge(t.span, end_sp),
+        )
+    }
+
+    fn stmt_comptime_assert(mut self, t: token.Token) -> ast.StmtId {
+        let _ = self.advance()
+        let _ = self.advance()
+        let _ = self.expect(token.TokenKind.LParen, "'('")
+        let cond = self.parse_expr()
+        var msg: ?ast.Name = null
+        if self.eat(token.TokenKind.Comma) {
+            self.skip_newlines()
+            if self.kind() == token.TokenKind.StringLit {
+                msg = ast.source_name(self.advance().span)
+            }
+        }
+        let _ = self.expect(token.TokenKind.RParen, "')'")
+        let end_sp = self.prev_tok().span
+        self.expect_term()
+        return self.add_stmt(ast.StmtKind.ComptimeAssert(cond, msg), source.merge(t.span, end_sp))
+    }
+
+    // `name:` before a loop
+    fn stmt_labeled(mut self, t: token.Token) -> ?ast.StmtId {
+        let k2 = self.kind_at(2)
+        let label = ident_of(t)
+        let _ = self.advance()
+        let _ = self.advance()
+        if k2 == token.TokenKind.KwLoop {
+            return self.parse_loop_stmt(label)
+        }
+        if k2 == token.TokenKind.KwFor or k2 == token.TokenKind.KwWhile {
+            return self.parse_labeled_loop(label)
+        }
+        self.error_at(t.span, "a label must be followed by 'for', 'while' or 'loop'")
+        return self.parse_stmt() // parse what follows the label as usual
+    }
+
+    // An expression or an assignment, as a statement
+    fn stmt_expr(mut self) -> ?ast.StmtId {
+        let expr = self.parse_expr() orelse {
+            self.synchronize_stmt()
+            return null
+        }
+        let ak = self.kind()
+        if (TOKEN_FLAGS[ak as usize] & F_ASSIGN) != 0 {
+            let st = self.parse_assign(expr, ak)
+            self.expect_term()
+            return st
+        }
+        self.expect_term()
+        return self.add_stmt(ast.StmtKind.Expr(expr), self.m.expr(expr).span)
+    }
+
+    // --- Items ---
+
+    fn parse_attr_list(mut self) {
+        while self.kind() == token.TokenKind.At {
+            let at = self.advance()
+            let name = self.expect_ident()
+            var end_sp = name.span
+            let mark = self.s_exprs.len()
+            if self.eat(token.TokenKind.LParen) {
+                while not self.is_eof() and self.kind() != token.TokenKind.RParen {
+                    let arg = self.parse_expr() orelse { break }
+                    spush(&mut self.s_exprs, arg)
+                    if not self.eat(token.TokenKind.Comma) {
+                        break
+                    }
+                }
+                let _ = self.expect(token.TokenKind.RParen, "')'")
+                end_sp = self.prev_tok().span
+            }
+            let args = commit(&mut self.s_exprs, mark, &mut self.m.expr_lists)
+            spush(
+                &mut self.s_attrs,
+                ast.Attr { name: name, args: args, span: source.merge(at.span, end_sp) },
+            )
+            self.skip_newlines()
+        }
+    }
+
+    fn parse_fn_item(
+        mut self,
+        is_pub: bool,
+        is_extern: bool,
+        abi: ast.Name,
+        start_span: source.Span,
+        sig_only: bool,
+        is_export: bool,
+    ) -> ast.ItemId {
+        let fn_tok = self.peek()
+        let _ = self.expect(token.TokenKind.KwFn, "'fn'")
+        var name = empty_ident(no_span())
+        if let synth = self.synth_fn_name {
+            name = ast.Ident { name: synth, span: fn_tok.span }
+            self.synth_fn_name = null
+        } else {
+            name = self.expect_ident()
+        }
+        let gparams = self.parse_generic_params()
+
+        let _ = self.expect(token.TokenKind.LParen, "'('")
+        let mark = self.s_params.len()
+        var is_variadic = false
+        while not self.is_eof() and self.kind() != token.TokenKind.RParen {
+            let pt = self.peek()
+            var param = ast.Param {
+                self_kind: ast.SelfKind.NotSelf,
+                is_mut: false,
+                name: empty_ident(no_span()),
+                type_ann: null,
+                span: no_span(),
+            }
+            if pt.kind == token.TokenKind.KwSelf {
+                let _ = self.advance()
+                param.self_kind = ast.SelfKind.Ref
+                param.name = ident_of(pt)
+                param.span = pt.span
+            } else if pt.kind == token.TokenKind.KwMut and
+                    self.kind_at(1) == token.TokenKind.KwSelf {
+                let _ = self.advance()
+                let st = self.advance()
+                param.self_kind = ast.SelfKind.MutRef
+                param.is_mut = true
+                param.name = ident_of(st)
+                param.span = source.merge(pt.span, st.span)
+            } else if pt.kind == token.TokenKind.Ident and self.tok_text(pt) == "take" and
+                    self.kind_at(1) == token.TokenKind.KwSelf {
+                let _ = self.advance()
+                let st = self.advance()
+                param.self_kind = ast.SelfKind.Take
+                param.name = ident_of(st)
+                param.span = source.merge(pt.span, st.span)
+            } else if pt.kind == token.TokenKind.DotDot and self.kind_at(1) == token.TokenKind.Dot {
+                // `...`: C variadic arguments (extern "C" declarations only; must be last)
+                let _ = self.advance()
+                let _ = self.advance()
+                is_variadic = true
+                if self.kind() != token.TokenKind.RParen {
+                    self.error_at(self.peek().span, "'...' must be the last parameter")
+                }
+                break
+            } else {
+                param.name = self.expect_ident()
+                if param.name.name.is_empty() {
+                    break
+                }
+                let _ = self.expect(token.TokenKind.Colon, "':'")
+                param.type_ann = self.parse_type()
+                param.span = source.merge(
+                    param.name.span,
+                    self.tspan(param.type_ann, param.name.span),
+                )
+            }
+            spush(&mut self.s_params, param)
+            if not self.eat(token.TokenKind.Comma) {
+                break
+            }
+        }
+        let _ = self.expect(token.TokenKind.RParen, "')'")
+
+        var ret_type: ?ast.TypeId = null
+        var end_sp = self.prev_tok().span
+        if self.eat(token.TokenKind.Arrow) {
+            ret_type = self.parse_type()
+            end_sp = self.tspan(ret_type, end_sp)
+        }
+
+        var body: ?ast.StmtId = null
+        if sig_only {
+            if self.kind() == token.TokenKind.LBrace {
+                self.error_at(
+                    self.peek().span,
+                    "interface methods cannot have a body; write the body in an 'impl' block",
+                )
+                let _ = self.parse_block()
+            } else {
+                self.expect_term()
+            }
+        } else if is_extern {
+            self.expect_term()
+        } else {
+            body = self.parse_block()
+            end_sp = self.sspan(body, end_sp)
+        }
+
+        let params = commit(&mut self.s_params, mark, &mut self.m.params)
+        let decl = ast.FnDecl {
+            name: name,
+            generic_params: gparams,
+            params: params,
+            ret_type: ret_type,
+            body: body,
+            abi: abi,
+            is_variadic: is_variadic,
+            is_export: is_export,
+        }
+        let kind = if is_extern { ast.ItemKind.ExternFn(decl) } else { ast.ItemKind.Fn(decl) }
+        let item = self.add_item(kind, is_pub, source.merge(start_span, end_sp))
+        if is_variadic and not is_extern {
+            self.error_at(
+                name.span,
+                "only 'extern \"C\"' declarations can take variadic arguments ('...')",
+            )
+        }
+        return item
+    }
+
+    // `///` comments before a member, pushed on the name scratch
+    fn parse_member_docs(mut self) {
+        while self.kind() == token.TokenKind.DocComment {
+            let d = self.advance()
+            spush(&mut self.s_names, ast.source_name(d.span))
+            self.skip_newlines()
+        }
+    }
+
+    fn set_docs(mut self, item: ast.ItemId, mark: usize) {
+        let docs = commit(&mut self.s_names, mark, &mut self.m.names)
+        self.m.item_store.get_mut(item).docs = docs
+    }
+
+    fn parse_struct_item(
+        mut self,
+        is_pub: bool,
+        is_extern: bool,
+        start_span: source.Span,
+    ) -> ast.ItemId {
+        var is_union = false
+        if self.kind() == token.TokenKind.Ident and self.tok_text(self.peek()) == "union" {
+            let _ = self.advance()
+            is_union = true
+        } else {
+            let _ = self.expect(token.TokenKind.KwStruct, "'struct'")
+        }
+        let name = self.expect_ident()
+        let gparams = self.parse_generic_params()
+        let _ = self.expect(token.TokenKind.LBrace, "'{'")
+
+        let fmark = self.s_fields.len()
+        let mmark = self.s_items.len()
+        self.skip_terminators()
+        while not self.is_eof() and self.kind() != token.TokenKind.RBrace {
+            let before = self.pos
+            let dmark = self.s_names.len()
+            self.parse_member_docs()
+            let member_pub = self.eat(token.TokenKind.KwPub)
+            if self.kind() == token.TokenKind.KwFn {
+                let method = self.parse_fn_item(
+                    member_pub,
+                    false,
+                    ast.empty_name(),
+                    self.peek().span,
+                    false,
+                    false,
+                )
+                self.set_docs(method, dmark)
+                spush(&mut self.s_items, method)
+            } else if self.kind() == token.TokenKind.Ident {
+                self.s_names.truncate(dmark)
+                let fname = self.expect_ident()
+                let _ = self.expect(token.TokenKind.Colon, "':'")
+                let ftype = self.parse_type()
+                var fdefault: ?ast.ExprId = null
+                if self.eat(token.TokenKind.Eq) {
+                    self.skip_newlines()
+                    fdefault = self.parse_expr()
+                }
+                let fend = self.espan(fdefault, self.tspan(ftype, fname.span))
+                spush(
+                    &mut self.s_fields,
+                    ast.StructField {
+                        name: fname,
+                        type_ann: ftype,
+                        default_value: fdefault,
+                        span: source.merge(fname.span, fend),
+                        is_pub: member_pub,
+                    },
+                )
+                if not self.eat(token.TokenKind.Comma) {
+                    self.expect_term()
+                }
+            } else {
+                self.s_names.truncate(dmark)
+                self.error_expected("struct field or method")
+                self.synchronize_stmt()
+            }
+            self.skip_terminators()
+            if self.pos == before {
+                let _ = self.advance()
+            }
+        }
+        let _ = self.expect(token.TokenKind.RBrace, "'}'")
+        let fields = commit(&mut self.s_fields, fmark, &mut self.m.fields)
+        let methods = commit(&mut self.s_items, mmark, &mut self.m.item_lists)
+        return self.add_item(
+            ast.ItemKind.Struct(
+                ast.StructDecl {
+                    is_extern: is_extern,
+                    is_union: is_union,
+                    name: name,
+                    generic_params: gparams,
+                    fields: fields,
+                    methods: methods,
+                },
+            ),
+            is_pub,
+            source.merge(start_span, self.prev_tok().span),
+        )
+    }
+
+    fn parse_enum_item(mut self, is_pub: bool, start_span: source.Span) -> ast.ItemId {
+        let _ = self.expect(token.TokenKind.KwEnum, "'enum'")
+        let name = self.expect_ident()
+        let gparams = self.parse_generic_params()
+        var backing: ?ast.TypeId = null
+        if self.eat(token.TokenKind.Colon) {
+            backing = self.parse_type()
+        }
+        let _ = self.expect(token.TokenKind.LBrace, "'{'")
+
+        let vmark = self.s_variants.len()
+        self.skip_terminators()
+        while not self.is_eof() and self.kind() != token.TokenKind.RBrace {
+            let vname = self.expect_ident()
+            if vname.name.is_empty() {
+                self.synchronize_stmt()
+                self.skip_terminators()
+                continue
+            }
+            var end_sp = vname.span
+            let pmark = self.s_types.len()
+            if self.eat(token.TokenKind.LParen) {
+                while not self.is_eof() and self.kind() != token.TokenKind.RParen {
+                    let pt = self.parse_type() orelse { break }
+                    spush(&mut self.s_types, pt)
+                    if not self.eat(token.TokenKind.Comma) {
+                        break
+                    }
+                }
+                let _ = self.expect(token.TokenKind.RParen, "')'")
+                end_sp = self.prev_tok().span
+            }
+            let payloads = commit(&mut self.s_types, pmark, &mut self.m.type_lists)
+            var value: ?ast.ExprId = null
+            if self.eat(token.TokenKind.Eq) {
+                value = self.parse_expr()
+                end_sp = self.espan(value, end_sp)
+            }
+            spush(
+                &mut self.s_variants,
+                ast.EnumVariant {
+                    name: vname,
+                    payloads: payloads,
+                    value: value,
+                    span: source.merge(vname.span, end_sp),
+                },
+            )
+            let _ = self.eat(token.TokenKind.Comma)
+            self.skip_terminators()
+        }
+        let _ = self.expect(token.TokenKind.RBrace, "'}'")
+        let variants = commit(&mut self.s_variants, vmark, &mut self.m.variants)
+        return self.add_item(
+            ast.ItemKind.Enum(
+                ast.EnumDecl {
+                    name: name,
+                    generic_params: gparams,
+                    variants: variants,
+                    backing_type: backing,
+                },
+            ),
+            is_pub,
+            source.merge(start_span, self.prev_tok().span),
+        )
+    }
+
+    fn parse_error_item(mut self, is_pub: bool, start_span: source.Span) -> ast.ItemId {
+        let _ = self.expect(token.TokenKind.KwError, "'error'")
+        let name = self.expect_ident()
+        let _ = self.expect(token.TokenKind.LBrace, "'{'")
+        let mark = self.s_idents.len()
+        self.skip_terminators()
+        while not self.is_eof() and self.kind() != token.TokenKind.RBrace {
+            let vname = self.expect_ident()
+            if vname.name.is_empty() {
+                self.synchronize_stmt()
+                self.skip_terminators()
+                continue
+            }
+            spush(&mut self.s_idents, vname)
+            let _ = self.eat(token.TokenKind.Comma)
+            self.skip_terminators()
+        }
+        let _ = self.expect(token.TokenKind.RBrace, "'}'")
+        let variants = commit(&mut self.s_idents, mark, &mut self.m.idents)
+        return self.add_item(
+            ast.ItemKind.Error(ast.ErrorDecl { name: name, variants: variants }),
+            is_pub,
+            source.merge(start_span, self.prev_tok().span),
+        )
+    }
+
+    // The members of an `interface` (signatures) or `impl` (methods with bodies) block
+    fn parse_member_fns(mut self, sig_only: bool) -> ast.List {
+        let _ = self.expect(token.TokenKind.LBrace, "'{'")
+        self.skip_terminators()
+        let mark = self.s_items.len()
+        while not self.is_eof() and self.kind() != token.TokenKind.RBrace {
+            let before = self.pos
+            let dmark = self.s_names.len()
+            self.parse_member_docs()
+            if self.kind() == token.TokenKind.KwPub {
+                self.error_at(
+                    self.peek().span,
+                    if sig_only {
+                        "interface methods take the interface's visibility; remove 'pub'"
+                    } else {
+                        "impl methods take the interface's visibility; remove 'pub'"
+                    },
+                )
+                let _ = self.advance()
+            }
+            if self.kind() == token.TokenKind.KwFn {
+                let method = self.parse_fn_item(
+                    false,
+                    false,
+                    ast.empty_name(),
+                    self.peek().span,
+                    sig_only,
+                    false,
+                )
+                self.set_docs(method, dmark)
+                spush(&mut self.s_items, method)
+            } else {
+                self.s_names.truncate(dmark)
+                self.error_expected(
+                    if sig_only { "method signature ('fn ...')" } else { "method ('fn ...')" },
+                )
+                self.synchronize_stmt()
+            }
+            self.skip_terminators()
+            if self.pos == before {
+                let _ = self.advance()
+            }
+        }
+        let _ = self.expect(token.TokenKind.RBrace, "'}'")
+        return commit(&mut self.s_items, mark, &mut self.m.item_lists)
+    }
+
+    fn parse_interface_item(mut self, is_pub: bool, start_span: source.Span) -> ast.ItemId {
+        let _ = self.advance() // the contextual `interface`
+        let name = self.expect_ident()
+        let gparams = self.parse_generic_params()
+        let methods = self.parse_member_fns(true)
+        return self.add_item(
+            ast.ItemKind.Interface(
+                ast.InterfaceDecl { name: name, generic_params: gparams, methods: methods },
+            ),
+            is_pub,
+            source.merge(start_span, self.prev_tok().span),
+        )
+    }
+
+    fn parse_impl_item(mut self, is_pub: bool, start_span: source.Span) -> ast.ItemId {
+        let kw = self.advance() // the contextual `impl`
+        if is_pub {
+            self.error_at(
+                kw.span,
+                "'impl' blocks cannot be 'pub'; their methods take the interface's visibility",
+            )
+        }
+        let gparams = self.parse_generic_params()
+        let iface = self.parse_primary_type()
+        var target: ?ast.TypeId = null
+        if self.kind() == token.TokenKind.KwFor {
+            let _ = self.advance()
+            target = self.parse_type()
+        } else {
+            self.error_expected("'for' (impl Interface for Type)")
+        }
+        let methods = self.parse_member_fns(false)
+        return self.add_item(
+            ast.ItemKind.Impl(
+                ast.ImplDecl {
+                    generic_params: gparams,
+                    iface: iface,
+                    target: target,
+                    methods: methods,
+                },
+            ),
+            false,
+            source.merge(start_span, self.prev_tok().span),
+        )
+    }
+
+    fn parse_import_item(mut self, is_pub: bool, start_span: source.Span) -> ast.ItemId {
+        let _ = self.expect(token.TokenKind.KwImport, "'import'")
+        let mark = self.s_idents.len()
+        let first = self.expect_ident()
+        spush(&mut self.s_idents, first)
+        var end_sp = first.span
+        while self.eat(token.TokenKind.Dot) {
+            let seg = self.expect_ident()
+            if seg.name.is_empty() {
+                break
+            }
+            spush(&mut self.s_idents, seg)
+            end_sp = seg.span
+        }
+        var alias: ?ast.Ident = null
+        if self.eat(token.TokenKind.KwAs) {
+            let a = self.expect_ident()
+            if not a.name.is_empty() {
+                alias = a
+            }
+            end_sp = a.span
+        }
+        self.expect_term()
+        let path = commit(&mut self.s_idents, mark, &mut self.m.idents)
+        return self.add_item(
+            ast.ItemKind.Import(ast.ImportDecl { path: path, alias: alias }),
+            is_pub,
+            source.merge(start_span, end_sp),
+        )
+    }
+
+    fn parse_top_item(mut self) -> ?ast.ItemId {
+        let dmark = self.s_names.len()
+        self.parse_member_docs()
+        let amark = self.s_attrs.len()
+        self.parse_attr_list()
+
+        let start_sp = self.peek().span
+        let is_pub = self.eat(token.TokenKind.KwPub)
+        var item: ?ast.ItemId = null
+        let k = self.kind()
+
+        if k == token.TokenKind.KwImport {
+            item = self.parse_import_item(is_pub, start_sp)
+        } else if k == token.TokenKind.KwFn {
+            item = self.parse_fn_item(is_pub, false, ast.empty_name(), start_sp, false, false)
+        } else if k == token.TokenKind.KwExtern {
+            let _ = self.advance()
+            var abi = ast.empty_name()
+            if self.kind() == token.TokenKind.StringLit {
+                abi = ast.source_name(self.advance().span)
+            }
+            if self.kind() == token.TokenKind.KwFn {
+                item = self.parse_fn_item(is_pub, true, abi, start_sp, false, false)
+            } else if self.kind() == token.TokenKind.KwStruct or
+                    (self.kind() == token.TokenKind.Ident and
+                        self.tok_text(self.peek()) == "union") {
+                item = self.parse_struct_item(is_pub, true, start_sp)
+            } else {
+                self.error_expected("'fn', 'struct' or 'union' after 'extern'")
+                self.synchronize_item()
+            }
+        } else if k == token.TokenKind.KwStruct {
+            item = self.parse_struct_item(is_pub, false, start_sp)
+        } else if k == token.TokenKind.KwEnum {
+            item = self.parse_enum_item(is_pub, start_sp)
+        } else if k == token.TokenKind.KwError {
+            item = self.parse_error_item(is_pub, start_sp)
+        } else if k == token.TokenKind.KwConst or k == token.TokenKind.KwVar {
+            let is_var = k == token.TokenKind.KwVar
+            let _ = self.advance()
+            let name = self.expect_ident()
+            var ty: ?ast.TypeId = null
+            if self.eat(token.TokenKind.Colon) {
+                ty = self.parse_type()
+            }
+            let _ = self.expect(token.TokenKind.Eq, "'='")
+            self.skip_newlines()
+            let value = self.parse_expr()
+            let end_sp = self.espan(value, name.span)
+            self.expect_term()
+            let decl = ast.ConstDecl { name: name, type_ann: ty, value: value }
+            let kind = if is_var { ast.ItemKind.Var(decl) } else { ast.ItemKind.Const(decl) }
+            item = self.add_item(kind, is_pub, source.merge(start_sp, end_sp))
+        } else if k == token.TokenKind.KwType {
+            let _ = self.advance()
+            let name = self.expect_ident()
+            let _ = self.expect(token.TokenKind.Eq, "'='")
+            let target = self.parse_type()
+            let end_sp = self.tspan(target, name.span)
+            self.expect_term()
+            item = self.add_item(
+                ast.ItemKind.TypeAlias(ast.TypeAlias { name: name, target: target }),
+                is_pub,
+                source.merge(start_sp, end_sp),
+            )
+        } else if k == token.TokenKind.Ident {
+            let kw = self.peek()
+            let next = self.kind_at(1)
+            let is_export = self.tok_text(kw) == "export"
+            let is_interface = self.tok_text(kw) == "interface"
+            let is_impl = self.tok_text(kw) == "impl"
+            if is_export and next == token.TokenKind.KwFn {
+                // `export fn`: an Octopus function callable from C under its own name
+                let _ = self.advance()
+                let abi = self.m.add_name("C")
+                item = self.parse_fn_item(is_pub, false, abi, start_sp, false, true)
+            } else if is_interface and next == token.TokenKind.Ident {
+                item = self.parse_interface_item(is_pub, start_sp)
+            } else if is_impl and
+                    (next == token.TokenKind.Ident or next == token.TokenKind.LBracket) {
+                item = self.parse_impl_item(is_pub, start_sp)
+            } else {
+                self.error_expected("top-level declaration")
+                self.synchronize_item()
+            }
+        } else {
+            self.error_expected("top-level declaration")
+            self.synchronize_item()
+        }
+
+        if let id = item {
+            let attrs = commit(&mut self.s_attrs, amark, &mut self.m.attrs)
+            self.set_docs(id, dmark)
+            self.m.item_store.get_mut(id).attrs = attrs
+        } else {
+            self.s_names.truncate(dmark)
+            self.s_attrs.truncate(amark)
+        }
+        return item
+    }
+
+    // Finishes parsing, adding the parser's diagnostics to `d` and freeing scratch buffers
+    fn finish(take self, d: *mut diag.DiagEngine) {
+        d.append(&self.diags)
+        self.diags.deinit()
+        self.pending.deinit()
+        self.lifted.deinit()
+        self.s_exprs.deinit()
+        self.s_stmts.deinit()
+        self.s_types.deinit()
+        self.s_items.deinit()
+        self.s_idents.deinit()
+        self.s_names.deinit()
+        self.s_gargs.deinit()
+        self.s_gparams.deinit()
+        self.s_inits.deinit()
+        self.s_arms.deinit()
+        self.s_params.deinit()
+        self.s_fields.deinit()
+        self.s_variants.deinit()
+        self.s_attrs.deinit()
+    }
+}
+
+// Parses the tokens of file `file` (`text` is its source; `toks` ends with Eof) into `out`
+// (which should be a freshly created `ast.Module`). Diagnostics go to `d`; returns whether
+// parsing found no error. A broken file still populates `out`.
+pub fn parse(
+    text: str,
+    file: source.FileId,
+    toks: []token.Token,
+    d: *mut diag.DiagEngine,
+    out: *mut ast.Module,
+) -> bool {
+    var p = Parser {
+        toks: toks,
+        src: text,
+        file: file,
+        pos: 0,
+        depth: 0,
+        had_error: false,
+        labels: [source.Span { start: 0, end: 0 }; 64],
+        label_count: 0,
+        pending: vec.Vec[ast.StmtId].new(),
+        tuple_tmp_count: 0,
+        lifted: vec.Vec[ast.ItemId].new(),
+        fn_lit_count: 0,
+        synth_fn_name: null,
+        m: out,
+        diags: diag.DiagEngine.new(),
+        s_exprs: vec.Vec[ast.ExprId].new(),
+        s_stmts: vec.Vec[ast.StmtId].new(),
+        s_types: vec.Vec[ast.TypeId].new(),
+        s_items: vec.Vec[ast.ItemId].new(),
+        s_idents: vec.Vec[ast.Ident].new(),
+        s_names: vec.Vec[ast.Name].new(),
+        s_gargs: vec.Vec[ast.GenericArg].new(),
+        s_gparams: vec.Vec[ast.GenericParam].new(),
+        s_inits: vec.Vec[ast.FieldInit].new(),
+        s_arms: vec.Vec[ast.MatchArm].new(),
+        s_params: vec.Vec[ast.Param].new(),
+        s_fields: vec.Vec[ast.StructField].new(),
+        s_variants: vec.Vec[ast.EnumVariant].new(),
+        s_attrs: vec.Vec[ast.Attr].new(),
+    }
+
+    // The top-level items sit at the bottom of the item scratch; nested lists come and go above
+    p.skip_terminators()
+    while not p.is_eof() {
+        let before = p.pos
+        if let it = p.parse_top_item() {
+            spush(&mut p.s_items, it)
+        } else if p.pos == before {
+            p.synchronize_item()
+        }
+        p.skip_terminators()
+    }
+    // Function literals come after the items they appear in
+    for i in 0..p.lifted.len() {
+        let it = p.lifted.as_slice()[i]
+        spush(&mut p.s_items, it)
+    }
+    p.m.items = commit(&mut p.s_items, 0, &mut p.m.item_lists)
+    let ok = not p.had_error
+    p.finish(d)
+    return ok
+}

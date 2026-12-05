@@ -1,0 +1,687 @@
+// The syntax tree of one module. Nodes live in flat stores inside the `Module` and refer to
+// each other by typed ids (`ExprId`, `StmtId`, `TypeId`, `ItemId`); a node's children of one
+// kind (call arguments, block statements, struct fields, ...) sit next to each other in a
+// pool and are named by a `List`. Names and literal texts are byte ranges of the source file,
+// so the tree holds no copies of the text.
+
+import std.vec
+import compiler.common.ids
+import compiler.common.source
+import compiler.common.text
+
+// --- Ids ---
+
+@derive(Eq, Hash)
+pub struct ExprId {
+    pub v: u32,
+}
+
+impl ids.Id for ExprId {
+    fn from_index(i: u32) -> ExprId {
+        return ExprId { v: i }
+    }
+
+    fn index(self) -> u32 {
+        return self.v
+    }
+}
+
+@derive(Eq, Hash)
+pub struct StmtId {
+    pub v: u32,
+}
+
+impl ids.Id for StmtId {
+    fn from_index(i: u32) -> StmtId {
+        return StmtId { v: i }
+    }
+
+    fn index(self) -> u32 {
+        return self.v
+    }
+}
+
+@derive(Eq, Hash)
+pub struct TypeId {
+    pub v: u32,
+}
+
+impl ids.Id for TypeId {
+    fn from_index(i: u32) -> TypeId {
+        return TypeId { v: i }
+    }
+
+    fn index(self) -> u32 {
+        return self.v
+    }
+}
+
+@derive(Eq, Hash)
+pub struct ItemId {
+    pub v: u32,
+}
+
+impl ids.Id for ItemId {
+    fn from_index(i: u32) -> ItemId {
+        return ItemId { v: i }
+    }
+
+    fn index(self) -> u32 {
+        return self.v
+    }
+}
+
+// --- Names and lists ---
+
+// Set in `Name.len` for a name the parser made up (`__oc_tuple_0`, ...): its text is in the
+// module's own text instead of the source file
+const SYNTH: u32 = 0x8000_0000
+
+// The text of an identifier or literal: `len` bytes from `start` in the source file, or in the
+// module's made-up text when `len` has the SYNTH bit (see `Module.text`)
+pub struct Name {
+    start: u32,
+    len: u32,
+
+    pub fn is_empty(self) -> bool {
+        return (self.len & ~SYNTH) == 0
+    }
+}
+
+// The name of the source bytes `span` covers
+pub fn source_name(span: source.Span) -> Name {
+    return Name { start: span.start, len: span.end - span.start }
+}
+
+pub fn empty_name() -> Name {
+    return Name { start: 0, len: 0 }
+}
+
+// A name and where it appears
+pub struct Ident {
+    pub name: Name,
+    pub span: source.Span,
+}
+
+// `len` consecutive entries of a pool, from `start`
+pub struct List {
+    pub start: u32,
+    pub len: u32,
+}
+
+pub fn empty_list() -> List {
+    return List { start: 0, len: 0 }
+}
+
+// Values of one kind, appended a list at a time
+pub struct Pool[T] {
+    items: vec.Vec[T],
+
+    pub fn new() -> Pool[T] {
+        return Pool[T] { items: vec.Vec[T].new() }
+    }
+
+    // Appends `xs` as one list; running out of memory is fatal
+    pub fn add_all(mut self, xs: []T) -> List {
+        if xs.len == 0 {
+            return empty_list()
+        }
+        let start = self.items.len()
+        if start + xs.len > 0xFFFF_FFFF {
+            @panic("too many items in one pool")
+        }
+        if not self.items.reserve(start + xs.len) {
+            @panic("out of memory")
+        }
+        for x in xs {
+            let _ = self.items.push(x)
+        }
+        return List { start: start as u32, len: xs.len as u32 }
+    }
+
+    pub fn get(self, l: List) -> []T {
+        let s = l.start as usize
+        return self.items.as_slice()[s..s + l.len as usize]
+    }
+
+    pub fn deinit(take self) {
+        self.items.deinit()
+    }
+}
+
+// --- Attributes and generics ---
+
+// `@align(16)`, `@derive(Eq, Hash)`, ...
+pub struct Attr {
+    pub name: Ident,
+    pub args: List, // ExprId
+    pub span: source.Span,
+}
+
+pub enum GenericParamKind {
+    Type, // `T` or `T: Bound + Bound`
+    Const, // `N: usize` or `const N: usize`
+}
+
+pub struct GenericParam {
+    pub kind: GenericParamKind,
+    pub name: Ident,
+    pub value_type: ?TypeId, // a Const parameter's type
+    pub bounds: List, // TypeId: a Type parameter's interface bounds
+    pub span: source.Span,
+}
+
+// One argument in `[...]`: a type, or an expression sema reads as a type or a constant
+pub struct GenericArg {
+    pub is_type: bool,
+    pub type_node: ?TypeId, // when is_type
+    pub expr_node: ?ExprId, // otherwise
+    pub span: source.Span,
+}
+
+// --- Types ---
+
+pub enum TypeKind {
+    Named(List), // segments (Ident): `Name` or `mod.Name`
+    Instance(List, List), // segments (Ident), arguments (GenericArg): `Name[T, N]`
+    Ptr(TypeId, bool), // element, mut: `*T` / `*mut T`
+    ManyPtr(TypeId, bool), // `[*]T` / `[*]mut T`
+    Slice(TypeId, bool), // `[]T` / `[]mut T`
+    Array(TypeId, ?ExprId), // element, length: `[N]T`
+    Optional(TypeId), // `?T`
+    ErrorUnion(TypeId, ?TypeId), // `T ! E`, or `!T` with no error type
+    Fn(List, ?TypeId, bool), // parameters (TypeId), return type (none: void), C ABI
+    Dyn(TypeId), // `dyn Iface`
+    Tuple(List), // elements (TypeId): `(A, B)`
+}
+
+pub struct TypeNode {
+    pub kind: TypeKind,
+    pub span: source.Span,
+}
+
+// --- Expressions ---
+
+pub enum UnaryOp: u8 {
+    Neg, // -x
+    Pos, // +x
+    BitNot, // ~x
+    LogNot, // !x, not x
+    Addr, // &x
+    AddrMut, // &mut x
+    Try, // try x
+}
+
+pub enum BinaryOp: u8 {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    WrapAdd,
+    WrapSub,
+    WrapMul,
+    Shl,
+    Shr,
+    BitAnd,
+    BitXor,
+    BitOr,
+    Eq,
+    Neq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    LogAnd,
+    LogOr,
+}
+
+pub enum AssignOp: u8 {
+    Assign,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+}
+
+const UNARY_OP_TEXT: [7]str = [
+    // in UnaryOp order
+    "-",
+    "+",
+    "~",
+    "!",
+    "&",
+    "&mut",
+    "try",
+]
+
+const BINARY_OP_TEXT: [21]str = [
+    // in BinaryOp order
+    "+",
+    "-",
+    "*",
+    "/",
+    "%",
+    "+%",
+    "-%",
+    "*%",
+    "<<",
+    ">>",
+    "&",
+    "^",
+    "|",
+    "==",
+    "!=",
+    "<",
+    "<=",
+    ">",
+    ">=",
+    "and",
+    "or",
+]
+
+const ASSIGN_OP_TEXT: [11]str = [
+    // in AssignOp order
+    "=",
+    "+=",
+    "-=",
+    "*=",
+    "/=",
+    "%=",
+    "&=",
+    "|=",
+    "^=",
+    "<<=",
+    ">>=",
+]
+
+pub fn unary_op_str(op: UnaryOp) -> str {
+    return UNARY_OP_TEXT[op as usize]
+}
+
+pub fn binary_op_str(op: BinaryOp) -> str {
+    return BINARY_OP_TEXT[op as usize]
+}
+
+pub fn assign_op_str(op: AssignOp) -> str {
+    return ASSIGN_OP_TEXT[op as usize]
+}
+
+// `name: value` in a struct literal
+pub struct FieldInit {
+    pub name: Ident,
+    pub value: ?ExprId,
+    pub span: source.Span,
+}
+
+// `lhs catch |err| handler`
+pub struct Catch {
+    pub lhs: ExprId,
+    pub binding: ?Ident,
+    pub handler_block: ?StmtId,
+    pub handler_expr: ?ExprId,
+}
+
+// A literal's text is the source its expression's span covers
+pub enum ExprKind {
+    IntLit,
+    FloatLit,
+    CharLit,
+    StringLit,
+    BoolLit(bool),
+    NullLit,
+    SelfValue,
+    Ident(Ident),
+    Unary(UnaryOp, ?ExprId),
+    Binary(BinaryOp, ExprId, ?ExprId),
+    Cast(ExprId, ?TypeId),
+    Call(ExprId, List), // callee, arguments (ExprId)
+    Index(ExprId, ?ExprId),
+    GenericInst(ExprId, List), // target, arguments (GenericArg)
+    Field(ExprId, Ident),
+    Deref(ExprId),
+    Range(?ExprId, ?ExprId, bool), // start, end, inclusive
+    ArrayLit(List), // ExprId
+    StructLit(TypeId, List), // type, fields (FieldInit)
+    OrElse(ExprId, ?ExprId),
+    Catch(Catch),
+    SizeOf(?TypeId),
+    AlignOf(?TypeId),
+    Comptime(?ExprId),
+    Builtin(Ident, ?TypeId, List), // name, leading type argument, arguments (ExprId)
+    Group(?ExprId),
+    Stmt(StmtId), // `if` / `match` / `loop` / block / `unsafe` block used as a value
+    Unreachable,
+    ArrayRepeat(ExprId, ?ExprId), // `[value; count]`
+    Tuple(List), // ExprId
+}
+
+pub struct Expr {
+    pub kind: ExprKind,
+    pub span: source.Span,
+}
+
+// --- Patterns ---
+
+pub enum PatternKind {
+    Wildcard,
+    Lit(?ExprId),
+    Path(List, List, List), // segments (Ident), generic arguments (GenericArg), bindings (Ident)
+}
+
+pub struct Pattern {
+    pub kind: PatternKind,
+    pub span: source.Span,
+}
+
+// One `pattern => body` arm; at most one body is set (none when the body failed to parse)
+pub struct MatchArm {
+    pub pattern: Pattern,
+    pub body_block: ?StmtId,
+    pub body_stmt: ?StmtId, // `return` / `break` / `continue` / an assignment
+    pub body_expr: ?ExprId,
+    pub span: source.Span,
+}
+
+// --- Statements ---
+
+// `let` / `var` / `const`
+pub struct Binding {
+    pub name: Ident,
+    pub type_ann: ?TypeId,
+    pub init: ?ExprId,
+    pub tuple_arity: u32, // `let (a, b) = e`: the hidden temporary for 2 names; else 0
+}
+
+pub struct If {
+    pub is_let: bool,
+    pub binding: Ident, // when is_let
+    pub cond: ?ExprId,
+    pub then_block: ?StmtId,
+    pub else_branch: ?StmtId, // an If or a Block
+}
+
+pub struct While {
+    pub is_let: bool,
+    pub binding: Ident,
+    pub cond: ?ExprId,
+    pub body: ?StmtId,
+}
+
+pub struct For {
+    pub has_index: bool,
+    pub index_var: Ident, // `for i, x in xs`: the index, when has_index
+    pub iter_var: Ident,
+    pub iterable: ?ExprId,
+    pub body: ?StmtId,
+}
+
+pub enum StmtKind {
+    Block(List), // StmtId
+    Let(Binding),
+    Var(Binding),
+    Const(Binding),
+    Return(?ExprId),
+    Defer(?StmtId),
+    ErrDefer(?StmtId),
+    Break(Ident, ?ExprId), // target label (empty: the innermost loop), value
+    Continue(Ident),
+    If(If),
+    While(While),
+    For(For),
+    Loop(?StmtId),
+    Match(?ExprId, List), // subject, arms (MatchArm)
+    Unsafe(?StmtId),
+    With(Ident, ?ExprId, ?StmtId),
+    ComptimeIf(?ExprId, ?StmtId, ?StmtId),
+    ComptimeAssert(?ExprId, ?Name), // condition, message (a string literal's text)
+    Assign(AssignOp, ExprId, ?ExprId),
+    Expr(ExprId),
+    Assert(?ExprId, ?ExprId), // condition, message
+}
+
+pub struct Stmt {
+    pub kind: StmtKind,
+    pub span: source.Span,
+    pub label: Ident, // loop label (`outer: for ...`); empty name if none
+}
+
+// --- Items ---
+
+pub enum SelfKind {
+    NotSelf,
+    Ref, // `self`
+    MutRef, // `mut self`
+    Take, // `take self`
+}
+
+pub struct Param {
+    pub self_kind: SelfKind,
+    pub is_mut: bool,
+    pub name: Ident,
+    pub type_ann: ?TypeId, // none for `self` / `mut self` / `take self`
+    pub span: source.Span,
+}
+
+pub struct FnDecl {
+    pub name: Ident,
+    pub generic_params: List, // GenericParam
+    pub params: List, // Param
+    pub ret_type: ?TypeId, // none: void
+    pub body: ?StmtId, // none for an extern fn or an interface method
+    pub abi: Name, // `extern "C" fn`: the string literal; empty if none
+    pub is_variadic: bool,
+    pub is_export: bool,
+}
+
+pub struct StructField {
+    pub name: Ident,
+    pub type_ann: ?TypeId,
+    pub default_value: ?ExprId,
+    pub span: source.Span,
+    pub is_pub: bool,
+}
+
+pub struct StructDecl {
+    pub is_extern: bool,
+    pub is_union: bool,
+    pub name: Ident,
+    pub generic_params: List, // GenericParam
+    pub fields: List, // StructField
+    pub methods: List, // ItemId
+}
+
+pub struct EnumVariant {
+    pub name: Ident,
+    pub payloads: List, // TypeId
+    pub value: ?ExprId, // `Red = 1`
+    pub span: source.Span,
+}
+
+pub struct EnumDecl {
+    pub name: Ident,
+    pub generic_params: List, // GenericParam
+    pub variants: List, // EnumVariant
+    pub backing_type: ?TypeId,
+}
+
+pub struct ErrorDecl {
+    pub name: Ident,
+    pub variants: List, // Ident
+}
+
+// A top-level `const` or `var`
+pub struct ConstDecl {
+    pub name: Ident,
+    pub type_ann: ?TypeId,
+    pub value: ?ExprId,
+}
+
+pub struct TypeAlias {
+    pub name: Ident,
+    pub target: ?TypeId,
+}
+
+pub struct InterfaceDecl {
+    pub name: Ident,
+    pub generic_params: List, // GenericParam
+    pub methods: List, // ItemId: signatures without bodies
+}
+
+pub struct ImplDecl {
+    pub generic_params: List, // GenericParam: `impl[T] ...`
+    pub iface: ?TypeId,
+    pub target: ?TypeId,
+    pub methods: List, // ItemId
+}
+
+pub struct ImportDecl {
+    pub path: List, // Ident
+    pub alias: ?Ident,
+}
+
+pub enum ItemKind {
+    Import(ImportDecl),
+    Fn(FnDecl),
+    ExternFn(FnDecl),
+    Struct(StructDecl),
+    Enum(EnumDecl),
+    Error(ErrorDecl),
+    Const(ConstDecl),
+    Var(ConstDecl),
+    TypeAlias(TypeAlias),
+    Interface(InterfaceDecl),
+    Impl(ImplDecl),
+}
+
+pub struct Item {
+    pub kind: ItemKind,
+    pub is_pub: bool,
+    pub span: source.Span,
+    pub docs: List, // Name: the `///` comments before it
+    pub attrs: List, // Attr
+}
+
+// --- Module ---
+
+pub struct Module {
+    pub file: source.FileId,
+    pub items: List, // ItemId: the top-level items, in source order (function literals last)
+    pub exprs: ids.Store[ExprId, Expr],
+    pub stmts: ids.Store[StmtId, Stmt],
+    pub types: ids.Store[TypeId, TypeNode],
+    pub item_store: ids.Store[ItemId, Item],
+    pub expr_lists: Pool[ExprId],
+    pub stmt_lists: Pool[StmtId],
+    pub type_lists: Pool[TypeId],
+    pub item_lists: Pool[ItemId],
+    pub idents: Pool[Ident],
+    pub names: Pool[Name],
+    pub generic_args: Pool[GenericArg],
+    pub generic_params: Pool[GenericParam],
+    pub field_inits: Pool[FieldInit],
+    pub arms: Pool[MatchArm],
+    pub params: Pool[Param],
+    pub fields: Pool[StructField],
+    pub variants: Pool[EnumVariant],
+    pub attrs: Pool[Attr],
+    synth: vec.ByteBuf, // the text of made-up names
+
+    pub fn new(file: source.FileId) -> Module {
+        return Module {
+            file: file,
+            items: empty_list(),
+            exprs: ids.Store[ExprId, Expr].new(),
+            stmts: ids.Store[StmtId, Stmt].new(),
+            types: ids.Store[TypeId, TypeNode].new(),
+            item_store: ids.Store[ItemId, Item].new(),
+            expr_lists: Pool[ExprId].new(),
+            stmt_lists: Pool[StmtId].new(),
+            type_lists: Pool[TypeId].new(),
+            item_lists: Pool[ItemId].new(),
+            idents: Pool[Ident].new(),
+            names: Pool[Name].new(),
+            generic_args: Pool[GenericArg].new(),
+            generic_params: Pool[GenericParam].new(),
+            field_inits: Pool[FieldInit].new(),
+            arms: Pool[MatchArm].new(),
+            params: Pool[Param].new(),
+            fields: Pool[StructField].new(),
+            variants: Pool[EnumVariant].new(),
+            attrs: Pool[Attr].new(),
+            synth: vec.ByteBuf.new(),
+        }
+    }
+
+    // A made-up name with the text `s`
+    pub fn add_name(mut self, s: str) -> Name {
+        let start = self.synth.len()
+        if not self.synth.push_str(s) {
+            @panic("out of memory")
+        }
+        return Name { start: start as u32, len: s.len as u32 | SYNTH }
+    }
+
+    // A made-up name: `prefix` followed by the decimal digits of `n`
+    pub fn add_numbered_name(mut self, prefix: str, n: u64) -> Name {
+        let start = self.synth.len()
+        if not (self.synth.push_str(prefix) and text.push_u64(&mut self.synth, n)) {
+            @panic("out of memory")
+        }
+        return Name { start: start as u32, len: (self.synth.len() - start) as u32 | SYNTH }
+    }
+
+    // The text of `n`; `src` is the module's source text
+    pub fn text(self, n: Name, src: str) -> str {
+        let len = (n.len & ~SYNTH) as usize
+        let start = n.start as usize
+        if (n.len & SYNTH) != 0 {
+            return self.synth.as_str()[start..start + len]
+        }
+        return src[start..start + len]
+    }
+
+    pub fn expr(self, id: ExprId) -> *Expr {
+        return self.exprs.get(id)
+    }
+
+    pub fn stmt(self, id: StmtId) -> *Stmt {
+        return self.stmts.get(id)
+    }
+
+    pub fn type_node(self, id: TypeId) -> *TypeNode {
+        return self.types.get(id)
+    }
+
+    pub fn item(self, id: ItemId) -> *Item {
+        return self.item_store.get(id)
+    }
+
+    pub fn deinit(take self) {
+        self.exprs.deinit()
+        self.stmts.deinit()
+        self.types.deinit()
+        self.item_store.deinit()
+        self.expr_lists.deinit()
+        self.stmt_lists.deinit()
+        self.type_lists.deinit()
+        self.item_lists.deinit()
+        self.idents.deinit()
+        self.names.deinit()
+        self.generic_args.deinit()
+        self.generic_params.deinit()
+        self.field_inits.deinit()
+        self.arms.deinit()
+        self.params.deinit()
+        self.fields.deinit()
+        self.variants.deinit()
+        self.attrs.deinit()
+        self.synth.deinit()
+    }
+}

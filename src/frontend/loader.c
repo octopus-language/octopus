@@ -458,3 +458,27 @@ void oc_program_destroy(OcProgram *prog) {
     free(prog->modules);
     memset(prog, 0, sizeof(*prog));
 }
+
+void oc_program_dump(const OcProgram *prog, FILE *out) {
+    if (prog == NULL || out == NULL) return;
+    fprintf(out, "Program(modules=%zu, root=%zu)\n", prog->module_count, prog->root_index);
+    for (size_t i = 0; i < prog->module_count; i++) {
+        const OcLoadedModule *m = &prog->modules[i];
+        fprintf(out, "  [%zu] %s name=\"%s\" prefix=\"%s\" items=%zu path=\"%s\"\n",
+                i,
+                m->is_root ? "root" : "module",
+                m->module_name != NULL ? m->module_name : "",
+                m->symbol_prefix != NULL ? m->symbol_prefix : "",
+                m->ast.item_count,
+                m->norm_path != NULL ? m->norm_path : "");
+        for (size_t k = 0; k < m->ast.item_count; k++) {
+            const OcItem *it = m->ast.items[k];
+            if (it == NULL || it->kind != OC_ITEM_IMPORT) continue;
+            if (m->item_import_mod != NULL && m->item_import_mod[k] != SIZE_MAX) {
+                fprintf(out, "    import[%zu] -> %zu\n", k, m->item_import_mod[k]);
+            } else {
+                fprintf(out, "    import[%zu] -> unresolved\n", k);
+            }
+        }
+    }
+}

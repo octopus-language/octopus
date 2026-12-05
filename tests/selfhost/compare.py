@@ -2,7 +2,7 @@
 """Compares two Octopus compilers' output, case by case: the dumps, the diagnostics and exit
 codes, object file bytes, or the behaviour of the built programs.
 
-    compare.py --ref <oc> --new <oc> --mode tokens|ast|types|ir|asm|obj|run [-O0|-O1]
+    compare.py --ref <oc> --new <oc> --mode tokens|ast|modules|types|ir|asm|obj|run|cli [-O0|-O1]
                [--allow allow.txt] [--repo <dir>] [-j N] <file-or-dir>...
 
 A directory holding an `origin.txt` is one case (a program from the corpus, see
@@ -12,6 +12,10 @@ resolves. Cases are named by their path relative to the argument they were found
 `--allow` file lists intended differences as `<case> <mode> <reason>` lines (`*` matches any
 mode, `#` starts a comment).
 
+In `cli` mode the arguments are text files of command lines instead: each line (`#` starts a
+comment) is one case, split like a POSIX shell would and run as `<oc> <arguments>` from the
+repository root, without `-O` or `-I`. Cases are named `<file>:<line>`.
+
 Text output is compared after turning CRLF into LF; nothing else is normalized. Exits 1 if any
 case differs (a timeout counts as a difference).
 """
@@ -19,6 +23,7 @@ case differs (a timeout counts as a difference).
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -29,6 +34,7 @@ CONTEXT = 3
 DUMP_FLAGS = {
     "tokens": "--dump-tokens",
     "ast": "--dump-ast",
+    "modules": "--dump-modules",
     "types": "--dump-types",
     "ir": "--dump-ir",
     "asm": "--dump-asm",
@@ -37,10 +43,22 @@ EXE_SUFFIX = ".exe" if os.name == "nt" else ""
 
 
 class Case:
-    def __init__(self, name, cwd, entry):
+    def __init__(self, name, cwd, entry, argv=None):
         self.name = name    # path relative to the argument it came from, '/'-separated
         self.cwd = cwd      # directory to compile in
         self.entry = entry  # file to compile, relative to cwd
+        self.argv = argv    # `cli` mode: the whole argument list
+
+
+def collect_cli(path, repo):
+    """The command lines in a `cli` case file."""
+    cases = []
+    with open(path, encoding="utf-8") as f:
+        for n, line in enumerate(f, 1):
+            line = line.strip()
+            if line and not line.startswith("#"):
+                cases.append(Case(f"{os.path.basename(path)}:{n}", repo, None, shlex.split(line)))
+    return cases
 
 
 def read_entry(origin_path):
@@ -104,6 +122,9 @@ def run(cmd, cwd):
 def outcome(oc, case, args, work):
     """What one compiler does with a case: a list of (label, value) pairs to compare."""
     mode = args.mode
+    if mode == "cli":
+        r = run([oc] + case.argv, case.cwd)
+        return [("timeout", True)] if r is None else results("", r)
     base = [oc, args.opt, "-I", args.repo]
     if mode in DUMP_FLAGS:
         r = run(base + [DUMP_FLAGS[mode], case.entry], case.cwd)
@@ -177,7 +198,7 @@ def main():
     ap = argparse.ArgumentParser(description="Compare two Octopus compilers' output.")
     ap.add_argument("--ref", required=True, help="the reference compiler")
     ap.add_argument("--new", required=True, help="the compiler under test")
-    ap.add_argument("--mode", required=True, choices=sorted(DUMP_FLAGS) + ["obj", "run"])
+    ap.add_argument("--mode", required=True, choices=sorted(DUMP_FLAGS) + ["obj", "run", "cli"])
     ap.add_argument("-O0", dest="opt", action="store_const", const="-O0", default="-O0")
     ap.add_argument("-O1", dest="opt", action="store_const", const="-O1")
     ap.add_argument("--allow", help="file of intended differences")
@@ -195,7 +216,7 @@ def main():
     for p in args.paths:
         if not os.path.exists(p):
             sys.exit(f"compare.py: no such file or directory: {p}")
-        cases.extend(collect(p))
+        cases.extend(collect_cli(p, args.repo) if args.mode == "cli" else collect(p))
     skipped = [c for c in cases if (c.name, args.mode) in allowed or (c.name, "*") in allowed]
     todo = [c for c in cases if c not in skipped]
 

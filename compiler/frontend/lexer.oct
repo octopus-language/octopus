@@ -1,0 +1,791 @@
+// The lexer: turns a source file into tokens. Newlines are tokens (they end statements) except
+// inside `(...)` and `[...]` and after another newline; comments are skipped, except `///` doc
+// comments. Errors are reported and lexing goes on, producing an `Error` token.
+
+import std.vec
+import compiler.common.diag
+import compiler.common.source
+import compiler.common.text
+import compiler.frontend.token
+
+// Byte classes, as in the C lexer's table: one load answers "can this continue an identifier?"
+const F_HSPACE: u8 = 1
+const F_DIGIT: u8 = 2
+const F_HEX: u8 = 4
+const F_IDENT_START: u8 = 8
+const F_IDENT_CONT: u8 = 16
+
+// The F_* flags of each byte
+const FLAGS: [256]u8 = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 0, 0, 0,
+    0, 0, 0, 0, 28, 28, 28, 28, 28, 28, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24,
+    24, 24, 24, 24, 24, 0, 0, 0, 0, 24, 0, 28, 28, 28, 28, 28, 28, 24, 24, 24, 24, 24, 24, 24, 24,
+    24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+// What `next` does with a token's first byte
+const C_OTHER: u8 = 0 // not valid here: an error token
+const C_SPACE: u8 = 1
+const C_NEWLINE: u8 = 2
+const C_IDENT: u8 = 3
+const C_DIGIT: u8 = 4
+const C_DQUOTE: u8 = 5
+const C_SQUOTE: u8 = 6
+const C_SLASH: u8 = 7
+const C_SINGLE: u8 = 8 // a one-byte token: its kind is in SINGLE_KIND
+const C_OPEN: u8 = 9 // ( or [
+const C_CLOSE: u8 = 10 // ) or ]
+const C_OP: u8 = 11 // an operator that may continue with more bytes
+
+// The C_* class of each byte
+const CLASS: [256]u8 = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 1, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 11, 5, 0, 0, 11, 11, 6, 9, 10, 11, 11, 8, 11, 11, 7, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 8, 8, 11,
+    11, 11, 8, 8, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 9,
+    0, 10, 11, 3, 0, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    8, 11, 8, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0,
+]
+
+// The token kind of each one-byte token (C_SINGLE, C_OPEN, C_CLOSE): SINGLE_INDEX picks the
+// entry of SINGLE_KINDS
+const SINGLE_KINDS: [13]token.TokenKind = [
+    token.TokenKind.Error,
+    token.TokenKind.LBrace,
+    token.TokenKind.RBrace,
+    token.TokenKind.Comma,
+    token.TokenKind.Colon,
+    token.TokenKind.Semi,
+    token.TokenKind.Question,
+    token.TokenKind.At,
+    token.TokenKind.Tilde,
+    token.TokenKind.LParen,
+    token.TokenKind.LBracket,
+    token.TokenKind.RParen,
+    token.TokenKind.RBracket,
+]
+
+const SINGLE_INDEX: [256]u8 = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 9, 11, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 5, 0, 0, 0, 6,
+    7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10, 0, 12, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 8,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0,
+]
+
+fn is_hspace(c: u8) -> bool {
+    return (FLAGS[c as usize] & F_HSPACE) != 0
+}
+
+fn is_digit(c: u8) -> bool {
+    return (FLAGS[c as usize] & F_DIGIT) != 0
+}
+
+fn is_hex_digit(c: u8) -> bool {
+    return (FLAGS[c as usize] & F_HEX) != 0
+}
+
+fn is_ident_start(c: u8) -> bool {
+    return (FLAGS[c as usize] & F_IDENT_START) != 0
+}
+
+fn is_ident_cont(c: u8) -> bool {
+    return (FLAGS[c as usize] & F_IDENT_CONT) != 0
+}
+
+fn hex_value(c: u8) -> u32 {
+    if is_digit(c) {
+        return (c - '0') as u32
+    }
+    if c >= 'a' and c <= 'f' {
+        return (c - 'a' + 10) as u32
+    }
+    return (c - 'A' + 10) as u32
+}
+
+fn is_digit_for_base(c: u8, base: u32) -> bool {
+    if base == 2 {
+        return c == '0' or c == '1'
+    }
+    if base == 8 {
+        return c >= '0' and c <= '7'
+    }
+    if base == 10 {
+        return is_digit(c)
+    }
+    return is_hex_digit(c)
+}
+
+// How many bytes the UTF-8 sequence starting with `lead` has (1 for an invalid lead byte)
+fn utf8_char_len(lead: u8) -> usize {
+    if lead < 0x80 {
+        return 1
+    }
+    if (lead & 0xE0) == 0xC0 {
+        return 2
+    }
+    if (lead & 0xF0) == 0xE0 {
+        return 3
+    }
+    if (lead & 0xF8) == 0xF0 {
+        return 4
+    }
+    return 1
+}
+
+// `end` is never before `start` here, so the span is built directly
+fn tok(kind: token.TokenKind, start: usize, end: usize) -> token.Token {
+    return token.Token { kind: kind, span: source.Span { start: start as u32, end: end as u32 } }
+}
+
+pub struct Lexer {
+    text: str,
+    file: source.FileId,
+    cur: usize,
+    paren_depth: u32, // nesting inside (...) and [...]
+    block_comment_depth: u32,
+    open_comment_start: u32, // where the outermost open block comment starts
+    last_was_newline: bool, // suppresses leading and repeated newlines
+    pub emit_doc_comments: bool, // whether `///` comments produce DocComment tokens
+
+    // A lexer over `text`, the content of `file`. A UTF-8 byte order mark is skipped.
+    pub fn new(text: str, file: source.FileId) -> Lexer {
+        var start: usize = 0
+        if text.len >= 3 and text[0] == 0xEF and text[1] == 0xBB and text[2] == 0xBF {
+            start = 3
+        }
+        return Lexer {
+            text: text,
+            file: file,
+            cur: start,
+            paren_depth: 0,
+            block_comment_depth: 0,
+            open_comment_start: 0,
+            last_was_newline: true,
+            emit_doc_comments: true,
+        }
+    }
+
+    // The byte at `i`, or 0 past the end (the C lexer reads the NUL stored after the text)
+    fn at(self, i: usize) -> u8 {
+        if i < self.text.len {
+            return self.text[i]
+        }
+        return 0
+    }
+
+    fn report(self, d: *mut diag.DiagEngine, start: usize, end: usize, msg: str) {
+        d.report(diag.Severity.Error, self.file, source.span(start as u32, end as u32), msg)
+    }
+
+    // Scans the rest of an open (nested) block comment; false if the file ends first
+    fn continue_block_comment(mut self, d: *mut diag.DiagEngine) -> bool {
+        var p = self.cur
+        let end = self.text.len
+        var depth = self.block_comment_depth
+        while p < end and depth > 0 {
+            let c = self.text[p]
+            p += 1
+            if c == '/' and p < end and self.text[p] == '*' {
+                p += 1
+                depth += 1
+            } else if c == '*' and p < end and self.text[p] == '/' {
+                p += 1
+                depth -= 1
+            }
+        }
+        self.cur = p
+        self.block_comment_depth = depth
+        if depth > 0 {
+            let s = self.open_comment_start as usize
+            self.report(d, s, s + 2, "unterminated block comment")
+            self.block_comment_depth = 0
+            return false
+        }
+        return true
+    }
+
+    // Checks the escape sequence after a backslash at `p.* - 1`, moving `p` past it
+    fn escape_sequence(self, d: *mut diag.DiagEngine, p: *mut usize) -> bool {
+        let end = self.text.len
+        let esc_start = p.* - 1
+        if p.* >= end {
+            self.report(d, esc_start, p.*, "unterminated escape sequence")
+            return false
+        }
+        let c = self.text[p.*]
+        p.* += 1
+        if c == 'n' or c == 'r' or c == 't' or c == '\\' or c == '"' or c == '\'' or c == '0' {
+            return true
+        }
+        if c == 'x' {
+            if p.* + 1 >= end or not is_hex_digit(self.text[p.*]) or
+                    not is_hex_digit(self.text[p.* + 1]) {
+                self.report(
+                    d,
+                    esc_start,
+                    p.*,
+                    "invalid hexadecimal escape sequence (expected 2 hex digits)",
+                )
+                return false
+            }
+            p.* += 2
+            return true
+        }
+        if c == 'u' {
+            if p.* >= end or self.text[p.*] != '{' {
+                self.report(d, esc_start, p.*, "expected '{' after '\\u' escape")
+                return false
+            }
+            p.* += 1
+            var digits: u32 = 0
+            var codepoint: u32 = 0
+            var overflow = false
+            while p.* < end {
+                let h = self.text[p.*]
+                if h == '}' or h == '\n' or h == '\r' or not is_hex_digit(h) {
+                    break
+                }
+                p.* += 1
+                digits += 1
+                if digits <= 6 {
+                    codepoint = (codepoint << 4) | hex_value(h)
+                } else {
+                    overflow = true
+                }
+            }
+            if p.* >= end or self.text[p.*] != '}' {
+                self.report(
+                    d,
+                    esc_start,
+                    p.*,
+                    "unterminated unicode escape sequence (expected '}')",
+                )
+                return false
+            }
+            p.* += 1
+            if digits == 0 or overflow or codepoint > 0x10FFFF or
+                    (codepoint >= 0xD800 and codepoint <= 0xDFFF) {
+                self.report(d, esc_start, p.*, "invalid unicode scalar value in escape sequence")
+                return false
+            }
+            return true
+        }
+        self.report(d, esc_start, p.*, "unknown escape sequence")
+        return false
+    }
+
+    fn lex_string(mut self, d: *mut diag.DiagEngine, start: usize) -> token.Token {
+        var p = self.cur
+        let end = self.text.len
+        var had_error = false
+        while p < end {
+            let c = self.text[p]
+            if c == '"' {
+                p += 1
+                self.cur = p
+                return tok(
+                    if had_error { token.TokenKind.Error } else { token.TokenKind.StringLit },
+                    start,
+                    p,
+                )
+            }
+            if c == '\n' or c == '\r' {
+                self.cur = p
+                self.report(d, start, p, "unterminated string literal")
+                return tok(token.TokenKind.Error, start, p)
+            }
+            p += 1
+            if c == '\\' and not self.escape_sequence(d, &mut p) {
+                had_error = true
+            }
+        }
+        self.cur = p
+        self.report(d, start, p, "unterminated string literal")
+        return tok(token.TokenKind.Error, start, p)
+    }
+
+    fn lex_char(mut self, d: *mut diag.DiagEngine, start: usize) -> token.Token {
+        var p = self.cur
+        let end = self.text.len
+        if p >= end or self.text[p] == '\n' or self.text[p] == '\r' {
+            self.cur = p
+            self.report(d, start, p, "unterminated character literal")
+            return tok(token.TokenKind.Error, start, p)
+        }
+        if self.text[p] == '\'' {
+            p += 1
+            self.cur = p
+            self.report(d, start, p, "empty character literal")
+            return tok(token.TokenKind.Error, start, p)
+        }
+        var had_error = false
+        var char_count: u32 = 0
+        while p < end {
+            let c = self.text[p]
+            if c == '\'' {
+                p += 1
+                self.cur = p
+                if char_count > 1 and not had_error {
+                    self.report(
+                        d,
+                        start,
+                        p,
+                        "character literal may only contain a single character",
+                    )
+                    had_error = true
+                }
+                return tok(
+                    if had_error { token.TokenKind.Error } else { token.TokenKind.CharLit },
+                    start,
+                    p,
+                )
+            }
+            if c == '\n' or c == '\r' {
+                self.cur = p
+                self.report(d, start, p, "unterminated character literal")
+                return tok(token.TokenKind.Error, start, p)
+            }
+            if c == '\\' {
+                p += 1
+                if not self.escape_sequence(d, &mut p) {
+                    had_error = true
+                }
+            } else {
+                let step = utf8_char_len(c)
+                let remaining = end - p
+                p += if step <= remaining { step } else { remaining }
+            }
+            char_count += 1
+        }
+        self.cur = p
+        self.report(d, start, p, "unterminated character literal")
+        return tok(token.TokenKind.Error, start, p)
+    }
+
+    // An integer after `0x`, `0b` or `0o`
+    fn lex_prefixed_int(
+        mut self,
+        d: *mut diag.DiagEngine,
+        start: usize,
+        base: u32,
+        base_name: str,
+    ) -> token.Token {
+        var p = self.cur
+        var digits: u32 = 0
+        var prev_underscore = false
+        var had_error = false
+        while is_ident_cont(self.at(p)) {
+            let c = self.text[p]
+            p += 1
+            if c == '_' {
+                prev_underscore = true
+            } else if is_digit_for_base(c, base) {
+                digits += 1
+                prev_underscore = false
+            } else {
+                had_error = true
+                prev_underscore = false
+            }
+        }
+        self.cur = p
+        if had_error or digits == 0 {
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("invalid ") and msg.push_str(base_name) and
+                msg.push_str(" integer literal")
+            self.report(d, start, p, msg.as_str())
+            msg.deinit()
+            return tok(token.TokenKind.Error, start, p)
+        }
+        if prev_underscore {
+            self.report(d, start, p, "integer literal cannot end with '_'")
+            return tok(token.TokenKind.Error, start, p)
+        }
+        return tok(token.TokenKind.IntLit, start, p)
+    }
+
+    // Digits and underscores from `p.*`; returns how many digits, and whether the last was '_'
+    fn digit_run(self, p: *mut usize, prev_underscore: *mut bool) -> u32 {
+        var digits: u32 = 0
+        loop {
+            let c = self.at(p.*)
+            if is_digit(c) {
+                digits += 1
+                prev_underscore.* = false
+            } else if c == '_' {
+                prev_underscore.* = true
+            } else {
+                return digits
+            }
+            p.* += 1
+        }
+    }
+
+    fn lex_number(mut self, d: *mut diag.DiagEngine, start: usize, first: u8) -> token.Token {
+        var p = self.cur
+        if first == '0' {
+            let prefix = self.at(p)
+            if prefix == 'x' or prefix == 'X' {
+                self.cur = p + 1
+                return self.lex_prefixed_int(d, start, 16, "hexadecimal")
+            }
+            if prefix == 'b' or prefix == 'B' {
+                self.cur = p + 1
+                return self.lex_prefixed_int(d, start, 2, "binary")
+            }
+            if prefix == 'o' or prefix == 'O' {
+                self.cur = p + 1
+                return self.lex_prefixed_int(d, start, 8, "octal")
+            }
+        }
+        var is_float = false
+        var had_error = false
+        var prev_underscore = false
+
+        // Integer part
+        let _ = self.digit_run(&mut p, &mut prev_underscore)
+        if prev_underscore {
+            self.report(d, start, p, "number literal cannot end with '_'")
+            had_error = true
+        }
+
+        // Fraction: '.' only counts when a digit follows (keeps `0..10` and `42.abs()`)
+        if self.at(p) == '.' and is_digit(self.at(p + 1)) {
+            is_float = true
+            p += 1
+            prev_underscore = false
+            let _ = self.digit_run(&mut p, &mut prev_underscore)
+            if prev_underscore and not had_error {
+                self.report(d, start, p, "float literal cannot end with '_'")
+                had_error = true
+            }
+        }
+
+        // Exponent: e/E, an optional sign, digits
+        if self.at(p) == 'e' or self.at(p) == 'E' {
+            is_float = true
+            p += 1
+            if self.at(p) == '+' or self.at(p) == '-' {
+                p += 1
+            }
+            prev_underscore = false
+            let exp_digits = self.digit_run(&mut p, &mut prev_underscore)
+            if exp_digits == 0 and not had_error {
+                self.report(d, start, p, "float exponent requires at least one digit")
+                had_error = true
+            } else if prev_underscore and not had_error {
+                self.report(d, start, p, "float literal cannot end with '_'")
+                had_error = true
+            }
+        }
+
+        // Identifier characters stuck to a number (`123abc`)
+        if is_ident_start(self.at(p)) {
+            while is_ident_cont(self.at(p)) {
+                p += 1
+            }
+            if not had_error {
+                self.report(d, start, p, "invalid suffix on numeric literal")
+                had_error = true
+            }
+        }
+
+        self.cur = p
+        if had_error {
+            return tok(token.TokenKind.Error, start, p)
+        }
+        return tok(
+            if is_float { token.TokenKind.FloatLit } else { token.TokenKind.IntLit },
+            start,
+            p,
+        )
+    }
+
+    // The next token; at the end of the file, Eof (again and again)
+    pub fn next(mut self, d: *mut diag.DiagEngine) -> token.Token {
+        let src = self.text
+        let end = src.len
+        var p = self.cur
+        loop {
+            if p >= end {
+                self.cur = p
+                return tok(token.TokenKind.Eof, p, p)
+            }
+            let start = p
+            let c = src[p]
+            p += 1
+            let class = CLASS[c as usize]
+
+            if class == C_SPACE {
+                while p < end and (FLAGS[src[p] as usize] & F_HSPACE) != 0 {
+                    p += 1
+                }
+                continue
+            }
+
+            if class == C_IDENT {
+                while p < end and (FLAGS[src[p] as usize] & F_IDENT_CONT) != 0 {
+                    p += 1
+                }
+                self.last_was_newline = false
+                self.cur = p
+                return token.Token {
+                    kind: token.keyword_lookup(src[start..p]),
+                    span: source.Span { start: start as u32, end: p as u32 },
+                }
+            }
+
+            if class == C_SINGLE or class == C_OPEN or class == C_CLOSE {
+                if class == C_OPEN {
+                    self.paren_depth += 1
+                } else if class == C_CLOSE and self.paren_depth > 0 {
+                    self.paren_depth -= 1
+                }
+                self.last_was_newline = false
+                self.cur = p
+                return token.Token {
+                    kind: SINGLE_KINDS[SINGLE_INDEX[c as usize] as usize],
+                    span: source.Span { start: start as u32, end: p as u32 },
+                }
+            }
+
+            // Newlines: \n, \r\n or a lone \r
+            if class == C_NEWLINE {
+                if c == '\r' and p < end and src[p] == '\n' {
+                    p += 1
+                }
+                if self.paren_depth > 0 or self.last_was_newline {
+                    continue
+                }
+                self.last_was_newline = true
+                self.cur = p
+                return token.Token {
+                    kind: token.TokenKind.Newline,
+                    span: source.Span { start: start as u32, end: p as u32 },
+                }
+            }
+
+            if class == C_DIGIT {
+                self.last_was_newline = false
+                self.cur = p
+                return self.lex_number(d, start, c)
+            }
+
+            if class == C_DQUOTE {
+                self.last_was_newline = false
+                self.cur = p
+                return self.lex_string(d, start)
+            }
+
+            if class == C_SQUOTE {
+                self.last_was_newline = false
+                self.cur = p
+                return self.lex_char(d, start)
+            }
+
+            // Comments
+            if class == C_SLASH and p < end and src[p] == '/' {
+                p += 1
+                let is_doc = self.at(p) == '/' and self.at(p + 1) != '/'
+                while p < end {
+                    let b = src[p]
+                    if b == '\n' or b == '\r' or b == 0 {
+                        break
+                    }
+                    p += 1
+                }
+                if is_doc and self.emit_doc_comments {
+                    self.last_was_newline = false
+                    self.cur = p
+                    return tok(token.TokenKind.DocComment, start, p)
+                }
+                continue
+            }
+            if class == C_SLASH and p < end and src[p] == '*' {
+                p += 1
+                self.cur = p
+                self.block_comment_depth = 1
+                self.open_comment_start = start as u32
+                if not self.continue_block_comment(d) {
+                    self.last_was_newline = false
+                    return tok(token.TokenKind.Error, start, self.cur)
+                }
+                p = self.cur
+                continue
+            }
+
+            // Operators and punctuation
+            self.last_was_newline = false
+            let n = self.at(p)
+            var k = token.TokenKind.Error
+            if c == '.' {
+                k = token.TokenKind.Dot
+                if n == '.' {
+                    p += 1
+                    k = token.TokenKind.DotDot
+                    if self.at(p) == '=' {
+                        p += 1
+                        k = token.TokenKind.DotDotEq
+                    }
+                } else if n == '*' {
+                    p += 1
+                    k = token.TokenKind.DotStar
+                }
+            } else if c == '/' {
+                k = token.TokenKind.Slash
+                if n == '=' {
+                    p += 1
+                    k = token.TokenKind.SlashEq
+                }
+            } else if c == '+' {
+                k = token.TokenKind.Plus
+                if n == '=' {
+                    p += 1
+                    k = token.TokenKind.PlusEq
+                } else if n == '%' {
+                    p += 1
+                    k = token.TokenKind.PlusPercent
+                }
+            } else if c == '-' {
+                k = token.TokenKind.Minus
+                if n == '>' {
+                    p += 1
+                    k = token.TokenKind.Arrow
+                } else if n == '=' {
+                    p += 1
+                    k = token.TokenKind.MinusEq
+                } else if n == '%' {
+                    p += 1
+                    k = token.TokenKind.MinusPercent
+                }
+            } else if c == '*' {
+                k = token.TokenKind.Star
+                if n == '=' {
+                    p += 1
+                    k = token.TokenKind.StarEq
+                } else if n == '%' {
+                    p += 1
+                    k = token.TokenKind.StarPercent
+                }
+            } else if c == '%' {
+                k = token.TokenKind.Percent
+                if n == '=' {
+                    p += 1
+                    k = token.TokenKind.PercentEq
+                }
+            } else if c == '&' {
+                k = token.TokenKind.Amp
+                if n == '&' {
+                    p += 1
+                    k = token.TokenKind.AmpAmp
+                } else if n == '=' {
+                    p += 1
+                    k = token.TokenKind.AmpEq
+                }
+            } else if c == '|' {
+                k = token.TokenKind.Pipe
+                if n == '|' {
+                    p += 1
+                    k = token.TokenKind.PipePipe
+                } else if n == '=' {
+                    p += 1
+                    k = token.TokenKind.PipeEq
+                }
+            } else if c == '^' {
+                k = token.TokenKind.Caret
+                if n == '=' {
+                    p += 1
+                    k = token.TokenKind.CaretEq
+                }
+            } else if c == '!' {
+                k = token.TokenKind.Bang
+                if n == '=' {
+                    p += 1
+                    k = token.TokenKind.BangEq
+                }
+            } else if c == '=' {
+                k = token.TokenKind.Eq
+                if n == '=' {
+                    p += 1
+                    k = token.TokenKind.EqEq
+                } else if n == '>' {
+                    p += 1
+                    k = token.TokenKind.FatArrow
+                }
+            } else if c == '<' {
+                k = token.TokenKind.Lt
+                if n == '<' {
+                    p += 1
+                    k = token.TokenKind.LtLt
+                    if self.at(p) == '=' {
+                        p += 1
+                        k = token.TokenKind.LtLtEq
+                    }
+                } else if n == '=' {
+                    p += 1
+                    k = token.TokenKind.LtEq
+                }
+            } else if c == '>' {
+                k = token.TokenKind.Gt
+                if n == '>' {
+                    p += 1
+                    k = token.TokenKind.GtGt
+                    if self.at(p) == '=' {
+                        p += 1
+                        k = token.TokenKind.GtGtEq
+                    }
+                } else if n == '=' {
+                    p += 1
+                    k = token.TokenKind.GtEq
+                }
+            } else {
+                var msg = vec.ByteBuf.new()
+                if c >= 0x20 and c < 0x7F {
+                    let _ = msg.push_str("unexpected character '") and msg.push(c) and
+                        msg.push('\'')
+                } else {
+                    let _ = msg.push_str("unexpected byte 0x") and text.push_hex2(&mut msg, c)
+                }
+                self.report(d, start, p, msg.as_str())
+                msg.deinit()
+            }
+            self.cur = p
+            return tok(k, start, p)
+        }
+    }
+}
+
+// Lexes all of `text` (the content of `file`) into `out`, ending with an Eof token. False if
+// memory runs out.
+pub fn tokenize(
+    text: str,
+    file: source.FileId,
+    d: *mut diag.DiagEngine,
+    out: *mut vec.Vec[token.Token],
+) -> bool {
+    var lex = Lexer.new(text, file)
+    if not out.reserve(out.len() + (text.len - lex.cur) / 4 + 16) {
+        return false
+    }
+    loop {
+        let t = lex.next(d)
+        if not out.push(t) {
+            return false
+        }
+        if t.kind == token.TokenKind.Eof {
+            return true
+        }
+    }
+}

@@ -61,3 +61,20 @@ pub fn pad_u64_right(out: *mut vec.ByteBuf, n: u64, width: usize) -> bool {
     let pad: usize = if digits < width { width - digits } else { 0 }
     return push_u64(out, n) and push_repeat(out, ' ', pad)
 }
+
+// `b` as two uppercase hex digits, like printf's `%02X`
+pub fn push_hex2(out: *mut vec.ByteBuf, b: u8) -> bool {
+    let digits = "0123456789ABCDEF"
+    return out.push(digits[(b >> 4) as usize]) and out.push(digits[(b & 15) as usize])
+}
+
+// `s` up to its first NUL byte: what the C compiler's `printf("%.*s")` and `"%s"` write. Used
+// wherever C prints source text, so a NUL in a file cuts the output short in the same place.
+pub fn push_until_nul(out: *mut vec.ByteBuf, s: str) -> bool {
+    for i, b in s {
+        if b == 0 {
+            return out.push_str(s[0..i])
+        }
+    }
+    return out.push_str(s)
+}

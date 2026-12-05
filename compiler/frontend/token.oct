@@ -137,252 +137,379 @@ pub struct Token {
     }
 }
 
+// Every kind's name, indexed by the kind's value (a `match` would compare against each kind in
+// turn; this is one load)
+const KIND_NAMES: [102]str = [
+    // one per kind, in declaration order
+    "EOF",
+    "ERROR",
+    "NEWLINE",
+    "DOC_COMMENT",
+    "IDENT",
+    "INT_LIT",
+    "FLOAT_LIT",
+    "CHAR_LIT",
+    "STRING_LIT",
+    "KW_FN",
+    "KW_LET",
+    "KW_VAR",
+    "KW_CONST",
+    "KW_STRUCT",
+    "KW_ENUM",
+    "KW_ERROR",
+    "KW_TYPE",
+    "KW_IMPORT",
+    "KW_PUB",
+    "KW_EXTERN",
+    "KW_IF",
+    "KW_ELSE",
+    "KW_MATCH",
+    "KW_FOR",
+    "KW_IN",
+    "KW_WHILE",
+    "KW_LOOP",
+    "KW_BREAK",
+    "KW_CONTINUE",
+    "KW_RETURN",
+    "KW_DEFER",
+    "KW_ERRDEFER",
+    "KW_WITH",
+    "KW_TRUE",
+    "KW_FALSE",
+    "KW_NULL",
+    "KW_SELF",
+    "KW_MUT",
+    "KW_AS",
+    "KW_TRY",
+    "KW_CATCH",
+    "KW_ORELSE",
+    "KW_UNSAFE",
+    "KW_COMPTIME",
+    "KW_SIZEOF",
+    "KW_ALIGNOF",
+    "KW_AND",
+    "KW_OR",
+    "KW_NOT",
+    "KW_ASSERT",
+    "KW_UNREACHABLE",
+    "LPAREN",
+    "RPAREN",
+    "LBRACKET",
+    "RBRACKET",
+    "LBRACE",
+    "RBRACE",
+    "COMMA",
+    "COLON",
+    "SEMI",
+    "DOT",
+    "DOT_DOT",
+    "DOT_DOT_EQ",
+    "DOT_STAR",
+    "ARROW",
+    "FAT_ARROW",
+    "QUESTION",
+    "AT",
+    "PLUS",
+    "PLUS_EQ",
+    "PLUS_PERCENT",
+    "MINUS",
+    "MINUS_EQ",
+    "MINUS_PERCENT",
+    "STAR",
+    "STAR_EQ",
+    "STAR_PERCENT",
+    "SLASH",
+    "SLASH_EQ",
+    "PERCENT",
+    "PERCENT_EQ",
+    "AMP",
+    "AMP_AMP",
+    "AMP_EQ",
+    "PIPE",
+    "PIPE_PIPE",
+    "PIPE_EQ",
+    "CARET",
+    "CARET_EQ",
+    "TILDE",
+    "BANG",
+    "BANG_EQ",
+    "EQ",
+    "EQ_EQ",
+    "LT",
+    "LT_EQ",
+    "LT_LT",
+    "LT_LT_EQ",
+    "GT",
+    "GT_EQ",
+    "GT_GT",
+    "GT_GT_EQ",
+]
+
 // The kind's name as `--dump-tokens` prints it
 pub fn kind_name(k: TokenKind) -> str {
-    return match k {
-        TokenKind.Eof => "EOF"
-        TokenKind.Error => "ERROR"
-        TokenKind.Newline => "NEWLINE"
-        TokenKind.DocComment => "DOC_COMMENT"
-        TokenKind.Ident => "IDENT"
-        TokenKind.IntLit => "INT_LIT"
-        TokenKind.FloatLit => "FLOAT_LIT"
-        TokenKind.CharLit => "CHAR_LIT"
-        TokenKind.StringLit => "STRING_LIT"
-        TokenKind.KwFn => "KW_FN"
-        TokenKind.KwLet => "KW_LET"
-        TokenKind.KwVar => "KW_VAR"
-        TokenKind.KwConst => "KW_CONST"
-        TokenKind.KwStruct => "KW_STRUCT"
-        TokenKind.KwEnum => "KW_ENUM"
-        TokenKind.KwError => "KW_ERROR"
-        TokenKind.KwType => "KW_TYPE"
-        TokenKind.KwImport => "KW_IMPORT"
-        TokenKind.KwPub => "KW_PUB"
-        TokenKind.KwExtern => "KW_EXTERN"
-        TokenKind.KwIf => "KW_IF"
-        TokenKind.KwElse => "KW_ELSE"
-        TokenKind.KwMatch => "KW_MATCH"
-        TokenKind.KwFor => "KW_FOR"
-        TokenKind.KwIn => "KW_IN"
-        TokenKind.KwWhile => "KW_WHILE"
-        TokenKind.KwLoop => "KW_LOOP"
-        TokenKind.KwBreak => "KW_BREAK"
-        TokenKind.KwContinue => "KW_CONTINUE"
-        TokenKind.KwReturn => "KW_RETURN"
-        TokenKind.KwDefer => "KW_DEFER"
-        TokenKind.KwErrDefer => "KW_ERRDEFER"
-        TokenKind.KwWith => "KW_WITH"
-        TokenKind.KwTrue => "KW_TRUE"
-        TokenKind.KwFalse => "KW_FALSE"
-        TokenKind.KwNull => "KW_NULL"
-        TokenKind.KwSelf => "KW_SELF"
-        TokenKind.KwMut => "KW_MUT"
-        TokenKind.KwAs => "KW_AS"
-        TokenKind.KwTry => "KW_TRY"
-        TokenKind.KwCatch => "KW_CATCH"
-        TokenKind.KwOrElse => "KW_ORELSE"
-        TokenKind.KwUnsafe => "KW_UNSAFE"
-        TokenKind.KwComptime => "KW_COMPTIME"
-        TokenKind.KwSizeOf => "KW_SIZEOF"
-        TokenKind.KwAlignOf => "KW_ALIGNOF"
-        TokenKind.KwAnd => "KW_AND"
-        TokenKind.KwOr => "KW_OR"
-        TokenKind.KwNot => "KW_NOT"
-        TokenKind.KwAssert => "KW_ASSERT"
-        TokenKind.KwUnreachable => "KW_UNREACHABLE"
-        TokenKind.LParen => "LPAREN"
-        TokenKind.RParen => "RPAREN"
-        TokenKind.LBracket => "LBRACKET"
-        TokenKind.RBracket => "RBRACKET"
-        TokenKind.LBrace => "LBRACE"
-        TokenKind.RBrace => "RBRACE"
-        TokenKind.Comma => "COMMA"
-        TokenKind.Colon => "COLON"
-        TokenKind.Semi => "SEMI"
-        TokenKind.Dot => "DOT"
-        TokenKind.DotDot => "DOT_DOT"
-        TokenKind.DotDotEq => "DOT_DOT_EQ"
-        TokenKind.DotStar => "DOT_STAR"
-        TokenKind.Arrow => "ARROW"
-        TokenKind.FatArrow => "FAT_ARROW"
-        TokenKind.Question => "QUESTION"
-        TokenKind.At => "AT"
-        TokenKind.Plus => "PLUS"
-        TokenKind.PlusEq => "PLUS_EQ"
-        TokenKind.PlusPercent => "PLUS_PERCENT"
-        TokenKind.Minus => "MINUS"
-        TokenKind.MinusEq => "MINUS_EQ"
-        TokenKind.MinusPercent => "MINUS_PERCENT"
-        TokenKind.Star => "STAR"
-        TokenKind.StarEq => "STAR_EQ"
-        TokenKind.StarPercent => "STAR_PERCENT"
-        TokenKind.Slash => "SLASH"
-        TokenKind.SlashEq => "SLASH_EQ"
-        TokenKind.Percent => "PERCENT"
-        TokenKind.PercentEq => "PERCENT_EQ"
-        TokenKind.Amp => "AMP"
-        TokenKind.AmpAmp => "AMP_AMP"
-        TokenKind.AmpEq => "AMP_EQ"
-        TokenKind.Pipe => "PIPE"
-        TokenKind.PipePipe => "PIPE_PIPE"
-        TokenKind.PipeEq => "PIPE_EQ"
-        TokenKind.Caret => "CARET"
-        TokenKind.CaretEq => "CARET_EQ"
-        TokenKind.Tilde => "TILDE"
-        TokenKind.Bang => "BANG"
-        TokenKind.BangEq => "BANG_EQ"
-        TokenKind.Eq => "EQ"
-        TokenKind.EqEq => "EQ_EQ"
-        TokenKind.Lt => "LT"
-        TokenKind.LtEq => "LT_EQ"
-        TokenKind.LtLt => "LT_LT"
-        TokenKind.LtLtEq => "LT_LT_EQ"
-        TokenKind.Gt => "GT"
-        TokenKind.GtEq => "GT_EQ"
-        TokenKind.GtGt => "GT_GT"
-        TokenKind.GtGtEq => "GT_GT_EQ"
-    }
+    return KIND_NAMES[k as usize]
 }
 
-// The keyword spelled `s`, or `Ident` if `s` is not a keyword. Dispatches on length and first
-// byte before comparing, like the C version.
+// The keywords, and the kind of each
+const KEYWORDS: [42]str = [
+    // one per keyword
+    "fn",
+    "let",
+    "var",
+    "const",
+    "struct",
+    "enum",
+    "error",
+    "type",
+    "import",
+    "pub",
+    "extern",
+    "if",
+    "else",
+    "match",
+    "for",
+    "in",
+    "while",
+    "loop",
+    "break",
+    "continue",
+    "return",
+    "defer",
+    "errdefer",
+    "with",
+    "true",
+    "false",
+    "null",
+    "self",
+    "mut",
+    "as",
+    "try",
+    "catch",
+    "orelse",
+    "unsafe",
+    "comptime",
+    "sizeof",
+    "alignof",
+    "and",
+    "or",
+    "not",
+    "assert",
+    "unreachable",
+]
+
+const KEYWORD_KINDS: [42]TokenKind = [
+    // in the order of KEYWORDS
+    TokenKind.KwFn,
+    TokenKind.KwLet,
+    TokenKind.KwVar,
+    TokenKind.KwConst,
+    TokenKind.KwStruct,
+    TokenKind.KwEnum,
+    TokenKind.KwError,
+    TokenKind.KwType,
+    TokenKind.KwImport,
+    TokenKind.KwPub,
+    TokenKind.KwExtern,
+    TokenKind.KwIf,
+    TokenKind.KwElse,
+    TokenKind.KwMatch,
+    TokenKind.KwFor,
+    TokenKind.KwIn,
+    TokenKind.KwWhile,
+    TokenKind.KwLoop,
+    TokenKind.KwBreak,
+    TokenKind.KwContinue,
+    TokenKind.KwReturn,
+    TokenKind.KwDefer,
+    TokenKind.KwErrDefer,
+    TokenKind.KwWith,
+    TokenKind.KwTrue,
+    TokenKind.KwFalse,
+    TokenKind.KwNull,
+    TokenKind.KwSelf,
+    TokenKind.KwMut,
+    TokenKind.KwAs,
+    TokenKind.KwTry,
+    TokenKind.KwCatch,
+    TokenKind.KwOrElse,
+    TokenKind.KwUnsafe,
+    TokenKind.KwComptime,
+    TokenKind.KwSizeOf,
+    TokenKind.KwAlignOf,
+    TokenKind.KwAnd,
+    TokenKind.KwOr,
+    TokenKind.KwNot,
+    TokenKind.KwAssert,
+    TokenKind.KwUnreachable,
+]
+
+// A perfect hash of the keywords. With h(k) = (k[0] + 19 * k[len / 2] + 20 * k[len - 1] + len)
+// mod 128, KEYWORD_SLOT[h(k)] is 1 + k's index in KEYWORDS for every keyword k (the 42 keywords
+// get 42 different slots), and 0 for a slot no keyword has
+const KEYWORD_SLOT: [128]u8 = [
+    0, 0, 11, 0, 0, 37, 0, 0, 0, 0, 0, 25, 0, 0, 15, 0, 0, 0, 34, 0, 3, 0, 0, 0, 0, 0, 20, 0, 6, 0,
+    0, 0, 0, 0, 4, 0, 32, 0, 0, 0, 0, 0, 1, 17, 8, 16, 14, 29, 0, 0, 0, 0, 0, 0, 0, 24, 5, 0, 0, 0,
+    9, 42, 40, 21, 0, 0, 19, 0, 0, 0, 0, 0, 7, 0, 10, 0, 0, 0, 0, 39, 0, 0, 0, 26, 23, 0, 13, 0, 0,
+    0, 0, 0, 0, 33, 38, 0, 0, 31, 0, 22, 0, 0, 27, 0, 30, 0, 0, 35, 0, 18, 0, 0, 36, 0, 0, 28, 0,
+    12, 41, 0, 0, 0, 0, 0, 0, 0, 2, 0,
+]
+
+// The keyword spelled `s`, or `Ident` if `s` is not a keyword: one table load and at most one
+// comparison
 pub fn keyword_lookup(s: str) -> TokenKind {
     if s.len < 2 or s.len > 11 {
         return TokenKind.Ident
     }
-    let k = match s.len {
-        2 => keyword2(s)
-        3 => keyword3(s)
-        4 => keyword4(s)
-        5 => keyword5(s)
-        6 => keyword6(s)
-        7 => if s == "alignof" { TokenKind.KwAlignOf } else { TokenKind.Ident }
-        8 => keyword8(s)
-        11 => if s == "unreachable" { TokenKind.KwUnreachable } else { TokenKind.Ident }
-        _ => TokenKind.Ident
+    let n = s.len
+    let h = ((s[0] as usize) + (s[n >> 1] as usize) * 19 + (s[n - 1] as usize) * 20 + n) & 127
+    let slot = KEYWORD_SLOT[h]
+    if slot == 0 {
+        return TokenKind.Ident
     }
-    return k
-}
-
-fn keyword2(s: str) -> TokenKind {
-    return match s[0] {
-        'a' => if s == "as" { TokenKind.KwAs } else { TokenKind.Ident }
-        'f' => if s == "fn" { TokenKind.KwFn } else { TokenKind.Ident }
-        'i' => if s == "if" {
-            TokenKind.KwIf
-        } else if s == "in" {
-            TokenKind.KwIn
-        } else {
-            TokenKind.Ident
-        }
-        'o' => if s == "or" { TokenKind.KwOr } else { TokenKind.Ident }
-        _ => TokenKind.Ident
-    }
-}
-
-fn keyword3(s: str) -> TokenKind {
-    return match s[0] {
-        'a' => if s == "and" { TokenKind.KwAnd } else { TokenKind.Ident }
-        'f' => if s == "for" { TokenKind.KwFor } else { TokenKind.Ident }
-        'l' => if s == "let" { TokenKind.KwLet } else { TokenKind.Ident }
-        'm' => if s == "mut" { TokenKind.KwMut } else { TokenKind.Ident }
-        'n' => if s == "not" { TokenKind.KwNot } else { TokenKind.Ident }
-        'p' => if s == "pub" { TokenKind.KwPub } else { TokenKind.Ident }
-        't' => if s == "try" { TokenKind.KwTry } else { TokenKind.Ident }
-        'v' => if s == "var" { TokenKind.KwVar } else { TokenKind.Ident }
-        _ => TokenKind.Ident
-    }
-}
-
-fn keyword4(s: str) -> TokenKind {
-    return match s[0] {
-        'e' => if s == "else" {
-            TokenKind.KwElse
-        } else if s == "enum" {
-            TokenKind.KwEnum
-        } else {
-            TokenKind.Ident
-        }
-        'l' => if s == "loop" { TokenKind.KwLoop } else { TokenKind.Ident }
-        'n' => if s == "null" { TokenKind.KwNull } else { TokenKind.Ident }
-        's' => if s == "self" { TokenKind.KwSelf } else { TokenKind.Ident }
-        't' => if s == "true" {
-            TokenKind.KwTrue
-        } else if s == "type" {
-            TokenKind.KwType
-        } else {
-            TokenKind.Ident
-        }
-        'w' => if s == "with" { TokenKind.KwWith } else { TokenKind.Ident }
-        _ => TokenKind.Ident
-    }
-}
-
-fn keyword5(s: str) -> TokenKind {
-    return match s[0] {
-        'b' => if s == "break" { TokenKind.KwBreak } else { TokenKind.Ident }
-        'c' => if s == "catch" {
-            TokenKind.KwCatch
-        } else if s == "const" {
-            TokenKind.KwConst
-        } else {
-            TokenKind.Ident
-        }
-        'd' => if s == "defer" { TokenKind.KwDefer } else { TokenKind.Ident }
-        'e' => if s == "error" { TokenKind.KwError } else { TokenKind.Ident }
-        'f' => if s == "false" { TokenKind.KwFalse } else { TokenKind.Ident }
-        'm' => if s == "match" { TokenKind.KwMatch } else { TokenKind.Ident }
-        'w' => if s == "while" { TokenKind.KwWhile } else { TokenKind.Ident }
-        _ => TokenKind.Ident
-    }
-}
-
-fn keyword6(s: str) -> TokenKind {
-    return match s[0] {
-        'a' => if s == "assert" { TokenKind.KwAssert } else { TokenKind.Ident }
-        'e' => if s == "extern" { TokenKind.KwExtern } else { TokenKind.Ident }
-        'i' => if s == "import" { TokenKind.KwImport } else { TokenKind.Ident }
-        'o' => if s == "orelse" { TokenKind.KwOrElse } else { TokenKind.Ident }
-        'r' => if s == "return" { TokenKind.KwReturn } else { TokenKind.Ident }
-        's' => if s == "sizeof" {
-            TokenKind.KwSizeOf
-        } else if s == "struct" {
-            TokenKind.KwStruct
-        } else {
-            TokenKind.Ident
-        }
-        'u' => if s == "unsafe" { TokenKind.KwUnsafe } else { TokenKind.Ident }
-        _ => TokenKind.Ident
-    }
-}
-
-fn keyword8(s: str) -> TokenKind {
-    if s == "continue" {
-        return TokenKind.KwContinue
-    }
-    if s == "comptime" {
-        return TokenKind.KwComptime
-    }
-    if s == "errdefer" {
-        return TokenKind.KwErrDefer
+    let i = (slot - 1) as usize
+    if KEYWORDS[i] == s {
+        return KEYWORD_KINDS[i]
     }
     return TokenKind.Ident
 }
 
-// Appends one `--dump-tokens` line for `tok`: "line:col kind `text`", with the line number
-// right-aligned in 4 columns, the column left-aligned in 3 and the kind name in 16
-pub fn dump(tok: Token, src: *source.SourceFile, out: *mut vec.ByteBuf) -> bool {
-    let lc = src.line_col(tok.span.start)
-    var ok = text.pad_left(out, lc.line as u64, 4) and out.push(':')
-    ok = ok and text.pad_u64_right(out, lc.col as u64, 3) and out.push(' ')
-    ok = ok and text.pad_right(out, kind_name(tok.kind), 16) and out.push(' ')
-    if tok.kind == TokenKind.Newline {
-        ok = ok and out.push_str("\"\\n\"\n")
-    } else if tok.kind == TokenKind.Eof {
-        ok = ok and out.push_str("\"\"\n")
-    } else {
-        ok = ok and out.push('`') and out.push_str(tok.lexeme(src)) and out.push_str("`\n")
+// Writes the decimal digits of `n` at `buf[at..]`; returns the index after them
+fn put_u32(buf: []mut u8, at: usize, n: u32) -> usize {
+    let end = at + text.digit_count(n as u64)
+    var i = end
+    var cur = n
+    while i > at {
+        i -= 1
+        buf[i] = (48 + cur % 10) as u8
+        cur = cur / 10
     }
-    return ok
+    return end
+}
+
+// The 0-based line holding byte `at`: the last line starting at or before it
+fn find_line(starts: []u32, at: u32) -> usize {
+    var lo: usize = 0
+    var hi: usize = starts.len
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if starts[mid] <= at {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    return lo
+}
+
+// Appends the `--dump-tokens` line for `tok`: "line:col kind `text`", with the line number
+// right-aligned in 4 columns, the column left-aligned in 3 and the kind name in 16. `line_hint`
+// carries the 0-based line from one token to the next, so tokens in file order find their line
+// in O(1); `file_text` and `starts` are the file's text and line starts; `buf` is scratch space of at
+// least `LINE_BUF` bytes, reused from token to token.
+fn dump_line(
+    tok: Token,
+    file_text: str,
+    starts: []u32,
+    line_hint: *mut usize,
+    buf: []mut u8,
+    out: *mut vec.ByteBuf,
+) -> bool {
+    // The line and column, as `SourceFile.line_col` computes them
+    let at: u32 = if tok.span.start > file_text.len as u32 {
+        file_text.len as u32
+    } else {
+        tok.span.start
+    }
+    var li = line_hint.*
+    if li >= starts.len or starts[li] > at {
+        li = find_line(starts, at)
+    }
+    while li + 1 < starts.len and starts[li + 1] <= at {
+        li += 1
+    }
+    line_hint.* = li
+    let lc = source.LineCol { line: li as u32 + 1, col: at - starts[li] + 1 }
+    // The line start is at most 10 + 1 + 10 + 1 + 16 + 1 bytes
+    var n: usize = 0
+    let line_digits = text.digit_count(lc.line as u64)
+    while n + line_digits < 4 {
+        buf[n] = ' '
+        n += 1
+    }
+    n = put_u32(buf, n, lc.line)
+    buf[n] = ':'
+    let col_end = n + 4
+    n = put_u32(buf, n + 1, lc.col)
+    while n < col_end {
+        buf[n] = ' '
+        n += 1
+    }
+    buf[n] = ' '
+    n += 1
+    let name = KIND_NAMES[tok.kind as usize]
+    for i, b in name {
+        buf[n + i] = b
+    }
+    let name_end = n + 16
+    n += name.len
+    while n < name_end {
+        buf[n] = ' '
+        n += 1
+    }
+    buf[n] = ' '
+    n += 1
+    if tok.kind == TokenKind.Newline {
+        return out.push_bytes(buf[0..n]) and out.push_str("\"\\n\"\n")
+    }
+    if tok.kind == TokenKind.Eof {
+        return out.push_bytes(buf[0..n]) and out.push_str("\"\"\n")
+    }
+    // The text up to any NUL byte, as C's `%.*s` prints it
+    let lexeme = file_text[tok.span.start as usize..tok.span.end as usize]
+    var len = lexeme.len
+    for i, b in lexeme {
+        if b == 0 {
+            len = i
+            break
+        }
+    }
+    buf[n] = '`'
+    n += 1
+    if n + len + 2 <= buf.len {
+        // The usual case: one append for the whole line
+        for i in 0..len {
+            buf[n + i] = lexeme[i]
+        }
+        n += len
+        buf[n] = '`'
+        buf[n + 1] = '\n'
+        return out.push_bytes(buf[0..n + 2])
+    }
+    return out.push_bytes(buf[0..n]) and out.push_str(lexeme[0..len]) and out.push_str("`\n")
+}
+
+const LINE_BUF: usize = 128
+
+// Appends the `--dump-tokens` line for `tok`
+pub fn dump(tok: Token, src: *source.SourceFile, out: *mut vec.ByteBuf) -> bool {
+    var hint: usize = 0
+    var buf: [128]u8 = [0; 128]
+    return dump_line(tok, src.text(), src.line_starts(), &mut hint, buf[0..LINE_BUF], out)
+}
+
+// Appends the `--dump-tokens` lines for `toks`, which are in file order
+pub fn dump_all(toks: []Token, src: *source.SourceFile, out: *mut vec.ByteBuf) -> bool {
+    if not out.reserve(out.len() + toks.len * 32) {
+        return false
+    }
+    let text = src.text()
+    let starts = src.line_starts()
+    var hint: usize = 0
+    var buf: [128]u8 = [0; 128]
+    for tok in toks {
+        if not dump_line(tok, text, starts, &mut hint, buf[0..LINE_BUF], out) {
+            return false
+        }
+    }
+    return true
 }

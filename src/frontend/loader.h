@@ -43,6 +43,9 @@ bool oc_program_load(const char *entry_path, const OcLoadOptions *opts,
 
 void oc_program_destroy(OcProgram *prog);
 
+/* Deterministic dump of the loaded module graph (topological order, names, paths, imports) */
+void oc_program_dump(const OcProgram *prog, FILE *out);
+
 /* Optional observer called with every program `oc_program_load` builds (even one with
  * errors). NULL (the default) turns it off. The test suite uses it to export the
  * programs it compiles. */

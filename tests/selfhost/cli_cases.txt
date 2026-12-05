@@ -1,0 +1,53 @@
+# Command lines both compilers must answer identically (compare.py --mode cli). Each line is
+# the arguments after `oc`, run from the repository root.
+
+# Help and version stop parsing at once
+--help
+-h
+-V
+--version
+-I dir -h
+--help --bogus
+-O1 --version stray.oct
+
+# No input file: usage on standard error
+-O1
+-c -g
+
+# Bad options
+--bogus
+--bogus --help
+-x
+-
+-O2 x.oct
+-Ofast
+--target
+--target arm64 x.oct
+-o
+-I
+-l
+-l -m
+-lbad!name
+-l "has space"
+a.oct b.oct
+x.oct --dump-ast y.oct
+
+# The limit of 32 '-I' directories and 32 '-l' libraries
+-I a -I b -I c -I d -I e -I f -I g -I h -I i -I j -I k -I l -I m -I n -I o -I p -I q -I r -I s -I t -I u -I v -I w -I x -I y -I z -I A -I B -I C -I D -I E -I F -I G
+-la -lb -lc -ld -le -lf -lg -lh -li -lj -lk -ll -lm -ln -lo -lp -lq -lr -ls -lt -lu -lv -lw -lx -ly -lz -lA -lB -lC -lD -lE -lF -lG
+
+# --dump-tokens runs before any other stage, whatever else is asked for
+--dump-tokens examples/hello.oct
+-O1 --check --dump-ir --dump-tokens examples/hello.oct
+--dump-tokens --dump-ast examples/hello.oct
+--dump-tokens nope.oct
+--dump-tokens compiler/README.md
+
+# --dump-ast and --dump-modules
+--dump-ast examples/hello.oct
+--dump-ast nope.oct
+--dump-ast compiler/README.md
+--dump-modules -I . examples/hello.oct
+--dump-modules -I . compiler/main.oct
+--dump-modules nope.oct
+--dump-modules compiler/README.md

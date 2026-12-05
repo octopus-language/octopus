@@ -1,0 +1,84 @@
+import std.testing as t
+import compiler.backend.target
+import compiler.cli
+import compiler.ir.ir_opt
+
+fn expect_parses(args: []str, opts: *mut cli.Options) {
+    if let msg = cli.parse(args, opts) {
+        t.expect_str_eq(msg.as_str(), "")
+        msg.deinit()
+    }
+}
+
+fn test_full_command_line() {
+    let args: [14]str = [
+        // one per line
+        "oc",
+        "-O1",
+        "-Ilib",
+        "-I",
+        "vendor",
+        "-lm",
+        "-l",
+        "ssl",
+        "--target",
+        "linux",
+        "-o",
+        "out.o",
+        "-c",
+        "main.oct",
+    ]
+    var opts = cli.Options.new()
+    defer opts.deinit()
+    expect_parses(args[0..args.len], &mut opts)
+    t.expect_true(opts.opt_level == ir_opt.OptLevel.O1)
+    t.expect_true(opts.target == target.Target.Sysv)
+    t.expect_true(opts.emit_obj)
+    t.expect_false(opts.check_only)
+    let input = opts.input_path orelse { t.fail("input") }
+    t.expect_str_eq(input, "main.oct")
+    let output = opts.output_path orelse { t.fail("output") }
+    t.expect_str_eq(output, "out.o")
+    let dirs = opts.search_paths.as_slice()
+    t.expect_eq(dirs.len, 2 as usize)
+    t.expect_str_eq(dirs[0], "lib")
+    t.expect_str_eq(dirs[1], "vendor")
+    let libs = opts.link_libs.as_slice()
+    t.expect_eq(libs.len, 2 as usize)
+    t.expect_str_eq(libs[0], "m")
+    t.expect_str_eq(libs[1], "ssl")
+}
+
+fn test_flags_and_defaults() {
+    let args: [8]str = [
+        // one per line
+        "oc",
+        "--dump-tokens",
+        "--dump-types",
+        "-S",
+        "-g",
+        "--check",
+        "--audit-unsafe",
+        "x.oct",
+    ]
+    var opts = cli.Options.new()
+    defer opts.deinit()
+    expect_parses(args[0..args.len], &mut opts)
+    t.expect_true(opts.dump_tokens and opts.dump_types and opts.emit_asm)
+    t.expect_true(opts.emit_debug_info and opts.check_only and opts.audit_unsafe)
+    t.expect_false(
+        opts.dump_ast or opts.dump_modules or opts.dump_ir or opts.dump_asm or opts.emit_obj,
+    )
+    t.expect_true(opts.opt_level == ir_opt.OptLevel.O0)
+    t.expect_true(opts.target == target.host_default())
+    t.expect_true(opts.output_path == null)
+}
+
+fn test_error_message() {
+    let args: [3]str = ["oc", "--target", "arm"]
+    var opts = cli.Options.new()
+    defer opts.deinit()
+    let msg = cli.parse(args[0..args.len], &mut opts) orelse { t.fail("expected an error") }
+    t.expect_str_eq(msg.as_str(), "unknown target ABI 'arm' (expected 'win64' or 'sysv')")
+    msg.deinit()
+}

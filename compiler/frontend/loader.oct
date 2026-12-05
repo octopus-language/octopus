@@ -1,0 +1,874 @@
+// Multi-file module loader: resolves `import` statements, deduplicates modules by canonical
+// path, detects circular imports, lexes and parses every reachable `.oct` file, and returns
+// them in topological order (dependencies before dependents; the entry module last).
+
+import std.fs
+import std.mem
+import std.vec
+import compiler.common.diag
+import compiler.common.ids
+import compiler.common.source
+import compiler.common.text
+import compiler.frontend.ast
+import compiler.frontend.lexer
+import compiler.frontend.parser
+import compiler.frontend.token
+
+// Identifies a module in `Program.modules` (in topological order)
+@derive(Eq, Hash)
+pub struct ModuleId {
+    pub v: u32,
+}
+
+impl ids.Id for ModuleId {
+    fn from_index(i: u32) -> ModuleId {
+        return ModuleId { v: i }
+    }
+
+    fn index(self) -> u32 {
+        return self.v
+    }
+}
+
+// Byte range inside `Program.text`
+struct TextSlice {
+    start: u32,
+    len: u32,
+}
+
+pub struct LoadedModule {
+    pub file: ?source.FileId,
+    pub tokens: vec.Vec[token.Token],
+    pub ast: ast.Module,
+    norm_path: TextSlice,
+    module_name: TextSlice,
+    symbol_prefix: TextSlice,
+    // Parallel to `ast.items`: resolved dependency for `Import` items, else null
+    pub item_import_mod: vec.Vec[?ModuleId],
+    pub is_root: bool,
+
+    pub fn deinit(take self) {
+        self.tokens.deinit()
+        self.ast.deinit()
+        self.item_import_mod.deinit()
+    }
+}
+
+pub struct Program {
+    pub modules: ids.Store[ModuleId, LoadedModule],
+    pub root: ModuleId,
+    text: vec.ByteBuf,
+
+    pub fn new() -> Program {
+        return Program {
+            modules: ids.Store[ModuleId, LoadedModule].new(),
+            root: ModuleId { v: 0 },
+            text: vec.ByteBuf.new(),
+        }
+    }
+
+    fn push_text(mut self, s: str) -> TextSlice {
+        let start = self.text.len()
+        if not self.text.push_str(s) {
+            @panic("out of memory")
+        }
+        return TextSlice { start: start as u32, len: s.len as u32 }
+    }
+
+    fn slice(self, s: TextSlice) -> str {
+        let at = s.start as usize
+        return self.text.as_str()[at..at + s.len as usize]
+    }
+
+    pub fn len(self) -> usize {
+        return self.modules.len()
+    }
+
+    pub fn module(self, id: ModuleId) -> *LoadedModule {
+        return self.modules.get(id)
+    }
+
+    pub fn norm_path(self, id: ModuleId) -> str {
+        return self.slice(self.modules.get(id).norm_path)
+    }
+
+    pub fn module_name(self, id: ModuleId) -> str {
+        return self.slice(self.modules.get(id).module_name)
+    }
+
+    pub fn symbol_prefix(self, id: ModuleId) -> str {
+        return self.slice(self.modules.get(id).symbol_prefix)
+    }
+
+    pub fn deinit(take self) {
+        self.modules.deinit()
+        self.text.deinit()
+    }
+}
+
+pub struct LoadOptions {
+    pub search_paths: []str,
+}
+
+// --- Path helpers ---
+
+// Lexically normalizes a path: forward slashes, ASCII lowercase on Windows, `.` segments
+// dropped and `dir/..` pairs collapsed.
+pub fn normalize_path_lexical(path: str, out: *mut vec.ByteBuf) {
+    out.clear()
+    let n = path.len
+    var tmp = vec.ByteBuf.new()
+    defer tmp.deinit()
+    if not tmp.reserve(n) {
+        @panic("out of memory")
+    }
+    for i in 0..n {
+        var c = path[i]
+        if c == '\\' {
+            c = '/'
+        }
+        comptime if @target_os() == "windows" {
+            if c >= 'A' and c <= 'Z' {
+                c = c + 32
+            }
+        }
+        if not tmp.push(c) {
+            @panic("out of memory")
+        }
+    }
+
+    let bytes = tmp.as_slice()
+    var seg_starts = vec.Vec[usize].new()
+    defer seg_starts.deinit()
+    var seg_lens = vec.Vec[usize].new()
+    defer seg_lens.deinit()
+
+    let leading_slash = n > 0 and bytes[0] == '/'
+    var p: usize = 0
+    while p < n {
+        while p < n and bytes[p] == '/' {
+            p += 1
+        }
+        if p >= n {
+            break
+        }
+        let start = p
+        while p < n and bytes[p] != '/' {
+            p += 1
+        }
+        let slen = p - start
+        if slen == 1 and bytes[start] == '.' {
+            continue
+        }
+        let is_dotdot = slen == 2 and bytes[start] == '.' and bytes[start + 1] == '.'
+        let sc = seg_starts.len()
+        if is_dotdot and sc > 0 {
+            let prev_start = seg_starts.as_slice()[sc - 1]
+            let prev_len = seg_lens.as_slice()[sc - 1]
+            let prev_is_dotdot = prev_len == 2 and bytes[prev_start] == '.' and
+                bytes[prev_start + 1] == '.'
+            if not prev_is_dotdot {
+                seg_starts.truncate(sc - 1)
+                seg_lens.truncate(sc - 1)
+                continue
+            }
+        }
+        if not (seg_starts.push(start) and seg_lens.push(slen)) {
+            @panic("out of memory")
+        }
+    }
+
+    if leading_slash {
+        if not out.push('/') {
+            @panic("out of memory")
+        }
+    }
+    let starts = seg_starts.as_slice()
+    let lens = seg_lens.as_slice()
+    for i in 0..starts.len {
+        if i > 0 {
+            if not out.push('/') {
+                @panic("out of memory")
+            }
+        }
+        if not out.push_bytes(bytes[starts[i]..starts[i] + lens[i]]) {
+            @panic("out of memory")
+        }
+    }
+}
+
+// Module identity key: canonical absolute path when the file exists, falling back to the
+// lexical form for unresolvable paths.
+pub fn normalize_path(path: str, out: *mut vec.ByteBuf) {
+    let canon = fs.real_path(path) catch |_| {
+        normalize_path_lexical(path, out)
+        return
+    }
+    normalize_path_lexical(canon.as_str(), out)
+    canon.deinit()
+}
+
+// The directory portion of `path` (before the last `/` or `\`), or "" if there is none
+pub fn dir_of_path(path: str) -> str {
+    var found = false
+    var last_sep: usize = 0
+    for i in 0..path.len {
+        if path[i] == '/' or path[i] == '\\' {
+            found = true
+            last_sep = i
+        }
+    }
+    if not found {
+        return ""
+    }
+    return path[0..last_sep]
+}
+
+// Tries `<base>/<seg0>/<seg1>.oct`, then `<base>/<seg0>/<seg1>/mod.oct`
+fn try_candidate(base_dir: str, segs: []str, out_path: *mut vec.ByteBuf) -> bool {
+    for mode in 0..2 {
+        out_path.clear()
+        if base_dir.len > 0 {
+            if not (out_path.push_str(base_dir) and out_path.push('/')) {
+                @panic("out of memory")
+            }
+        }
+        for i, seg in segs {
+            if i > 0 {
+                if not out_path.push('/') {
+                    @panic("out of memory")
+                }
+            }
+            if not out_path.push_str(seg) {
+                @panic("out of memory")
+            }
+        }
+        let suffix = if mode == 0 { ".oct" } else { "/mod.oct" }
+        if not out_path.push_str(suffix) {
+            @panic("out of memory")
+        }
+        if fs.exists(out_path.as_str()) {
+            return true
+        }
+    }
+    return false
+}
+
+fn try_parent_candidate(dir: str, segs: []str, out_path: *mut vec.ByteBuf) -> bool {
+    var parent = vec.ByteBuf.new()
+    defer parent.deinit()
+    if not (parent.push_str(dir) and parent.push_str("/..")) {
+        @panic("out of memory")
+    }
+    return try_candidate(parent.as_str(), segs, out_path)
+}
+
+fn resolve_import_path(
+    importer_path: str,
+    root_dir: str,
+    search_paths: []str,
+    segs: []str,
+    out_path: *mut vec.ByteBuf,
+) -> bool {
+    let imp_dir = dir_of_path(importer_path)
+
+    // 1. Relative to importing file's directory
+    if try_candidate(imp_dir, segs, out_path) {
+        return true
+    }
+
+    // 2. Explicit search paths (-I)
+    for dir in search_paths {
+        if try_candidate(dir, segs, out_path) {
+            return true
+        }
+    }
+
+    // 3. Relative to current working directory
+    if try_candidate("", segs, out_path) {
+        return true
+    }
+
+    // 4. Relative to root file's directory and parent directory
+    if root_dir.len > 0 {
+        if try_candidate(root_dir, segs, out_path) {
+            return true
+        }
+        if try_parent_candidate(root_dir, segs, out_path) {
+            return true
+        }
+    }
+
+    // 5. Relative to importer's parent (e.g. inside `std/fmt.oct` importing `std.vec`)
+    if imp_dir.len > 0 {
+        if try_parent_candidate(imp_dir, segs, out_path) {
+            return true
+        }
+    }
+
+    return false
+}
+
+// --- Open-addressed path index (keyed by TextSlice into `Program.text`) ---
+
+fn hash_bytes(s: str) -> u64 {
+    var h: u64 = 14695981039346656037
+    for i in 0..s.len {
+        h ^= s[i] as u64
+        h = h *% 1099511628211
+    }
+    return h
+}
+
+struct HashSlot {
+    hash: u64,
+    index_plus_1: u32, // 0 = empty
+}
+
+struct PathIndex {
+    slots: vec.Vec[HashSlot],
+    len: usize,
+
+    fn new() -> PathIndex {
+        return PathIndex { slots: vec.Vec[HashSlot].new(), len: 0 }
+    }
+
+    fn grow(mut self, next_cap: usize) {
+        var fresh = vec.Vec[HashSlot].with_capacity(next_cap)
+        for _ in 0..next_cap {
+            if not fresh.push(HashSlot { hash: 0, index_plus_1: 0 }) {
+                @panic("out of memory")
+            }
+        }
+        {
+            let mask = next_cap - 1
+            let dst = fresh.as_mut_slice()
+            for sl in self.slots.as_slice() {
+                if sl.index_plus_1 == 0 {
+                    continue
+                }
+                var pos = (sl.hash as usize) & mask
+                while dst[pos].index_plus_1 != 0 {
+                    pos = (pos + 1) & mask
+                }
+                dst[pos] = sl
+            }
+        }
+        mem.replace(&mut self.slots, fresh).deinit()
+    }
+
+    fn insert(mut self, h: u64, idx: u32) {
+        let cap = self.slots.len()
+        if cap == 0 or (self.len + 1) * 10 >= cap * 7 {
+            let next = if cap == 0 { 16 as usize } else { cap * 2 }
+            self.grow(next)
+        }
+        let mask = self.slots.len() - 1
+        let dst = self.slots.as_mut_slice()
+        var pos = (h as usize) & mask
+        while dst[pos].index_plus_1 != 0 {
+            pos = (pos + 1) & mask
+        }
+        dst[pos] = HashSlot { hash: h, index_plus_1: idx + 1 }
+        self.len += 1
+    }
+
+    fn deinit(take self) {
+        self.slots.deinit()
+    }
+}
+
+// --- DFS loader ---
+
+struct LoaderNode {
+    norm_path: TextSlice,
+    module_name: TextSlice,
+    state: u8, // 1 = visiting (cycle), 2 = done
+    final_index: u32,
+}
+
+struct LoaderCtx {
+    nodes: vec.Vec[LoaderNode],
+    path_index: PathIndex,
+    had_error: bool,
+
+    fn new() -> LoaderCtx {
+        return LoaderCtx {
+            nodes: vec.Vec[LoaderNode].new(),
+            path_index: PathIndex.new(),
+            had_error: false,
+        }
+    }
+
+    fn find_by_norm(self, prog: *Program, norm_path: str) -> ?u32 {
+        let cap = self.path_index.slots.len()
+        if cap == 0 {
+            return null
+        }
+        let h = hash_bytes(norm_path)
+        let mask = cap - 1
+        let slots = self.path_index.slots.as_slice()
+        let nodes = self.nodes.as_slice()
+        var pos = (h as usize) & mask
+        loop {
+            let sl = slots[pos]
+            if sl.index_plus_1 == 0 {
+                return null
+            }
+            let idx = sl.index_plus_1 - 1
+            if sl.hash == h and prog.slice(nodes[idx as usize].norm_path) == norm_path {
+                return idx
+            }
+            pos = (pos + 1) & mask
+        }
+    }
+
+    fn deinit(take self) {
+        self.nodes.deinit()
+        self.path_index.deinit()
+    }
+}
+
+// `fn main(args: []str)` or `fn main() -> ... ! E`: the program entry calls into std.os
+fn root_main_needs_os(m: *ast.Module, src: str) -> bool {
+    for item_id in m.item_lists.get(m.items) {
+        match m.item(item_id).kind {
+            ast.ItemKind.Fn(f) => {
+                if m.text(f.name.name, src) != "main" {
+                    continue
+                }
+                if f.params.len > 0 {
+                    return true
+                }
+                if let rt = f.ret_type {
+                    match m.type_node(rt).kind {
+                        ast.TypeKind.ErrorUnion(_, _) => return true
+                        _ => {}
+                    }
+                }
+                return false
+            }
+            _ => {}
+        }
+    }
+    return false
+}
+
+// Snapshot of one `import` item so we can recurse without keeping `map` or `ast_mod` borrowed
+struct PendingImport {
+    item_idx: usize,
+    span: source.Span,
+    mname_start: u32,
+    mname_len: u32,
+    prefix_start: u32,
+    prefix_len: u32,
+    resolved_start: u32,
+    resolved_len: u32,
+    resolved: bool,
+}
+
+fn collect_imports(
+    m: *ast.Module,
+    src_text: str,
+    cur_path: str,
+    root_dir: str,
+    search_paths: []str,
+    out_imports: *mut vec.Vec[PendingImport],
+    out_buf: *mut vec.ByteBuf,
+) {
+    var seg_buf = vec.Vec[str].new()
+    defer seg_buf.deinit()
+    var resolved_path = vec.ByteBuf.new()
+    defer resolved_path.deinit()
+
+    for i, item_id in m.item_lists.get(m.items) {
+        let it = m.item(item_id)
+        match it.kind {
+            ast.ItemKind.Import(imp) => {
+                seg_buf.clear()
+                let mname_start = out_buf.len() as u32
+                for s, seg in m.idents.get(imp.path) {
+                    let name = m.text(seg.name, src_text)
+                    if not seg_buf.push(name) {
+                        @panic("out of memory")
+                    }
+                    if s > 0 {
+                        if not out_buf.push('.') {
+                            @panic("out of memory")
+                        }
+                    }
+                    if not out_buf.push_str(name) {
+                        @panic("out of memory")
+                    }
+                }
+                let mname_len = out_buf.len() as u32 - mname_start
+
+                let prefix_start = out_buf.len() as u32
+                for s, seg in m.idents.get(imp.path) {
+                    if s > 0 {
+                        if not out_buf.push_str("__") {
+                            @panic("out of memory")
+                        }
+                    }
+                    if not out_buf.push_str(m.text(seg.name, src_text)) {
+                        @panic("out of memory")
+                    }
+                }
+                if not out_buf.push_str("__") {
+                    @panic("out of memory")
+                }
+                let prefix_len = out_buf.len() as u32 - prefix_start
+
+                let found = resolve_import_path(
+                    cur_path,
+                    root_dir,
+                    search_paths,
+                    seg_buf.as_slice(),
+                    &mut resolved_path,
+                )
+                let resolved_start = out_buf.len() as u32
+                var resolved_len: u32 = 0
+                if found {
+                    if not out_buf.push_str(resolved_path.as_str()) {
+                        @panic("out of memory")
+                    }
+                    resolved_len = out_buf.len() as u32 - resolved_start
+                }
+                if not out_imports.push(
+                    PendingImport {
+                        item_idx: i,
+                        span: it.span,
+                        mname_start: mname_start,
+                        mname_len: mname_len,
+                        prefix_start: prefix_start,
+                        prefix_len: prefix_len,
+                        resolved_start: resolved_start,
+                        resolved_len: resolved_len,
+                        resolved: found,
+                    },
+                ) {
+                    @panic("out of memory")
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn push_loaded(lc: *mut LoaderCtx, prog: *mut Program, nid: u32, loaded: LoadedModule) {
+    let final_idx = prog.modules.len() as u32
+    let node = lc.nodes.get_mut(nid as usize) orelse { unreachable }
+    node.state = 2
+    node.final_index = final_idx
+    let _ = prog.modules.add(loaded)
+}
+
+fn load_module_dfs(
+    lc: *mut LoaderCtx,
+    root_dir: str,
+    search_paths: []str,
+    map: *mut source.SourceMap,
+    d: *mut diag.DiagEngine,
+    prog: *mut Program,
+    file_path: str,
+    mod_name: str,
+    sym_prefix: str,
+    is_root: bool,
+    importer_file: ?source.FileId,
+    import_span: source.Span,
+) -> u32 {
+    var norm_buf = vec.ByteBuf.new()
+    defer norm_buf.deinit()
+    normalize_path(file_path, &mut norm_buf)
+
+    if let existing = lc.find_by_norm(prog, norm_buf.as_str()) {
+        let node = lc.nodes.as_slice()[existing as usize]
+        if node.state == 1 {
+            var msg = vec.ByteBuf.new()
+            let existing_name = prog.slice(node.module_name)
+            let label = if existing_name.len > 0 { existing_name } else { file_path }
+            let _ = msg.push_str("circular import detected involving module '") and
+                msg.push_str(label) and msg.push('\'')
+            d.report(diag.Severity.Error, importer_file, import_span, msg.as_str())
+            msg.deinit()
+            lc.had_error = true
+        }
+        return existing
+    }
+
+    let nid = lc.nodes.len() as u32
+    let norm_slice = prog.push_text(norm_buf.as_str())
+    let name_slice = prog.push_text(mod_name)
+    let prefix_slice = prog.push_text(sym_prefix)
+    let h = hash_bytes(norm_buf.as_str())
+    if not lc.nodes.push(
+        LoaderNode { norm_path: norm_slice, module_name: name_slice, state: 1, final_index: 0 },
+    ) {
+        @panic("out of memory")
+    }
+    lc.path_index.insert(h, nid)
+
+    let loaded_file = source.load(file_path) catch |e| {
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push_str("could not open '") and msg.push_str(file_path) and
+            msg.push_str("': ") and msg.push_str(source.file_error_str(e))
+        d.report(diag.Severity.Error, importer_file, import_span, msg.as_str())
+        msg.deinit()
+        lc.had_error = true
+        push_loaded(
+            lc,
+            prog,
+            nid,
+            LoadedModule {
+                file: null,
+                tokens: vec.Vec[token.Token].new(),
+                ast: ast.Module.new(source.FileId { v: 0 }),
+                norm_path: norm_slice,
+                module_name: name_slice,
+                symbol_prefix: prefix_slice,
+                item_import_mod: vec.Vec[?ModuleId].new(),
+                is_root: is_root,
+            },
+        )
+        return nid
+    }
+
+    let file_id = map.add(loaded_file) orelse { @panic("out of memory") }
+    var tokens = vec.Vec[token.Token].new()
+    var ast_mod = ast.Module.new(file_id)
+    var imports = vec.Vec[PendingImport].new()
+    defer imports.deinit()
+    var import_text = vec.ByteBuf.new()
+    defer import_text.deinit()
+    var needs_os = false
+    var os_path = vec.ByteBuf.new()
+    defer os_path.deinit()
+    var has_os_path = false
+
+    {
+        var mod_diag = diag.DiagEngine.new()
+        let src = map.get(file_id) orelse { unreachable }
+        if not lexer.tokenize(src.text(), file_id, &mut mod_diag, &mut tokens) {
+            @panic("out of memory")
+        }
+        if not parser.parse(src.text(), file_id, tokens.as_slice(), &mut mod_diag, &mut ast_mod) {
+            lc.had_error = true
+        }
+        d.append(&mod_diag)
+        mod_diag.deinit()
+        collect_imports(
+            &ast_mod,
+            src.text(),
+            src.path(),
+            root_dir,
+            search_paths,
+            &mut imports,
+            &mut import_text,
+        )
+        if is_root and root_main_needs_os(&ast_mod, src.text()) {
+            needs_os = true
+            let os_segs: [2]str = ["std", "os"]
+            has_os_path = resolve_import_path(
+                src.path(),
+                root_dir,
+                search_paths,
+                os_segs[0..2],
+                &mut os_path,
+            )
+        }
+    }
+
+    let item_count = ast_mod.items.len as usize
+    var item_import_mod = vec.Vec[?ModuleId].with_capacity(item_count)
+    for _ in 0..item_count {
+        if not item_import_mod.push(null) {
+            @panic("out of memory")
+        }
+    }
+
+    let text_all = import_text.as_str()
+    for imp in imports.as_slice() {
+        let mname = text_all[imp.mname_start as usize..(imp.mname_start + imp.mname_len) as usize]
+        if not imp.resolved {
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("could not resolve import '") and msg.push_str(mname) and
+                msg.push('\'')
+            d.report(diag.Severity.Error, file_id, imp.span, msg.as_str())
+            msg.deinit()
+            lc.had_error = true
+        } else {
+            let prefix = text_all[imp.prefix_start as usize..(imp.prefix_start +
+                imp.prefix_len) as usize]
+            let rpath = text_all[imp.resolved_start as usize..(imp.resolved_start +
+                imp.resolved_len) as usize]
+            let dep_nid = load_module_dfs(
+                lc,
+                root_dir,
+                search_paths,
+                map,
+                d,
+                prog,
+                rpath,
+                mname,
+                prefix,
+                false,
+                file_id,
+                imp.span,
+            )
+            // Temporarily store discovery-order node id; remapped to topological id after DFS
+            item_import_mod.as_mut_slice()[imp.item_idx] = ModuleId { v: dep_nid }
+        }
+    }
+
+    if needs_os and has_os_path {
+        let _ = load_module_dfs(
+            lc,
+            root_dir,
+            search_paths,
+            map,
+            d,
+            prog,
+            os_path.as_str(),
+            "std.os",
+            "std__os__",
+            false,
+            file_id,
+            source.span(0, 0),
+        )
+    }
+
+    push_loaded(
+        lc,
+        prog,
+        nid,
+        LoadedModule {
+            file: file_id,
+            tokens: tokens,
+            ast: ast_mod,
+            norm_path: norm_slice,
+            module_name: name_slice,
+            symbol_prefix: prefix_slice,
+            item_import_mod: item_import_mod,
+            is_root: is_root,
+        },
+    )
+    return nid
+}
+
+// Loads `entry_path` and recursively lexes/parses all transitive `import`ed `.oct` modules
+// into `out_prog` in topological order (dependencies before dependents; root last). Returns
+// true when loading, lexing and parsing all succeeded without errors.
+pub fn load(
+    entry_path: str,
+    opts: LoadOptions,
+    map: *mut source.SourceMap,
+    d: *mut diag.DiagEngine,
+    out_prog: *mut Program,
+) -> bool {
+    let root_dir = dir_of_path(entry_path)
+    var lc = LoaderCtx.new()
+    defer lc.deinit()
+
+    let root_nid = load_module_dfs(
+        &mut lc,
+        root_dir,
+        opts.search_paths,
+        map,
+        d,
+        out_prog,
+        entry_path,
+        "",
+        "",
+        true,
+        null,
+        source.span(0, 0),
+    )
+
+    // Remap each module's `item_import_mod` from discovery node ids to topological ModuleIds
+    let nodes = lc.nodes.as_slice()
+    let mod_count = out_prog.modules.len()
+    for i in 0..mod_count {
+        let m = out_prog.modules.get_mut(ModuleId { v: i as u32 })
+        let deps = m.item_import_mod.as_mut_slice()
+        for k in 0..deps.len {
+            if let dep = deps[k] {
+                if (dep.v as usize) < nodes.len {
+                    deps[k] = ModuleId { v: nodes[dep.v as usize].final_index }
+                }
+            }
+        }
+    }
+    if (root_nid as usize) < nodes.len {
+        out_prog.root = ModuleId { v: nodes[root_nid as usize].final_index }
+    }
+    return not lc.had_error and not d.has_errors()
+}
+
+// --- Dump (`--dump-modules`) ---
+
+fn put(out: *mut vec.ByteBuf, s: str) {
+    if not out.push_str(s) {
+        @panic("out of memory")
+    }
+}
+
+fn put_u64(out: *mut vec.ByteBuf, n: u64) {
+    if not text.push_u64(out, n) {
+        @panic("out of memory")
+    }
+}
+
+fn put_cstr(out: *mut vec.ByteBuf, s: str) {
+    if not text.push_until_nul(out, s) {
+        @panic("out of memory")
+    }
+}
+
+// Deterministic dump of the loaded module graph, matching C `oc_program_dump`
+pub fn dump_program(prog: *Program, out: *mut vec.ByteBuf) {
+    put(out, "Program(modules=")
+    put_u64(out, prog.len() as u64)
+    put(out, ", root=")
+    put_u64(out, prog.root.v as u64)
+    put(out, ")\n")
+
+    for i in 0..prog.len() {
+        let id = ModuleId { v: i as u32 }
+        let m = prog.module(id)
+        put(out, "  [")
+        put_u64(out, i as u64)
+        put(out, "] ")
+        put(out, if m.is_root { "root" } else { "module" })
+        put(out, " name=\"")
+        put_cstr(out, prog.module_name(id))
+        put(out, "\" prefix=\"")
+        put_cstr(out, prog.symbol_prefix(id))
+        put(out, "\" items=")
+        put_u64(out, m.ast.items.len as u64)
+        put(out, " path=\"")
+        put_cstr(out, prog.norm_path(id))
+        put(out, "\"\n")
+
+        let deps = m.item_import_mod.as_slice()
+        for k, item_id in m.ast.item_lists.get(m.ast.items) {
+            match m.ast.item(item_id).kind {
+                ast.ItemKind.Import(_) => {
+                    put(out, "    import[")
+                    put_u64(out, k as u64)
+                    put(out, "] -> ")
+                    if k < deps.len {
+                        if let dep = deps[k] {
+                            put_u64(out, dep.v as u64)
+                        } else {
+                            put(out, "unresolved")
+                        }
+                    } else {
+                        put(out, "unresolved")
+                    }
+                    put(out, "\n")
+                }
+                _ => {}
+            }
+        }
+    }
+}

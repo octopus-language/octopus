@@ -106,6 +106,9 @@ bool oc_backend_emit_and_link_ex(const OcMachModule *mach, OcTargetKind target,
     OcStrBuf extra;
     oc_strbuf_init(&extra);
     if (target == OC_TARGET_SYSV) oc_strbuf_push_cstr(&extra, " -pthread");
+    /* Windows reserves 1 MB for the main thread's stack; reserve 8 MB, the usual default on
+     * Linux, so recursive programs behave the same on both */
+    if (target == OC_TARGET_WIN64) oc_strbuf_push_cstr(&extra, " -Wl,--stack,8388608");
     for (size_t i = 0; link != NULL && i < link->lib_count; i++) {
         if (!oc_link_lib_name_ok(link->libs[i])) {
             if (diag != NULL) {

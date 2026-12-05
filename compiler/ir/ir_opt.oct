@@ -1,0 +1,14 @@
+// IR optimization. The passes come with the rest of the IR; for now this holds the level.
+
+pub enum OptLevel: u8 {
+    O0, // unoptimized IR
+    O1, // the -O1 pass pipeline
+}
+
+// The number printed after `-O`
+pub fn level_number(level: OptLevel) -> u64 {
+    return match level {
+        OptLevel.O0 => 0
+        OptLevel.O1 => 1
+    }
+}
