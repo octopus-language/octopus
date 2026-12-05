@@ -35,7 +35,7 @@ Source (.oct)
 **`src/backend/`** | Win64 and System V AMD64 ABIs, Chaitin-Briggs graph-coloring + coalescing regalloc, magic-multiply division reduction, x86-64 codegen with checked arithmetic and per-site panic stubs lowering into structured x86-64 Machine IR (`x64_mach.*`), structured peephole optimizer (`peephole.c`), vtables emitted as tables of 8-byte `jmp` thunks, Intel-syntax assembly formatter (`-S` / `--dump-asm`), and direct PE/COFF (`.obj`) & ELF64 (`.o`) object emission (`x64_obj.c`) straight from `OcMachModule` without text round-tripping. Executables are linked by invoking `gcc` or `clang` (whichever is found first), which also provides the C runtime.\
 **`src/tools/`** | Native test runner (`oc test`) and source formatter (`oc fmt`: prints the AST back with every comment kept, then reparses its own output and refuses to write unless the syntax tree and the comments are unchanged).\
 **`std/`** | Core standard library written in Octopus (`io`, `mem`, `str`, `vec`, `fmt`, `sort`).\
-**`compiler/`** | The compiler written in Octopus, mirroring `src/` module by module and producing the same output; it always builds with the C compiler (see [compiler/README.md](../compiler/README.md)).\
+**`compiler/`** | The compiler written in Octopus, mirroring `src/` module by module and producing the same output; the C compiler builds it until the two reach a fixed point, after which C is frozen as the bootstrap root (see [compiler/README.md](../compiler/README.md)).\
 **`tests/`** | Unit and native end-to-end suites run via CTest; `tests/selfhost/` builds the corpus used to compare the two compilers.
 
 ### CLI Flags & Subcommands
