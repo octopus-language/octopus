@@ -1,0 +1,2291 @@
+// Flow state management, loan tracking, scoped aliasing, move/ownership checking,
+// scope-exit leak detection, loop-backedge ownership checks, and stack escape analysis.
+
+import std.vec
+import compiler.common.source
+import compiler.common.strpool
+import compiler.frontend.ast
+import compiler.sema.result as res
+import compiler.sema.sema_diag as sdiag
+import compiler.sema.symtab
+import compiler.sema.types as ty
+
+@derive(Eq)
+pub enum ExitKind {
+    Scope,
+    Return,
+    Break,
+    Continue,
+    Try,
+}
+
+pub struct CallArgBorrow {
+    pub root_id: u32,
+    pub has_field: bool,
+    pub field: strpool.StrId,
+    pub is_mut: bool,
+    pub span: source.Span,
+    pub root_name: strpool.StrId,
+}
+
+fn min_usize(a: usize, b: usize) -> usize {
+    return if a < b { a } else { b }
+}
+
+fn max_usize(a: usize, b: usize) -> usize {
+    return if a > b { a } else { b }
+}
+
+fn opt_sym_eq(a: ?symtab.SymId, b: ?symtab.SymId) -> bool {
+    if let av = a {
+        if let bv = b {
+            return av == bv
+        }
+        return false
+    }
+    return b == null
+}
+
+fn opt_loan_eq(a: ?res.LoanId, b: ?res.LoanId) -> bool {
+    if let av = a {
+        if let bv = b {
+            return av == bv
+        }
+        return false
+    }
+    return b == null
+}
+
+// --- Flow State Management ---
+
+pub fn flow_ensure_self_fields(f: *mut res.FlowState, count: usize) {
+    if count == f.self_fields.len() {
+        return
+    }
+    f.self_fields.clear()
+    for _ in 0..count {
+        if not f.self_fields.push(res.empty_self_field_flow()) {
+            @panic("out of memory")
+        }
+    }
+}
+
+pub fn flow_ensure(f: *mut res.FlowState, count: usize) {
+    while f.vars.len() < count {
+        if not f.vars.push(res.empty_local_flow()) {
+            @panic("out of memory")
+        }
+    }
+}
+
+pub fn flow_copy(dst: *mut res.FlowState, src: *res.FlowState) {
+    dst.vars.clear()
+    let sv = src.vars.as_slice()
+    for x in sv {
+        if not dst.vars.push(x) {
+            @panic("out of memory")
+        }
+    }
+    dst.self_fields.clear()
+    let ssf = src.self_fields.as_slice()
+    for x in ssf {
+        if not dst.self_fields.push(x) {
+            @panic("out of memory")
+        }
+    }
+    dst.terminated = src.terminated
+    dst.warned_unreachable = src.warned_unreachable
+}
+
+// --- Loans ---
+
+fn has_mut_ref_depth(tt: *ty.TypeTable, t: ty.TypeId, depth: u32) -> bool {
+    if depth > 32 {
+        return false
+    }
+    match tt.get(t).* {
+        ty.TypeKind.Ptr(p) => { return p.is_mut or has_mut_ref_depth(tt, p.elem, depth + 1) }
+        ty.TypeKind.ManyPtr(p) => { return p.is_mut or has_mut_ref_depth(tt, p.elem, depth + 1) }
+        ty.TypeKind.Slice(p) => { return p.is_mut or has_mut_ref_depth(tt, p.elem, depth + 1) }
+        ty.TypeKind.DynPtr(p) => { return p.is_mut }
+        ty.TypeKind.Array(a) => { return has_mut_ref_depth(tt, a.elem, depth + 1) }
+        ty.TypeKind.Optional(inner) => { return has_mut_ref_depth(tt, inner, depth + 1) }
+        ty.TypeKind.ErrorUnion(eu) => { return has_mut_ref_depth(tt, eu.ok_type, depth + 1) }
+        ty.TypeKind.Struct(sid) => {
+            let fs = tt.fields.get(tt.struct_info(sid).fields)
+            for f in fs {
+                if has_mut_ref_depth(tt, f.ty, depth + 1) {
+                    return true
+                }
+            }
+            return false
+        }
+        ty.TypeKind.Enum(eid) => {
+            let vs = tt.variants.get(tt.enum_info(eid).variants)
+            for v in vs {
+                let ps = tt.type_lists.get(v.payload_types)
+                for pt in ps {
+                    if has_mut_ref_depth(tt, pt, depth + 1) {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+        _ => { return false }
+    }
+}
+
+pub fn type_has_mut_ref(tt: *ty.TypeTable, t: ty.TypeId) -> bool {
+    return has_mut_ref_depth(tt, t, 0)
+}
+
+fn loan_same(a: res.Loan, b: res.Loan) -> bool {
+    return a.root_id == b.root_id and a.is_mut == b.is_mut and a.is_storage == b.is_storage and
+        a.is_deref == b.is_deref and a.is_owned == b.is_owned and a.has_field == b.has_field and
+        (not a.has_field or a.field == b.field)
+}
+
+fn loans_contain(ctx: *res.SemaCtx, list: ?res.LoanId, target: res.Loan) -> bool {
+    var cur = list
+    loop {
+        let lid = cur orelse { return false }
+        let l = ctx.env.res.loans.get(lid).*
+        if loan_same(l, target) {
+            return true
+        }
+        cur = l.next
+    }
+}
+
+pub fn loans_merge(ctx: *mut res.SemaCtx, a: ?res.LoanId, b: ?res.LoanId) -> ?res.LoanId {
+    if opt_loan_eq(a, b) {
+        return b
+    }
+    if b == null {
+        return a
+    }
+    var out = b
+    var cur = a
+    while let lid = cur {
+        let l = ctx.env.res.loans.get(lid).*
+        cur = l.next
+        if loans_contain(ctx, out, l) {
+            continue
+        }
+        var copy = l
+        copy.next = out
+        out = ctx.env.res.loans.add(copy)
+    }
+    return out
+}
+
+pub fn loans_add(
+    ctx: *mut res.SemaCtx,
+    list: ?res.LoanId,
+    root_opt: ?symtab.SymId,
+    is_mut: bool,
+    is_storage: bool,
+    has_field: bool,
+    field: strpool.StrId,
+    span: source.Span,
+) -> ?res.LoanId {
+    let rsid = root_opt orelse { return list }
+    let root_id = ctx.env.res.symtab.sym(rsid).local_id
+    if root_id == symtab.NO_LOCAL {
+        return list
+    }
+    let probe = res.Loan {
+        root_id: root_id,
+        is_mut: is_mut,
+        is_storage: is_storage,
+        is_deref: false,
+        is_owned: false,
+        has_field: has_field,
+        field: field,
+        span: span,
+        next: list,
+    }
+    if loans_contain(ctx, list, probe) {
+        return list
+    }
+    return ctx.env.res.loans.add(probe)
+}
+
+pub fn value_loans(
+    ctx: *mut res.SemaCtx,
+    o: res.RefOrigin,
+    t_opt: ?ty.TypeId,
+    span: source.Span,
+) -> ?res.LoanId {
+    if let t = t_opt {
+        if not ctx.env.res.types.can_hold_ref(t) {
+            return null
+        }
+    }
+    var out = o.loans
+    if o.is_local {
+        if let loc_sid = o.local {
+            let loc_id = ctx.env.res.symtab.sym(loc_sid).local_id
+            var cur = out
+            loop {
+                let lid = cur orelse { break }
+                let l = ctx.env.res.loans.get(lid).*
+                if l.root_id == loc_id and not l.is_deref {
+                    return out
+                }
+                cur = l.next
+            }
+            let is_mut = if let t = t_opt { type_has_mut_ref(&ctx.env.res.types, t) } else { false }
+            out = loans_add(ctx, out, loc_sid, is_mut, true, o.has_field, o.field_name, span)
+        }
+    }
+    return out
+}
+
+pub fn origin_merge(ctx: *mut res.SemaCtx, a: res.RefOrigin, b: res.RefOrigin) -> res.RefOrigin {
+    var r = if not a.is_local {
+        b
+    } else if not b.is_local {
+        a
+    } else if a.scope_depth >= b.scope_depth {
+        a
+    } else {
+        b
+    }
+    var la = a.loans
+    var lb = b.loans
+    if a.is_local and not opt_sym_eq(a.local, r.local) {
+        if let asid = a.local {
+            let aspan = ctx.env.res.symtab.sym(asid).span
+            la = loans_add(ctx, la, asid, true, true, a.has_field, a.field_name, aspan)
+        }
+    }
+    if b.is_local and not opt_sym_eq(b.local, r.local) {
+        if let bsid = b.local {
+            let bspan = ctx.env.res.symtab.sym(bsid).span
+            lb = loans_add(ctx, lb, bsid, true, true, b.has_field, b.field_name, bspan)
+        }
+    }
+    r.loans = loans_merge(ctx, la, lb)
+    if not r.is_temp and (a.is_temp or b.is_temp) {
+        r.is_temp = true
+        r.temp_span = if a.is_temp { a.temp_span } else { b.temp_span }
+    }
+    return r
+}
+
+pub fn flow_merge_loop_target(
+    ctx: *mut res.SemaCtx,
+    tidx: usize,
+    is_break: bool,
+    cur_copy: *res.FlowState,
+) {
+    let r = ctx.env.res
+    let tr = &mut ctx.fn_ctx.loop_stack.as_mut_slice()[tidx]
+    if is_break {
+        if not tr.has_break {
+            flow_copy(&mut tr.break_flow, cur_copy)
+            tr.has_break = true
+        } else {
+            var merged = res.FlowState.new()
+            flow_merge_res(r, &mut merged, &tr.break_flow, cur_copy)
+            flow_copy(&mut tr.break_flow, &merged)
+            merged.deinit()
+        }
+    } else {
+        if not tr.has_continue {
+            flow_copy(&mut tr.continue_flow, cur_copy)
+            tr.has_continue = true
+        } else {
+            var merged = res.FlowState.new()
+            flow_merge_res(r, &mut merged, &tr.continue_flow, cur_copy)
+            flow_copy(&mut tr.continue_flow, &merged)
+            merged.deinit()
+        }
+    }
+}
+
+fn loans_contain_res(r: *res.SemaResult, list: ?res.LoanId, target: res.Loan) -> bool {
+    var cur = list
+    while let lid = cur {
+        let l = r.loans.get(lid).*
+        if loan_same(l, target) {
+            return true
+        }
+        cur = l.next
+    }
+    return false
+}
+
+fn loans_add_res(
+    r: *mut res.SemaResult,
+    list: ?res.LoanId,
+    root_opt: ?symtab.SymId,
+    is_mut: bool,
+    is_storage: bool,
+    has_field: bool,
+    field: strpool.StrId,
+    span: source.Span,
+) -> ?res.LoanId {
+    let rsid = root_opt orelse { return list }
+    let root_id = r.symtab.sym(rsid).local_id
+    if root_id == symtab.NO_LOCAL {
+        return list
+    }
+    let probe = res.Loan {
+        root_id: root_id,
+        is_mut: is_mut,
+        is_storage: is_storage,
+        is_deref: false,
+        is_owned: false,
+        has_field: has_field,
+        field: field,
+        span: span,
+        next: list,
+    }
+    if loans_contain_res(r, list, probe) {
+        return list
+    }
+    return r.loans.add(probe)
+}
+
+fn loans_merge_res(r: *mut res.SemaResult, a: ?res.LoanId, b: ?res.LoanId) -> ?res.LoanId {
+    if opt_loan_eq(a, b) {
+        return b
+    }
+    if b == null {
+        return a
+    }
+    var out = b
+    var cur = a
+    while let lid = cur {
+        let l = r.loans.get(lid).*
+        cur = l.next
+        if loans_contain_res(r, out, l) {
+            continue
+        }
+        var copy = l
+        copy.next = out
+        out = r.loans.add(copy)
+    }
+    return out
+}
+
+fn origin_merge_res(r: *mut res.SemaResult, a: res.RefOrigin, b: res.RefOrigin) -> res.RefOrigin {
+    var out = if not a.is_local {
+        b
+    } else if not b.is_local {
+        a
+    } else if a.scope_depth >= b.scope_depth {
+        a
+    } else {
+        b
+    }
+    var la = a.loans
+    var lb = b.loans
+    if a.is_local and not opt_sym_eq(a.local, out.local) {
+        if let asid = a.local {
+            let aspan = r.symtab.sym(asid).span
+            la = loans_add_res(r, la, asid, true, true, a.has_field, a.field_name, aspan)
+        }
+    }
+    if b.is_local and not opt_sym_eq(b.local, out.local) {
+        if let bsid = b.local {
+            let bspan = r.symtab.sym(bsid).span
+            lb = loans_add_res(r, lb, bsid, true, true, b.has_field, b.field_name, bspan)
+        }
+    }
+    out.loans = loans_merge_res(r, la, lb)
+    if not out.is_temp and (a.is_temp or b.is_temp) {
+        out.is_temp = true
+        out.temp_span = if a.is_temp { a.temp_span } else { b.temp_span }
+    }
+    return out
+}
+
+pub fn flow_merge_res(
+    r: *mut res.SemaResult,
+    dst: *mut res.FlowState,
+    a: *res.FlowState,
+    b: *res.FlowState,
+) {
+    if a.terminated and not b.terminated {
+        flow_copy(dst, b)
+        return
+    }
+    if not a.terminated and b.terminated {
+        flow_copy(dst, a)
+        return
+    }
+    if a.terminated and b.terminated {
+        flow_copy(dst, a)
+        dst.terminated = true
+        return
+    }
+
+    let max_n = max_usize(a.vars.len(), b.vars.len())
+    var tmp = res.FlowState.new()
+    flow_ensure(&mut tmp, max_n)
+    tmp.terminated = false
+    tmp.warned_unreachable = false
+
+    for i in 0..max_n {
+        let fa = if i < a.vars.len() { a.vars.as_slice()[i] } else { res.empty_local_flow() }
+        let fb = if i < b.vars.len() { b.vars.as_slice()[i] } else { res.empty_local_flow() }
+        var m = res.empty_local_flow()
+
+        if fa.init == res.InitState.Init and fb.init == res.InitState.Init {
+            m.init = res.InitState.Init
+        } else if fa.init == res.InitState.Uninit and fb.init == res.InitState.Uninit {
+            m.init = res.InitState.Uninit
+        } else {
+            m.init = res.InitState.Maybe
+        }
+
+        if fa.moved == res.MoveState.None and fb.moved == res.MoveState.None {
+            m.moved = res.MoveState.None
+        } else if fa.moved == res.MoveState.Moved and fb.moved == res.MoveState.Moved {
+            m.moved = res.MoveState.Moved
+            m.move_span = fa.move_span
+        } else {
+            m.moved = res.MoveState.Maybe
+            m.move_span = if fa.moved != res.MoveState.None { fa.move_span } else { fb.move_span }
+        }
+        m.known_null = fa.known_null and fb.known_null
+        m.may_hold_resource = fa.may_hold_resource or fb.may_hold_resource
+        if fa.defer_consumed and fb.defer_consumed {
+            m.defer_consumed = true
+            m.defer_scope_depth = fa.defer_scope_depth
+            m.defer_span = fa.defer_span
+        }
+        if fa.errdefer_consumed and fb.errdefer_consumed {
+            m.errdefer_consumed = true
+            m.errdefer_scope_depth = fa.errdefer_scope_depth
+            m.errdefer_span = fa.errdefer_span
+        }
+
+        if let na = fa.narrowed_type {
+            if let nb = fb.narrowed_type {
+                if r.types.type_eq(na, nb) {
+                    m.narrowed_type = na
+                }
+            }
+        }
+
+        m.origin = origin_merge_res(r, fa.origin, fb.origin)
+
+        if fa.holds_borrow and fb.holds_borrow {
+            m.holds_borrow = true
+            m.borrow_is_mut = fa.borrow_is_mut or fb.borrow_is_mut
+            m.borrow_target_id = if fa.borrow_is_mut {
+                fa.borrow_target_id
+            } else {
+                fb.borrow_target_id
+            }
+            m.borrow_has_field = fa.borrow_has_field and fb.borrow_has_field and
+                fa.borrow_field == fb.borrow_field
+            m.borrow_field = if m.borrow_has_field { fa.borrow_field } else { strpool.EMPTY }
+            m.borrow_span = fa.borrow_span
+        } else if fa.holds_borrow {
+            m.holds_borrow = true
+            m.borrow_is_mut = fa.borrow_is_mut
+            m.borrow_target_id = fa.borrow_target_id
+            m.borrow_has_field = fa.borrow_has_field
+            m.borrow_field = fa.borrow_field
+            m.borrow_span = fa.borrow_span
+        } else if fb.holds_borrow {
+            m.holds_borrow = true
+            m.borrow_is_mut = fb.borrow_is_mut
+            m.borrow_target_id = fb.borrow_target_id
+            m.borrow_has_field = fb.borrow_has_field
+            m.borrow_field = fb.borrow_field
+            m.borrow_span = fb.borrow_span
+        }
+
+        tmp.vars.as_mut_slice()[i] = m
+    }
+
+    let max_sf = max_usize(a.self_fields.len(), b.self_fields.len())
+    flow_ensure_self_fields(&mut tmp, max_sf)
+    for i in 0..max_sf {
+        let sa = if i < a.self_fields.len() {
+            a.self_fields.as_slice()[i]
+        } else {
+            res.empty_self_field_flow()
+        }
+        let sb = if i < b.self_fields.len() {
+            b.self_fields.as_slice()[i]
+        } else {
+            res.empty_self_field_flow()
+        }
+        var sm = res.empty_self_field_flow()
+        if sa.moved == res.MoveState.None and sb.moved == res.MoveState.None {
+            sm.moved = res.MoveState.None
+        } else if sa.moved == res.MoveState.Moved and sb.moved == res.MoveState.Moved {
+            sm.moved = res.MoveState.Moved
+            sm.move_span = sa.move_span
+        } else {
+            sm.moved = res.MoveState.Maybe
+            sm.move_span = if sa.moved != res.MoveState.None { sa.move_span } else { sb.move_span }
+        }
+        if sa.defer_consumed and sb.defer_consumed {
+            sm.defer_consumed = true
+            sm.defer_scope_depth = sa.defer_scope_depth
+            sm.defer_span = sa.defer_span
+        }
+        if sa.errdefer_consumed and sb.errdefer_consumed {
+            sm.errdefer_consumed = true
+            sm.errdefer_scope_depth = sa.errdefer_scope_depth
+            sm.errdefer_span = sa.errdefer_span
+        }
+        tmp.self_fields.as_mut_slice()[i] = sm
+    }
+
+    flow_copy(dst, &tmp)
+    tmp.deinit()
+}
+
+pub fn flow_merge(
+    ctx: *mut res.SemaCtx,
+    dst: *mut res.FlowState,
+    a: *res.FlowState,
+    b: *res.FlowState,
+) {
+    flow_merge_res(ctx.env.res, dst, a, b)
+}
+
+pub fn flow_merge_moves_into(dst: *mut res.FlowState, a: *res.FlowState, b: *res.FlowState) {
+    var tmp = res.FlowState.new()
+    flow_copy(&mut tmp, a)
+    if not b.terminated {
+        let n = min_usize(tmp.vars.len(), b.vars.len())
+        for i in 0..n {
+            let fb = b.vars.as_slice()[i]
+            let m = &mut tmp.vars.as_mut_slice()[i]
+            if m.moved == res.MoveState.None and fb.moved == res.MoveState.None {
+                m.moved = res.MoveState.None
+            } else if m.moved == res.MoveState.Moved and fb.moved == res.MoveState.Moved {
+                m.moved = res.MoveState.Moved
+            } else {
+                m.moved = res.MoveState.Maybe
+                if fb.moved != res.MoveState.None {
+                    m.move_span = fb.move_span
+                }
+            }
+            m.may_hold_resource = m.may_hold_resource or fb.may_hold_resource
+            m.known_null = m.known_null and fb.known_null
+        }
+        let nsf = min_usize(tmp.self_fields.len(), b.self_fields.len())
+        for i in 0..nsf {
+            let sb = b.self_fields.as_slice()[i]
+            let sm = &mut tmp.self_fields.as_mut_slice()[i]
+            if sm.moved == res.MoveState.None and sb.moved == res.MoveState.None {
+                sm.moved = res.MoveState.None
+            } else if sm.moved == res.MoveState.Moved and sb.moved == res.MoveState.Moved {
+                sm.moved = res.MoveState.Moved
+            } else {
+                sm.moved = res.MoveState.Maybe
+                if sb.moved != res.MoveState.None {
+                    sm.move_span = sb.move_span
+                }
+            }
+        }
+    }
+    flow_copy(dst, &tmp)
+    tmp.deinit()
+}
+
+pub fn flow_release_scope_borrows(ctx: *mut res.SemaCtx, min_depth: u32) {
+    let n = min_usize(ctx.fn_ctx.flow.vars.len(), ctx.fn_ctx.locals.len())
+    for i in 0..n {
+        let lsid = ctx.fn_ctx.locals.as_slice()[i]
+        if ctx.env.res.symtab.sym(lsid).scope_depth >= min_depth {
+            let lf = &mut ctx.fn_ctx.flow.vars.as_mut_slice()[i]
+            lf.holds_borrow = false
+            lf.origin.loans = null
+        }
+    }
+}
+
+// --- Scoped Aliasing & Stack Escape Analysis ---
+
+fn fields_overlap(
+    a_has: bool,
+    a_field: strpool.StrId,
+    b_has: bool,
+    b_field: strpool.StrId,
+) -> bool {
+    if not a_has or not b_has {
+        return true
+    }
+    return a_field == b_field
+}
+
+fn find_loan_on(
+    ctx: *res.SemaCtx,
+    root_id: u32,
+    has_field: bool,
+    field: strpool.StrId,
+    only_mut: bool,
+    out_loan: *mut res.Loan,
+) -> ?symtab.SymId {
+    let n = min_usize(ctx.fn_ctx.flow.vars.len(), ctx.fn_ctx.locals.len())
+    for i in 0..n {
+        if (i as u32) == root_id {
+            continue
+        }
+        var cur = ctx.fn_ctx.flow.vars.as_slice()[i].origin.loans
+        loop {
+            let lid = cur orelse { break }
+            let l = ctx.env.res.loans.get(lid).*
+            cur = l.next
+            if l.root_id != root_id or l.is_deref {
+                continue
+            }
+            if only_mut and not l.is_mut {
+                continue
+            }
+            if not fields_overlap(has_field, field, l.has_field, l.field) {
+                continue
+            }
+            out_loan.* = l
+            return ctx.fn_ctx.locals.as_slice()[i]
+        }
+    }
+    return null
+}
+
+pub fn check_borrow(
+    ctx: *mut res.SemaCtx,
+    root_opt: ?symtab.SymId,
+    has_field: bool,
+    field: strpool.StrId,
+    is_mut: bool,
+    span: source.Span,
+) -> bool {
+    if ctx.fn_ctx.unsafe_depth > 0 {
+        return true
+    }
+    let root_sid = root_opt orelse { return true }
+    let root = ctx.env.res.symtab.sym(root_sid).*
+    if root.local_id == symtab.NO_LOCAL {
+        return true
+    }
+
+    let n = min_usize(ctx.fn_ctx.flow.vars.len(), ctx.fn_ctx.locals.len())
+    for i in 0..n {
+        let lf = ctx.fn_ctx.flow.vars.as_slice()[i]
+        if not lf.holds_borrow or lf.borrow_target_id != root.local_id {
+            continue
+        }
+        if not fields_overlap(has_field, field, lf.borrow_has_field, lf.borrow_field) {
+            continue
+        }
+        if is_mut or lf.borrow_is_mut {
+            let holder = ctx.env.res.symtab.sym(ctx.fn_ctx.locals.as_slice()[i]).*
+            var msg = vec.ByteBuf.new()
+            if is_mut and lf.borrow_is_mut {
+                let _ = msg.push_str("overlapping mutable alias: '") and
+                    msg.push_str(ctx.env.res.strings.get(root.name)) and
+                    msg.push_str("' is already mutably borrowed by '") and
+                    msg.push_str(ctx.env.res.strings.get(holder.name)) and msg.push('\'')
+            } else if is_mut {
+                let _ = msg.push_str("cannot mutably borrow '") and
+                    msg.push_str(ctx.env.res.strings.get(root.name)) and
+                    msg.push_str("' while immutably borrowed by '") and
+                    msg.push_str(ctx.env.res.strings.get(holder.name)) and msg.push('\'')
+            } else {
+                let _ = msg.push_str("cannot immutably borrow '") and
+                    msg.push_str(ctx.env.res.strings.get(root.name)) and
+                    msg.push_str("' while mutably borrowed by '") and
+                    msg.push_str(ctx.env.res.strings.get(holder.name)) and msg.push('\'')
+            }
+            sdiag.err_buf(ctx, span, msg)
+            var nmsg = vec.ByteBuf.new()
+            let _ = nmsg.push_str("active borrow '") and
+                nmsg.push_str(ctx.env.res.strings.get(holder.name)) and
+                nmsg.push_str("' created here")
+            sdiag.note_buf(ctx, lf.borrow_span, nmsg)
+            return false
+        }
+    }
+
+    var loan = res.Loan {
+        root_id: 0,
+        is_mut: false,
+        is_storage: false,
+        is_deref: false,
+        is_owned: false,
+        has_field: false,
+        field: strpool.EMPTY,
+        span: source.span(0, 0),
+        next: null,
+    }
+    if let holder_sid = find_loan_on(ctx, root.local_id, has_field, field, not is_mut, &mut loan) {
+        let holder = ctx.env.res.symtab.sym(holder_sid).*
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push_str("cannot ") and msg.push_str(if is_mut { "mutably " } else { "" }) and
+            msg.push_str("borrow '") and msg.push_str(ctx.env.res.strings.get(root.name)) and
+            msg.push_str("' while '") and msg.push_str(ctx.env.res.strings.get(holder.name)) and
+            msg.push_str("' holds a ") and
+            msg.push_str(if loan.is_mut { "mutable" } else { "shared" }) and
+            msg.push_str(" borrow of it")
+        sdiag.err_buf(ctx, span, msg)
+        var nmsg = vec.ByteBuf.new()
+        let _ = nmsg.push_str("borrow of '") and
+            nmsg.push_str(ctx.env.res.strings.get(root.name)) and nmsg.push_str("' held by '") and
+            nmsg.push_str(ctx.env.res.strings.get(holder.name)) and nmsg.push_str("' created here")
+        sdiag.note_buf(ctx, loan.span, nmsg)
+        return false
+    }
+    return true
+}
+
+pub fn check_direct_mutation_while_borrowed(
+    ctx: *mut res.SemaCtx,
+    root_opt: ?symtab.SymId,
+    has_field: bool,
+    field: strpool.StrId,
+    span: source.Span,
+) -> bool {
+    if ctx.fn_ctx.unsafe_depth > 0 {
+        return true
+    }
+    let root_sid = root_opt orelse { return true }
+    let root = ctx.env.res.symtab.sym(root_sid).*
+    if root.local_id == symtab.NO_LOCAL {
+        return true
+    }
+
+    let n = min_usize(ctx.fn_ctx.flow.vars.len(), ctx.fn_ctx.locals.len())
+    for i in 0..n {
+        let lf = ctx.fn_ctx.flow.vars.as_slice()[i]
+        if not lf.holds_borrow or lf.borrow_target_id != root.local_id {
+            continue
+        }
+        if not fields_overlap(has_field, field, lf.borrow_has_field, lf.borrow_field) {
+            continue
+        }
+        let holder = ctx.env.res.symtab.sym(ctx.fn_ctx.locals.as_slice()[i]).*
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push_str("cannot modify '") and
+            msg.push_str(ctx.env.res.strings.get(root.name)) and
+            msg.push_str("' while borrowed by '") and
+            msg.push_str(ctx.env.res.strings.get(holder.name)) and msg.push('\'')
+        sdiag.err_buf(ctx, span, msg)
+        var nmsg = vec.ByteBuf.new()
+        let _ = nmsg.push_str("active borrow '") and
+            nmsg.push_str(ctx.env.res.strings.get(holder.name)) and nmsg.push_str("' created here")
+        sdiag.note_buf(ctx, lf.borrow_span, nmsg)
+        return false
+    }
+
+    var loan = res.Loan {
+        root_id: 0,
+        is_mut: false,
+        is_storage: false,
+        is_deref: false,
+        is_owned: false,
+        has_field: false,
+        field: strpool.EMPTY,
+        span: source.span(0, 0),
+        next: null,
+    }
+    if let holder_sid = find_loan_on(ctx, root.local_id, has_field, field, false, &mut loan) {
+        let holder = ctx.env.res.symtab.sym(holder_sid).*
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push_str("cannot modify '") and
+            msg.push_str(ctx.env.res.strings.get(root.name)) and
+            msg.push_str("' while borrowed by '") and
+            msg.push_str(ctx.env.res.strings.get(holder.name)) and msg.push('\'')
+        sdiag.err_buf(ctx, span, msg)
+        var nmsg = vec.ByteBuf.new()
+        let _ = nmsg.push_str("borrow of '") and
+            nmsg.push_str(ctx.env.res.strings.get(root.name)) and nmsg.push_str("' held by '") and
+            nmsg.push_str(ctx.env.res.strings.get(holder.name)) and nmsg.push_str("' created here")
+        sdiag.note_buf(ctx, loan.span, nmsg)
+        return false
+    }
+    return true
+}
+
+pub fn check_move_while_borrowed(
+    ctx: *mut res.SemaCtx,
+    root_opt: ?symtab.SymId,
+    has_field: bool,
+    field: strpool.StrId,
+    span: source.Span,
+) -> bool {
+    if ctx.fn_ctx.unsafe_depth > 0 {
+        return true
+    }
+    let root_sid = root_opt orelse { return true }
+    let root = ctx.env.res.symtab.sym(root_sid).*
+    if root.local_id == symtab.NO_LOCAL {
+        return true
+    }
+
+    let n = min_usize(ctx.fn_ctx.flow.vars.len(), ctx.fn_ctx.locals.len())
+    for i in 0..n {
+        let lf = ctx.fn_ctx.flow.vars.as_slice()[i]
+        if not lf.holds_borrow or lf.borrow_target_id != root.local_id {
+            continue
+        }
+        if not fields_overlap(has_field, field, lf.borrow_has_field, lf.borrow_field) {
+            continue
+        }
+        let holder = ctx.env.res.symtab.sym(ctx.fn_ctx.locals.as_slice()[i]).*
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push_str("cannot move '") and
+            msg.push_str(ctx.env.res.strings.get(root.name)) and
+            msg.push_str("' while borrowed by '") and
+            msg.push_str(ctx.env.res.strings.get(holder.name)) and msg.push('\'')
+        sdiag.err_buf(ctx, span, msg)
+        var nmsg = vec.ByteBuf.new()
+        let _ = nmsg.push_str("active borrow '") and
+            nmsg.push_str(ctx.env.res.strings.get(holder.name)) and nmsg.push_str("' created here")
+        sdiag.note_buf(ctx, lf.borrow_span, nmsg)
+        return false
+    }
+
+    var loan = res.Loan {
+        root_id: 0,
+        is_mut: false,
+        is_storage: false,
+        is_deref: false,
+        is_owned: false,
+        has_field: false,
+        field: strpool.EMPTY,
+        span: source.span(0, 0),
+        next: null,
+    }
+    if let holder_sid = find_loan_on(ctx, root.local_id, has_field, field, false, &mut loan) {
+        let holder = ctx.env.res.symtab.sym(holder_sid).*
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push_str("cannot move '") and
+            msg.push_str(ctx.env.res.strings.get(root.name)) and msg.push_str("' while '") and
+            msg.push_str(ctx.env.res.strings.get(holder.name)) and msg.push_str("' holds a ") and
+            msg.push_str(if loan.is_mut { "mutable" } else { "shared" }) and
+            msg.push_str(" borrow of it")
+        sdiag.err_buf(ctx, span, msg)
+        var nmsg = vec.ByteBuf.new()
+        let _ = nmsg.push_str("borrow of '") and
+            nmsg.push_str(ctx.env.res.strings.get(root.name)) and nmsg.push_str("' held by '") and
+            nmsg.push_str(ctx.env.res.strings.get(holder.name)) and nmsg.push_str("' created here")
+        sdiag.note_buf(ctx, loan.span, nmsg)
+        return false
+    }
+    return true
+}
+
+pub fn check_self_no_moved_fields(ctx: *mut res.SemaCtx, span: source.Span) -> bool {
+    let osid = ctx.fn_ctx.owner_struct orelse { return true }
+    if ctx.fn_ctx.flow.self_fields.len() == 0 {
+        return true
+    }
+    let flist = ctx.env.res.types.struct_info(osid).fields
+    let n = min_usize(ctx.fn_ctx.flow.self_fields.len(), flist.len as usize)
+    for i in 0..n {
+        let sf = ctx.fn_ctx.flow.self_fields.as_slice()[i]
+        if sf.moved != res.MoveState.None {
+            let fname = ctx.env.res.types.fields.get(flist)[i].name
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("cannot use 'self' after moving field 'self.") and
+                msg.push_str(ctx.env.res.strings.get(fname)) and msg.push('\'')
+            sdiag.err_buf(ctx, span, msg)
+            sdiag.note(ctx, sf.move_span, "field moved here")
+            return false
+        }
+    }
+    return true
+}
+
+pub fn consume_value(ctx: *mut res.SemaCtx, expr_id: ast.ExprId, info: *res.ExprInfo) {
+    if ty.is_error(info.ty) or not ctx.env.res.is_owning(info.ty) {
+        return
+    }
+    if not info.is_lvalue {
+        return
+    }
+    let expr_span = ctx.ast_mod().expr(expr_id).span
+    let u_id = ctx.unwrap_group(expr_id)
+    let u = ctx.ast_mod().expr(u_id).*
+
+    // 1. Direct local variable move: `x`
+    match u.kind {
+        ast.ExprKind.Ident(_) => {
+            if let sid = info.sym {
+                let sym = ctx.env.res.symtab.sym(sid).*
+                if sym.kind == symtab.SymbolKind.Var and sym.local_id != symtab.NO_LOCAL and
+                        (sym.local_id as usize) < ctx.fn_ctx.flow.vars.len() {
+                    if sym.is_scoped_resource {
+                        var msg = vec.ByteBuf.new()
+                        let _ = msg.push_str("cannot move scoped resource '") and
+                            msg.push_str(ctx.env.res.strings.get(sym.name)) and
+                            msg.push_str("' out of its 'with' block")
+                        sdiag.err_buf(ctx, expr_span, msg)
+                        var nmsg = vec.ByteBuf.new()
+                        let _ = nmsg.push('\'') and
+                            nmsg.push_str(ctx.env.res.strings.get(sym.name)) and
+                            nmsg.push_str(
+                                "' is automatically cleaned up when its 'with' block exits",
+                            )
+                        sdiag.note_buf(ctx, sym.span, nmsg)
+                        return
+                    }
+                    let lf_snap = ctx.fn_ctx.flow.vars.as_slice()[sym.local_id as usize]
+                    if lf_snap.defer_consumed {
+                        var msg = vec.ByteBuf.new()
+                        let _ = msg.push_str("cannot move '") and
+                            msg.push_str(ctx.env.res.strings.get(sym.name)) and
+                            msg.push_str("' because it is consumed by 'defer' at scope exit")
+                        sdiag.err_buf(ctx, expr_span, msg)
+                        sdiag.note(ctx, lf_snap.defer_span, "deferred consumption registered here")
+                        return
+                    }
+                    let _ = check_move_while_borrowed(ctx, sid, false, strpool.EMPTY, expr_span)
+                    let lf = &mut ctx.fn_ctx.flow.vars.as_mut_slice()[sym.local_id as usize]
+                    lf.moved = res.MoveState.Moved
+                    lf.move_span = expr_span
+                    lf.may_hold_resource = false
+                    lf.known_null = false
+                    lf.narrowed_type = null
+                    lf.holds_borrow = false
+                    lf.origin.loans = null
+                    return
+                }
+            }
+        }
+        ast.ExprKind.SelfValue => {
+            if let ss_id = ctx.fn_ctx.self_sym {
+                let ss = ctx.env.res.symtab.sym(ss_id).*
+                if ss.self_kind != ast.SelfKind.Take {
+                    sdiag.err(
+                        ctx,
+                        expr_span,
+                        "cannot move out of borrowed 'self'; use 'take self' in the method signature",
+                    )
+                    return
+                }
+                let _ = check_self_no_moved_fields(ctx, expr_span)
+                if ss.local_id != symtab.NO_LOCAL and
+                        (ss.local_id as usize) < ctx.fn_ctx.flow.vars.len() {
+                    let lf_snap = ctx.fn_ctx.flow.vars.as_slice()[ss.local_id as usize]
+                    if lf_snap.defer_consumed {
+                        sdiag.err(
+                            ctx,
+                            expr_span,
+                            "cannot move 'self' because it is consumed by 'defer' at scope exit",
+                        )
+                        sdiag.note(ctx, lf_snap.defer_span, "deferred consumption registered here")
+                        return
+                    }
+                    let _ = check_move_while_borrowed(ctx, ss_id, false, strpool.EMPTY, expr_span)
+                    let lf = &mut ctx.fn_ctx.flow.vars.as_mut_slice()[ss.local_id as usize]
+                    lf.moved = res.MoveState.Moved
+                    lf.move_span = expr_span
+                    lf.may_hold_resource = false
+                    lf.holds_borrow = false
+                    lf.origin.loans = null
+                }
+                let sfc = ctx.fn_ctx.flow.self_fields.len()
+                for i in 0..sfc {
+                    let sf = &mut ctx.fn_ctx.flow.self_fields.as_mut_slice()[i]
+                    sf.moved = res.MoveState.Moved
+                    sf.move_span = expr_span
+                }
+                return
+            }
+        }
+        ast.ExprKind.Field(ftgt, fld) => {
+            if let ss_id = ctx.fn_ctx.self_sym {
+                if let osid = ctx.fn_ctx.owner_struct {
+                    if ctx.env.res.symtab.sym(ss_id).self_kind == ast.SelfKind.Take {
+                        let ft_id = ctx.unwrap_group(ftgt)
+                        var is_self = false
+                        match ctx.ast_mod().expr(ft_id).kind {
+                            ast.ExprKind.SelfValue => { is_self = true }
+                            _ => {}
+                        }
+                        if is_self {
+                            let fname = ctx.intern_name(fld.name)
+                            if let fidx = ctx.env.res.types.struct_find_field_idx(osid, fname) {
+                                if fidx < ctx.fn_ctx.flow.self_fields.len() {
+                                    let sf_snap = ctx.fn_ctx.flow.self_fields.as_slice()[fidx]
+                                    if sf_snap.defer_consumed {
+                                        var msg = vec.ByteBuf.new()
+                                        let _ = msg.push_str("cannot move 'self.") and
+                                            msg.push_str(ctx.env.res.strings.get(fname)) and
+                                            msg.push_str(
+                                                "' because it is consumed by 'defer' at scope exit",
+                                            )
+                                        sdiag.err_buf(ctx, expr_span, msg)
+                                        sdiag.note(
+                                            ctx,
+                                            sf_snap.defer_span,
+                                            "deferred consumption registered here",
+                                        )
+                                        return
+                                    }
+                                    let _ = check_move_while_borrowed(
+                                        ctx,
+                                        ss_id,
+                                        true,
+                                        fname,
+                                        expr_span,
+                                    )
+                                    let sf = &mut ctx.fn_ctx.flow.self_fields.as_mut_slice()[fidx]
+                                    sf.moved = res.MoveState.Moved
+                                    sf.move_span = expr_span
+                                    return
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    // 4. Raw/pointer bitwise move inside `unsafe`
+    if ctx.fn_ctx.unsafe_depth > 0 and info.lvalue_through_deref {
+        return
+    }
+
+    // 5. Disallowed move out of borrowed ref, slice, array element, or struct field
+    if info.lvalue_through_deref {
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push_str("cannot move owning value of type '")
+        ctx.env.res.types.format(&ctx.env.res.strings, info.ty, &mut msg)
+        let _ = msg.push_str("' out of a borrowed reference or slice")
+        sdiag.err_buf(ctx, expr_span, msg)
+        sdiag.note(
+            ctx,
+            expr_span,
+            "borrow it instead, or use 'mem.replace' / 'mem.take' on a mutable reference",
+        )
+    } else {
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push_str("cannot partially move owning value of type '")
+        ctx.env.res.types.format(&ctx.env.res.strings, info.ty, &mut msg)
+        let _ = msg.push('\'')
+        sdiag.err_buf(ctx, expr_span, msg)
+        sdiag.note(
+            ctx,
+            expr_span,
+            "partial moves out of fields or arrays are not allowed; use 'mem.replace' / 'mem.take', or consume the whole value",
+        )
+    }
+}
+
+fn report_owning_leak(
+    ctx: *mut res.SemaCtx,
+    sym: symtab.Symbol,
+    lf: res.LocalFlow,
+    exit_kind: ExitKind,
+    exit_span: source.Span,
+) {
+    let maybe = lf.moved == res.MoveState.Maybe or lf.init == res.InitState.Maybe
+    let verb = if maybe { "may not be consumed" } else { "is not consumed" }
+    match exit_kind {
+        ExitKind.Try => {
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("owning variable '") and
+                msg.push_str(ctx.env.res.strings.get(sym.name)) and
+                msg.push_str("' may be leaked if 'try' propagates an error")
+            sdiag.err_buf(ctx, exit_span, msg)
+            var nmsg = vec.ByteBuf.new()
+            let _ = nmsg.push('\'') and nmsg.push_str(ctx.env.res.strings.get(sym.name)) and
+                nmsg.push_str("' is declared here; add 'defer ") and
+                nmsg.push_str(ctx.env.res.strings.get(sym.name)) and
+                nmsg.push_str(".deinit()' or 'errdefer ") and
+                nmsg.push_str(ctx.env.res.strings.get(sym.name)) and
+                nmsg.push_str(".deinit()' before 'try', or bind it with 'with'")
+            sdiag.note_buf(ctx, sym.span, nmsg)
+        }
+        ExitKind.Return => {
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("owning variable '") and
+                msg.push_str(ctx.env.res.strings.get(sym.name)) and msg.push_str("' ") and
+                msg.push_str(verb) and msg.push_str(" before 'return'")
+            sdiag.err_buf(ctx, exit_span, msg)
+            var nmsg = vec.ByteBuf.new()
+            let _ = nmsg.push('\'') and nmsg.push_str(ctx.env.res.strings.get(sym.name)) and
+                nmsg.push_str(
+                    "' is declared here; consume it, move it, or guard it with 'defer' / 'with'",
+                )
+            sdiag.note_buf(ctx, sym.span, nmsg)
+        }
+        ExitKind.Break => {
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("owning variable '") and
+                msg.push_str(ctx.env.res.strings.get(sym.name)) and msg.push_str("' ") and
+                msg.push_str(verb) and msg.push_str(" before 'break'")
+            sdiag.err_buf(ctx, exit_span, msg)
+            var nmsg = vec.ByteBuf.new()
+            let _ = nmsg.push('\'') and nmsg.push_str(ctx.env.res.strings.get(sym.name)) and
+                nmsg.push_str("' is declared here")
+            sdiag.note_buf(ctx, sym.span, nmsg)
+        }
+        ExitKind.Continue => {
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("owning variable '") and
+                msg.push_str(ctx.env.res.strings.get(sym.name)) and msg.push_str("' ") and
+                msg.push_str(verb) and msg.push_str(" before 'continue'")
+            sdiag.err_buf(ctx, exit_span, msg)
+            var nmsg = vec.ByteBuf.new()
+            let _ = nmsg.push('\'') and nmsg.push_str(ctx.env.res.strings.get(sym.name)) and
+                nmsg.push_str("' is declared here")
+            sdiag.note_buf(ctx, sym.span, nmsg)
+        }
+        ExitKind.Scope => {
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("owning variable '") and
+                msg.push_str(ctx.env.res.strings.get(sym.name)) and msg.push_str("' ") and
+                msg.push_str(verb) and msg.push_str(" before leaving this scope")
+            sdiag.err_buf(ctx, exit_span, msg)
+            if lf.moved == res.MoveState.Maybe {
+                var nmsg = vec.ByteBuf.new()
+                let _ = nmsg.push('\'') and nmsg.push_str(ctx.env.res.strings.get(sym.name)) and
+                    nmsg.push_str("' is moved on one path here, but not on all paths")
+                sdiag.note_buf(ctx, lf.move_span, nmsg)
+            } else {
+                var nmsg = vec.ByteBuf.new()
+                let _ = nmsg.push('\'') and nmsg.push_str(ctx.env.res.strings.get(sym.name)) and
+                    nmsg.push_str(
+                        "' is declared here; consume it with '.deinit()', move it, or bind with 'with' / 'defer'",
+                    )
+                sdiag.note_buf(ctx, sym.span, nmsg)
+            }
+        }
+    }
+}
+
+pub fn check_scope_exit_ownership(
+    ctx: *mut res.SemaCtx,
+    min_depth: u32,
+    exit_kind: ExitKind,
+    exit_span: source.Span,
+    is_err_return: bool,
+    is_ambig_err_return: bool,
+) {
+    let n = min_usize(ctx.fn_ctx.flow.vars.len(), ctx.fn_ctx.locals.len())
+
+    // 1. On error exits (or ambiguous error-union returns), check errdefer doesn't use a moved local
+    if is_err_return or is_ambig_err_return {
+        for i in 0..n {
+            let sym = ctx.env.res.symtab.sym(ctx.fn_ctx.locals.as_slice()[i]).*
+            if sym.scope_depth < min_depth {
+                continue
+            }
+            let lf = ctx.fn_ctx.flow.vars.as_slice()[i]
+            if lf.errdefer_consumed and lf.errdefer_scope_depth >= min_depth and
+                    lf.moved != res.MoveState.None {
+                var msg = vec.ByteBuf.new()
+                let _ = msg.push_str("owning variable '") and
+                    msg.push_str(ctx.env.res.strings.get(sym.name)) and
+                    msg.push_str(
+                        "' was moved before this error path, but 'errdefer' still consumes it",
+                    )
+                sdiag.err_buf(ctx, exit_span, msg)
+                sdiag.note(ctx, lf.move_span, "value moved here")
+                sdiag.note(ctx, lf.errdefer_span, "'errdefer' registered here")
+            }
+        }
+        if min_depth <= ctx.fn_ctx.scope_depth {
+            if let osid = ctx.fn_ctx.owner_struct {
+                let flist = ctx.env.res.types.struct_info(osid).fields
+                let nf = min_usize(ctx.fn_ctx.flow.self_fields.len(), flist.len as usize)
+                for f in 0..nf {
+                    let sf = ctx.fn_ctx.flow.self_fields.as_slice()[f]
+                    if sf.errdefer_consumed and sf.errdefer_scope_depth >= min_depth and
+                            sf.moved != res.MoveState.None {
+                        let fname = ctx.env.res.types.fields.get(flist)[f].name
+                        var msg = vec.ByteBuf.new()
+                        let _ = msg.push_str("owning field 'self.") and
+                            msg.push_str(ctx.env.res.strings.get(fname)) and
+                            msg.push_str(
+                                "' was moved before this error path, but 'errdefer' still consumes it",
+                            )
+                        sdiag.err_buf(ctx, exit_span, msg)
+                        sdiag.note(ctx, sf.move_span, "field moved here")
+                        sdiag.note(ctx, sf.errdefer_span, "'errdefer' registered here")
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Check every owning local leaving scope
+    for i in 0..n {
+        let sym = ctx.env.res.symtab.sym(ctx.fn_ctx.locals.as_slice()[i]).*
+        if sym.scope_depth < min_depth or sym.is_self or sym.is_scoped_resource {
+            continue
+        }
+        let st = sym.ty orelse { continue }
+        if ty.is_error(st) or not ctx.env.res.is_owning(st) {
+            continue
+        }
+        let lf = ctx.fn_ctx.flow.vars.as_slice()[i]
+        if lf.defer_consumed and lf.defer_scope_depth >= min_depth {
+            continue
+        }
+        if is_err_return and not is_ambig_err_return and lf.errdefer_consumed and
+                lf.errdefer_scope_depth >= min_depth {
+            continue
+        }
+        if lf.may_hold_resource {
+            report_owning_leak(ctx, sym, lf, exit_kind, exit_span)
+        }
+    }
+
+    // 3. Check `take self` (and its owning fields) when exiting the function
+    if min_depth <= ctx.fn_ctx.scope_depth {
+        if let ss_id = ctx.fn_ctx.self_sym {
+            if let osid = ctx.fn_ctx.owner_struct {
+                let ss = ctx.env.res.symtab.sym(ss_id).*
+                if ss.self_kind == ast.SelfKind.Take {
+                    if let sst = ss.ty {
+                        if ctx.env.res.is_owning(sst) {
+                            let has_slf = (ss.local_id as usize) < ctx.fn_ctx.flow.vars.len()
+                            var slf = res.empty_local_flow()
+                            var whole_consumed = false
+                            if has_slf {
+                                slf = ctx.fn_ctx.flow.vars.as_slice()[ss.local_id as usize]
+                                if slf.moved == res.MoveState.Moved {
+                                    whole_consumed = true
+                                }
+                                if slf.defer_consumed and slf.defer_scope_depth >= min_depth {
+                                    whole_consumed = true
+                                }
+                                if is_err_return and not is_ambig_err_return and
+                                        slf.errdefer_consumed and
+                                        slf.errdefer_scope_depth >= min_depth {
+                                    whole_consumed = true
+                                }
+                            }
+                            if not whole_consumed {
+                                let flist = ctx.env.res.types.struct_info(osid).fields
+                                let nf = min_usize(
+                                    ctx.fn_ctx.flow.self_fields.len(),
+                                    flist.len as usize,
+                                )
+                                var owning_fields: usize = 0
+                                var any_field_touched = false
+                                for f in 0..nf {
+                                    let fty = ctx.env.res.types.fields.get(flist)[f].ty
+                                    if ty.is_error(fty) or not ctx.env.res.is_owning(fty) {
+                                        continue
+                                    }
+                                    owning_fields += 1
+                                    let sf = ctx.fn_ctx.flow.self_fields.as_slice()[f]
+                                    if sf.moved != res.MoveState.None or sf.defer_consumed or
+                                            sf.errdefer_consumed {
+                                        any_field_touched = true
+                                    }
+                                }
+                                if owning_fields > 0 and
+                                        (ctx.fn_ctx.is_deinit or any_field_touched) {
+                                    for f in 0..nf {
+                                        let fi = ctx.env.res.types.fields.get(flist)[f]
+                                        if ty.is_error(fi.ty) or not ctx.env.res.is_owning(fi.ty) {
+                                            continue
+                                        }
+                                        let sf = ctx.fn_ctx.flow.self_fields.as_slice()[f]
+                                        if sf.moved == res.MoveState.Moved {
+                                            continue
+                                        }
+                                        if sf.defer_consumed and sf.defer_scope_depth >= min_depth {
+                                            continue
+                                        }
+                                        if is_err_return and not is_ambig_err_return and
+                                                sf.errdefer_consumed and
+                                                sf.errdefer_scope_depth >= min_depth {
+                                            continue
+                                        }
+                                        var msg = vec.ByteBuf.new()
+                                        let _ = msg.push_str("owning field 'self.") and
+                                            msg.push_str(ctx.env.res.strings.get(fi.name)) and
+                                            msg.push_str("' ") and
+                                            msg.push_str(
+                                                if sf.moved == res.MoveState.Maybe {
+                                                    "may not be consumed"
+                                                } else {
+                                                    "is not consumed"
+                                                },
+                                            ) and msg.push_str(" before exiting '") and
+                                            msg.push_str(
+                                                ctx.env.res.strings.get(ctx.fn_ctx.name),
+                                            ) and msg.push('\'')
+                                        sdiag.err_buf(ctx, exit_span, msg)
+                                        var nmsg = vec.ByteBuf.new()
+                                        let _ = nmsg.push_str("field '") and
+                                            nmsg.push_str(ctx.env.res.strings.get(fi.name)) and
+                                            nmsg.push_str("' declared here")
+                                        sdiag.note_buf(ctx, fi.span, nmsg)
+                                    }
+                                } else if not (ctx.fn_ctx.is_deinit and owning_fields == 0) {
+                                    if has_slf and slf.may_hold_resource {
+                                        report_owning_leak(ctx, ss, slf, exit_kind, exit_span)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. On normal block fallthrough, resolve inner-block defer/errdefer on outer locals
+    if exit_kind == ExitKind.Scope {
+        for i in 0..n {
+            let sym = ctx.env.res.symtab.sym(ctx.fn_ctx.locals.as_slice()[i]).*
+            if sym.scope_depth >= min_depth {
+                continue
+            }
+            let lf = &mut ctx.fn_ctx.flow.vars.as_mut_slice()[i]
+            if lf.defer_consumed and lf.defer_scope_depth >= min_depth {
+                lf.moved = res.MoveState.Moved
+                lf.move_span = lf.defer_span
+                lf.may_hold_resource = false
+                lf.known_null = false
+                lf.narrowed_type = null
+                lf.defer_consumed = false
+            }
+            if lf.errdefer_consumed and lf.errdefer_scope_depth >= min_depth {
+                lf.errdefer_consumed = false
+            }
+        }
+        let sfc = ctx.fn_ctx.flow.self_fields.len()
+        for f in 0..sfc {
+            let sf = &mut ctx.fn_ctx.flow.self_fields.as_mut_slice()[f]
+            if sf.defer_consumed and sf.defer_scope_depth >= min_depth {
+                sf.moved = res.MoveState.Moved
+                sf.move_span = sf.defer_span
+                sf.defer_consumed = false
+            }
+            if sf.errdefer_consumed and sf.errdefer_scope_depth >= min_depth {
+                sf.errdefer_consumed = false
+            }
+        }
+    }
+}
+
+pub fn check_try_exit_ownership(ctx: *mut res.SemaCtx, span: source.Span) {
+    if not ctx.fn_ctx.in_fn {
+        return
+    }
+    check_scope_exit_ownership(ctx, ctx.fn_ctx.scope_depth, ExitKind.Try, span, true, false)
+}
+
+pub fn check_scope_exit(ctx: *mut res.SemaCtx, min_depth: u32, span: source.Span) {
+    if not ctx.fn_ctx.flow.terminated {
+        check_scope_exit_ownership(ctx, min_depth, ExitKind.Scope, span, false, false)
+    }
+}
+
+pub fn check_loop_backedge_ownership(
+    ctx: *mut res.SemaCtx,
+    entry_flow: *res.FlowState,
+    body_end_flow: *res.FlowState,
+    track: *res.LoopTrack,
+    loop_depth: u32,
+    loop_span: source.Span,
+) {
+    var has_back = false
+    var back = res.FlowState.new()
+    if not body_end_flow.terminated {
+        flow_copy(&mut back, body_end_flow)
+        has_back = true
+    }
+    if track.has_continue {
+        if not has_back {
+            flow_copy(&mut back, &track.continue_flow)
+            has_back = true
+        } else {
+            var merged = res.FlowState.new()
+            flow_merge(ctx, &mut merged, &back, &track.continue_flow)
+            flow_copy(&mut back, &merged)
+            merged.deinit()
+        }
+    }
+    if not has_back {
+        back.deinit()
+        return
+    }
+
+    let n = min_usize(min_usize(entry_flow.vars.len(), back.vars.len()), ctx.fn_ctx.locals.len())
+    for i in 0..n {
+        let sym = ctx.env.res.symtab.sym(ctx.fn_ctx.locals.as_slice()[i]).*
+        if sym.scope_depth >= loop_depth {
+            continue
+        }
+        let st = sym.ty orelse { continue }
+        if ty.is_error(st) or not ctx.env.res.is_owning(st) {
+            continue
+        }
+        let ef = entry_flow.vars.as_slice()[i]
+        let bf = back.vars.as_slice()[i]
+        if ef.may_hold_resource and bf.moved != res.MoveState.None {
+            let sp = if bf.move_span.end > bf.move_span.start { bf.move_span } else { loop_span }
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("owning variable '") and
+                msg.push_str(ctx.env.res.strings.get(sym.name)) and
+                msg.push_str("' is moved inside loop and cannot be used on subsequent iterations")
+            sdiag.err_buf(ctx, sp, msg)
+            var nmsg = vec.ByteBuf.new()
+            let _ = nmsg.push('\'') and nmsg.push_str(ctx.env.res.strings.get(sym.name)) and
+                nmsg.push_str("' is declared outside the loop here")
+            sdiag.note_buf(ctx, sym.span, nmsg)
+        } else if not ef.may_hold_resource and bf.may_hold_resource {
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("owning variable '") and
+                msg.push_str(ctx.env.res.strings.get(sym.name)) and
+                msg.push_str(
+                    "' is initialized inside loop without being consumed before the next iteration",
+                )
+            sdiag.err_buf(ctx, loop_span, msg)
+            var nmsg = vec.ByteBuf.new()
+            let _ = nmsg.push('\'') and nmsg.push_str(ctx.env.res.strings.get(sym.name)) and
+                nmsg.push_str("' is declared outside the loop here")
+            sdiag.note_buf(ctx, sym.span, nmsg)
+        }
+    }
+
+    let nf = min_usize(entry_flow.self_fields.len(), back.self_fields.len())
+    if let osid = ctx.fn_ctx.owner_struct {
+        let flist = ctx.env.res.types.struct_info(osid).fields
+        let limit = min_usize(nf, flist.len as usize)
+        for f in 0..limit {
+            let fi = ctx.env.res.types.fields.get(flist)[f]
+            if not ctx.env.res.is_owning(fi.ty) {
+                continue
+            }
+            if entry_flow.self_fields.as_slice()[f].moved == res.MoveState.None and
+                    back.self_fields.as_slice()[f].moved != res.MoveState.None {
+                var msg = vec.ByteBuf.new()
+                let _ = msg.push_str("owning field 'self.") and
+                    msg.push_str(ctx.env.res.strings.get(fi.name)) and
+                    msg.push_str(
+                        "' is moved inside loop and cannot be used on subsequent iterations",
+                    )
+                sdiag.err_buf(ctx, back.self_fields.as_slice()[f].move_span, msg)
+            }
+        }
+    }
+
+    back.deinit()
+}
+
+pub fn flow_set_origin(ctx: *mut res.SemaCtx, id: u32, o_in: res.RefOrigin, span: source.Span) {
+    if (id as usize) >= ctx.fn_ctx.flow.vars.len() {
+        return
+    }
+    var t_opt: ?ty.TypeId = null
+    if (id as usize) < ctx.fn_ctx.locals.len() {
+        t_opt = ctx.env.res.symtab.sym(ctx.fn_ctx.locals.as_slice()[id as usize]).ty
+    }
+    var o = o_in
+    o.loans = value_loans(ctx, o, t_opt, span)
+    ctx.fn_ctx.flow.vars.as_mut_slice()[id as usize].origin = o
+}
+
+pub fn record_local_borrow(
+    ctx: *mut res.SemaCtx,
+    holder_id: u32,
+    t: ty.TypeId,
+    origin: res.RefOrigin,
+    span: source.Span,
+) {
+    if (holder_id as usize) >= ctx.fn_ctx.flow.vars.len() {
+        return
+    }
+    ctx.fn_ctx.flow.vars.as_mut_slice()[holder_id as usize].holds_borrow = false
+    if not origin.is_local {
+        return
+    }
+    let loc_sid = origin.local orelse { return }
+    let loc_id = ctx.env.res.symtab.sym(loc_sid).local_id
+    if loc_id == symtab.NO_LOCAL {
+        return
+    }
+    var is_ref = false
+    var is_mut = false
+    match ctx.env.res.types.get(t).* {
+        ty.TypeKind.Ptr(p) => {
+            is_ref = true
+            is_mut = p.is_mut
+        }
+        ty.TypeKind.Slice(p) => {
+            is_ref = true
+            is_mut = p.is_mut
+        }
+        ty.TypeKind.DynPtr(p) => {
+            is_ref = true
+            is_mut = p.is_mut
+        }
+        _ => {}
+    }
+    if not is_ref {
+        return
+    }
+    let lf = &mut ctx.fn_ctx.flow.vars.as_mut_slice()[holder_id as usize]
+    lf.holds_borrow = true
+    lf.borrow_is_mut = is_mut
+    lf.borrow_target_id = loc_id
+    lf.borrow_has_field = origin.has_field
+    lf.borrow_field = origin.field_name
+    lf.borrow_span = span
+}
+
+pub fn loan_root(ctx: *res.SemaCtx, l: res.Loan) -> ?symtab.SymId {
+    if (l.root_id as usize) < ctx.fn_ctx.locals.len() {
+        return ctx.fn_ctx.locals.as_slice()[l.root_id as usize]
+    }
+    return null
+}
+
+pub fn root_outlives_function(ctx: *res.SemaCtx, root_sid: symtab.SymId) -> bool {
+    let root = ctx.env.res.symtab.sym(root_sid).*
+    if root.is_self {
+        return root.self_kind == ast.SelfKind.Ref or root.self_kind == ast.SelfKind.MutRef
+    }
+    if not root.is_param {
+        return false
+    }
+    let rt = root.ty orelse { return false }
+    match ctx.env.res.types.get(rt).* {
+        ty.TypeKind.Ptr(_) => { return true }
+        ty.TypeKind.Slice(_) => { return true }
+        ty.TypeKind.ManyPtr(_) => { return true }
+        ty.TypeKind.Str => { return true }
+        ty.TypeKind.DynPtr(_) => { return true }
+        _ => { return false }
+    }
+}
+
+fn report_temp_escape(ctx: *mut res.SemaCtx, origin: res.RefOrigin, span: source.Span, how: str) {
+    var msg = vec.ByteBuf.new()
+    let _ = msg.push_str("reference to a temporary array ") and msg.push_str(how)
+    sdiag.err_buf(ctx, span, msg)
+    var nmsg = vec.ByteBuf.new()
+    let _ = nmsg.push_str(
+        "this array value is stored in a temporary that becomes invalid when function '",
+    ) and nmsg.push_str(ctx.env.res.strings.get(ctx.fn_ctx.name)) and
+        nmsg.push_str("' returns; copy it into storage that outlives the function")
+    sdiag.note_buf(ctx, origin.temp_span, nmsg)
+}
+
+pub fn check_escape_return(ctx: *mut res.SemaCtx, origin: res.RefOrigin, span: source.Span) {
+    if ctx.fn_ctx.unsafe_depth > 0 {
+        return
+    }
+    if origin.is_temp {
+        report_temp_escape(ctx, origin, span, "escapes the function")
+        return
+    }
+    if not origin.is_local or origin.local == null {
+        var cur = origin.loans
+        loop {
+            let lid = cur orelse { break }
+            let l = ctx.env.res.loans.get(lid).*
+            cur = l.next
+            if l.is_deref {
+                continue
+            }
+            let root_sid = loan_root(ctx, l) orelse { continue }
+            if root_outlives_function(ctx, root_sid) {
+                continue
+            }
+            let root = ctx.env.res.symtab.sym(root_sid).*
+            if (root.is_param or root.is_self) and not l.is_storage {
+                continue
+            }
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("returned value borrows ") and
+                msg.push_str(
+                    if root.is_scoped_resource { "scoped resource" } else { "local variable" },
+                ) and msg.push_str(" '") and msg.push_str(ctx.env.res.strings.get(root.name)) and
+                msg.push_str("', which does not outlive function '") and
+                msg.push_str(ctx.env.res.strings.get(ctx.fn_ctx.name)) and msg.push('\'')
+            sdiag.err_buf(ctx, span, msg)
+            var nmsg = vec.ByteBuf.new()
+            let _ = nmsg.push_str("borrow of '") and
+                nmsg.push_str(ctx.env.res.strings.get(root.name)) and
+                nmsg.push_str("' created here")
+            sdiag.note_buf(ctx, l.span, nmsg)
+            return
+        }
+        return
+    }
+    let loc_sid = origin.local orelse { return }
+    let loc = ctx.env.res.symtab.sym(loc_sid).*
+    if loc.is_scoped_resource {
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push_str("reference allocated from scoped arena '") and
+            msg.push_str(ctx.env.res.strings.get(loc.name)) and
+            msg.push_str("' escapes function '") and
+            msg.push_str(ctx.env.res.strings.get(ctx.fn_ctx.name)) and msg.push('\'')
+        sdiag.err_buf(ctx, span, msg)
+        var nmsg = vec.ByteBuf.new()
+        let _ = nmsg.push_str("scoped arena '") and
+            nmsg.push_str(ctx.env.res.strings.get(loc.name)) and
+            nmsg.push_str("' is destroyed when its 'with' block exits")
+        sdiag.note_buf(ctx, loc.span, nmsg)
+        return
+    }
+    var msg = vec.ByteBuf.new()
+    let _ = msg.push_str("reference to local variable '") and
+        msg.push_str(ctx.env.res.strings.get(loc.name)) and msg.push_str("' escapes function '") and
+        msg.push_str(ctx.env.res.strings.get(ctx.fn_ctx.name)) and msg.push('\'')
+    sdiag.err_buf(ctx, span, msg)
+    var nmsg = vec.ByteBuf.new()
+    let _ = nmsg.push_str("local variable '") and
+        nmsg.push_str(ctx.env.res.strings.get(loc.name)) and
+        nmsg.push_str("' is allocated on the stack here and becomes invalid on return")
+    sdiag.note_buf(ctx, loc.span, nmsg)
+}
+
+pub fn check_escape_assign(
+    ctx: *mut res.SemaCtx,
+    target_depth: u32,
+    target_sym: ?symtab.SymId,
+    target_through_deref: bool,
+    rhs_origin: res.RefOrigin,
+    span: source.Span,
+) {
+    if ctx.fn_ctx.unsafe_depth > 0 {
+        return
+    }
+    if target_through_deref and rhs_origin.is_temp {
+        report_temp_escape(ctx, rhs_origin, span, "escapes through pointer or slice assignment")
+        return
+    }
+    if not rhs_origin.is_local or rhs_origin.local == null {
+        var cur = rhs_origin.loans
+        loop {
+            let lid = cur orelse { break }
+            let l = ctx.env.res.loans.get(lid).*
+            cur = l.next
+            if l.is_deref {
+                continue
+            }
+            let root_sid = loan_root(ctx, l) orelse { continue }
+            let root = ctx.env.res.symtab.sym(root_sid).*
+            let escapes = if target_through_deref {
+                not root_outlives_function(ctx, root_sid)
+            } else {
+                root.scope_depth > target_depth
+            }
+            if not escapes {
+                continue
+            }
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("assigned value borrows '") and
+                msg.push_str(ctx.env.res.strings.get(root.name)) and
+                msg.push_str("', which does not live as long as the ") and
+                msg.push_str(
+                    if target_through_deref { "pointer target" } else { "assigned variable" },
+                )
+            sdiag.err_buf(ctx, span, msg)
+            var nmsg = vec.ByteBuf.new()
+            let _ = nmsg.push_str("borrow of '") and
+                nmsg.push_str(ctx.env.res.strings.get(root.name)) and
+                nmsg.push_str("' created here")
+            sdiag.note_buf(ctx, l.span, nmsg)
+            return
+        }
+        return
+    }
+
+    let loc_sid = rhs_origin.local orelse { return }
+    let loc = ctx.env.res.symtab.sym(loc_sid).*
+    if target_through_deref {
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push_str("reference ") and
+            msg.push_str(
+                if loc.is_scoped_resource { "from scoped arena " } else { "to local variable " },
+            ) and msg.push('\'') and msg.push_str(ctx.env.res.strings.get(loc.name)) and
+            msg.push_str("' escapes through pointer or slice assignment")
+        sdiag.err_buf(ctx, span, msg)
+        var nmsg = vec.ByteBuf.new()
+        let _ = nmsg.push_str(
+            if loc.is_scoped_resource { "scoped arena" } else { "local variable" },
+        ) and nmsg.push_str(" '") and nmsg.push_str(ctx.env.res.strings.get(loc.name)) and
+            nmsg.push_str("' declared here")
+        sdiag.note_buf(ctx, loc.span, nmsg)
+        return
+    }
+    if rhs_origin.scope_depth > target_depth {
+        if loc.is_scoped_resource {
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("reference allocated from scoped arena '") and
+                msg.push_str(ctx.env.res.strings.get(loc.name)) and
+                msg.push_str("' escapes its 'with' scope")
+            if let tsid = target_sym {
+                let tname = ctx.env.res.symtab.sym(tsid).name
+                let _ = msg.push_str(" into '") and msg.push_str(ctx.env.res.strings.get(tname)) and
+                    msg.push('\'')
+            }
+            sdiag.err_buf(ctx, span, msg)
+            var nmsg = vec.ByteBuf.new()
+            let _ = nmsg.push_str("scoped arena '") and
+                nmsg.push_str(ctx.env.res.strings.get(loc.name)) and
+                nmsg.push_str("' is destroyed when its 'with' block exits")
+            sdiag.note_buf(ctx, loc.span, nmsg)
+            return
+        }
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push_str("reference to local variable '") and
+            msg.push_str(ctx.env.res.strings.get(loc.name)) and
+            msg.push_str("' escapes its enclosing scope")
+        if let tsid = target_sym {
+            let tname = ctx.env.res.symtab.sym(tsid).name
+            let _ = msg.push_str(" into '") and msg.push_str(ctx.env.res.strings.get(tname)) and
+                msg.push('\'')
+        }
+        sdiag.err_buf(ctx, span, msg)
+        var nmsg = vec.ByteBuf.new()
+        let _ = nmsg.push_str("local variable '") and
+            nmsg.push_str(ctx.env.res.strings.get(loc.name)) and
+            nmsg.push_str("' declared in inner scope here")
+        sdiag.note_buf(ctx, loc.span, nmsg)
+    }
+}
+
+// --- Call-Site Argument Aliasing Tracker ---
+
+fn call_borrows_overlap(a: CallArgBorrow, b: CallArgBorrow) -> bool {
+    if a.root_id != b.root_id {
+        return false
+    }
+    if a.span.start == b.span.start and a.span.end == b.span.end {
+        return false
+    }
+    if not a.is_mut and not b.is_mut {
+        return false
+    }
+    if a.has_field and b.has_field and a.field != b.field {
+        return false
+    }
+    return true
+}
+
+pub fn check_call_arg_aliasing(ctx: *mut res.SemaCtx, borrows: []CallArgBorrow) {
+    if ctx.fn_ctx.unsafe_depth > 0 or borrows.len < 2 {
+        return
+    }
+    for i in 0..borrows.len {
+        for j in (i + 1)..borrows.len {
+            if call_borrows_overlap(borrows[i], borrows[j]) {
+                var msg = vec.ByteBuf.new()
+                if borrows[i].is_mut and borrows[j].is_mut {
+                    let _ = msg.push_str("overlapping mutable alias of '") and
+                        msg.push_str(ctx.env.res.strings.get(borrows[j].root_name)) and
+                        msg.push_str("' in call arguments")
+                } else {
+                    let _ = msg.push('\'') and
+                        msg.push_str(ctx.env.res.strings.get(borrows[j].root_name)) and
+                        msg.push_str(
+                            "' cannot be borrowed both mutably and immutably in the same call",
+                        )
+                }
+                sdiag.err_buf(ctx, borrows[j].span, msg)
+                var nmsg = vec.ByteBuf.new()
+                let _ = nmsg.push_str("previous borrow of '") and
+                    nmsg.push_str(ctx.env.res.strings.get(borrows[i].root_name)) and
+                    nmsg.push_str("' occurs here")
+                sdiag.note_buf(ctx, borrows[i].span, nmsg)
+                return
+            }
+        }
+    }
+}
+
+pub fn call_borrow_push(list: *mut vec.Vec[CallArgBorrow], b: CallArgBorrow) {
+    if not list.push(b) {
+        @panic("out of memory")
+    }
+}
+
+pub fn record_arg_borrow_if_any(
+    ctx: *mut res.SemaCtx,
+    arg_info: *res.ExprInfo,
+    param_ty_opt: ?ty.TypeId,
+    arg_span: source.Span,
+    borrows: *mut vec.Vec[CallArgBorrow],
+    result_loans: *mut ?res.LoanId,
+) {
+    let param_ty = param_ty_opt orelse { return }
+    let loans = value_loans(ctx, arg_info.origin, param_ty, arg_span)
+    result_loans.* = loans_merge(ctx, result_loans.*, loans)
+    let can_hold = ctx.env.res.types.can_hold_ref(param_ty)
+
+    var cur = arg_info.origin.loans
+    loop {
+        let lid = cur orelse { break }
+        let l = ctx.env.res.loans.get(lid).*
+        cur = l.next
+        if l.is_deref and not l.is_owned {
+            continue
+        }
+        if can_hold and (l.root_id as usize) < ctx.fn_ctx.locals.len() {
+            let rname = ctx.env.res.symtab.sym(
+                ctx.fn_ctx.locals.as_slice()[l.root_id as usize],
+            ).name
+            call_borrow_push(
+                borrows,
+                CallArgBorrow {
+                    root_id: l.root_id,
+                    has_field: l.has_field,
+                    field: l.field,
+                    is_mut: l.is_mut and not l.is_deref,
+                    span: arg_span,
+                    root_name: rname,
+                },
+            )
+        }
+    }
+
+    var param_is_ref = false
+    var param_is_mut_ref = false
+    match ctx.env.res.types.get(param_ty).* {
+        ty.TypeKind.Ptr(p) => {
+            param_is_ref = true
+            param_is_mut_ref = p.is_mut
+        }
+        ty.TypeKind.Slice(p) => {
+            param_is_ref = true
+            param_is_mut_ref = p.is_mut
+        }
+        ty.TypeKind.DynPtr(p) => {
+            param_is_ref = true
+            param_is_mut_ref = p.is_mut
+        }
+        _ => {}
+    }
+    if not param_is_ref {
+        return
+    }
+
+    if arg_info.origin.is_local {
+        if let loc_sid = arg_info.origin.local {
+            let loc = ctx.env.res.symtab.sym(loc_sid).*
+            if loc.local_id != symtab.NO_LOCAL {
+                call_borrow_push(
+                    borrows,
+                    CallArgBorrow {
+                        root_id: loc.local_id,
+                        has_field: arg_info.origin.has_field,
+                        field: arg_info.origin.field_name,
+                        is_mut: param_is_mut_ref,
+                        span: arg_span,
+                        root_name: loc.name,
+                    },
+                )
+                return
+            }
+        }
+    }
+    if let sid = arg_info.sym {
+        let sym = ctx.env.res.symtab.sym(sid).*
+        if sym.local_id != symtab.NO_LOCAL {
+            var arg_is_ref = false
+            match ctx.env.res.types.get(arg_info.ty).* {
+                ty.TypeKind.Ptr(_) => { arg_is_ref = true }
+                ty.TypeKind.Slice(_) => { arg_is_ref = true }
+                ty.TypeKind.DynPtr(_) => { arg_is_ref = true }
+                _ => {}
+            }
+            if arg_is_ref {
+                call_borrow_push(
+                    borrows,
+                    CallArgBorrow {
+                        root_id: sym.local_id,
+                        has_field: false,
+                        field: strpool.EMPTY,
+                        is_mut: param_is_mut_ref,
+                        span: arg_span,
+                        root_name: sym.name,
+                    },
+                )
+            }
+        }
+    }
+}
+
+// --- Reborrows Through Pointer Locals ---
+
+fn is_ref_type(tt: *ty.TypeTable, t_in: ty.TypeId) -> bool {
+    let t = match tt.get(t_in).* {
+        ty.TypeKind.Optional(inner) => inner
+        _ => t_in
+    }
+    match tt.get(t).* {
+        ty.TypeKind.Ptr(_) => { return true }
+        ty.TypeKind.Slice(_) => { return true }
+        ty.TypeKind.DynPtr(_) => { return true }
+        _ => { return false }
+    }
+}
+
+pub fn is_ref_local(ctx: *res.SemaCtx, sid: symtab.SymId) -> bool {
+    let sym = ctx.env.res.symtab.sym(sid).*
+    if sym.local_id == symtab.NO_LOCAL {
+        return false
+    }
+    if sym.is_self {
+        return sym.self_kind == ast.SelfKind.Ref or sym.self_kind == ast.SelfKind.MutRef
+    }
+    let st = sym.ty orelse { return false }
+    return is_ref_type(&ctx.env.res.types, st)
+}
+
+pub fn loans_add_deref(
+    ctx: *mut res.SemaCtx,
+    list: ?res.LoanId,
+    ptr_opt: ?symtab.SymId,
+    owned: bool,
+    has_field: bool,
+    field: strpool.StrId,
+    span: source.Span,
+) -> ?res.LoanId {
+    let psid = ptr_opt orelse { return list }
+    if not is_ref_local(ctx, psid) {
+        return list
+    }
+    let pid = ctx.env.res.symtab.sym(psid).local_id
+    let probe = res.Loan {
+        root_id: pid,
+        is_mut: false,
+        is_storage: false,
+        is_deref: true,
+        is_owned: owned,
+        has_field: has_field,
+        field: field,
+        span: span,
+        next: list,
+    }
+    if loans_contain(ctx, list, probe) {
+        return list
+    }
+    return ctx.env.res.loans.add(probe)
+}
+
+pub fn loans_set_deref_field(
+    ctx: *mut res.SemaCtx,
+    list: ?res.LoanId,
+    ptr_id: u32,
+    field: strpool.StrId,
+) -> ?res.LoanId {
+    var any = false
+    var cur = list
+    loop {
+        let lid = cur orelse { break }
+        let l = ctx.env.res.loans.get(lid).*
+        if l.is_deref and l.root_id == ptr_id and not l.has_field {
+            any = true
+            break
+        }
+        cur = l.next
+    }
+    if not any {
+        return list
+    }
+    var out: ?res.LoanId = null
+    cur = list
+    loop {
+        let lid = cur orelse { break }
+        var copy = ctx.env.res.loans.get(lid).*
+        cur = copy.next
+        if copy.is_deref and copy.root_id == ptr_id and not copy.has_field {
+            copy.has_field = true
+            copy.field = field
+        }
+        if loans_contain(ctx, out, copy) {
+            continue
+        }
+        copy.next = out
+        out = ctx.env.res.loans.add(copy)
+    }
+    return out
+}
+
+pub fn loans_mark_owned(
+    ctx: *mut res.SemaCtx,
+    list: ?res.LoanId,
+    t: ty.TypeId,
+    may_point_into: fn(*res.SemaCtx, symtab.SymId, ty.TypeId) -> bool,
+) -> ?res.LoanId {
+    var any = false
+    var cur = list
+    loop {
+        let lid = cur orelse { break }
+        let l = ctx.env.res.loans.get(lid).*
+        cur = l.next
+        if l.is_deref and not l.is_owned {
+            if let psid = loan_root(ctx, l) {
+                if may_point_into(ctx, psid, t) {
+                    any = true
+                    break
+                }
+            }
+        }
+    }
+    if not any {
+        return list
+    }
+    var out: ?res.LoanId = null
+    cur = list
+    loop {
+        let lid = cur orelse { break }
+        var copy = ctx.env.res.loans.get(lid).*
+        cur = copy.next
+        if copy.is_deref and not copy.is_owned {
+            if let psid = loan_root(ctx, copy) {
+                if may_point_into(ctx, psid, t) {
+                    copy.is_owned = true
+                }
+            }
+        }
+        if loans_contain(ctx, out, copy) {
+            continue
+        }
+        copy.next = out
+        out = ctx.env.res.loans.add(copy)
+    }
+    return out
+}
+
+fn holds_only_copies(ctx: *res.SemaCtx, lf: res.LocalFlow) -> bool {
+    var any_deref = false
+    var cur = lf.origin.loans
+    loop {
+        let lid = cur orelse { break }
+        let l = ctx.env.res.loans.get(lid).*
+        cur = l.next
+        if not l.is_deref {
+            continue
+        }
+        if l.is_owned {
+            return false
+        }
+        any_deref = true
+    }
+    return any_deref
+}
+
+fn is_ancestor_of_use(
+    ctx: *res.SemaCtx,
+    target: res.RefOrigin,
+    base_opt: ?symtab.SymId,
+    id: u32,
+) -> bool {
+    if let bsid = base_opt {
+        if ctx.env.res.symtab.sym(bsid).local_id == id {
+            return true
+        }
+    }
+    var cur = target.loans
+    loop {
+        let lid = cur orelse { break }
+        let l = ctx.env.res.loans.get(lid).*
+        cur = l.next
+        if l.is_deref and l.root_id == id {
+            return true
+        }
+    }
+    return false
+}
+
+fn find_conflicting_holder(
+    ctx: *res.SemaCtx,
+    root_id: u32,
+    deref: bool,
+    has_field: bool,
+    field: strpool.StrId,
+    target: res.RefOrigin,
+    base_opt: ?symtab.SymId,
+    out_span: *mut source.Span,
+) -> ?symtab.SymId {
+    let n = min_usize(ctx.fn_ctx.flow.vars.len(), ctx.fn_ctx.locals.len())
+    for i in 0..n {
+        if (i as u32) == root_id {
+            continue
+        }
+        if is_ancestor_of_use(ctx, target, base_opt, i as u32) {
+            continue
+        }
+        let lf = ctx.fn_ctx.flow.vars.as_slice()[i]
+        if not deref and holds_only_copies(ctx, lf) {
+            continue
+        }
+        if not deref and lf.holds_borrow and lf.borrow_target_id == root_id and
+                fields_overlap(has_field, field, lf.borrow_has_field, lf.borrow_field) {
+            out_span.* = lf.borrow_span
+            return ctx.fn_ctx.locals.as_slice()[i]
+        }
+        var cur = lf.origin.loans
+        loop {
+            let lid = cur orelse { break }
+            let l = ctx.env.res.loans.get(lid).*
+            cur = l.next
+            if l.root_id != root_id or l.is_deref != deref {
+                continue
+            }
+            if deref and not l.is_owned {
+                continue
+            }
+            if not fields_overlap(has_field, field, l.has_field, l.field) {
+                continue
+            }
+            out_span.* = l.span
+            return ctx.fn_ctx.locals.as_slice()[i]
+        }
+    }
+    return null
+}
+
+fn report_mut_use_conflict(
+    ctx: *mut res.SemaCtx,
+    base_opt: ?symtab.SymId,
+    root_opt: ?symtab.SymId,
+    holder_sid: symtab.SymId,
+    holder_span: source.Span,
+    span: source.Span,
+) {
+    let holder = ctx.env.res.symtab.sym(holder_sid).*
+    var use_root = false
+    if let rsid = root_opt {
+        if not opt_sym_eq(root_opt, base_opt) {
+            use_root = true
+            let root = ctx.env.res.symtab.sym(rsid).*
+            var msg = vec.ByteBuf.new()
+            if let bsid = base_opt {
+                let base = ctx.env.res.symtab.sym(bsid).*
+                let _ = msg.push_str("cannot mutate '") and
+                    msg.push_str(ctx.env.res.strings.get(root.name)) and
+                    msg.push_str("' through '") and
+                    msg.push_str(ctx.env.res.strings.get(base.name)) and
+                    msg.push_str("' while '") and
+                    msg.push_str(ctx.env.res.strings.get(holder.name)) and
+                    msg.push_str("' holds a borrow of it")
+            } else {
+                let _ = msg.push_str("cannot mutate '") and
+                    msg.push_str(ctx.env.res.strings.get(root.name)) and
+                    msg.push_str("' through this reference while '") and
+                    msg.push_str(ctx.env.res.strings.get(holder.name)) and
+                    msg.push_str("' holds a borrow of it")
+            }
+            sdiag.err_buf(ctx, span, msg)
+            var nmsg = vec.ByteBuf.new()
+            let _ = nmsg.push_str("borrow of '") and
+                nmsg.push_str(ctx.env.res.strings.get(root.name)) and
+                nmsg.push_str("' held by '") and
+                nmsg.push_str(ctx.env.res.strings.get(holder.name)) and
+                nmsg.push_str("' created here")
+            sdiag.note_buf(ctx, holder_span, nmsg)
+        }
+    }
+    if not use_root {
+        if let bsid = base_opt {
+            let base = ctx.env.res.symtab.sym(bsid).*
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("cannot mutate through '") and
+                msg.push_str(ctx.env.res.strings.get(base.name)) and msg.push_str("' while '") and
+                msg.push_str(ctx.env.res.strings.get(holder.name)) and
+                msg.push_str("' holds a borrow derived from it")
+            sdiag.err_buf(ctx, span, msg)
+            var nmsg = vec.ByteBuf.new()
+            let _ = nmsg.push('\'') and nmsg.push_str(ctx.env.res.strings.get(holder.name)) and
+                nmsg.push_str("' borrows through '") and
+                nmsg.push_str(ctx.env.res.strings.get(base.name)) and nmsg.push_str("' here")
+            sdiag.note_buf(ctx, holder_span, nmsg)
+        }
+    }
+    var n2 = vec.ByteBuf.new()
+    let _ = n2.push_str("the call may reallocate or free memory that '") and
+        n2.push_str(ctx.env.res.strings.get(holder.name)) and n2.push_str("' points into")
+    sdiag.note_buf(ctx, span, n2)
+}
+
+pub fn check_mut_use_through(
+    ctx: *mut res.SemaCtx,
+    base_opt: ?symtab.SymId,
+    base_is_ref: bool,
+    has_field: bool,
+    field: strpool.StrId,
+    target: res.RefOrigin,
+    span: source.Span,
+) {
+    if ctx.fn_ctx.unsafe_depth > 0 {
+        return
+    }
+    var hs = span
+    if base_is_ref {
+        if let bsid = base_opt {
+            if is_ref_local(ctx, bsid) {
+                let bid = ctx.env.res.symtab.sym(bsid).local_id
+                if let holder = find_conflicting_holder(
+                    ctx,
+                    bid,
+                    true,
+                    has_field,
+                    field,
+                    target,
+                    base_opt,
+                    &mut hs,
+                ) {
+                    report_mut_use_conflict(ctx, base_opt, null, holder, hs, span)
+                    return
+                }
+            }
+        }
+    }
+    if target.is_local {
+        if let loc_sid = target.local {
+            let lid = ctx.env.res.symtab.sym(loc_sid).local_id
+            if lid != symtab.NO_LOCAL {
+                if let holder = find_conflicting_holder(
+                    ctx,
+                    lid,
+                    false,
+                    target.has_field,
+                    target.field_name,
+                    target,
+                    base_opt,
+                    &mut hs,
+                ) {
+                    report_mut_use_conflict(ctx, base_opt, loc_sid, holder, hs, span)
+                    return
+                }
+            }
+        }
+    }
+    var cur = target.loans
+    loop {
+        let lid = cur orelse { break }
+        let l = ctx.env.res.loans.get(lid).*
+        cur = l.next
+        if l.is_deref or not l.is_mut {
+            continue
+        }
+        let root_sid = loan_root(ctx, l) orelse { continue }
+        if let holder = find_conflicting_holder(
+            ctx,
+            l.root_id,
+            false,
+            l.has_field,
+            l.field,
+            target,
+            base_opt,
+            &mut hs,
+        ) {
+            report_mut_use_conflict(ctx, base_opt, root_sid, holder, hs, span)
+            return
+        }
+    }
+}

@@ -1,0 +1,1340 @@
+// Multi-pass semantic analysis driver: predeclares primitives, collects declarations,
+// resolves signatures/layouts/constants/globals, checks bodies, and coordinates hooks.
+
+import std.vec
+import compiler.common.diag
+import compiler.common.source
+import compiler.common.strpool
+import compiler.frontend.ast
+import compiler.frontend.loader
+import compiler.sema.sema_comptime as scomptime
+import compiler.sema.generics as sgen
+import compiler.sema.interfaces as sifaces
+import compiler.sema.result as res
+import compiler.sema.sema_builtin as sbuiltin
+import compiler.sema.sema_call as scall
+import compiler.sema.sema_const as sconst
+import compiler.sema.sema_diag as sdiag
+import compiler.sema.sema_expr as sexpr
+import compiler.sema.sema_safety as ssafety
+import compiler.sema.sema_stmt as sstmt
+import compiler.sema.sema_types as stypes
+import compiler.sema.symtab
+import compiler.sema.types as ty
+
+fn default_hooks() -> res.Hooks {
+    return res.Hooks {
+        resolve_type: stypes.resolve_type,
+        resolve_type_alias_sym: stypes.resolve_type_alias_sym,
+        resolve_const_sym: resolve_const_sym,
+        check_expr_impl: sexpr.check_expr_impl,
+        check_call_expr: scall.check_call_expr,
+        check_stmt: sstmt.check_stmt,
+        check_value_stmt: sstmt.check_value_stmt,
+        check_block: sstmt.check_block,
+        check_block_stmts: sstmt.check_block_stmts,
+        yield_finalize: sstmt.yield_finalize,
+        check_fn_body: sstmt.check_fn_body,
+        check_coerce: sconst.check_coerce,
+        eval_const_expr: sconst.eval_const_expr,
+        check_runtime_builtin: sbuiltin.check_runtime_builtin,
+        check_format_call: sbuiltin.check_format_call,
+        check_dyn_coerce: sifaces.check_dyn_coerce,
+        check_fn_safety: ssafety.check_fn_safety,
+        instantiate_type: sgen.instantiate_type,
+        instantiate_fn_explicit: sgen.instantiate_fn_explicit,
+        instantiate_fn_inferred: sgen.instantiate_fn_inferred,
+        instantiate_method_explicit: sgen.instantiate_method_explicit,
+        instantiate_method_inferred: sgen.instantiate_method_inferred,
+        ensure_inst_method_checked: sgen.ensure_inst_method_checked,
+        resolve_iface_ref: sifaces.resolve_iface_ref,
+        iface_dyn_ready: sifaces.iface_dyn_ready,
+        find_impl: sifaces.find_impl,
+        find_impl_of: sifaces.find_impl_of,
+        find_impl_method: sifaces.find_impl_method,
+        use_impl_method: sifaces.use_impl_method,
+        fill_method_call: sifaces.fill_method_call,
+        eval_comptime_expr: scomptime.eval_comptime_expr,
+        eval_comptime_builtin: scomptime.eval_comptime_builtin,
+        check_expr_rvalue: sexpr.check_expr_rvalue,
+        check_bounds: sifaces.check_bounds,
+        new_interface_type: sifaces.new_interface_type,
+    }
+}
+
+// --- Multi-Pass Module Analysis ---
+
+fn predeclare_primitive(ctx: *mut res.SemaCtx, name: str, t: ty.TypeId) {
+    let sid_name = ctx.env.res.strings.intern(name)
+    var sym = symtab.make_symbol(symtab.SymbolKind.Type, sid_name, source.span(0, 0))
+    sym.ty = t
+    sym.is_resolved = true
+    let sym_id = ctx.env.res.symtab.add_symbol(sym)
+    let _ = ctx.env.res.symtab.insert(ctx.env.res.root_scope, sym_id)
+}
+
+fn predeclare_primitives(ctx: *mut res.SemaCtx) {
+    predeclare_primitive(ctx, "void", ty.TY_VOID)
+    predeclare_primitive(ctx, "noreturn", ty.TY_NORETURN)
+    predeclare_primitive(ctx, "bool", ty.TY_BOOL)
+    predeclare_primitive(ctx, "str", ty.TY_STR)
+    predeclare_primitive(ctx, "i8", ty.TY_I8)
+    predeclare_primitive(ctx, "i16", ty.TY_I16)
+    predeclare_primitive(ctx, "i32", ty.TY_I32)
+    predeclare_primitive(ctx, "i64", ty.TY_I64)
+    predeclare_primitive(ctx, "isize", ty.TY_ISIZE)
+    predeclare_primitive(ctx, "u8", ty.TY_U8)
+    predeclare_primitive(ctx, "u16", ty.TY_U16)
+    predeclare_primitive(ctx, "u32", ty.TY_U32)
+    predeclare_primitive(ctx, "u64", ty.TY_U64)
+    predeclare_primitive(ctx, "usize", ty.TY_USIZE)
+    predeclare_primitive(ctx, "f32", ty.TY_F32)
+    predeclare_primitive(ctx, "f64", ty.TY_F64)
+    predeclare_primitive(ctx, "anyerror", ty.TY_ANY_ERROR)
+}
+
+pub fn insert_top_symbol(ctx: *mut res.SemaCtx, sym_id: symtab.SymId) {
+    let mscope = ctx.mod_ctx.scope
+    let sname = ctx.env.res.symtab.sym(sym_id).name
+    let sspan = ctx.env.res.symtab.sym(sym_id).span
+    if let existing_id = ctx.env.res.symtab.lookup_local(mscope, sname) {
+        let espan = ctx.env.res.symtab.sym(existing_id).span
+        let ename = ctx.env.res.symtab.sym(existing_id).name
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push_str("duplicate declaration of '") and
+            msg.push_str(ctx.env.res.strings.get(sname)) and msg.push_str("'")
+        sdiag.err_buf(ctx, sspan, msg)
+        var nmsg = vec.ByteBuf.new()
+        let _ = nmsg.push_str("previous declaration of '") and
+            nmsg.push_str(ctx.env.res.strings.get(ename)) and nmsg.push_str("' is here")
+        sdiag.note_buf(ctx, espan, nmsg)
+        return
+    }
+    let sym = ctx.env.res.symtab.sym_mut(sym_id)
+    sym.module_prefix = ctx.mod_ctx.prefix
+    sym.def_file = ctx.mod_ctx.file
+    sym.def_module_scope = mscope
+    let _ = ctx.env.res.symtab.insert(mscope, sym_id)
+}
+
+fn register_error_set(r: *mut res.SemaResult, esid: ty.ErrorSetId) {
+    let vcount = r.types.error_set_info(esid).variants.len
+    r.types.error_sets.get_mut(esid).first_code = r.error_code_count + 1
+    r.error_code_count += vcount
+    if not r.error_sets.push(esid) {
+        @panic("out of memory")
+    }
+}
+
+fn link_name_ok(name: str) -> bool {
+    if name.len == 0 or name.len > 64 or name[0] == '-' {
+        return false
+    }
+    for i in 0..name.len {
+        let ch = name[i]
+        let ok = (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or
+            (ch >= '0' and ch <= '9') or ch == '_' or ch == '-' or ch == '.' or ch == '+'
+        if not ok {
+            return false
+        }
+    }
+    return true
+}
+
+fn check_fn_attrs(ctx: *mut res.SemaCtx, item_id: ast.ItemId) {
+    let attr_list = ctx.ast_mod().item(item_id).attrs
+    let is_extern = match ctx.ast_mod().item(item_id).kind {
+        ast.ItemKind.ExternFn(_) => true
+        _ => false
+    }
+    let acount = attr_list.len as usize
+    for a in 0..acount {
+        let attr = ctx.ast_mod().attrs.get(attr_list)[a]
+        let aname_id = ctx.intern_name(attr.name.name)
+        var is_known_skip = false
+        var is_link = false
+        {
+            let an = ctx.env.res.strings.get(aname_id)
+            if an == "format" or an == "test" {
+                is_known_skip = true
+            } else if an == "link" {
+                is_link = true
+            }
+        }
+        if is_known_skip {
+            continue
+        }
+        if not is_link {
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("unknown attribute '@") and
+                msg.push_str(ctx.env.res.strings.get(aname_id)) and msg.push_str("'")
+            sdiag.warn_buf(ctx, attr.span, msg)
+            continue
+        }
+        if not is_extern {
+            sdiag.err(ctx, attr.span, "'@link' belongs on an 'extern' declaration")
+            continue
+        }
+        var arg_ok = false
+        var arg0_id = ast.ExprId { v: 0 }
+        var arg0_span = source.span(0, 0)
+        if attr.args.len == 1 {
+            let a0 = ctx.ast_mod().expr_lists.get(attr.args)[0]
+            arg0_id = a0
+            let e0 = ctx.ast_mod().expr(a0)
+            arg0_span = e0.span
+            match e0.kind {
+                ast.ExprKind.StringLit => { arg_ok = true }
+                _ => {}
+            }
+        }
+        if not arg_ok {
+            sdiag.err(
+                ctx,
+                attr.span,
+                "'@link' takes one string: the library name, as in '@link(\"m\")'",
+            )
+            continue
+        }
+        var lex = vec.ByteBuf.new()
+        {
+            let s = ctx.src_text()
+            let _ = lex.push_str(s[(arg0_span.start as usize)..(arg0_span.end as usize)])
+        }
+        let lib_id = sconst.decode_str_lit(&mut ctx.env.res.strings, lex.as_str())
+        lex.deinit()
+        var ok = false
+        {
+            ok = link_name_ok(ctx.env.res.strings.get(lib_id))
+        }
+        if not ok {
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("invalid library name '") and
+                msg.push_str(ctx.env.res.strings.get(lib_id)) and
+                msg.push_str("' (letters, digits, '_', '-', '.' and '+')")
+            sdiag.err_buf(ctx, arg0_span, msg)
+        }
+    }
+}
+
+fn pass1_collect_decls(ctx: *mut res.SemaCtx) {
+    let items_list = ctx.ast_mod().items
+    let icount = items_list.len as usize
+
+    for i in 0..icount {
+        let item_id = ctx.ast_mod().item_lists.get(items_list)[i]
+        let item_val = ctx.ast_mod().item(item_id).*
+        let iref = ctx.item_ref(item_id)
+
+        match item_val.kind {
+            ast.ItemKind.Import(imp) => {
+                let bind = if let al = imp.alias {
+                    al
+                } else {
+                    let segs = ctx.ast_mod().idents.get(imp.path)
+                    segs[segs.len - 1]
+                }
+                let bname = ctx.intern_name(bind.name)
+                let mty = ctx.env.res.types.new_module(bname)
+                var sym = symtab.make_symbol(symtab.SymbolKind.Import, bname, bind.span)
+                sym.ty = mty
+                sym.is_pub = item_val.is_pub
+                sym.is_resolved = true
+                sym.item_decl = iref
+                if ctx.mod_ctx.index < ctx.env.prog.len() {
+                    let lm = ctx.env.prog.module(loader.ModuleId { v: ctx.mod_ctx.index as u32 })
+                    if i < lm.item_import_mod.len() {
+                        if let dep_id = lm.item_import_mod.as_slice()[i] {
+                            let dep_idx = dep_id.v as usize
+                            if dep_idx < ctx.env.res.module_scopes.len() {
+                                sym.module_scope = ctx.env.res.module_scopes.as_slice()[dep_idx]
+                                let dep_pfx = ctx.env.prog.symbol_prefix(dep_id)
+                                sym.module_prefix = ctx.env.res.strings.intern(dep_pfx)
+                            }
+                        }
+                    }
+                }
+                let sym_id = ctx.env.res.symtab.add_symbol(sym)
+                insert_top_symbol(ctx, sym_id)
+            }
+
+            ast.ItemKind.Struct(sd) => {
+                if sd.generic_params.len > 0 {
+                    stypes.validate_generic_params(ctx, item_id, sd.generic_params)
+                    let sname = ctx.intern_name(sd.name.name)
+                    var sym = symtab.make_symbol(symtab.SymbolKind.Type, sname, sd.name.span)
+                    sym.is_pub = item_val.is_pub
+                    sym.is_generic = true
+                    sym.is_resolved = true
+                    sym.item_decl = iref
+                    let sym_id = ctx.env.res.symtab.add_symbol(sym)
+                    insert_top_symbol(ctx, sym_id)
+                } else {
+                    let sname = ctx.intern_name(sd.name.name)
+                    let info = ty.StructInfo {
+                        name: sname,
+                        base_name: sname,
+                        mangled_name: sname,
+                        module_prefix: ctx.mod_ctx.prefix,
+                        span: sd.name.span,
+                        item: iref,
+                        self_type: ty.TY_ERROR,
+                        def_file: ctx.mod_ctx.file,
+                        def_module_scope: ctx.mod_ctx.scope,
+                        type_scope: ctx.mod_ctx.scope,
+                        generic_template: null,
+                        generic_args: ast.empty_list(),
+                        is_extern: sd.is_extern,
+                        is_packed: false,
+                        is_union: sd.is_union,
+                        is_tuple: false,
+                        explicit_align: 0,
+                        fields: ast.empty_list(),
+                        methods: ast.empty_list(),
+                        members_ready: false,
+                        layout_state: ty.LayoutState.Uncomputed,
+                        size: 0,
+                        align: 1,
+                    }
+                    let st = ctx.env.res.types.new_struct(info)
+                    var sym = symtab.make_symbol(symtab.SymbolKind.Type, sname, sd.name.span)
+                    sym.ty = st
+                    sym.is_pub = item_val.is_pub
+                    sym.is_extern = sd.is_extern
+                    sym.is_resolved = true
+                    sym.item_decl = iref
+                    let sym_id = ctx.env.res.symtab.add_symbol(sym)
+                    insert_top_symbol(ctx, sym_id)
+                    ctx.env.res.item_res_mut(iref).ty = st
+
+                    if sd.is_extern {
+                        sdiag.add_unsafe_entry(
+                            ctx,
+                            res.UnsafeKind.ExternStruct,
+                            item_val.span,
+                            strpool.EMPTY,
+                            sname,
+                        )
+                    }
+                }
+            }
+
+            ast.ItemKind.Enum(ed) => {
+                if ed.generic_params.len > 0 {
+                    stypes.validate_generic_params(ctx, item_id, ed.generic_params)
+                    let ename = ctx.intern_name(ed.name.name)
+                    var sym = symtab.make_symbol(symtab.SymbolKind.Type, ename, ed.name.span)
+                    sym.is_pub = item_val.is_pub
+                    sym.is_generic = true
+                    sym.is_resolved = true
+                    sym.item_decl = iref
+                    let sym_id = ctx.env.res.symtab.add_symbol(sym)
+                    insert_top_symbol(ctx, sym_id)
+                } else {
+                    let ename = ctx.intern_name(ed.name.name)
+                    let info = ty.EnumInfo {
+                        name: ename,
+                        base_name: ename,
+                        mangled_name: ename,
+                        module_prefix: ctx.mod_ctx.prefix,
+                        span: ed.name.span,
+                        item: iref,
+                        self_type: ty.TY_ERROR,
+                        generic_template: null,
+                        generic_args: ast.empty_list(),
+                        variants: ast.empty_list(),
+                        has_payloads: false,
+                        members_ready: false,
+                        backing_type: null,
+                        tag_size: 0,
+                        layout_state: ty.LayoutState.Uncomputed,
+                        size: 0,
+                        align: 1,
+                    }
+                    let et = ctx.env.res.types.new_enum(info)
+                    var sym = symtab.make_symbol(symtab.SymbolKind.Type, ename, ed.name.span)
+                    sym.ty = et
+                    sym.is_pub = item_val.is_pub
+                    sym.is_resolved = true
+                    sym.item_decl = iref
+                    let sym_id = ctx.env.res.symtab.add_symbol(sym)
+                    insert_top_symbol(ctx, sym_id)
+                    ctx.env.res.item_res_mut(iref).ty = et
+                }
+            }
+
+            ast.ItemKind.Error(ed) => {
+                let ename = ctx.intern_name(ed.name.name)
+                let vcount = ed.variants.len as usize
+                var evs = vec.Vec[ty.ErrorVariantInfo].new()
+                for k in 0..vcount {
+                    let vid = ctx.ast_mod().idents.get(ed.variants)[k]
+                    let vname = ctx.intern_name(vid.name)
+                    if not evs.push(ty.ErrorVariantInfo { name: vname, span: vid.span }) {
+                        @panic("out of memory")
+                    }
+                }
+                // Check duplicate error variants
+                {
+                    let evs_sl = evs.as_slice()
+                    for a in 0..vcount {
+                        for b in (a + 1)..vcount {
+                            if evs_sl[a].name == evs_sl[b].name {
+                                var msg = vec.ByteBuf.new()
+                                let _ = msg.push_str("duplicate error variant '") and
+                                    msg.push_str(ctx.env.res.strings.get(evs_sl[b].name)) and
+                                    msg.push_str("' in error set '") and
+                                    msg.push_str(ctx.env.res.strings.get(ename)) and
+                                    msg.push_str("'")
+                                sdiag.err_buf(ctx, evs_sl[b].span, msg)
+                            }
+                        }
+                    }
+                }
+                let vlist = ctx.env.res.types.error_variants.add_all(evs.as_slice())
+                evs.deinit()
+                let es_info = ty.ErrorSetInfo {
+                    name: ename,
+                    module_prefix: strpool.EMPTY,
+                    span: ed.name.span,
+                    item: iref,
+                    variants: vlist,
+                    first_code: 0,
+                }
+                let est = ctx.env.res.types.new_error_set(es_info)
+                match ctx.env.res.types.get(est).* {
+                    ty.TypeKind.ErrorSet(esid) => { register_error_set(ctx.env.res, esid) }
+                    _ => {}
+                }
+                var sym = symtab.make_symbol(symtab.SymbolKind.Type, ename, ed.name.span)
+                sym.ty = est
+                sym.is_pub = item_val.is_pub
+                sym.is_resolved = true
+                sym.item_decl = iref
+                let sym_id = ctx.env.res.symtab.add_symbol(sym)
+                insert_top_symbol(ctx, sym_id)
+                ctx.env.res.item_res_mut(iref).ty = est
+            }
+
+            ast.ItemKind.Interface(id) => {
+                let iname = ctx.intern_name(id.name.name)
+                var sym = symtab.make_symbol(symtab.SymbolKind.Type, iname, id.name.span)
+                sym.is_pub = item_val.is_pub
+                sym.is_resolved = true
+                sym.item_decl = iref
+                if id.generic_params.len > 0 {
+                    stypes.validate_generic_params(ctx, item_id, id.generic_params)
+                    sym.is_generic = true
+                } else {
+                    let it = sifaces.new_interface_type(
+                        ctx,
+                        iref,
+                        iref,
+                        iname,
+                        iname,
+                        iname,
+                        ctx.mod_ctx.prefix,
+                        item_val.is_pub,
+                        ctx.mod_ctx.file,
+                        ctx.mod_ctx.scope,
+                        null,
+                        ast.empty_list(),
+                    )
+                    sym.ty = it
+                    ctx.env.res.item_res_mut(iref).ty = it
+                }
+                let sym_id = ctx.env.res.symtab.add_symbol(sym)
+                insert_top_symbol(ctx, sym_id)
+            }
+
+            ast.ItemKind.Impl(_) => {
+                let _ = sifaces.collect_impl(ctx, item_id)
+            }
+
+            ast.ItemKind.TypeAlias(ta) => {
+                let aname = ctx.intern_name(ta.name.name)
+                var sym = symtab.make_symbol(symtab.SymbolKind.Type, aname, ta.name.span)
+                sym.is_pub = item_val.is_pub
+                sym.item_decl = iref
+                let sym_id = ctx.env.res.symtab.add_symbol(sym)
+                insert_top_symbol(ctx, sym_id)
+            }
+
+            ast.ItemKind.Const(cd) => {
+                let cname = ctx.intern_name(cd.name.name)
+                var sym = symtab.make_symbol(symtab.SymbolKind.Const, cname, cd.name.span)
+                sym.is_pub = item_val.is_pub
+                sym.item_decl = iref
+                let sym_id = ctx.env.res.symtab.add_symbol(sym)
+                insert_top_symbol(ctx, sym_id)
+            }
+
+            ast.ItemKind.Var(cd) => {
+                let vname = ctx.intern_name(cd.name.name)
+                var sym = symtab.make_symbol(symtab.SymbolKind.Var, vname, cd.name.span)
+                sym.is_pub = item_val.is_pub
+                sym.is_mut = true
+                sym.item_decl = iref
+                let sym_id = ctx.env.res.symtab.add_symbol(sym)
+                insert_top_symbol(ctx, sym_id)
+            }
+
+            ast.ItemKind.Fn(fd) => {
+                collect_fn_item(ctx, item_id, item_val.is_pub, item_val.span, fd, false)
+            }
+
+            ast.ItemKind.ExternFn(fd) => {
+                collect_fn_item(ctx, item_id, item_val.is_pub, item_val.span, fd, true)
+            }
+        }
+    }
+
+    // `@derive(...)` impls are generated once every declaration of the module is known
+    for i in 0..icount {
+        let item_id = ctx.ast_mod().item_lists.get(items_list)[i]
+        let item_val = ctx.ast_mod().item(item_id).*
+        var check_derive = false
+        match item_val.kind {
+            ast.ItemKind.Struct(_) => { check_derive = true }
+            ast.ItemKind.Enum(_) => { check_derive = true }
+            ast.ItemKind.Fn(_) => { check_derive = true }
+            ast.ItemKind.Const(_) => { check_derive = true }
+            _ => {}
+        }
+        if check_derive {
+            let ac = item_val.attrs.len as usize
+            var has_derive = false
+            for a in 0..ac {
+                let attr = ctx.ast_mod().attrs.get(item_val.attrs)[a]
+                if ctx.name_text(attr.name.name) == "derive" {
+                    has_derive = true
+                    break
+                }
+            }
+            if has_derive {
+                sifaces.collect_derives(ctx, item_id)
+            }
+        }
+    }
+}
+
+fn collect_fn_item(
+    ctx: *mut res.SemaCtx,
+    item_id: ast.ItemId,
+    is_pub: bool,
+    span: source.Span,
+    fd: ast.FnDecl,
+    is_extern: bool,
+) {
+    if fd.generic_params.len > 0 {
+        stypes.validate_generic_params(ctx, item_id, fd.generic_params)
+    }
+    let fname = ctx.intern_name(fd.name.name)
+    let is_gen = fd.generic_params.len > 0
+    var sym = symtab.make_symbol(symtab.SymbolKind.Fn, fname, fd.name.span)
+    sym.is_pub = is_pub
+    sym.is_extern = is_extern
+    sym.is_export = fd.is_export
+    sym.is_generic = is_gen
+    sym.item_decl = ctx.item_ref(item_id)
+    let sym_id = ctx.env.res.symtab.add_symbol(sym)
+    insert_top_symbol(ctx, sym_id)
+    check_fn_attrs(ctx, item_id)
+    if fd.is_export and is_gen {
+        sdiag.err(ctx, fd.name.span, "an 'export fn' cannot have generic parameters")
+    }
+    var is_main = false
+    {
+        is_main = ctx.env.res.strings.get(fname) == "main"
+    }
+    if fd.is_export and is_main {
+        sdiag.err(
+            ctx,
+            fd.name.span,
+            "'main' is the program entry point and cannot be an 'export fn'",
+        )
+    }
+    if is_extern {
+        var det = vec.ByteBuf.new()
+        let _ = det.push_str("extern")
+        if not fd.abi.is_empty() {
+            let _ = det.push(' ')
+            let _ = det.push_str(ctx.name_text(fd.abi))
+        }
+        let _ = det.push_str(" fn ")
+        let _ = det.push_str(ctx.env.res.strings.get(fname))
+        let det_id = ctx.env.res.strings.intern(det.as_str())
+        det.deinit()
+        sdiag.add_unsafe_entry(ctx, res.UnsafeKind.ExternFn, span, strpool.EMPTY, det_id)
+    }
+}
+
+fn resolve_const_item(ctx: *mut res.SemaCtx, sym_id: symtab.SymId) {
+    let iref = ctx.env.res.symtab.sym(sym_id).item_decl orelse { return }
+    let sname = ctx.env.res.symtab.sym(sym_id).name
+    let item_val = ctx.ast_mod().item(iref.item).*
+    let cd = match item_val.kind {
+        ast.ItemKind.Const(c) => c
+        _ => { return }
+    }
+    let val_id = cd.value orelse { return }
+    let val_span = ctx.ast_mod().expr(val_id).span
+    let saved_scope = ctx.scope
+    ctx.scope = ctx.mod_ctx.scope
+    ctx.env.res.symtab.sym_mut(sym_id).is_resolving = true
+
+    var ann_ty: ?ty.TypeId = null
+    if let ta = cd.type_ann {
+        ann_ty = stypes.resolve_type(ctx, ta)
+    }
+    var init_info = sexpr.check_expr_rvalue(ctx, val_id, ann_ty)
+    var final_ty = ty.TY_ERROR
+    if let at = ann_ty {
+        let _ = sconst.check_coerce(ctx, val_id, &mut init_info, at, "constant declaration")
+        final_ty = at
+    } else {
+        final_ty = sconst.default_type(init_info.ty)
+        match ctx.env.res.types.get(final_ty).* {
+            ty.TypeKind.Null => {
+                sdiag.err(
+                    ctx,
+                    val_span,
+                    "cannot infer type of 'null' constant without an explicit optional type",
+                )
+                final_ty = ty.TY_ERROR
+            }
+            _ => {}
+        }
+    }
+
+    if not ty.is_error(final_ty) and ctx.env.res.is_owning(final_ty) {
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push_str("constant '") and msg.push_str(ctx.env.res.strings.get(sname)) and
+            msg.push_str("' cannot have owning type '")
+        ctx.env.res.types.format(&ctx.env.res.strings, final_ty, &mut msg)
+        let _ = msg.push('\'')
+        sdiag.err_buf(ctx, cd.name.span, msg)
+    } else if init_info.is_const and sconst.const_val_fits(final_ty, init_info.const_val) {
+        ctx.env.res.symtab.sym_mut(sym_id).const_val = init_info.const_val
+    } else if not ty.is_error(final_ty) and not init_info.is_const {
+        let _ = sconst.check_const_initializer(ctx, val_id, sname)
+    }
+
+    var already_err = false
+    if let existing_ty = ctx.env.res.symtab.sym(sym_id).ty {
+        already_err = ty.is_error(existing_ty)
+    }
+    if not already_err {
+        ctx.env.res.symtab.sym_mut(sym_id).ty = final_ty
+    }
+    ctx.env.res.symtab.sym_mut(sym_id).is_resolving = false
+    ctx.env.res.symtab.sym_mut(sym_id).is_resolved = true
+    let recorded_ty = ctx.env.res.symtab.sym(sym_id).ty
+    ctx.env.res.item_res_mut(iref).ty = recorded_ty
+    ctx.scope = saved_scope
+}
+
+fn resolve_global_var(ctx: *mut res.SemaCtx, sym_id: symtab.SymId) {
+    let iref = ctx.env.res.symtab.sym(sym_id).item_decl orelse { return }
+    let sname = ctx.env.res.symtab.sym(sym_id).name
+    let item_val = ctx.ast_mod().item(iref.item).*
+    let cd = match item_val.kind {
+        ast.ItemKind.Var(c) => c
+        _ => { return }
+    }
+    let val_id = cd.value orelse { return }
+    let val_span = ctx.ast_mod().expr(val_id).span
+    let saved_scope = ctx.scope
+    ctx.scope = ctx.mod_ctx.scope
+
+    var ann_ty: ?ty.TypeId = null
+    if let ta = cd.type_ann {
+        ann_ty = stypes.resolve_type(ctx, ta)
+    }
+    var init_info = sexpr.check_expr_rvalue(ctx, val_id, ann_ty)
+    var final_ty = ty.TY_ERROR
+    if let at = ann_ty {
+        let _ = sconst.check_coerce(ctx, val_id, &mut init_info, at, "global variable declaration")
+        final_ty = at
+    } else {
+        final_ty = sconst.default_type(init_info.ty)
+        match ctx.env.res.types.get(final_ty).* {
+            ty.TypeKind.Null => {
+                sdiag.err(
+                    ctx,
+                    val_span,
+                    "cannot infer type of 'null' global without an explicit optional type",
+                )
+                final_ty = ty.TY_ERROR
+            }
+            _ => {}
+        }
+    }
+
+    if not ty.is_error(final_ty) and ctx.env.res.is_owning(final_ty) {
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push_str("global variable '") and
+            msg.push_str(ctx.env.res.strings.get(sname)) and
+            msg.push_str("' cannot have owning type '")
+        ctx.env.res.types.format(&ctx.env.res.strings, final_ty, &mut msg)
+        let _ = msg.push('\'')
+        sdiag.err_buf(ctx, cd.name.span, msg)
+        sdiag.note(
+            ctx,
+            cd.name.span,
+            "a global is never destroyed, so nothing would call its 'deinit'; keep the resource in 'main' and pass it down, or store a pointer to it",
+        )
+    } else if not ty.is_error(final_ty) and not init_info.is_const {
+        let _ = sconst.check_static_initializer(ctx, val_id, sname, true)
+    }
+    ctx.env.res.symtab.sym_mut(sym_id).ty = final_ty
+    ctx.env.res.symtab.sym_mut(sym_id).is_resolved = true
+    ctx.env.res.item_res_mut(iref).ty = final_ty
+    ctx.scope = saved_scope
+}
+
+pub fn resolve_const_sym(ctx: *mut res.SemaCtx, sym_id: symtab.SymId) {
+    let sym = ctx.env.res.symtab.sym(sym_id).*
+    if sym.kind != symtab.SymbolKind.Const or sym.is_resolved {
+        return
+    }
+    let iref = sym.item_decl orelse { return }
+    if iref.mod_id != ctx.mod_ctx.mod_id {
+        return
+    }
+    let item_val = ctx.ast_mod().item(iref.item).*
+    let cd = match item_val.kind {
+        ast.ItemKind.Const(c) => c
+        _ => { return }
+    }
+    let val_id = cd.value orelse { return }
+    if sym.module_prefix != ctx.mod_ctx.prefix {
+        return
+    }
+    if sym.is_resolving {
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push_str("constant '") and msg.push_str(ctx.env.res.strings.get(sym.name)) and
+            msg.push_str("' depends on its own value")
+        sdiag.err_buf(ctx, cd.name.span, msg)
+        ctx.env.res.symtab.sym_mut(sym_id).ty = ty.TY_ERROR
+        return
+    }
+    var is_comptime = false
+    match ctx.ast_mod().expr(val_id).kind {
+        ast.ExprKind.Comptime(_) => { is_comptime = true }
+        _ => {}
+    }
+    if not ctx.mod_ctx.comptime_consts_ready and is_comptime {
+        return
+    }
+    resolve_const_item(ctx, sym_id)
+}
+
+fn program_has_os_module(ctx: *res.SemaCtx) -> bool {
+    let n = ctx.env.prog.len()
+    for m in 0..n {
+        if ctx.env.prog.module_name(loader.ModuleId { v: m as u32 }) == "std.os" {
+            return true
+        }
+    }
+    return false
+}
+
+fn check_main_decl(ctx: *mut res.SemaCtx) {
+    if ctx.mod_ctx.index != (ctx.env.prog.root.v as usize) {
+        return
+    }
+    let items_list = ctx.ast_mod().items
+    let icount = items_list.len as usize
+    for i in 0..icount {
+        let item_id = ctx.ast_mod().item_lists.get(items_list)[i]
+        let item_val = ctx.ast_mod().item(item_id).*
+        var is_extern = false
+        var fd_opt: ?ast.FnDecl = null
+        match item_val.kind {
+            ast.ItemKind.Fn(f) => { fd_opt = f }
+            ast.ItemKind.ExternFn(f) => {
+                fd_opt = f
+                is_extern = true
+            }
+            _ => {}
+        }
+        let fd = fd_opt orelse { continue }
+        if ctx.name_text(fd.name.name) != "main" {
+            continue
+        }
+        let span = fd.name.span
+        if is_extern {
+            sdiag.err(ctx, span, "the program entry point 'main' cannot be an 'extern' declaration")
+            continue
+        }
+        if fd.generic_params.len > 0 {
+            sdiag.err(ctx, span, "the program entry point 'main' cannot have generic parameters")
+            continue
+        }
+        let fty = ctx.env.res.item_type(ctx.item_ref(item_id)) orelse { continue }
+        let fti = match ctx.env.res.types.get(fty).* {
+            ty.TypeKind.Fn(f) => f
+            _ => { continue }
+        }
+        var needs_os = false
+        if fd.params.len > 1 {
+            let p1_span = ctx.ast_mod().params.get(fd.params)[1].name.span
+            sdiag.err(
+                ctx,
+                p1_span,
+                "the program entry point 'main' takes at most one parameter, 'args: []str'",
+            )
+        } else if fd.params.len == 1 {
+            let pt = ctx.env.res.types.type_lists.get(fti.params)[0]
+            var ok = ty.is_error(pt)
+            if not ok {
+                match ctx.env.res.types.get(pt).* {
+                    ty.TypeKind.Slice(pi) => {
+                        if not pi.is_mut {
+                            match ctx.env.res.types.get(pi.elem).* {
+                                ty.TypeKind.Str => { ok = true }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if not ok {
+                let p0_span = ctx.ast_mod().params.get(fd.params)[0].name.span
+                var msg = vec.ByteBuf.new()
+                let _ = msg.push_str(
+                    "the parameter of the program entry point 'main' must have type '[]str', not '",
+                )
+                ctx.env.res.types.format(&ctx.env.res.strings, pt, &mut msg)
+                let _ = msg.push('\'')
+                sdiag.err_buf(ctx, p0_span, msg)
+            }
+            needs_os = true
+        }
+        let ret = fti.ret_type
+        var base = ret
+        match ctx.env.res.types.get(ret).* {
+            ty.TypeKind.ErrorUnion(eu) => {
+                base = eu.ok_type
+                needs_os = true
+            }
+            _ => {}
+        }
+        var base_ok = ty.is_error(base)
+        if not base_ok {
+            match ctx.env.res.types.get(base).* {
+                ty.TypeKind.Void => { base_ok = true }
+                ty.TypeKind.I32 => { base_ok = true }
+                _ => {}
+            }
+        }
+        if not base_ok {
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str(
+                "the program entry point 'main' must return 'i32' (the exit status), nothing, or an error union of those, not '",
+            )
+            ctx.env.res.types.format(&ctx.env.res.strings, ret, &mut msg)
+            let _ = msg.push('\'')
+            sdiag.err_buf(ctx, span, msg)
+        }
+        if needs_os and not program_has_os_module(ctx) {
+            sdiag.err(
+                ctx,
+                span,
+                "this form of 'main' needs the standard library module 'std.os', which was not found on the import path",
+            )
+        }
+    }
+}
+
+fn sym_item_is(opt: ?ty.ItemRef, iref: ty.ItemRef) -> bool {
+    if let r = opt {
+        return r == iref
+    }
+    return false
+}
+
+fn pass2_resolve_signatures(ctx: *mut res.SemaCtx) {
+    let items_list = ctx.ast_mod().items
+    let icount = items_list.len as usize
+
+    // 2a: Resolve type aliases
+    for i in 0..icount {
+        let item_id = ctx.ast_mod().item_lists.get(items_list)[i]
+        let iref = ctx.item_ref(item_id)
+        match ctx.ast_mod().item(item_id).kind {
+            ast.ItemKind.TypeAlias(ta) => {
+                let aname = ctx.intern_name(ta.name.name)
+                if let sym_id = ctx.env.res.symtab.lookup_local(ctx.mod_ctx.scope, aname) {
+                    if sym_item_is(ctx.env.res.symtab.sym(sym_id).item_decl, iref) {
+                        let resolved = stypes.resolve_type_alias_sym(ctx, sym_id)
+                        ctx.env.res.item_res_mut(iref).ty = resolved
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 2a' & 2a'': Interface declarations, bounds, and impl headers
+    sifaces.resolve_interfaces(ctx)
+    sifaces.resolve_impl_headers(ctx)
+
+    // 2b: Resolve structs (fields + method signatures), enums, and functions
+    for i in 0..icount {
+        let item_id = ctx.ast_mod().item_lists.get(items_list)[i]
+        let iref = ctx.item_ref(item_id)
+        match ctx.ast_mod().item(item_id).kind {
+            ast.ItemKind.Struct(sd) => {
+                if sd.generic_params.len == 0 {
+                    let sname = ctx.intern_name(sd.name.name)
+                    if let sym_id = ctx.env.res.symtab.lookup_local(ctx.mod_ctx.scope, sname) {
+                        let sym = ctx.env.res.symtab.sym(sym_id).*
+                        if sym_item_is(sym.item_decl, iref) {
+                            if let st = sym.ty {
+                                match ctx.env.res.types.get(st).* {
+                                    ty.TypeKind.Struct(sid) => {
+                                        stypes.populate_struct_members(ctx, item_id, sid)
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            ast.ItemKind.Enum(ed) => {
+                if ed.generic_params.len == 0 {
+                    let ename = ctx.intern_name(ed.name.name)
+                    if let sym_id = ctx.env.res.symtab.lookup_local(ctx.mod_ctx.scope, ename) {
+                        let sym = ctx.env.res.symtab.sym(sym_id).*
+                        if sym_item_is(sym.item_decl, iref) {
+                            if let et = sym.ty {
+                                match ctx.env.res.types.get(et).* {
+                                    ty.TypeKind.Enum(eid) => {
+                                        stypes.populate_enum_variants(ctx, item_id, eid)
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            ast.ItemKind.Fn(fd) => {
+                if fd.generic_params.len == 0 {
+                    let fname = ctx.intern_name(fd.name.name)
+                    if let sym_id = ctx.env.res.symtab.lookup_local(ctx.mod_ctx.scope, fname) {
+                        if sym_item_is(ctx.env.res.symtab.sym(sym_id).item_decl, iref) {
+                            var sk = ast.SelfKind.NotSelf
+                            let fty = stypes.resolve_fn_signature(ctx, item_id, null, &mut sk)
+                            ctx.env.res.symtab.sym_mut(sym_id).ty = fty
+                            ctx.env.res.symtab.sym_mut(sym_id).is_resolved = true
+                            ctx.env.res.item_res_mut(iref).ty = fty
+                        }
+                    }
+                }
+            }
+
+            ast.ItemKind.ExternFn(fd) => {
+                if fd.generic_params.len == 0 {
+                    let fname = ctx.intern_name(fd.name.name)
+                    if let sym_id = ctx.env.res.symtab.lookup_local(ctx.mod_ctx.scope, fname) {
+                        if sym_item_is(ctx.env.res.symtab.sym(sym_id).item_decl, iref) {
+                            var sk = ast.SelfKind.NotSelf
+                            let fty = stypes.resolve_fn_signature(ctx, item_id, null, &mut sk)
+                            ctx.env.res.symtab.sym_mut(sym_id).ty = fty
+                            ctx.env.res.symtab.sym_mut(sym_id).is_resolved = true
+                            ctx.env.res.item_res_mut(iref).ty = fty
+                        }
+                    }
+                }
+            }
+
+            _ => {}
+        }
+    }
+
+    // 2c: Validate struct/enum layouts
+    for i in 0..icount {
+        let item_id = ctx.ast_mod().item_lists.get(items_list)[i]
+        let iref = ctx.item_ref(item_id)
+        match ctx.ast_mod().item(item_id).kind {
+            ast.ItemKind.Struct(sd) => {
+                if sd.generic_params.len == 0 {
+                    let sname = ctx.intern_name(sd.name.name)
+                    if let sym_id = ctx.env.res.symtab.lookup_local(ctx.mod_ctx.scope, sname) {
+                        let sym = ctx.env.res.symtab.sym(sym_id).*
+                        if sym_item_is(sym.item_decl, iref) {
+                            if let st = sym.ty {
+                                var is_struct = false
+                                match ctx.env.res.types.get(st).* {
+                                    ty.TypeKind.Struct(_) => { is_struct = true }
+                                    _ => {}
+                                }
+                                if is_struct {
+                                    if ctx.env.res.types.layout(st) == null {
+                                        var msg = vec.ByteBuf.new()
+                                        let _ = msg.push_str("recursive struct '") and
+                                            msg.push_str(ctx.env.res.strings.get(sname)) and
+                                            msg.push_str(
+                                                "' has infinite size; use a pointer or optional pointer to break the cycle",
+                                            )
+                                        sdiag.err_buf(ctx, sd.name.span, msg)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            ast.ItemKind.Enum(ed) => {
+                if ed.generic_params.len == 0 {
+                    let ename = ctx.intern_name(ed.name.name)
+                    if let sym_id = ctx.env.res.symtab.lookup_local(ctx.mod_ctx.scope, ename) {
+                        let sym = ctx.env.res.symtab.sym(sym_id).*
+                        if sym_item_is(sym.item_decl, iref) {
+                            if let et = sym.ty {
+                                var is_enum = false
+                                match ctx.env.res.types.get(et).* {
+                                    ty.TypeKind.Enum(_) => { is_enum = true }
+                                    _ => {}
+                                }
+                                if is_enum {
+                                    if ctx.env.res.types.layout(et) == null {
+                                        var msg = vec.ByteBuf.new()
+                                        let _ = msg.push_str("recursive enum '") and
+                                            msg.push_str(ctx.env.res.strings.get(ename)) and
+                                            msg.push_str(
+                                                "' has infinite size; use a pointer to break the cycle",
+                                            )
+                                        sdiag.err_buf(ctx, ed.name.span, msg)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            _ => {}
+        }
+    }
+
+    // 2c': Field defaults
+    for i in 0..icount {
+        let item_id = ctx.ast_mod().item_lists.get(items_list)[i]
+        let iref = ctx.item_ref(item_id)
+        match ctx.ast_mod().item(item_id).kind {
+            ast.ItemKind.Struct(sd) => {
+                if sd.generic_params.len == 0 {
+                    let sname = ctx.intern_name(sd.name.name)
+                    if let sym_id = ctx.env.res.symtab.lookup_local(ctx.mod_ctx.scope, sname) {
+                        let sym = ctx.env.res.symtab.sym(sym_id).*
+                        if sym_item_is(sym.item_decl, iref) {
+                            if let st = sym.ty {
+                                match ctx.env.res.types.get(st).* {
+                                    ty.TypeKind.Struct(sid) => {
+                                        stypes.check_field_defaults(ctx, item_id, sid)
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 2c'': Impl members (against their interface)
+    sifaces.resolve_impls(ctx)
+
+    // 2d: Top-level constants
+    ctx.mod_ctx.comptime_consts_ready = true
+    for i in 0..icount {
+        let item_id = ctx.ast_mod().item_lists.get(items_list)[i]
+        let iref = ctx.item_ref(item_id)
+        match ctx.ast_mod().item(item_id).kind {
+            ast.ItemKind.Const(cd) => {
+                let cname = ctx.intern_name(cd.name.name)
+                if let sym_id = ctx.env.res.symtab.lookup_local(ctx.mod_ctx.scope, cname) {
+                    if sym_item_is(ctx.env.res.symtab.sym(sym_id).item_decl, iref) {
+                        resolve_const_sym(ctx, sym_id)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    ctx.mod_ctx.comptime_consts_ready = false
+
+    // 2e: Global variables
+    for i in 0..icount {
+        let item_id = ctx.ast_mod().item_lists.get(items_list)[i]
+        let iref = ctx.item_ref(item_id)
+        match ctx.ast_mod().item(item_id).kind {
+            ast.ItemKind.Var(cd) => {
+                let vname = ctx.intern_name(cd.name.name)
+                if let sym_id = ctx.env.res.symtab.lookup_local(ctx.mod_ctx.scope, vname) {
+                    if sym_item_is(ctx.env.res.symtab.sym(sym_id).item_decl, iref) {
+                        resolve_global_var(ctx, sym_id)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    check_main_decl(ctx)
+}
+
+const BODY_IN_PROGRESS: u8 = 1
+const BODY_DONE: u8 = 2
+
+pub fn ensure_fn_body_checked_in_scope(
+    ctx: *mut res.SemaCtx,
+    fn_item: ty.ItemRef,
+    fn_type: ty.TypeId,
+    owner_struct: ?ty.StructId,
+    fn_parent_scope: ?ty.ScopeId,
+) -> bool {
+    var is_fn = false
+    match ctx.env.res.types.get(fn_type).* {
+        ty.TypeKind.Fn(_) => { is_fn = true }
+        _ => {}
+    }
+    if not is_fn {
+        return true
+    }
+    if let state_ptr = ctx.env.body_state.get(&fn_item) {
+        let state = state_ptr.*
+        if state == BODY_DONE {
+            return true
+        }
+        if state == BODY_IN_PROGRESS {
+            return false
+        }
+    }
+    let _ = ctx.env.body_state.insert(fn_item, BODY_IN_PROGRESS)
+
+    let parent_sc = fn_parent_scope orelse ctx.mod_ctx.scope
+    var sub = res.SemaCtx.make(ctx.env, ctx.mod_ctx, parent_sc)
+    sstmt.check_fn_body(&mut sub, fn_item, fn_type, owner_struct)
+    sub.deinit()
+
+    let _ = ctx.env.body_state.insert(fn_item, BODY_DONE)
+    return true
+}
+
+pub fn ensure_fn_body_checked(
+    ctx: *mut res.SemaCtx,
+    fn_item: ty.ItemRef,
+    fn_type: ty.TypeId,
+    owner_struct: ?ty.StructId,
+) -> bool {
+    return ensure_fn_body_checked_in_scope(ctx, fn_item, fn_type, owner_struct, ctx.mod_ctx.scope)
+}
+
+fn pass3_check_bodies(ctx: *mut res.SemaCtx) {
+    let items_list = ctx.ast_mod().items
+    let icount = items_list.len as usize
+    for i in 0..icount {
+        let item_id = ctx.ast_mod().item_lists.get(items_list)[i]
+        let iref = ctx.item_ref(item_id)
+        match ctx.ast_mod().item(item_id).kind {
+            ast.ItemKind.Fn(fd) => {
+                if fd.generic_params.len == 0 {
+                    let fname = ctx.intern_name(fd.name.name)
+                    if let sym_id = ctx.env.res.symtab.lookup_local(ctx.mod_ctx.scope, fname) {
+                        let sym = ctx.env.res.symtab.sym(sym_id).*
+                        if sym_item_is(sym.item_decl, iref) {
+                            if let fty = sym.ty {
+                                let _ = ensure_fn_body_checked(ctx, iref, fty, null)
+                            }
+                        }
+                    }
+                }
+            }
+
+            ast.ItemKind.Struct(sd) => {
+                if sd.generic_params.len == 0 {
+                    let sname = ctx.intern_name(sd.name.name)
+                    if let sym_id = ctx.env.res.symtab.lookup_local(ctx.mod_ctx.scope, sname) {
+                        let sym = ctx.env.res.symtab.sym(sym_id).*
+                        if sym_item_is(sym.item_decl, iref) {
+                            if let st = sym.ty {
+                                match ctx.env.res.types.get(st).* {
+                                    ty.TypeKind.Struct(sid) => {
+                                        let mlist = ctx.env.res.types.struct_info(sid).methods
+                                        let mcount = mlist.len as usize
+                                        for m in 0..mcount {
+                                            let mi = ctx.env.res.types.methods.get(mlist)[m]
+                                            if mi.is_generic {
+                                                continue
+                                            }
+                                            let _ = ensure_fn_body_checked(
+                                                ctx,
+                                                mi.item,
+                                                mi.fn_type,
+                                                sid,
+                                            )
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            _ => {}
+        }
+    }
+
+    sifaces.check_impl_bodies(ctx)
+}
+
+fn load_prelude(env: *mut res.SemaEnv) {
+    let root_scope = env.res.root_scope
+    let pfx = env.res.strings.intern("core__")
+    let prelude_mod = res.ModCtx {
+        mod_id: ty.AstModId { v: 0 },
+        file: null,
+        index: 0xFFFF_FFFF,
+        prefix: pfx,
+        scope: root_scope,
+        comptime_consts_ready: false,
+    }
+    var ctx = res.SemaCtx.make(env, prelude_mod, root_scope)
+
+    var ptext = vec.ByteBuf.new()
+    sifaces.prelude_text(&mut ptext)
+    let gidx_opt = sifaces.compile_generated(&mut ctx, "<prelude>", ptext.as_str())
+    ptext.deinit()
+
+    if let gidx = gidx_opt {
+        let gm_mod_id = ctx.env.res.gen_modules.as_slice()[gidx].mod_id
+        let gm_file = ctx.env.res.gen_modules.as_slice()[gidx].file
+        ctx.mod_ctx.mod_id = gm_mod_id
+        ctx.mod_ctx.file = gm_file
+        pass1_collect_decls(&mut ctx)
+        pass2_resolve_signatures(&mut ctx)
+
+        let s_ord = ctx.env.res.strings.intern("Ordering")
+        let s_eq = ctx.env.res.strings.intern("Eq")
+        let s_cmp = ctx.env.res.strings.intern("Ord")
+        let s_hash = ctx.env.res.strings.intern("Hash")
+        let s_iter = ctx.env.res.strings.intern("Iterator")
+
+        if let sid = ctx.env.res.symtab.lookup_local(root_scope, s_ord) {
+            ctx.env.res.ty_ordering = ctx.env.res.symtab.sym(sid).ty
+        }
+        if let sid = ctx.env.res.symtab.lookup_local(root_scope, s_eq) {
+            if let t = ctx.env.res.symtab.sym(sid).ty {
+                match ctx.env.res.types.get(t).* {
+                    ty.TypeKind.Interface(iid) => { ctx.env.res.iface_eq = iid }
+                    _ => {}
+                }
+            }
+        }
+        if let sid = ctx.env.res.symtab.lookup_local(root_scope, s_cmp) {
+            if let t = ctx.env.res.symtab.sym(sid).ty {
+                match ctx.env.res.types.get(t).* {
+                    ty.TypeKind.Interface(iid) => { ctx.env.res.iface_ord = iid }
+                    _ => {}
+                }
+            }
+        }
+        if let sid = ctx.env.res.symtab.lookup_local(root_scope, s_hash) {
+            if let t = ctx.env.res.symtab.sym(sid).ty {
+                match ctx.env.res.types.get(t).* {
+                    ty.TypeKind.Interface(iid) => { ctx.env.res.iface_hash = iid }
+                    _ => {}
+                }
+            }
+        }
+        if let sid = ctx.env.res.symtab.lookup_local(root_scope, s_iter) {
+            ctx.env.res.iface_iterator_item = ctx.env.res.symtab.sym(sid).item_decl
+        }
+    }
+
+    ctx.deinit()
+}
+
+// --- Public Entry Point ---
+
+pub fn analyze_program(
+    prog: *loader.Program,
+    sources: *mut source.SourceMap,
+    diag_eng: *mut diag.DiagEngine,
+    out_result: *mut res.SemaResult,
+) -> bool {
+    let mcount = prog.len()
+    if mcount == 0 {
+        out_result.ok = false
+        return false
+    }
+
+    out_result.root_file = prog.module(prog.root).file
+    for _ in 0..mcount {
+        let msc = out_result.symtab.new_scope(out_result.root_scope, symtab.ScopeKind.Module)
+        if not out_result.module_scopes.push(msc) {
+            @panic("out of memory")
+        }
+    }
+    out_result.module_scope = out_result.module_scopes.as_slice()[prog.root.v as usize]
+
+    let root_scope = out_result.root_scope
+    let hooks = default_hooks()
+    var env = res.SemaEnv.new(prog, sources, diag_eng, out_result, hooks)
+
+    {
+        let root_init_mod = res.ModCtx {
+            mod_id: ty.AstModId { v: 0 },
+            file: null,
+            index: 0xFFFF_FFFF,
+            prefix: strpool.EMPTY,
+            scope: root_scope,
+            comptime_consts_ready: false,
+        }
+        var init_ctx = res.SemaCtx.make(&mut env, root_init_mod, root_scope)
+        predeclare_primitives(&mut init_ctx)
+        init_ctx.deinit()
+    }
+
+    load_prelude(&mut env)
+
+    // Analyze modules in topological order (dependencies before dependents)
+    for m in 0..mcount {
+        let mid = loader.ModuleId { v: m as u32 }
+        let lm = prog.module(mid)
+        let pfx = env.res.strings.intern(prog.symbol_prefix(mid))
+        let mscope = env.res.module_scopes.as_slice()[m]
+        let mod_ctx = res.ModCtx {
+            mod_id: ty.AstModId { v: m as u32 },
+            file: lm.file,
+            index: m,
+            prefix: pfx,
+            scope: mscope,
+            comptime_consts_ready: false,
+        }
+        var ctx = res.SemaCtx.make(&mut env, mod_ctx, mscope)
+        pass1_collect_decls(&mut ctx)
+        pass2_resolve_signatures(&mut ctx)
+        pass3_check_bodies(&mut ctx)
+        ctx.deinit()
+    }
+
+    let ok = not env.had_error
+    env.deinit()
+    out_result.ok = ok
+    return ok
+}

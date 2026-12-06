@@ -1,0 +1,137 @@
+import std.fs
+import std.testing as t
+import std.vec
+import compiler.common.diag
+import compiler.common.source
+import compiler.frontend.loader
+import compiler.sema.result as sres
+import compiler.sema.sema
+import compiler.sema.sema_dump as sdump
+
+fn write_oct(path: str, content: str) {
+    fs.write_file(path, content as []u8) catch |_| { t.fail("write_file") }
+}
+
+fn rm_oct(path: str) {
+    fs.remove_file(path) catch |_| {}
+}
+
+fn contains(haystack: str, needle: str) -> bool {
+    if needle.len == 0 {
+        return true
+    }
+    if needle.len > haystack.len {
+        return false
+    }
+    for i in 0..haystack.len - needle.len + 1 {
+        if haystack[i..i + needle.len] == needle {
+            return true
+        }
+    }
+    return false
+}
+
+fn run_sema(
+    filename: str,
+    src: str,
+    dump_out: *mut vec.ByteBuf,
+    diag_out: *mut vec.ByteBuf,
+) -> bool {
+    write_oct(filename, src)
+    var sources = source.SourceMap.new()
+    defer sources.deinit()
+    var diags = diag.DiagEngine.new()
+    defer diags.deinit()
+    var prog = loader.Program.new()
+    defer prog.deinit()
+
+    let empty_paths: []str = []
+    let lopts = loader.LoadOptions { search_paths: empty_paths }
+    let loaded = loader.load(filename, lopts, &mut sources, &mut diags, &mut prog)
+    rm_oct(filename)
+    if not loaded {
+        diags.format_all(&sources, diag_out)
+        return false
+    }
+
+    var res = sres.SemaResult.new(prog.len() as u32)
+    defer res.deinit()
+    let ok = sema.analyze_program(&prog, &mut sources, &mut diags, &mut res)
+    sdump.dump_types(&prog, &sources, &res, dump_out)
+    diags.format_all(&sources, diag_out)
+    return ok and diags.error_count == 0
+}
+
+fn test_basic_types_and_const_folding() {
+    let src = "const N: i32 = 20 + 22\nstruct Point { x: i32, y: i32 }\nfn add(p: Point) -> i32 { return p.x + p.y + N }\nfn main() -> i32 { let p = Point { x: 1, y: 2 }\n return add(p) }\n"
+    var dump = vec.ByteBuf.new()
+    defer dump.deinit()
+    var diags = vec.ByteBuf.new()
+    defer diags.deinit()
+    let ok = run_sema("oc_sema_t_basic.oct", src, &mut dump, &mut diags)
+    t.expect_true(ok)
+    t.expect_str_eq(diags.as_str(), "")
+    t.expect_true(contains(dump.as_str(), "Const N : i32"))
+    t.expect_true(contains(dump.as_str(), "folded=42"))
+    t.expect_true(contains(dump.as_str(), "Fn add : fn(Point) -> i32"))
+}
+
+fn test_generics_interfaces_and_derive() {
+    let src = "@derive(Eq)\nstruct Boxed[T] { val: T }\ninterface Show { fn tag(self) -> i32 }\nimpl Show for Boxed[i32] { fn tag(self) -> i32 { return self.val } }\nfn use_dyn(s: *dyn Show) -> i32 { return s.tag() }\nfn main() -> i32 { let a = Boxed[i32] { val: 7 }\n let b = Boxed[i32] { val: 7 }\n if a == b { return use_dyn(&a) }\n return 0 }\n"
+    var dump = vec.ByteBuf.new()
+    defer dump.deinit()
+    var diags = vec.ByteBuf.new()
+    defer diags.deinit()
+    let ok = run_sema("oc_sema_t_gen.oct", src, &mut dump, &mut diags)
+    t.expect_true(ok)
+    t.expect_str_eq(diags.as_str(), "")
+    t.expect_true(contains(dump.as_str(), "impl Show for Boxed[i32]"))
+    t.expect_true(contains(dump.as_str(), "vtable "))
+    t.expect_true(contains(dump.as_str(), "generated module "))
+}
+
+fn test_comptime_eval() {
+    let src = "fn square(x: i32) -> i32 { return x * x }\nconst S: usize = comptime (square(4) as usize)\nfn main() -> i32 { var arr: [S]i32 = [0; S]\n comptime if S == 16 { return arr[0] } else { return 1 } }\n"
+    var dump = vec.ByteBuf.new()
+    defer dump.deinit()
+    var diags = vec.ByteBuf.new()
+    defer diags.deinit()
+    let ok = run_sema("oc_sema_t_ct.oct", src, &mut dump, &mut diags)
+    t.expect_true(ok)
+    t.expect_str_eq(diags.as_str(), "")
+    t.expect_true(contains(dump.as_str(), "folded=16"))
+    t.expect_true(contains(dump.as_str(), "comptime-taken"))
+}
+
+fn test_safety_move_and_borrow_errors() {
+    let src = "struct Own { x: i32\n fn deinit(take self) {} }\nfn consume(o: Own) { o.deinit() }\nfn main() { let a = Own { x: 1 }\n consume(a)\n let _ = a.x }\n"
+    var dump = vec.ByteBuf.new()
+    defer dump.deinit()
+    var diags = vec.ByteBuf.new()
+    defer diags.deinit()
+    let ok = run_sema("oc_sema_t_move.oct", src, &mut dump, &mut diags)
+    t.expect_false(ok)
+    t.expect_true(contains(diags.as_str(), "use of moved value 'a'"))
+
+    let src2 = "fn main() { var x: i32 = 1\n let r = &x\n x = 2\n let _ = r.* }\n"
+    var dump2 = vec.ByteBuf.new()
+    defer dump2.deinit()
+    var diags2 = vec.ByteBuf.new()
+    defer diags2.deinit()
+    let ok2 = run_sema("oc_sema_t_borrow.oct", src2, &mut dump2, &mut diags2)
+    t.expect_false(ok2)
+    t.expect_true(contains(diags2.as_str(), "cannot modify 'x' while borrowed by 'r'"))
+}
+
+fn test_type_error_and_typo_hint() {
+    let src = "fn main() -> i32 { let counter: i32 = 5\n return cuonter }\n"
+    var dump = vec.ByteBuf.new()
+    defer dump.deinit()
+    var diags = vec.ByteBuf.new()
+    defer diags.deinit()
+    let ok = run_sema("oc_sema_t_typo.oct", src, &mut dump, &mut diags)
+    t.expect_false(ok)
+    t.expect_true(
+        contains(diags.as_str(), "use of undeclared identifier 'cuonter'; did you mean 'counter'?"),
+    )
+}

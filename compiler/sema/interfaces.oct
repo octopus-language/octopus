@@ -1,0 +1,2589 @@
+// Interfaces, `impl` blocks, orphan & coherence rules, generic-impl instantiation,
+// vtables & `dyn` coercion, generic bounds checking, built-in prelude, and `@derive`.
+
+import std.vec
+import compiler.common.source
+import compiler.common.strpool
+import compiler.common.text
+import compiler.frontend.ast
+import compiler.frontend.lexer
+import compiler.frontend.loader
+import compiler.frontend.parser
+import compiler.frontend.token
+import compiler.sema.generics as gen
+import compiler.sema.result as res
+import compiler.sema.sema_diag as sdiag
+import compiler.sema.sema_types as stypes
+import compiler.sema.symtab
+import compiler.sema.types as ty
+
+// --- Small Helpers ---
+
+fn push_impl(ctx: *mut res.SemaCtx, info: res.ImplInfo) -> res.ImplId {
+    return ctx.env.res.impls.add(info)
+}
+
+fn impl_list_append_target(env: *mut res.SemaEnv, key: ty.TypeId, impl_id: res.ImplId) {
+    let idx = (env.impl_list_nodes.len() as u32) + 1
+    if not env.impl_list_nodes.push(res.ImplListNode { impl_id: impl_id, next: 0 }) {
+        @panic("out of memory")
+    }
+    var existing_opt: ?res.ImplList = null
+    if let existing_ptr = env.impls_by_target.get(&key) {
+        existing_opt = existing_ptr.*
+    }
+    if let existing = existing_opt {
+        env.impl_list_nodes.as_mut_slice()[(existing.tail - 1) as usize].next = idx
+        let _ = env.impls_by_target.insert(key, res.ImplList { head: existing.head, tail: idx })
+    } else {
+        let _ = env.impls_by_target.insert(key, res.ImplList { head: idx, tail: idx })
+    }
+}
+
+fn impl_list_append_iface(env: *mut res.SemaEnv, key: ty.ItemRef, impl_id: res.ImplId) {
+    let idx = (env.impl_list_nodes.len() as u32) + 1
+    if not env.impl_list_nodes.push(res.ImplListNode { impl_id: impl_id, next: 0 }) {
+        @panic("out of memory")
+    }
+    var existing_opt: ?res.ImplList = null
+    if let existing_ptr = env.generic_impls_by_iface.get(&key) {
+        existing_opt = existing_ptr.*
+    }
+    if let existing = existing_opt {
+        env.impl_list_nodes.as_mut_slice()[(existing.tail - 1) as usize].next = idx
+        let _ = env.generic_impls_by_iface.insert(
+            key,
+            res.ImplList { head: existing.head, tail: idx },
+        )
+    } else {
+        let _ = env.generic_impls_by_iface.insert(key, res.ImplList { head: idx, tail: idx })
+    }
+}
+
+fn index_impl(ctx: *mut res.SemaCtx, impl_id: res.ImplId) {
+    let imp = ctx.env.res.impls.get(impl_id).*
+    if imp.bad {
+        return
+    }
+    let iface_tmpl = imp.iface_template orelse { return }
+    if imp.is_generic {
+        if not ctx.env.generic_impls.push(impl_id) {
+            @panic("out of memory")
+        }
+        impl_list_append_iface(ctx.env, iface_tmpl, impl_id)
+    } else if let tgt = imp.target {
+        let key = res.ConcreteImplKey { target: tgt, iface_template: iface_tmpl }
+        let _ = ctx.env.concrete_impl_index.insert(key, impl_id)
+        impl_list_append_target(ctx.env, tgt, impl_id)
+    }
+}
+
+fn bind_type_name(
+    ctx: *mut res.SemaCtx,
+    scope: ty.ScopeId,
+    name: str,
+    t: ty.TypeId,
+    span: source.Span,
+) {
+    let nid = ctx.env.res.strings.intern(name)
+    var sym = symtab.make_symbol(symtab.SymbolKind.Type, nid, span)
+    sym.ty = t
+    sym.is_resolved = true
+    sym.is_pub = true
+    let sid = ctx.env.res.symtab.add_symbol(sym)
+    let _ = ctx.env.res.symtab.insert(scope, sid)
+}
+
+fn placeholder_scope(
+    ctx: *mut res.SemaCtx,
+    parent: ty.ScopeId,
+    params_list: ast.List,
+) -> ty.ScopeId {
+    let sc = ctx.env.res.symtab.new_scope(parent, symtab.ScopeKind.Block)
+    let count = params_list.len as usize
+    for i in 0..count {
+        let p = ctx.ast_mod().generic_params.get(params_list)[i]
+        let pname = ctx.intern_name(p.name.name)
+        let skind = if p.kind == ast.GenericParamKind.Const {
+            symtab.SymbolKind.Const
+        } else {
+            symtab.SymbolKind.Type
+        }
+        var sym = symtab.make_symbol(skind, pname, p.name.span)
+        sym.ty = ty.TY_ERROR
+        sym.is_resolved = true
+        let sid = ctx.env.res.symtab.add_symbol(sym)
+        let _ = ctx.env.res.symtab.insert(sc, sid)
+    }
+    return sc
+}
+
+fn type_node_mentions_self(
+    ctx: *res.SemaCtx,
+    mod_id: ty.AstModId,
+    file: ?source.FileId,
+    tid: ast.TypeId,
+) -> bool {
+    let m = ctx.env.res.ast_mod(ctx.env.prog, mod_id)
+    let tn = m.type_node(tid).*
+    match tn.kind {
+        ast.TypeKind.Named(segs) => {
+            if segs.len == 1 {
+                let s0 = m.idents.get(segs)[0]
+                var st = ""
+                if let fid = file {
+                    if let f = ctx.env.sources.get(fid) {
+                        st = f.text()
+                    }
+                }
+                return m.text(s0.name, st) == "Self"
+            }
+            return false
+        }
+        ast.TypeKind.Instance(_, args) => {
+            let ac = args.len as usize
+            for i in 0..ac {
+                let a = m.generic_args.get(args)[i]
+                if a.is_type {
+                    if let at = a.type_node {
+                        if type_node_mentions_self(ctx, mod_id, file, at) {
+                            return true
+                        }
+                    }
+                }
+            }
+            return false
+        }
+        ast.TypeKind.Ptr(e, _) => { return type_node_mentions_self(ctx, mod_id, file, e) }
+        ast.TypeKind.ManyPtr(e, _) => { return type_node_mentions_self(ctx, mod_id, file, e) }
+        ast.TypeKind.Slice(e, _) => { return type_node_mentions_self(ctx, mod_id, file, e) }
+        ast.TypeKind.Array(e, _) => { return type_node_mentions_self(ctx, mod_id, file, e) }
+        ast.TypeKind.Optional(inner) => { return type_node_mentions_self(ctx, mod_id, file, inner) }
+        ast.TypeKind.ErrorUnion(ok_t, err_opt) => {
+            if type_node_mentions_self(ctx, mod_id, file, ok_t) {
+                return true
+            }
+            if let et = err_opt {
+                return type_node_mentions_self(ctx, mod_id, file, et)
+            }
+            return false
+        }
+        ast.TypeKind.Fn(params, ret_opt, _) => {
+            let pc = params.len as usize
+            for i in 0..pc {
+                let pt = m.type_lists.get(params)[i]
+                if type_node_mentions_self(ctx, mod_id, file, pt) {
+                    return true
+                }
+            }
+            if let rt = ret_opt {
+                return type_node_mentions_self(ctx, mod_id, file, rt)
+            }
+            return false
+        }
+        ast.TypeKind.Dyn(iface) => { return type_node_mentions_self(ctx, mod_id, file, iface) }
+        ast.TypeKind.Tuple(elems) => {
+            let ec = elems.len as usize
+            for i in 0..ec {
+                let et = m.type_lists.get(elems)[i]
+                if type_node_mentions_self(ctx, mod_id, file, et) {
+                    return true
+                }
+            }
+            return false
+        }
+    }
+}
+
+fn fn_item_self_kind(m: *ast.Module, item_id: ast.ItemId) -> ast.SelfKind {
+    match m.item(item_id).kind {
+        ast.ItemKind.Fn(fd) => {
+            if fd.params.len > 0 {
+                return m.params.get(fd.params)[0].self_kind
+            }
+        }
+        _ => {}
+    }
+    return ast.SelfKind.NotSelf
+}
+
+fn self_kind_text(k: ast.SelfKind) -> str {
+    match k {
+        ast.SelfKind.Ref => { return "self" }
+        ast.SelfKind.MutRef => { return "mut self" }
+        ast.SelfKind.Take => { return "take self" }
+        ast.SelfKind.NotSelf => { return "no receiver" }
+    }
+}
+
+fn format_method_sig(ctx: *res.SemaCtx, sk: ast.SelfKind, fty: ty.TypeId, out: *mut vec.ByteBuf) {
+    let _ = out.push_str("fn(")
+    var first = true
+    if sk != ast.SelfKind.NotSelf {
+        let _ = out.push_str(self_kind_text(sk))
+        first = false
+    }
+    match ctx.env.res.types.get(fty).* {
+        ty.TypeKind.Fn(fi) => {
+            let ps = ctx.env.res.types.type_lists.get(fi.params)
+            for p in ps {
+                if not first {
+                    let _ = out.push_str(", ")
+                }
+                ctx.env.res.types.format(&ctx.env.res.strings, p, out)
+                first = false
+            }
+            let _ = out.push(')')
+            var is_void = false
+            match ctx.env.res.types.get(fi.ret_type).* {
+                ty.TypeKind.Void => { is_void = true }
+                _ => {}
+            }
+            if not is_void {
+                let _ = out.push_str(" -> ")
+                ctx.env.res.types.format(&ctx.env.res.strings, fi.ret_type, out)
+            }
+        }
+        _ => {
+            let _ = out.push(')')
+        }
+    }
+}
+
+fn lookup_named_sym(ctx: *mut res.SemaCtx, node_id: ast.TypeId) -> ?symtab.SymId {
+    let segs = match ctx.ast_mod().type_node(node_id).kind {
+        ast.TypeKind.Named(s) => s
+        ast.TypeKind.Instance(s, _) => s
+        _ => { return null }
+    }
+    if segs.len == 0 {
+        return null
+    }
+    let s0 = ctx.ast_mod().idents.get(segs)[0]
+    let n0 = ctx.intern_name(s0.name)
+    let sym_id = ctx.env.res.symtab.lookup(ctx.scope, n0) orelse { return null }
+    let sym = ctx.env.res.symtab.sym(sym_id).*
+    if sym.kind == symtab.SymbolKind.Import and segs.len == 2 {
+        if let msc = sym.module_scope {
+            let s1 = ctx.ast_mod().idents.get(segs)[1]
+            let n1 = ctx.intern_name(s1.name)
+            return ctx.env.res.symtab.lookup_local(msc, n1)
+        }
+    }
+    return if segs.len == 1 { sym_id } else { null }
+}
+
+fn type_module_prefix(ctx: *res.SemaCtx, t: ty.TypeId, out_nominal: *mut bool) -> strpool.StrId {
+    out_nominal.* = true
+    match ctx.env.res.types.get(t).* {
+        ty.TypeKind.Struct(sid) => { return ctx.env.res.types.struct_info(sid).module_prefix }
+        ty.TypeKind.Enum(eid) => { return ctx.env.res.types.enum_info(eid).module_prefix }
+        ty.TypeKind.ErrorSet(esid) => {
+            return ctx.env.res.types.error_set_info(esid).module_prefix
+        }
+        _ => {}
+    }
+    out_nominal.* = false
+    return strpool.EMPTY
+}
+
+fn target_struct(ctx: *res.SemaCtx, imp: *res.ImplInfo) -> ?ty.StructId {
+    let tgt = imp.target orelse { return null }
+    match ctx.env.res.types.get(tgt).* {
+        ty.TypeKind.Struct(sid) => { return sid }
+        _ => { return null }
+    }
+}
+
+fn make_symbol_base(ctx: *mut res.SemaCtx, impl_id: res.ImplId) -> strpool.StrId {
+    let imp = ctx.env.res.impls.get(impl_id).*
+    var b = vec.ByteBuf.new()
+    let _ = b.push_str(ctx.env.res.strings.get(imp.module_prefix)) and b.push_str("impl.")
+    if let tgt = imp.target {
+        ctx.env.res.types.mangle(&ctx.env.res.strings, tgt, &mut b)
+    } else {
+        let _ = b.push_str("err")
+    }
+    let _ = b.push('.')
+    if let iid = imp.iface {
+        let ifi = ctx.env.res.types.iface_info(iid).*
+        let _ = b.push_str(ctx.env.res.strings.get(ifi.module_prefix)) and
+            b.push_str(ctx.env.res.strings.get(ifi.mangled_name))
+    }
+    let sid = ctx.env.res.strings.intern(b.as_str())
+    b.deinit()
+    return sid
+}
+
+fn method_symbol(
+    ctx: *mut res.SemaCtx,
+    impl_id: res.ImplId,
+    mname: strpool.StrId,
+) -> strpool.StrId {
+    let base = ctx.env.res.impls.get(impl_id).symbol_base
+    var b = vec.ByteBuf.new()
+    let _ = b.push_str(ctx.env.res.strings.get(base)) and b.push('.') and
+        b.push_str(ctx.env.res.strings.get(mname))
+    let sid = ctx.env.res.strings.intern(b.as_str())
+    b.deinit()
+    return sid
+}
+
+pub fn impl_visible(ctx: *res.SemaCtx, impl_id: res.ImplId) -> bool {
+    let iid = ctx.env.res.impls.get(impl_id).iface orelse { return false }
+    let ifi = ctx.env.res.types.iface_info(iid).*
+    return ifi.is_pub or ifi.module_prefix == ctx.mod_ctx.prefix
+}
+
+struct ModuleSwitch {
+    mod_ctx: res.ModCtx,
+    scope: ty.ScopeId,
+}
+
+fn enter_module(
+    ctx: *mut res.SemaCtx,
+    mod_id: ty.AstModId,
+    file: ?source.FileId,
+    mod_scope: ty.ScopeId,
+    prefix: strpool.StrId,
+    scope_opt: ?ty.ScopeId,
+) -> ModuleSwitch {
+    let saved = ModuleSwitch { mod_ctx: ctx.mod_ctx, scope: ctx.scope }
+    ctx.mod_ctx.mod_id = mod_id
+    ctx.mod_ctx.file = file
+    ctx.mod_ctx.scope = mod_scope
+    ctx.mod_ctx.prefix = prefix
+    ctx.scope = scope_opt orelse mod_scope
+    return saved
+}
+
+fn leave_module(ctx: *mut res.SemaCtx, saved: ModuleSwitch) {
+    ctx.mod_ctx = saved.mod_ctx
+    ctx.scope = saved.scope
+}
+
+// --- Interfaces ---
+
+pub fn new_interface_type(
+    ctx: *mut res.SemaCtx,
+    item_ref: ty.ItemRef,
+    template_item: ty.ItemRef,
+    name: strpool.StrId,
+    base_name: strpool.StrId,
+    mangled_name: strpool.StrId,
+    prefix: strpool.StrId,
+    is_pub: bool,
+    def_file: ?source.FileId,
+    def_scope: ty.ScopeId,
+    type_scope_opt: ?ty.ScopeId,
+    generic_args: ast.List,
+) -> ty.TypeId {
+    let span = match ctx.env.res.ast_mod(ctx.env.prog, item_ref.mod_id).item(item_ref.item).kind {
+        ast.ItemKind.Interface(id) => id.name.span
+        _ => source.span(0, 0)
+    }
+    let info = ty.InterfaceInfo {
+        name: name,
+        base_name: base_name,
+        mangled_name: mangled_name,
+        module_prefix: prefix,
+        span: span,
+        item: item_ref,
+        template_item: template_item,
+        self_type: ty.TY_ERROR,
+        def_file: def_file,
+        def_module_scope: def_scope,
+        type_scope: type_scope_opt orelse def_scope,
+        generic_args: generic_args,
+        is_pub: is_pub,
+        dyn_methods: ast.empty_list(),
+        dyn_ready: false,
+        dyn_checked: false,
+        object_safe: false,
+    }
+    return ctx.env.res.types.new_interface(info)
+}
+
+pub fn resolve_iface_ref(ctx: *mut res.SemaCtx, node_id: ast.TypeId) -> ?ty.IfaceId {
+    let saved = ctx.allow_iface_type
+    ctx.allow_iface_type = true
+    let t = stypes.resolve_type(ctx, node_id)
+    ctx.allow_iface_type = saved
+    if ty.is_error(t) {
+        return null
+    }
+    match ctx.env.res.types.get(t).* {
+        ty.TypeKind.Interface(iid) => { return iid }
+        _ => {}
+    }
+    let span = ctx.ast_mod().type_node(node_id).span
+    var msg = vec.ByteBuf.new()
+    let _ = msg.push('\'')
+    ctx.env.res.types.format(&ctx.env.res.strings, t, &mut msg)
+    let _ = msg.push_str("' is not an interface")
+    sdiag.err_buf(ctx, span, msg)
+    return null
+}
+
+fn resolve_iface_method_sig(
+    ctx: *mut res.SemaCtx,
+    iid: ty.IfaceId,
+    mi_id: ast.ItemId,
+    self_ty: ty.TypeId,
+) -> ty.TypeId {
+    let ifi = ctx.env.res.types.iface_info(iid).*
+    let parent_sc = ifi.type_scope orelse ctx.mod_ctx.scope
+    let sc = ctx.env.res.symtab.new_scope(parent_sc, symtab.ScopeKind.Block)
+    bind_type_name(ctx, sc, "Self", self_ty, ifi.span)
+    let def_mod_sc = ifi.def_module_scope orelse ctx.mod_ctx.scope
+    let saved = enter_module(ctx, ifi.item.mod_id, ifi.def_file, def_mod_sc, ifi.module_prefix, sc)
+    let saved_self = ctx.sig_allows_self
+    ctx.sig_allows_self = true
+    var sk = ast.SelfKind.NotSelf
+    let fty = stypes.resolve_fn_signature(ctx, mi_id, null, &mut sk)
+    ctx.sig_allows_self = saved_self
+    leave_module(ctx, saved)
+    return fty
+}
+
+fn validate_bounds_of(ctx: *mut res.SemaCtx, params_list: ast.List) {
+    let count = params_list.len as usize
+    var any = false
+    for i in 0..count {
+        if ctx.ast_mod().generic_params.get(params_list)[i].bounds.len > 0 {
+            any = true
+        }
+    }
+    if not any {
+        return
+    }
+    let saved = ctx.scope
+    ctx.scope = placeholder_scope(ctx, ctx.scope, params_list)
+    for i in 0..count {
+        let blist = ctx.ast_mod().generic_params.get(params_list)[i].bounds
+        let bc = blist.len as usize
+        for b in 0..bc {
+            let bnode = ctx.ast_mod().type_lists.get(blist)[b]
+            let _ = resolve_iface_ref(ctx, bnode)
+        }
+    }
+    ctx.scope = saved
+}
+
+pub fn resolve_interfaces(ctx: *mut res.SemaCtx) {
+    let items_list = ctx.ast_mod().items
+    let icount = items_list.len as usize
+    for i in 0..icount {
+        let item_id = ctx.ast_mod().item_lists.get(items_list)[i]
+        let item_val = ctx.ast_mod().item(item_id).*
+        match item_val.kind {
+            ast.ItemKind.Interface(id) => {
+                validate_bounds_of(ctx, id.generic_params)
+                let sc = placeholder_scope(ctx, ctx.mod_ctx.scope, id.generic_params)
+                bind_type_name(ctx, sc, "Self", ty.TY_ERROR, item_val.span)
+                let saved_scope = ctx.scope
+                ctx.scope = sc
+                let iname = ctx.intern_name(id.name.name)
+                let mc = id.methods.len as usize
+                for m in 0..mc {
+                    let mi_id = ctx.ast_mod().item_lists.get(id.methods)[m]
+                    let fd = match ctx.ast_mod().item(mi_id).kind {
+                        ast.ItemKind.Fn(f) => f
+                        _ => { continue }
+                    }
+                    let mname = ctx.intern_name(fd.name.name)
+                    for prev in 0..m {
+                        let pmi = ctx.ast_mod().item_lists.get(id.methods)[prev]
+                        match ctx.ast_mod().item(pmi).kind {
+                            ast.ItemKind.Fn(pfd) => {
+                                if ctx.intern_name(pfd.name.name) == mname {
+                                    var msg = vec.ByteBuf.new()
+                                    let _ = msg.push_str("duplicate method '") and
+                                        msg.push_str(ctx.env.res.strings.get(mname)) and
+                                        msg.push_str("' in interface '") and
+                                        msg.push_str(ctx.env.res.strings.get(iname)) and
+                                        msg.push('\'')
+                                    sdiag.err_buf(ctx, fd.name.span, msg)
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if mname == ctx.env.res.str_deinit {
+                        sdiag.err(
+                            ctx,
+                            fd.name.span,
+                            "an interface cannot declare 'deinit'; destruction is the type's own 'deinit' method",
+                        )
+                    }
+                    if fd.generic_params.len > 0 {
+                        sdiag.err(ctx, fd.name.span, "interface methods cannot be generic")
+                        continue
+                    }
+                    let saved_self = ctx.sig_allows_self
+                    ctx.sig_allows_self = true
+                    var sk = ast.SelfKind.NotSelf
+                    let _ = stypes.resolve_fn_signature(ctx, mi_id, null, &mut sk)
+                    ctx.sig_allows_self = saved_self
+                }
+                ctx.scope = saved_scope
+            }
+            ast.ItemKind.Fn(fd) => { validate_bounds_of(ctx, fd.generic_params) }
+            ast.ItemKind.Struct(sd) => {
+                validate_bounds_of(ctx, sd.generic_params)
+                let mc = sd.methods.len as usize
+                for m in 0..mc {
+                    let mi_id = ctx.ast_mod().item_lists.get(sd.methods)[m]
+                    match ctx.ast_mod().item(mi_id).kind {
+                        ast.ItemKind.Fn(mfd) => {
+                            if mfd.generic_params.len > 0 {
+                                let saved_scope = ctx.scope
+                                ctx.scope = placeholder_scope(ctx, ctx.scope, sd.generic_params)
+                                validate_bounds_of(ctx, mfd.generic_params)
+                                ctx.scope = saved_scope
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            ast.ItemKind.Enum(ed) => { validate_bounds_of(ctx, ed.generic_params) }
+            ast.ItemKind.Impl(imp) => { validate_bounds_of(ctx, imp.generic_params) }
+            _ => {}
+        }
+    }
+}
+
+pub fn iface_dyn_ready(ctx: *mut res.SemaCtx, iid: ty.IfaceId, use_span: source.Span) -> bool {
+    let ifi_orig = ctx.env.res.types.iface_info(iid).*
+    let iref = ifi_orig.item
+    let idecl = match ctx.env.res.ast_mod(ctx.env.prog, iref.mod_id).item(iref.item).kind {
+        ast.ItemKind.Interface(id) => id
+        _ => { return false }
+    }
+    let mc = idecl.methods.len as usize
+
+    if not ifi_orig.dyn_checked {
+        ctx.env.res.types.iface_info_mut(iid).dyn_checked = true
+        var obj_safe = true
+        for m in 0..mc {
+            let mi_id = ctx.env.res.ast_mod(ctx.env.prog, iref.mod_id).item_lists.get(
+                idecl.methods,
+            )[m]
+            let fd = match ctx.env.res.ast_mod(ctx.env.prog, iref.mod_id).item(mi_id).kind {
+                ast.ItemKind.Fn(f) => f
+                _ => { continue }
+            }
+            let sk = fn_item_self_kind(ctx.env.res.ast_mod(ctx.env.prog, iref.mod_id), mi_id)
+            var mentions_self = false
+            if let rt = fd.ret_type {
+                if type_node_mentions_self(ctx, iref.mod_id, ifi_orig.def_file, rt) {
+                    mentions_self = true
+                }
+            }
+            let pc = fd.params.len as usize
+            for p in 0..pc {
+                let param = ctx.env.res.ast_mod(ctx.env.prog, iref.mod_id).params.get(fd.params)[p]
+                if param.self_kind == ast.SelfKind.NotSelf {
+                    if let pt = param.type_ann {
+                        if type_node_mentions_self(ctx, iref.mod_id, ifi_orig.def_file, pt) {
+                            mentions_self = true
+                        }
+                    }
+                }
+            }
+            if sk == ast.SelfKind.NotSelf or sk == ast.SelfKind.Take or mentions_self or
+                    fd.generic_params.len > 0 {
+                obj_safe = false
+            }
+        }
+        ctx.env.res.types.iface_info_mut(iid).object_safe = obj_safe
+        if obj_safe {
+            var dms = vec.Vec[ty.MethodInfo].with_capacity(mc)
+            for m in 0..mc {
+                let mi_id = ctx.env.res.ast_mod(ctx.env.prog, iref.mod_id).item_lists.get(
+                    idecl.methods,
+                )[m]
+                let mi_span = ctx.env.res.ast_mod(ctx.env.prog, iref.mod_id).item(mi_id).span
+                let fd = match ctx.env.res.ast_mod(ctx.env.prog, iref.mod_id).item(mi_id).kind {
+                    ast.ItemKind.Fn(f) => f
+                    _ => { continue }
+                }
+                var mname_buf = vec.ByteBuf.new()
+                {
+                    let am = ctx.env.res.ast_mod(ctx.env.prog, iref.mod_id)
+                    var st = ""
+                    if let fid = ifi_orig.def_file {
+                        if let f = ctx.env.sources.get(fid) {
+                            st = f.text()
+                        }
+                    }
+                    let _ = mname_buf.push_str(am.text(fd.name.name, st))
+                }
+                let mname = ctx.env.res.strings.intern(mname_buf.as_str())
+                mname_buf.deinit()
+                let sk = fn_item_self_kind(ctx.env.res.ast_mod(ctx.env.prog, iref.mod_id), mi_id)
+                let fty = resolve_iface_method_sig(ctx, iid, mi_id, ty.TY_ERROR)
+                let _ = dms.push(
+                    ty.MethodInfo {
+                        name: mname,
+                        module_prefix: ifi_orig.module_prefix,
+                        span: mi_span,
+                        item: ty.ItemRef { mod_id: iref.mod_id, item: mi_id },
+                        fn_type: fty,
+                        self_kind: sk,
+                        is_pub: ifi_orig.is_pub,
+                        is_generic: false,
+                    },
+                )
+            }
+            let dlist = ctx.env.res.types.methods.add_all(dms.as_slice())
+            dms.deinit()
+            let imut = ctx.env.res.types.iface_info_mut(iid)
+            imut.dyn_methods = dlist
+            imut.dyn_ready = true
+        }
+    }
+
+    if ctx.env.res.types.iface_info(iid).object_safe {
+        return true
+    }
+
+    for m in 0..mc {
+        let mi_id = ctx.env.res.ast_mod(ctx.env.prog, iref.mod_id).item_lists.get(idecl.methods)[m]
+        let fd = match ctx.env.res.ast_mod(ctx.env.prog, iref.mod_id).item(mi_id).kind {
+            ast.ItemKind.Fn(f) => f
+            _ => { continue }
+        }
+        let sk = fn_item_self_kind(ctx.env.res.ast_mod(ctx.env.prog, iref.mod_id), mi_id)
+        var why: ?str = null
+        if sk == ast.SelfKind.NotSelf {
+            why = "has no receiver"
+        } else if sk == ast.SelfKind.Take {
+            why = "consumes its receiver ('take self')"
+        } else {
+            var mentions_self = false
+            if let rt = fd.ret_type {
+                if type_node_mentions_self(ctx, iref.mod_id, ifi_orig.def_file, rt) {
+                    mentions_self = true
+                }
+            }
+            let pc = fd.params.len as usize
+            for p in 0..pc {
+                let param = ctx.env.res.ast_mod(ctx.env.prog, iref.mod_id).params.get(fd.params)[p]
+                if param.self_kind == ast.SelfKind.NotSelf {
+                    if let pt = param.type_ann {
+                        if type_node_mentions_self(ctx, iref.mod_id, ifi_orig.def_file, pt) {
+                            mentions_self = true
+                        }
+                    }
+                }
+            }
+            if mentions_self {
+                why = "mentions 'Self' outside its receiver"
+            }
+        }
+        if let why_str = why {
+            var mname_buf = vec.ByteBuf.new()
+            {
+                let am = ctx.env.res.ast_mod(ctx.env.prog, iref.mod_id)
+                var st = ""
+                if let fid = ifi_orig.def_file {
+                    if let f = ctx.env.sources.get(fid) {
+                        st = f.text()
+                    }
+                }
+                let _ = mname_buf.push_str(am.text(fd.name.name, st))
+            }
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("interface '") and
+                msg.push_str(ctx.env.res.strings.get(ifi_orig.name)) and
+                msg.push_str("' cannot be used with 'dyn': method '") and
+                msg.push_str(mname_buf.as_str()) and msg.push_str("' ") and msg.push_str(why_str)
+            mname_buf.deinit()
+            sdiag.err_buf(ctx, use_span, msg)
+            break
+        }
+    }
+    return false
+}
+
+// --- Impl Registration (pass 1) ---
+
+pub fn collect_impl(ctx: *mut res.SemaCtx, item_id: ast.ItemId) -> res.ImplId {
+    let iref = ctx.item_ref(item_id)
+    let gp = match ctx.ast_mod().item(item_id).kind {
+        ast.ItemKind.Impl(imp) => imp.generic_params
+        _ => ast.empty_list()
+    }
+    let is_gen = gp.len > 0
+    if is_gen {
+        stypes.validate_generic_params(ctx, item_id, gp)
+    }
+    let info = res.ImplInfo {
+        item: iref,
+        template_item: iref,
+        iface: null,
+        iface_template: null,
+        target: null,
+        scope: null,
+        def_file: ctx.mod_ctx.file,
+        def_module_scope: ctx.mod_ctx.scope,
+        module_prefix: ctx.mod_ctx.prefix,
+        symbol_base: strpool.EMPTY,
+        methods: ast.empty_list(),
+        vtable: null,
+        is_generic: is_gen,
+        is_builtin: ctx.mod_ctx.scope == ctx.env.res.root_scope,
+        resolved: false,
+        members_ready: false,
+        bad: false,
+    }
+    return push_impl(ctx, info)
+}
+
+// --- Impl Headers, Coherence & Members (pass 2) ---
+
+fn push_impl_desc(ctx: *res.SemaCtx, impl_id: res.ImplId, out: *mut vec.ByteBuf) {
+    let imp = ctx.env.res.impls.get(impl_id).*
+    if let iid = imp.iface {
+        let _ = out.push_str(ctx.env.res.strings.get(ctx.env.res.types.iface_info(iid).name))
+    } else if let itmpl = imp.iface_template {
+        let am = ctx.env.res.ast_mod(ctx.env.prog, itmpl.mod_id)
+        match am.item(itmpl.item).kind {
+            ast.ItemKind.Interface(id) => {
+                // Find the file of itmpl if available
+                var st = ""
+                if itmpl.mod_id.v < ctx.env.res.prog_mod_count {
+                    if let fid = ctx.env.prog.module(compiler_mod_id(itmpl.mod_id)).file {
+                        if let f = ctx.env.sources.get(fid) {
+                            st = f.text()
+                        }
+                    }
+                } else if itmpl.mod_id.v > ctx.env.res.inst_mod_id.v {
+                    let gidx = (itmpl.mod_id.v - ctx.env.res.prog_mod_count - 1) as usize
+                    let fid = ctx.env.res.gen_modules.as_slice()[gidx].file
+                    if let f = ctx.env.sources.get(fid) {
+                        st = f.text()
+                    }
+                }
+                let _ = out.push_str(am.text(id.name.name, st))
+            }
+            _ => {}
+        }
+    }
+    let _ = out.push_str("' for '")
+    if let tgt = imp.target {
+        ctx.env.res.types.format(&ctx.env.res.strings, tgt, out)
+    } else {
+        let am = ctx.env.res.ast_mod(ctx.env.prog, imp.item.mod_id)
+        var wrote = false
+        match am.item(imp.item.item).kind {
+            ast.ItemKind.Impl(id) => {
+                if let tn = id.target {
+                    match am.type_node(tn).kind {
+                        ast.TypeKind.Instance(segs, _) => {
+                            if segs.len > 0 {
+                                let last = am.idents.get(segs)[(segs.len as usize) - 1]
+                                var st = ""
+                                if let fid = imp.def_file {
+                                    if let f = ctx.env.sources.get(fid) {
+                                        st = f.text()
+                                    }
+                                }
+                                let _ = out.push_str(am.text(last.name, st)) and
+                                    out.push_str("[...]")
+                                wrote = true
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        if not wrote {
+            let _ = out.push_str("...")
+        }
+    }
+}
+
+fn compiler_mod_id(id: ty.AstModId) -> loader.ModuleId {
+    return loader.ModuleId { v: id.v }
+}
+
+fn populate_impl_members(ctx: *mut res.SemaCtx, impl_id: res.ImplId) {
+    let imp_snap = ctx.env.res.impls.get(impl_id).*
+    let iid = imp_snap.iface orelse { return }
+    let ifi = ctx.env.res.types.iface_info(iid).*
+    let iitem_ref = ifi.item
+    let idecl = match ctx.env.res.ast_mod(ctx.env.prog, iitem_ref.mod_id).item(
+        iitem_ref.item,
+    ).kind {
+        ast.ItemKind.Interface(id) => id
+        _ => { return }
+    }
+    let imp_decl = match ctx.env.res.ast_mod(ctx.env.prog, imp_snap.item.mod_id).item(
+        imp_snap.item.item,
+    ).kind {
+        ast.ItemKind.Impl(id) => id
+        _ => { return }
+    }
+    let imp_span = ctx.env.res.ast_mod(ctx.env.prog, imp_snap.item.mod_id).item(
+        imp_snap.item.item,
+    ).span
+    let mc = idecl.methods.len as usize
+
+    // Pre-intern interface method names
+    var iface_mnames = vec.Vec[strpool.StrId].with_capacity(mc)
+    for j in 0..mc {
+        let imi_id = ctx.env.res.ast_mod(ctx.env.prog, iitem_ref.mod_id).item_lists.get(
+            idecl.methods,
+        )[j]
+        var buf = vec.ByteBuf.new()
+        {
+            let am = ctx.env.res.ast_mod(ctx.env.prog, iitem_ref.mod_id)
+            var st = ""
+            if let fid = ifi.def_file {
+                if let f = ctx.env.sources.get(fid) {
+                    st = f.text()
+                }
+            }
+            match am.item(imi_id).kind {
+                ast.ItemKind.Fn(fd) => {
+                    let _ = buf.push_str(am.text(fd.name.name, st))
+                }
+                _ => {}
+            }
+        }
+        let _ = iface_mnames.push(ctx.env.res.strings.intern(buf.as_str()))
+        buf.deinit()
+    }
+
+    let dummy_mi = ty.MethodInfo {
+        name: strpool.EMPTY,
+        module_prefix: strpool.EMPTY,
+        span: source.span(0, 0),
+        item: imp_snap.item,
+        fn_type: ty.TY_ERROR,
+        self_kind: ast.SelfKind.NotSelf,
+        is_pub: false,
+        is_generic: false,
+    }
+    var methods_vec = vec.Vec[ty.MethodInfo].with_capacity(mc)
+    var filled = vec.Vec[bool].with_capacity(mc)
+    for _ in 0..mc {
+        let _ = methods_vec.push(dummy_mi)
+        let _ = filled.push(false)
+    }
+
+    let def_mod_sc = imp_snap.def_module_scope orelse ctx.mod_ctx.scope
+    let saved = enter_module(
+        ctx,
+        imp_snap.item.mod_id,
+        imp_snap.def_file,
+        def_mod_sc,
+        imp_snap.module_prefix,
+        imp_snap.scope,
+    )
+
+    let impl_mc = imp_decl.methods.len as usize
+    for k in 0..impl_mc {
+        let mi_id = ctx.ast_mod().item_lists.get(imp_decl.methods)[k]
+        let mi_span = ctx.ast_mod().item(mi_id).span
+        let fd = match ctx.ast_mod().item(mi_id).kind {
+            ast.ItemKind.Fn(f) => f
+            _ => { continue }
+        }
+        let mname = ctx.intern_name(fd.name.name)
+        var idx_opt: ?usize = null
+        for j in 0..mc {
+            if iface_mnames.as_slice()[j] == mname {
+                idx_opt = j
+                break
+            }
+        }
+        let idx = idx_opt orelse {
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("method '") and msg.push_str(ctx.env.res.strings.get(mname)) and
+                msg.push_str("' is not a member of interface '") and
+                msg.push_str(ctx.env.res.strings.get(ifi.name)) and msg.push('\'')
+            sdiag.err_buf(ctx, fd.name.span, msg)
+            sdiag.note(
+                ctx,
+                fd.name.span,
+                "helper methods belong in the type's own declaration, not in an 'impl' block",
+            )
+            ctx.env.res.impls.get_mut(impl_id).bad = true
+            continue
+        }
+        if filled.as_slice()[idx] {
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("duplicate method '") and
+                msg.push_str(ctx.env.res.strings.get(mname)) and msg.push_str("' in impl")
+            sdiag.err_buf(ctx, fd.name.span, msg)
+            ctx.env.res.impls.get_mut(impl_id).bad = true
+            continue
+        }
+        if fd.generic_params.len > 0 {
+            sdiag.err(ctx, fd.name.span, "impl methods cannot be generic")
+            ctx.env.res.impls.get_mut(impl_id).bad = true
+            continue
+        }
+        let saved_self = ctx.sig_allows_self
+        ctx.sig_allows_self = true
+        var sk_tmp = ast.SelfKind.NotSelf
+        let fty = stypes.resolve_fn_signature(ctx, mi_id, null, &mut sk_tmp)
+        ctx.sig_allows_self = saved_self
+        let sk = fn_item_self_kind(ctx.ast_mod(), mi_id)
+
+        let imi_id = ctx.env.res.ast_mod(ctx.env.prog, iitem_ref.mod_id).item_lists.get(
+            idecl.methods,
+        )[idx]
+        let tgt_ty = imp_snap.target orelse ty.TY_ERROR
+        let want = resolve_iface_method_sig(ctx, iid, imi_id, tgt_ty)
+        let want_sk = fn_item_self_kind(ctx.env.res.ast_mod(ctx.env.prog, iitem_ref.mod_id), imi_id)
+
+        if not ty.is_error(fty) and not ty.is_error(want) and
+                (sk != want_sk or not ctx.env.res.types.type_eq(fty, want)) {
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("method '") and msg.push_str(ctx.env.res.strings.get(mname)) and
+                msg.push_str("' does not match interface '") and
+                msg.push_str(ctx.env.res.strings.get(ifi.name)) and msg.push_str("': expected '")
+            format_method_sig(ctx, want_sk, want, &mut msg)
+            let _ = msg.push_str("', found '")
+            format_method_sig(ctx, sk, fty, &mut msg)
+            let _ = msg.push('\'')
+            sdiag.err_buf(ctx, fd.name.span, msg)
+            ctx.env.res.impls.get_mut(impl_id).bad = true
+        }
+        let mi_ref = ty.ItemRef { mod_id: imp_snap.item.mod_id, item: mi_id }
+        methods_vec.as_mut_slice()[idx] = ty.MethodInfo {
+            name: mname,
+            module_prefix: imp_snap.module_prefix,
+            span: mi_span,
+            item: mi_ref,
+            fn_type: fty,
+            self_kind: sk,
+            is_pub: ifi.is_pub,
+            is_generic: false,
+        }
+        filled.as_mut_slice()[idx] = true
+        let ir = ctx.env.res.item_res_mut(mi_ref)
+        ir.ty = fty
+        ir.impl_owner = impl_id
+    }
+
+    for j in 0..mc {
+        if not filled.as_slice()[j] {
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("impl of '")
+            push_impl_desc(ctx, impl_id, &mut msg)
+            let _ = msg.push_str("' is missing method '") and
+                msg.push_str(ctx.env.res.strings.get(iface_mnames.as_slice()[j])) and msg.push('\'')
+            sdiag.err_buf(ctx, imp_span, msg)
+            ctx.env.res.impls.get_mut(impl_id).bad = true
+        }
+    }
+
+    leave_module(ctx, saved)
+    let mlist = ctx.env.res.types.methods.add_all(methods_vec.as_slice())
+    let imp_mut = ctx.env.res.impls.get_mut(impl_id)
+    imp_mut.methods = mlist
+    imp_mut.members_ready = true
+
+    iface_mnames.deinit()
+    methods_vec.deinit()
+    filled.deinit()
+}
+
+fn resolve_concrete_header(ctx: *mut res.SemaCtx, impl_id: res.ImplId, param_scope: ?ty.ScopeId) {
+    let imp_snap = ctx.env.res.impls.get(impl_id).*
+    let def_mod_sc = imp_snap.def_module_scope orelse ctx.mod_ctx.scope
+    let parent_sc = param_scope orelse def_mod_sc
+    let sc = ctx.env.res.symtab.new_scope(parent_sc, symtab.ScopeKind.Block)
+    ctx.env.res.impls.get_mut(impl_id).scope = sc
+
+    let saved = enter_module(
+        ctx,
+        imp_snap.item.mod_id,
+        imp_snap.def_file,
+        def_mod_sc,
+        imp_snap.module_prefix,
+        sc,
+    )
+    let id = match ctx.ast_mod().item(imp_snap.item.item).kind {
+        ast.ItemKind.Impl(d) => d
+        _ => {
+            ctx.env.res.impls.get_mut(impl_id).bad = true
+            leave_module(ctx, saved)
+            return
+        }
+    }
+    let tgt_node = id.target orelse {
+        ctx.env.res.impls.get_mut(impl_id).bad = true
+        leave_module(ctx, saved)
+        return
+    }
+    let tgt_span = ctx.ast_mod().type_node(tgt_node).span
+    var target = stypes.resolve_type(ctx, tgt_node)
+    if not ty.is_error(target) {
+        var bad_tgt = false
+        match ctx.env.res.types.get(target).* {
+            ty.TypeKind.Interface(_) => { bad_tgt = true }
+            ty.TypeKind.DynPtr(_) => { bad_tgt = true }
+            _ => {}
+        }
+        if bad_tgt {
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("an impl target must be a concrete type, not '")
+            ctx.env.res.types.format(&ctx.env.res.strings, target, &mut msg)
+            let _ = msg.push('\'')
+            sdiag.err_buf(ctx, tgt_span, msg)
+            target = ty.TY_ERROR
+        }
+    }
+    if ty.is_error(target) {
+        ctx.env.res.impls.get_mut(impl_id).bad = true
+        leave_module(ctx, saved)
+        return
+    }
+    ctx.env.res.impls.get_mut(impl_id).target = target
+    bind_type_name(ctx, sc, "Self", target, tgt_span)
+
+    var iid_opt: ?ty.IfaceId = null
+    if let in_node = id.iface {
+        iid_opt = resolve_iface_ref(ctx, in_node)
+    }
+    if let iid = iid_opt {
+        let tmpl_ref = ctx.env.res.types.iface_info(iid).template_item
+        let imp_mut = ctx.env.res.impls.get_mut(impl_id)
+        imp_mut.iface = iid
+        imp_mut.iface_template = tmpl_ref
+        let sbase = make_symbol_base(ctx, impl_id)
+        ctx.env.res.impls.get_mut(impl_id).symbol_base = sbase
+    } else {
+        ctx.env.res.impls.get_mut(impl_id).bad = true
+    }
+    leave_module(ctx, saved)
+}
+
+fn targets_overlap(ctx: *mut res.SemaCtx, a_id: res.ImplId, b_id: res.ImplId) -> bool {
+    let a = ctx.env.res.impls.get(a_id).*
+    let b = ctx.env.res.impls.get(b_id).*
+    if not a.is_generic and not b.is_generic {
+        if let at = a.target {
+            if let bt = b.target {
+                return ctx.env.res.types.type_eq(at, bt)
+            }
+        }
+        return false
+    }
+    if a.is_generic and b.is_generic {
+        let a_mod_sc = a.def_module_scope orelse ctx.mod_ctx.scope
+        let sa = enter_module(ctx, a.item.mod_id, a.def_file, a_mod_sc, a.module_prefix, null)
+        var sym_a: ?symtab.SymId = null
+        match ctx.ast_mod().item(a.item.item).kind {
+            ast.ItemKind.Impl(id) => {
+                if let tn = id.target {
+                    sym_a = lookup_named_sym(ctx, tn)
+                }
+            }
+            _ => {}
+        }
+        leave_module(ctx, sa)
+
+        let b_mod_sc = b.def_module_scope orelse ctx.mod_ctx.scope
+        let sb = enter_module(ctx, b.item.mod_id, b.def_file, b_mod_sc, b.module_prefix, null)
+        var sym_b: ?symtab.SymId = null
+        match ctx.ast_mod().item(b.item.item).kind {
+            ast.ItemKind.Impl(id) => {
+                if let tn = id.target {
+                    sym_b = lookup_named_sym(ctx, tn)
+                }
+            }
+            _ => {}
+        }
+        leave_module(ctx, sb)
+        if let sa = sym_a {
+            if let sb = sym_b {
+                return sa == sb
+            }
+        }
+        return false
+    }
+
+    let gen_imp = if a.is_generic { a } else { b }
+    let con_imp = if a.is_generic { b } else { a }
+    let con_tgt = con_imp.target orelse { return false }
+    let gen_decl = match ctx.env.res.ast_mod(ctx.env.prog, gen_imp.item.mod_id).item(
+        gen_imp.item.item,
+    ).kind {
+        ast.ItemKind.Impl(d) => d
+        _ => { return false }
+    }
+    let gen_tgt = gen_decl.target orelse { return false }
+    let pc = gen_decl.generic_params.len as usize
+    var vals = vec.Vec[ty.GenericArgVal].with_capacity(if pc > 0 { pc } else { 1 })
+    let zero_arg = ty.GenericArgVal { is_const: false, ty: ty.TY_ERROR, const_val: ty.const_none() }
+    for _ in 0..pc {
+        let _ = vals.push(zero_arg)
+    }
+    let def_sc = gen_imp.def_module_scope orelse ctx.mod_ctx.scope
+    let all = gen.unify_type_pattern(
+        ctx,
+        gen_imp.item.mod_id,
+        gen_imp.def_file,
+        gen_tgt,
+        con_tgt,
+        gen_decl.generic_params,
+        def_sc,
+        vals.as_mut_slice(),
+    )
+    vals.deinit()
+    return all
+}
+
+fn resolve_impl_header(ctx: *mut res.SemaCtx, impl_id: res.ImplId) {
+    let imp_snap = ctx.env.res.impls.get(impl_id).*
+    let imp_item = ctx.env.res.ast_mod(ctx.env.prog, imp_snap.item.mod_id).item(
+        imp_snap.item.item,
+    ).*
+    let id = match imp_item.kind {
+        ast.ItemKind.Impl(d) => d
+        _ => {
+            ctx.env.res.impls.get_mut(impl_id).bad = true
+            return
+        }
+    }
+    let iface_node = id.iface orelse {
+        ctx.env.res.impls.get_mut(impl_id).bad = true
+        return
+    }
+    let tgt_node = id.target orelse {
+        ctx.env.res.impls.get_mut(impl_id).bad = true
+        return
+    }
+    let def_mod_sc = imp_snap.def_module_scope orelse ctx.mod_ctx.scope
+    let saved = enter_module(
+        ctx,
+        imp_snap.item.mod_id,
+        imp_snap.def_file,
+        def_mod_sc,
+        imp_snap.module_prefix,
+        null,
+    )
+    let iface_sym_opt = lookup_named_sym(ctx, iface_node)
+    var target_sym_opt: ?symtab.SymId = null
+
+    if imp_snap.is_generic {
+        let tnode = ctx.ast_mod().type_node(tgt_node).*
+        var blanket = false
+        var is_inst = false
+        match tnode.kind {
+            ast.TypeKind.Named(segs) => {
+                if segs.len == 1 {
+                    let s0 = ctx.intern_name(ctx.ast_mod().idents.get(segs)[0].name)
+                    let gpc = id.generic_params.len as usize
+                    for i in 0..gpc {
+                        let gp = ctx.ast_mod().generic_params.get(id.generic_params)[i]
+                        if ctx.intern_name(gp.name.name) == s0 {
+                            blanket = true
+                        }
+                    }
+                }
+            }
+            ast.TypeKind.Instance(_, _) => { is_inst = true }
+            _ => {}
+        }
+        if blanket or not is_inst {
+            sdiag.err(
+                ctx,
+                tnode.span,
+                "a generic impl must target a generic type such as 'Name[T]' (blanket impls are not supported)",
+            )
+            ctx.env.res.impls.get_mut(impl_id).bad = true
+            leave_module(ctx, saved)
+            return
+        }
+
+        var iface_tmpl_opt: ?ty.ItemRef = null
+        if let isym_id = iface_sym_opt {
+            if let idecl_ref = ctx.env.res.symtab.sym(isym_id).item_decl {
+                match ctx.env.res.ast_mod(ctx.env.prog, idecl_ref.mod_id).item(
+                    idecl_ref.item,
+                ).kind {
+                    ast.ItemKind.Interface(_) => { iface_tmpl_opt = idecl_ref }
+                    _ => {}
+                }
+            }
+        }
+        let iface_tmpl = iface_tmpl_opt orelse {
+            ctx.scope = placeholder_scope(ctx, ctx.mod_ctx.scope, id.generic_params)
+            let _ = resolve_iface_ref(ctx, iface_node)
+            ctx.env.res.impls.get_mut(impl_id).bad = true
+            leave_module(ctx, saved)
+            return
+        }
+        ctx.env.res.impls.get_mut(impl_id).iface_template = iface_tmpl
+
+        target_sym_opt = lookup_named_sym(ctx, tgt_node)
+        var target_ok = false
+        if let tsid = target_sym_opt {
+            let tsym = ctx.env.res.symtab.sym(tsid).*
+            if tsym.kind == symtab.SymbolKind.Type and tsym.is_generic {
+                target_ok = true
+            }
+        }
+        if not target_ok {
+            ctx.scope = placeholder_scope(ctx, ctx.mod_ctx.scope, id.generic_params)
+            let _ = stypes.resolve_type(ctx, tgt_node)
+            if let tsid = target_sym_opt {
+                let tsym = ctx.env.res.symtab.sym(tsid).*
+                if tsym.kind == symtab.SymbolKind.Type and not tsym.is_generic {
+                    var msg = vec.ByteBuf.new()
+                    let _ = msg.push_str("type '") and
+                        msg.push_str(ctx.env.res.strings.get(tsym.name)) and
+                        msg.push_str("' is not generic")
+                    sdiag.err_buf(ctx, tnode.span, msg)
+                }
+            }
+            ctx.env.res.impls.get_mut(impl_id).bad = true
+            leave_module(ctx, saved)
+            return
+        }
+        leave_module(ctx, saved)
+    } else {
+        leave_module(ctx, saved)
+        resolve_concrete_header(ctx, impl_id, null)
+        if ctx.env.res.impls.get(impl_id).bad {
+            return
+        }
+    }
+
+    // Orphan rule: the impl lives with the interface or with the type
+    let imp_now = ctx.env.res.impls.get(impl_id).*
+    var iface_prefix = strpool.EMPTY
+    if imp_now.is_generic {
+        if let isid = iface_sym_opt {
+            iface_prefix = ctx.env.res.symtab.sym(isid).module_prefix
+        }
+    } else if let iid = imp_now.iface {
+        iface_prefix = ctx.env.res.types.iface_info(iid).module_prefix
+    }
+    var nominal = false
+    var type_prefix = strpool.EMPTY
+    if imp_now.is_generic {
+        nominal = true
+        if let tsid = target_sym_opt {
+            type_prefix = ctx.env.res.symtab.sym(tsid).module_prefix
+        }
+    } else if let tgt = imp_now.target {
+        type_prefix = type_module_prefix(ctx, tgt, &mut nominal)
+    }
+    if iface_prefix != imp_now.module_prefix and
+            not (nominal and type_prefix == imp_now.module_prefix) {
+        let s2 = enter_module(
+            ctx,
+            imp_now.item.mod_id,
+            imp_now.def_file,
+            def_mod_sc,
+            imp_now.module_prefix,
+            null,
+        )
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push_str("impl of '")
+        push_impl_desc(ctx, impl_id, &mut msg)
+        let _ = msg.push_str("' must be in the module that declares the interface or the type")
+        sdiag.err_buf(ctx, imp_item.span, msg)
+        leave_module(ctx, s2)
+        ctx.env.res.impls.get_mut(impl_id).bad = true
+        return
+    }
+
+    // Coherence: at most one impl of an interface for any type
+    let total = ctx.env.res.impls.len()
+    for i in 0..total {
+        let other_id = res.ImplId { v: i as u32 }
+        if other_id == impl_id {
+            break
+        }
+        let other = ctx.env.res.impls.get(other_id).*
+        let same_iface = if let oa = other.iface_template {
+            if let ia = imp_now.iface_template { oa == ia } else { false }
+        } else {
+            imp_now.iface_template == null
+        }
+        if other.bad or not same_iface or other.template_item != other.item {
+            continue
+        }
+        if targets_overlap(ctx, impl_id, other_id) {
+            let s2 = enter_module(
+                ctx,
+                imp_now.item.mod_id,
+                imp_now.def_file,
+                def_mod_sc,
+                imp_now.module_prefix,
+                null,
+            )
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("conflicting implementations of '")
+            push_impl_desc(ctx, impl_id, &mut msg)
+            let _ = msg.push('\'')
+            sdiag.err_buf(ctx, imp_item.span, msg)
+            leave_module(ctx, s2)
+
+            let other_mod_sc = other.def_module_scope orelse ctx.mod_ctx.scope
+            let s3 = enter_module(
+                ctx,
+                other.item.mod_id,
+                other.def_file,
+                other_mod_sc,
+                other.module_prefix,
+                null,
+            )
+            let ospan = ctx.ast_mod().item(other.item.item).span
+            sdiag.note(ctx, ospan, "the other implementation is here")
+            leave_module(ctx, s3)
+            ctx.env.res.impls.get_mut(impl_id).bad = true
+            return
+        }
+    }
+}
+
+fn opt_scope_is(opt: ?ty.ScopeId, target: ty.ScopeId) -> bool {
+    if let v = opt {
+        return v == target
+    }
+    return false
+}
+
+pub fn resolve_impl_headers(ctx: *mut res.SemaCtx) {
+    let n = ctx.env.res.impls.len()
+    for i in 0..n {
+        let impl_id = res.ImplId { v: i as u32 }
+        let imp = ctx.env.res.impls.get(impl_id).*
+        if not opt_scope_is(imp.def_module_scope, ctx.mod_ctx.scope) or
+                imp.item != imp.template_item or imp.resolved {
+            continue
+        }
+        ctx.env.res.impls.get_mut(impl_id).resolved = true
+        resolve_impl_header(ctx, impl_id)
+        if not ctx.env.res.impls.get(impl_id).bad {
+            index_impl(ctx, impl_id)
+        }
+    }
+}
+
+pub fn resolve_impls(ctx: *mut res.SemaCtx) {
+    resolve_impl_headers(ctx)
+    let n = ctx.env.res.impls.len()
+    for i in 0..n {
+        let impl_id = res.ImplId { v: i as u32 }
+        let imp = ctx.env.res.impls.get(impl_id).*
+        if not opt_scope_is(imp.def_module_scope, ctx.mod_ctx.scope) or imp.is_generic or imp.bad or
+                imp.members_ready or imp.iface == null {
+            continue
+        }
+        check_derive_fields(ctx, impl_id)
+        if not ctx.env.res.impls.get(impl_id).bad {
+            populate_impl_members(ctx, impl_id)
+        }
+    }
+}
+
+fn check_impl_method_body(ctx: *mut res.SemaCtx, impl_id: res.ImplId, method_idx: usize) {
+    let imp = ctx.env.res.impls.get(impl_id).*
+    let m = ctx.env.res.types.methods.get(imp.methods)[method_idx]
+    if m.name == strpool.EMPTY {
+        return
+    }
+    var is_fn = false
+    match ctx.env.res.types.get(m.fn_type).* {
+        ty.TypeKind.Fn(_) => { is_fn = true }
+        _ => {}
+    }
+    if not is_fn {
+        return
+    }
+    let def_mod_sc = imp.def_module_scope orelse ctx.mod_ctx.scope
+    let saved = enter_module(
+        ctx,
+        m.item.mod_id,
+        imp.def_file,
+        def_mod_sc,
+        imp.module_prefix,
+        imp.scope,
+    )
+    let _ = ctx.ensure_fn_body_checked_in_scope(
+        m.item,
+        m.fn_type,
+        target_struct(ctx, &imp),
+        imp.scope,
+    )
+    leave_module(ctx, saved)
+}
+
+pub fn check_impl_bodies(ctx: *mut res.SemaCtx) {
+    let n = ctx.env.res.impls.len()
+    for i in 0..n {
+        let impl_id = res.ImplId { v: i as u32 }
+        let imp = ctx.env.res.impls.get(impl_id).*
+        if not opt_scope_is(imp.def_module_scope, ctx.mod_ctx.scope) or imp.is_generic or imp.bad or
+                imp.is_builtin or not imp.members_ready or imp.item != imp.template_item {
+            continue
+        }
+        let mc = imp.methods.len as usize
+        for m in 0..mc {
+            check_impl_method_body(ctx, impl_id, m)
+        }
+    }
+}
+
+// --- Impl Lookup & Generic-Impl Instantiation ---
+
+fn instantiate_generic_impl(
+    ctx: *mut res.SemaCtx,
+    tmpl_id: res.ImplId,
+    target_ty: ty.TypeId,
+) -> ?res.ImplId {
+    let tmpl = ctx.env.res.impls.get(tmpl_id).*
+    let titem_ref = tmpl.item
+    let tdecl = match ctx.env.res.ast_mod(ctx.env.prog, titem_ref.mod_id).item(
+        titem_ref.item,
+    ).kind {
+        ast.ItemKind.Impl(d) => d
+        _ => { return null }
+    }
+    let tspan = ctx.env.res.ast_mod(ctx.env.prog, titem_ref.mod_id).item(titem_ref.item).span
+    let ttgt = tdecl.target orelse { return null }
+    let params = tdecl.generic_params
+    let pc = params.len as usize
+    var vals = vec.Vec[ty.GenericArgVal].with_capacity(if pc > 0 { pc } else { 1 })
+    let zero_arg = ty.GenericArgVal { is_const: false, ty: ty.TY_ERROR, const_val: ty.const_none() }
+    for _ in 0..pc {
+        let _ = vals.push(zero_arg)
+    }
+    let def_mod_sc = tmpl.def_module_scope orelse ctx.mod_ctx.scope
+    if not gen.unify_type_pattern(
+        ctx,
+        titem_ref.mod_id,
+        tmpl.def_file,
+        ttgt,
+        target_ty,
+        params,
+        def_mod_sc,
+        vals.as_mut_slice(),
+    ) {
+        vals.deinit()
+        return null
+    }
+
+    if let cidx = gen.generic_cache_find(ctx, titem_ref, null, vals.as_slice()) {
+        let cached = ctx.env.generic_cache.entries.as_slice()[cidx].impl_id
+        vals.deinit()
+        return cached
+    }
+
+    let entry_idx = gen.generic_cache_insert(ctx, titem_ref, null, vals.as_slice())
+    let inst_scope = gen.build_inst_scope(
+        ctx,
+        def_mod_sc,
+        titem_ref.mod_id,
+        tmpl.def_file,
+        params,
+        vals.as_slice(),
+    )
+    if not bounds_hold(ctx, titem_ref.mod_id, params, vals.as_slice(), inst_scope, tmpl.def_file) {
+        vals.deinit()
+        ctx.env.generic_cache.entries.as_mut_slice()[entry_idx].impl_id = null
+        return null
+    }
+    vals.deinit()
+
+    let cloned_ref = gen.clone_item_to_inst(ctx, titem_ref)
+    {
+        let ci = ctx.env.res.inst_ast.item_store.get_mut(cloned_ref.item)
+        match ci.kind {
+            ast.ItemKind.Impl(d) => {
+                var d2 = d
+                d2.generic_params = ast.empty_list()
+                ci.kind = ast.ItemKind.Impl(d2)
+            }
+            _ => {}
+        }
+    }
+    let new_info = res.ImplInfo {
+        item: cloned_ref,
+        template_item: titem_ref,
+        iface: null,
+        iface_template: null,
+        target: null,
+        scope: null,
+        def_file: tmpl.def_file,
+        def_module_scope: tmpl.def_module_scope,
+        module_prefix: tmpl.module_prefix,
+        symbol_base: strpool.EMPTY,
+        methods: ast.empty_list(),
+        vtable: null,
+        is_generic: false,
+        is_builtin: tmpl.is_builtin,
+        resolved: true,
+        members_ready: false,
+        bad: false,
+    }
+    let impl_id = push_impl(ctx, new_info)
+    ctx.env.generic_cache.entries.as_mut_slice()[entry_idx].impl_id = impl_id
+    ctx.env.generic_cache.entries.as_mut_slice()[entry_idx].cloned_item = cloned_ref
+
+    resolve_concrete_header(ctx, impl_id, inst_scope)
+    let imp_after = ctx.env.res.impls.get(impl_id).*
+    var matched_tgt = false
+    if not imp_after.bad {
+        if let itgt = imp_after.target {
+            matched_tgt = ctx.env.res.types.type_eq(itgt, target_ty)
+        }
+    }
+    if not matched_tgt {
+        ctx.env.generic_cache.entries.as_mut_slice()[entry_idx].impl_id = null
+        return null
+    }
+    index_impl(ctx, impl_id)
+    populate_impl_members(ctx, impl_id)
+    if ctx.env.res.impls.get(impl_id).bad {
+        return impl_id
+    }
+
+    if not ctx.env.res.impls.get(impl_id).is_builtin {
+        var dbuf = vec.ByteBuf.new()
+        push_impl_desc(ctx, impl_id, &mut dbuf)
+        let desc = ctx.env.res.strings.intern(dbuf.as_str())
+        dbuf.deinit()
+        if gen.inst_stack_push(ctx, tspan, desc) {
+            let mc = ctx.env.res.impls.get(impl_id).methods.len as usize
+            for m in 0..mc {
+                check_impl_method_body(ctx, impl_id, m)
+            }
+            gen.inst_stack_pop(ctx)
+        }
+    }
+    return impl_id
+}
+
+pub fn find_impl_of(
+    ctx: *mut res.SemaCtx,
+    target_ty: ty.TypeId,
+    iface_template: ty.ItemRef,
+) -> ?res.ImplId {
+    if ty.is_error(target_ty) {
+        return null
+    }
+    let key = res.ConcreteImplKey { target: target_ty, iface_template: iface_template }
+    if let cid_ptr = ctx.env.concrete_impl_index.get(&key) {
+        let cid = cid_ptr.*
+        let imp = ctx.env.res.impls.get(cid).*
+        var same_it = false
+        if let it = imp.iface_template {
+            same_it = it == iface_template
+        }
+        if not imp.bad and not imp.is_generic and same_it {
+            if let itgt = imp.target {
+                if ctx.env.res.types.type_eq(itgt, target_ty) {
+                    return cid
+                }
+            }
+        }
+    }
+    // Walk generic impls registered for this interface template (copy ids first so instantiation can mutate env)
+    var gids = vec.Vec[res.ImplId].new()
+    if let glist_ptr = ctx.env.generic_impls_by_iface.get(&iface_template) {
+        var cur = glist_ptr.head
+        while cur != 0 {
+            let node = ctx.env.impl_list_nodes.as_slice()[(cur - 1) as usize]
+            let _ = gids.push(node.impl_id)
+            cur = node.next
+        }
+    }
+    for i in 0..gids.len() {
+        let gid = gids.as_slice()[i]
+        let imp = ctx.env.res.impls.get(gid).*
+        if imp.bad or not imp.is_generic {
+            continue
+        }
+        if let inst = instantiate_generic_impl(ctx, gid, target_ty) {
+            let is_bad = ctx.env.res.impls.get(inst).bad
+            gids.deinit()
+            return if is_bad { null } else { inst }
+        }
+    }
+    gids.deinit()
+    return null
+}
+
+pub fn find_impl(ctx: *mut res.SemaCtx, target_ty: ty.TypeId, iid: ty.IfaceId) -> ?res.ImplId {
+    let tmpl = ctx.env.res.types.iface_info(iid).template_item
+    let imp_id = find_impl_of(ctx, target_ty, tmpl) orelse { return null }
+    if let imp_if = ctx.env.res.impls.get(imp_id).iface {
+        if imp_if == iid {
+            return imp_id
+        }
+    }
+    return null
+}
+
+fn impl_method_named(ctx: *res.SemaCtx, impl_id: res.ImplId, name: strpool.StrId) -> ?usize {
+    let mlist = ctx.env.res.impls.get(impl_id).methods
+    let ms = ctx.env.res.types.methods.get(mlist)
+    for m in 0..ms.len {
+        if ms[m].name == name and ms[m].name != strpool.EMPTY {
+            return m
+        }
+    }
+    return null
+}
+
+fn template_has_method(ctx: *mut res.SemaCtx, impl_id: res.ImplId, name: strpool.StrId) -> bool {
+    let imp = ctx.env.res.impls.get(impl_id).*
+    let decl = match ctx.env.res.ast_mod(ctx.env.prog, imp.item.mod_id).item(imp.item.item).kind {
+        ast.ItemKind.Impl(d) => d
+        _ => { return false }
+    }
+    let mc = decl.methods.len as usize
+    for m in 0..mc {
+        let mi_id = ctx.env.res.ast_mod(ctx.env.prog, imp.item.mod_id).item_lists.get(decl.methods)[m]
+        var buf = vec.ByteBuf.new()
+        {
+            let am = ctx.env.res.ast_mod(ctx.env.prog, imp.item.mod_id)
+            var st = ""
+            if let fid = imp.def_file {
+                if let f = ctx.env.sources.get(fid) {
+                    st = f.text()
+                }
+            }
+            match am.item(mi_id).kind {
+                ast.ItemKind.Fn(fd) => {
+                    let _ = buf.push_str(am.text(fd.name.name, st))
+                }
+                _ => {}
+            }
+        }
+        var same = false
+        {
+            same = buf.as_str() == ctx.env.res.strings.get(name)
+        }
+        buf.deinit()
+        if same {
+            return true
+        }
+    }
+    return false
+}
+
+pub fn find_impl_method(
+    ctx: *mut res.SemaCtx,
+    target_ty: ty.TypeId,
+    name: strpool.StrId,
+    span: source.Span,
+    out_impl: *mut ?res.ImplId,
+    out_idx: *mut usize,
+) -> bool {
+    out_impl.* = null
+    out_idx.* = 0
+    if ty.is_error(target_ty) {
+        return false
+    }
+
+    var found: ?res.ImplId = null
+    var found_m: usize = 0
+    var second: ?res.ImplId = null
+
+    if let clist_ptr = ctx.env.impls_by_target.get(&target_ty) {
+        var cur = clist_ptr.head
+        while cur != 0 {
+            let node = ctx.env.impl_list_nodes.as_slice()[(cur - 1) as usize]
+            let impl_id = node.impl_id
+            cur = node.next
+            let imp = ctx.env.res.impls.get(impl_id).*
+            if imp.bad or imp.is_generic or not imp.members_ready {
+                continue
+            }
+            let itgt = imp.target orelse { continue }
+            if not ctx.env.res.types.type_eq(itgt, target_ty) {
+                continue
+            }
+            let midx = impl_method_named(ctx, impl_id, name) orelse { continue }
+            if not impl_visible(ctx, impl_id) {
+                continue
+            }
+            if let f_id = found {
+                if f_id != impl_id and second == null {
+                    second = impl_id
+                }
+            } else {
+                found = impl_id
+                found_m = midx
+            }
+        }
+    }
+
+    let gn = ctx.env.generic_impls.len()
+    for i in 0..gn {
+        let impl_id = ctx.env.generic_impls.as_slice()[i]
+        let imp = ctx.env.res.impls.get(impl_id).*
+        if imp.bad or not imp.is_generic or not template_has_method(ctx, impl_id, name) {
+            continue
+        }
+        let inst = instantiate_generic_impl(ctx, impl_id, target_ty) orelse { continue }
+        if ctx.env.res.impls.get(inst).bad or not impl_visible(ctx, inst) {
+            continue
+        }
+        let midx = impl_method_named(ctx, inst, name) orelse { continue }
+        if let f_id = found {
+            if f_id != inst and second == null {
+                second = inst
+            }
+        } else {
+            found = inst
+            found_m = midx
+        }
+    }
+
+    let f_id = found orelse { return false }
+    if let s_id = second {
+        let f_iname = if let iid = ctx.env.res.impls.get(f_id).iface {
+            ctx.env.res.types.iface_info(iid).name
+        } else {
+            strpool.EMPTY
+        }
+        let s_iname = if let iid = ctx.env.res.impls.get(s_id).iface {
+            ctx.env.res.types.iface_info(iid).name
+        } else {
+            strpool.EMPTY
+        }
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push_str("method '") and msg.push_str(ctx.env.res.strings.get(name)) and
+            msg.push_str("' of type '")
+        ctx.env.res.types.format(&ctx.env.res.strings, target_ty, &mut msg)
+        let _ = msg.push_str("' is ambiguous: both '") and
+            msg.push_str(ctx.env.res.strings.get(f_iname)) and msg.push_str("' and '") and
+            msg.push_str(ctx.env.res.strings.get(s_iname)) and msg.push_str("' provide it")
+        sdiag.err_buf(ctx, span, msg)
+    }
+    out_impl.* = f_id
+    out_idx.* = found_m
+    return true
+}
+
+// --- Uses: Body Checks, Lowering Queue & Vtables ---
+
+pub fn use_impl_method(
+    ctx: *mut res.SemaCtx,
+    impl_id: res.ImplId,
+    method_idx: usize,
+    _use_span: source.Span,
+) {
+    let imp = ctx.env.res.impls.get(impl_id).*
+    if imp.bad {
+        return
+    }
+    let m = ctx.env.res.types.methods.get(imp.methods)[method_idx]
+    if m.name == strpool.EMPTY {
+        return
+    }
+    check_impl_method_body(ctx, impl_id, method_idx)
+
+    let insts = ctx.env.res.inst_fns.as_slice()
+    for e in insts {
+        if e.item == m.item {
+            return
+        }
+    }
+    let sym_name = method_symbol(ctx, impl_id, m.name)
+    let entry = res.InstFnEntry {
+        item: m.item,
+        owner_struct: null,
+        file: imp.def_file,
+        mod_scope: imp.def_module_scope,
+        mod_prefix: imp.module_prefix,
+        symbol_name: sym_name,
+        self_type: imp.target,
+    }
+    if not ctx.env.res.inst_fns.push(entry) {
+        @panic("out of memory")
+    }
+}
+
+pub fn fill_method_call(
+    ctx: *mut res.SemaCtx,
+    mc: *mut res.MethodCall,
+    impl_id: res.ImplId,
+    method_idx: usize,
+) {
+    let imp = ctx.env.res.impls.get(impl_id).*
+    let m = ctx.env.res.types.methods.get(imp.methods)[method_idx]
+    let sym = method_symbol(ctx, impl_id, m.name)
+    mc.* = res.MethodCall {
+        kind: res.MethodCallKind.Static,
+        symbol: sym,
+        self_kind: m.self_kind,
+        fn_type: m.fn_type,
+        self_type: imp.target orelse ty.TY_ERROR,
+        vtable_index: 0,
+    }
+}
+
+pub fn impl_vtable(
+    ctx: *mut res.SemaCtx,
+    impl_id: res.ImplId,
+    use_span: source.Span,
+) -> res.VtableId {
+    if let existing = ctx.env.res.impls.get(impl_id).vtable {
+        return existing
+    }
+    let imp = ctx.env.res.impls.get(impl_id).*
+    var lbuf = vec.ByteBuf.new()
+    let _ = lbuf.push_str("__oc_vt.") and lbuf.push_str(ctx.env.res.strings.get(imp.symbol_base))
+    let label = ctx.env.res.strings.intern(lbuf.as_str())
+    lbuf.deinit()
+
+    let mc = imp.methods.len as usize
+    var entries = vec.Vec[strpool.StrId].with_capacity(mc)
+    for m in 0..mc {
+        let mname = ctx.env.res.types.methods.get(imp.methods)[m].name
+        let _ = entries.push(method_symbol(ctx, impl_id, mname))
+        use_impl_method(ctx, impl_id, m, use_span)
+    }
+    let elist = ctx.env.res.str_lists.add_all(entries.as_slice())
+    entries.deinit()
+
+    let vtid = ctx.env.res.vtables.add(res.VtableInfo { label: label, entries: elist })
+    ctx.env.res.impls.get_mut(impl_id).vtable = vtid
+    return vtid
+}
+
+pub fn check_dyn_coerce(
+    ctx: *mut res.SemaCtx,
+    expr_id: ast.ExprId,
+    info: *mut res.ExprInfo,
+    expected: ty.TypeId,
+    context: str,
+) -> bool {
+    let span = ctx.ast_mod().expr(expr_id).span
+    let dst = match ctx.env.res.types.get(expected).* {
+        ty.TypeKind.Optional(inner) => inner
+        _ => expected
+    }
+    let src = info.ty
+    let dst_pi = match ctx.env.res.types.get(dst).* {
+        ty.TypeKind.DynPtr(pi) => pi
+        _ => { return false }
+    }
+    let src_pi = match ctx.env.res.types.get(src).* {
+        ty.TypeKind.Ptr(pi) => pi
+        _ => { return false }
+    }
+    let iid = match ctx.env.res.types.get(dst_pi.elem).* {
+        ty.TypeKind.Interface(i) => i
+        _ => { return false }
+    }
+    if dst_pi.is_mut and not src_pi.is_mut {
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push_str("mismatched mutability in ") and msg.push_str(context) and
+            msg.push_str(": cannot use immutable '")
+        ctx.env.res.types.format(&ctx.env.res.strings, src, &mut msg)
+        let _ = msg.push_str("' as '")
+        ctx.env.res.types.format(&ctx.env.res.strings, dst, &mut msg)
+        let _ = msg.push('\'')
+        sdiag.err_buf(ctx, span, msg)
+        return false
+    }
+    if not iface_dyn_ready(ctx, iid, span) {
+        return false
+    }
+    let elem = src_pi.elem
+    let impl_opt = find_impl(ctx, elem, iid)
+    var bad = true
+    var impl_id = res.ImplId { v: 0 }
+    if let id = impl_opt {
+        if not ctx.env.res.impls.get(id).bad {
+            bad = false
+            impl_id = id
+        }
+    }
+    if bad {
+        let iname = ctx.env.res.types.iface_info(iid).name
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push_str("mismatched types in ") and msg.push_str(context) and
+            msg.push_str(": type '")
+        ctx.env.res.types.format(&ctx.env.res.strings, elem, &mut msg)
+        let _ = msg.push_str("' does not implement interface '") and
+            msg.push_str(ctx.env.res.strings.get(iname)) and msg.push('\'')
+        sdiag.err_buf(ctx, span, msg)
+        return false
+    }
+    let vt = impl_vtable(ctx, impl_id, span)
+    ctx.env.res.expr_res_mut(ctx.expr_ref(expr_id)).dyn_vtable = vt
+    return true
+}
+
+// --- Bounds ---
+
+fn check_bounds_impl(
+    ctx: *mut res.SemaCtx,
+    params_mod_id: ty.AstModId,
+    params_list: ast.List,
+    vals: []ty.GenericArgVal,
+    inst_scope: ty.ScopeId,
+    def_file: ?source.FileId,
+    use_span: source.Span,
+    report: bool,
+) -> bool {
+    var ok = true
+    let count = vals.len
+    for i in 0..count {
+        let p = ctx.env.res.ast_mod(ctx.env.prog, params_mod_id).generic_params.get(params_list)[i]
+        if p.kind != ast.GenericParamKind.Type or p.bounds.len == 0 or vals[i].is_const {
+            continue
+        }
+        let arg = vals[i].ty
+        if ty.is_error(arg) {
+            continue
+        }
+        let bc = p.bounds.len as usize
+        for b in 0..bc {
+            let bnode = ctx.env.res.ast_mod(ctx.env.prog, params_mod_id).type_lists.get(p.bounds)[b]
+            let bspan = ctx.env.res.ast_mod(ctx.env.prog, params_mod_id).type_node(bnode).span
+            let saved_mod = ctx.mod_ctx
+            let saved_scope = ctx.scope
+            ctx.mod_ctx.mod_id = params_mod_id
+            ctx.mod_ctx.file = def_file
+            ctx.scope = inst_scope
+            let iid_opt = resolve_iface_ref(ctx, bnode)
+            ctx.mod_ctx = saved_mod
+            ctx.scope = saved_scope
+
+            let iid = iid_opt orelse { continue }
+            if find_impl(ctx, arg, iid) != null {
+                continue
+            }
+            ok = false
+            if not report {
+                return false
+            }
+            let iname = ctx.env.res.types.iface_info(iid).name
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("type '")
+            ctx.env.res.types.format(&ctx.env.res.strings, arg, &mut msg)
+            let _ = msg.push_str("' does not implement interface '") and
+                msg.push_str(ctx.env.res.strings.get(iname)) and msg.push('\'')
+            sdiag.err_buf(ctx, use_span, msg)
+
+            var pname_buf = vec.ByteBuf.new()
+            {
+                let am = ctx.env.res.ast_mod(ctx.env.prog, params_mod_id)
+                var st = ""
+                if let fid = def_file {
+                    if let f = ctx.env.sources.get(fid) {
+                        st = f.text()
+                    }
+                }
+                let _ = pname_buf.push_str(am.text(p.name.name, st))
+            }
+            ctx.mod_ctx.file = def_file
+            var nmsg = vec.ByteBuf.new()
+            let _ = nmsg.push_str("required by the bound '") and
+                nmsg.push_str(pname_buf.as_str()) and nmsg.push_str(": ") and
+                nmsg.push_str(ctx.env.res.strings.get(iname)) and nmsg.push('\'')
+            pname_buf.deinit()
+            sdiag.note_buf(ctx, bspan, nmsg)
+            ctx.mod_ctx.file = saved_mod.file
+        }
+    }
+    return ok
+}
+
+pub fn check_bounds(
+    ctx: *mut res.SemaCtx,
+    params_mod_id: ty.AstModId,
+    params_list: ast.List,
+    vals: []ty.GenericArgVal,
+    inst_scope: ty.ScopeId,
+    def_file: ?source.FileId,
+    use_span: source.Span,
+) -> bool {
+    return check_bounds_impl(
+        ctx,
+        params_mod_id,
+        params_list,
+        vals,
+        inst_scope,
+        def_file,
+        use_span,
+        true,
+    )
+}
+
+fn bounds_hold(
+    ctx: *mut res.SemaCtx,
+    params_mod_id: ty.AstModId,
+    params_list: ast.List,
+    vals: []ty.GenericArgVal,
+    inst_scope: ty.ScopeId,
+    def_file: ?source.FileId,
+) -> bool {
+    return check_bounds_impl(
+        ctx,
+        params_mod_id,
+        params_list,
+        vals,
+        inst_scope,
+        def_file,
+        source.span(0, 0),
+        false,
+    )
+}
+
+// --- Built-in Prelude ---
+
+const INT_TYPES: [10]str = ["i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize"]
+const EQ_ONLY: [2]str = ["f32", "f64"]
+
+pub fn prelude_text(out: *mut vec.ByteBuf) {
+    let _ = out.push_str(
+        "pub enum Ordering { Less, Equal, Greater }\npub interface Eq {\n    fn eq(self, other: *Self) -> bool\n}\npub interface Ord {\n    fn cmp(self, other: *Self) -> Ordering\n}\npub interface Hash {\n    fn hash(self) -> u64\n}\npub interface Iterator[T] {\n    fn next(mut self) -> ?T\n}\n",
+    )
+    for t in INT_TYPES {
+        let _ = out.push_str("impl Eq for ") and out.push_str(t) and
+            out.push_str(
+                " {\n    fn eq(self, other: *Self) -> bool { return self == other.* }\n}\nimpl Ord for ",
+            ) and out.push_str(t) and
+            out.push_str(
+                " {\n    fn cmp(self, other: *Self) -> Ordering {\n        if self < other.* { return Ordering.Less }\n        if self > other.* { return Ordering.Greater }\n        return Ordering.Equal\n    }\n}\nimpl Hash for ",
+            ) and out.push_str(t) and
+            out.push_str(
+                " {\n    fn hash(self) -> u64 {\n        var h: u64 = (self as u64) *% 0x9E3779B97F4A7C15\n        h = h ^ (h >> 32)\n        return h\n    }\n}\n",
+            )
+    }
+    for t in EQ_ONLY {
+        let _ = out.push_str("impl Eq for ") and out.push_str(t) and
+            out.push_str(
+                " {\n    fn eq(self, other: *Self) -> bool { return self == other.* }\n}\n",
+            )
+    }
+    let _ = out.push_str(
+        "impl Eq for bool {\n    fn eq(self, other: *Self) -> bool { return self == other.* }\n}\nimpl Ord for bool {\n    fn cmp(self, other: *Self) -> Ordering {\n        if self == other.* { return Ordering.Equal }\n        if self { return Ordering.Greater }\n        return Ordering.Less\n    }\n}\nimpl Hash for bool {\n    fn hash(self) -> u64 {\n        if self { return 0x9E3779B97F4A7C15 }\n        return 0\n    }\n}\nimpl Eq for str {\n    fn eq(self, other: *Self) -> bool { return self == other.* }\n}\nimpl Ord for str {\n    fn cmp(self, other: *Self) -> Ordering {\n        if self < other.* { return Ordering.Less }\n        if self > other.* { return Ordering.Greater }\n        return Ordering.Equal\n    }\n}\nimpl Hash for str {\n    fn hash(self) -> u64 {\n        var h: u64 = 0xCBF29CE484222325\n        for b in self {\n            h = (h ^ (b as u64)) *% 0x100000001B3\n        }\n        return h\n    }\n}\n",
+    )
+}
+
+// --- Generated Module Compilation ---
+
+pub fn compile_generated(ctx: *mut res.SemaCtx, virtual_path: str, src_text: str) -> ?usize {
+    let file = source.from_memory(virtual_path, src_text) catch |_| { return null }
+    let fid = ctx.env.sources.add(file) orelse { return null }
+    var tokens = vec.Vec[token.Token].new()
+    var m = ast.Module.new(fid)
+    {
+        let sf = ctx.env.sources.get(fid) orelse { unreachable }
+        let _ = lexer.tokenize(sf.text(), fid, ctx.env.diag, &mut tokens)
+        let _ = parser.parse(sf.text(), fid, tokens.as_slice(), ctx.env.diag, &mut m)
+    }
+    let gen_idx = ctx.env.res.gen_modules.len()
+    let _ = ctx.env.res.add_gen_module(fid, tokens, m)
+    return gen_idx
+}
+
+// --- @derive(Eq, Ord, Hash) ---
+
+const DERIVE_EQ: u8 = 0
+const DERIVE_ORD: u8 = 1
+const DERIVE_HASH: u8 = 2
+const DERIVE_NAMES: [3]str = ["Eq", "Ord", "Hash"]
+
+fn derive_header(
+    b: *mut vec.ByteBuf,
+    kind: u8,
+    name: str,
+    m: *ast.Module,
+    src: str,
+    gparams: ast.List,
+) {
+    let gpc = gparams.len as usize
+    let _ = b.push_str("impl")
+    if gpc > 0 {
+        let _ = b.push('[')
+        for i in 0..gpc {
+            if i > 0 {
+                let _ = b.push_str(", ")
+            }
+            let gp = m.generic_params.get(gparams)[i]
+            let _ = b.push_str(m.text(gp.name.name, src))
+            if gp.kind == ast.GenericParamKind.Const {
+                let _ = b.push_str(": ")
+                var wrote = false
+                if let vt = gp.value_type {
+                    let vspan = m.type_node(vt).span
+                    if (vspan.end as usize) <= src.len {
+                        let _ = b.push_str(src[(vspan.start as usize)..(vspan.end as usize)])
+                        wrote = true
+                    }
+                }
+                if not wrote {
+                    let _ = b.push_str("usize")
+                }
+            } else {
+                let _ = b.push_str(": ") and b.push_str(DERIVE_NAMES[kind as usize])
+            }
+        }
+        let _ = b.push(']')
+    }
+    let _ = b.push(' ') and b.push_str(DERIVE_NAMES[kind as usize]) and b.push_str(" for ") and
+        b.push_str(name)
+    if gpc > 0 {
+        let _ = b.push('[')
+        for i in 0..gpc {
+            if i > 0 {
+                let _ = b.push_str(", ")
+            }
+            let gp = m.generic_params.get(gparams)[i]
+            let _ = b.push_str(m.text(gp.name.name, src))
+        }
+        let _ = b.push(']')
+    }
+    let _ = b.push_str(" {\n")
+}
+
+fn derive_struct(b: *mut vec.ByteBuf, kind: u8, m: *ast.Module, src: str, sd: ast.StructDecl) {
+    let fs = m.fields.get(sd.fields)
+    let fc = fs.len
+    if kind == DERIVE_EQ {
+        let _ = b.push_str("    fn eq(self, other: *Self) -> bool {\n        return ")
+        if fc == 0 {
+            let _ = b.push_str("true")
+        }
+        for i in 0..fc {
+            if i > 0 {
+                let _ = b.push_str(" and ")
+            }
+            let fnm = m.text(fs[i].name.name, src)
+            let _ = b.push_str("self.") and b.push_str(fnm) and b.push_str(".eq(&other.") and
+                b.push_str(fnm) and b.push(')')
+        }
+        let _ = b.push_str("\n    }\n")
+    } else if kind == DERIVE_ORD {
+        let _ = b.push_str("    fn cmp(self, other: *Self) -> Ordering {\n")
+        var i: usize = 0
+        while i + 1 < fc {
+            let fnm = m.text(fs[i].name.name, src)
+            let _ = b.push_str("        let c") and text.push_u64(b, i as u64) and
+                b.push_str(" = self.") and b.push_str(fnm) and b.push_str(".cmp(&other.") and
+                b.push_str(fnm) and b.push_str(")\n        if c") and text.push_u64(b, i as u64) and
+                b.push_str(" != Ordering.Equal { return c") and text.push_u64(b, i as u64) and
+                b.push_str(" }\n")
+            i += 1
+        }
+        if fc == 0 {
+            let _ = b.push_str("        return Ordering.Equal\n")
+        } else {
+            let fnm = m.text(fs[fc - 1].name.name, src)
+            let _ = b.push_str("        return self.") and b.push_str(fnm) and
+                b.push_str(".cmp(&other.") and b.push_str(fnm) and b.push_str(")\n")
+        }
+        let _ = b.push_str("    }\n")
+    } else {
+        let _ = b.push_str("    fn hash(self) -> u64 {\n")
+        if fc == 0 {
+            let _ = b.push_str("        return 0xCBF29CE484222325\n")
+        } else {
+            let _ = b.push_str("        var h: u64 = 0xCBF29CE484222325\n")
+            for i in 0..fc {
+                let fnm = m.text(fs[i].name.name, src)
+                let _ = b.push_str("        h = (h ^ self.") and b.push_str(fnm) and
+                    b.push_str(".hash()) *% 0x100000001B3\n")
+            }
+            let _ = b.push_str("        return h\n")
+        }
+        let _ = b.push_str("    }\n")
+    }
+}
+
+fn push_variant_pattern(b: *mut vec.ByteBuf, ename: str, vname: str, pcount: usize, bind: u8) {
+    let _ = b.push_str(ename) and b.push('.') and b.push_str(vname)
+    if pcount > 0 {
+        let _ = b.push('(')
+        for j in 0..pcount {
+            if j > 0 {
+                let _ = b.push_str(", ")
+            }
+            if bind == 0 {
+                let _ = b.push('_')
+            } else {
+                let _ = b.push(bind) and text.push_u64(b, j as u64)
+            }
+        }
+        let _ = b.push(')')
+    }
+}
+
+fn derive_enum(b: *mut vec.ByteBuf, kind: u8, m: *ast.Module, src: str, ed: ast.EnumDecl) {
+    let ename = m.text(ed.name.name, src)
+    let vs = m.variants.get(ed.variants)
+    let vc = vs.len
+    var any_payload = false
+    for i in 0..vc {
+        if vs[i].payloads.len > 0 {
+            any_payload = true
+        }
+    }
+    if kind == DERIVE_EQ {
+        let _ = b.push_str("    fn eq(self, other: *Self) -> bool {\n")
+        if vc == 0 {
+            let _ = b.push_str("        return true\n    }\n")
+            return
+        }
+        let _ = b.push_str("        var r = false\n        match self {\n")
+        for i in 0..vc {
+            let vname = m.text(vs[i].name.name, src)
+            let pc = vs[i].payloads.len as usize
+            let _ = b.push_str("            ")
+            push_variant_pattern(b, ename, vname, pc, 'a')
+            let _ = b.push_str(" => {\n                match other.* {\n                    ")
+            push_variant_pattern(b, ename, vname, pc, 'b')
+            let _ = b.push_str(" => { r = ")
+            if pc == 0 {
+                let _ = b.push_str("true")
+            }
+            for j in 0..pc {
+                if j > 0 {
+                    let _ = b.push_str(" and ")
+                }
+                let _ = b.push('a') and text.push_u64(b, j as u64) and b.push_str(".eq(&b") and
+                    text.push_u64(b, j as u64) and b.push(')')
+            }
+            let _ = b.push_str(" }\n")
+            if vc > 1 {
+                let _ = b.push_str("                    _ => {}\n")
+            }
+            let _ = b.push_str("                }\n            }\n")
+        }
+        let _ = b.push_str("        }\n        return r\n    }\n")
+    } else if kind == DERIVE_ORD {
+        let _ = b.push_str("    fn cmp(self, other: *Self) -> Ordering {\n")
+        if vc == 0 {
+            let _ = b.push_str("        return Ordering.Equal\n    }\n")
+            return
+        }
+        let _ = b.push_str("        var ta: u32 = 0\n        var tb: u32 = 0\n")
+        for side in 0..2 {
+            let _ = b.push_str(
+                if side == 0 { "        match self {\n" } else { "        match other.* {\n" },
+            )
+            for i in 0..vc {
+                let vname = m.text(vs[i].name.name, src)
+                let pc = vs[i].payloads.len as usize
+                let _ = b.push_str("            ")
+                push_variant_pattern(b, ename, vname, pc, 0)
+                let _ = b.push_str(" => { ") and b.push_str(if side == 0 { "ta" } else { "tb" }) and
+                    b.push_str(" = ") and text.push_u64(b, i as u64) and b.push_str(" }\n")
+            }
+            let _ = b.push_str("        }\n")
+        }
+        let _ = b.push_str(
+            "        if ta < tb { return Ordering.Less }\n        if ta > tb { return Ordering.Greater }\n",
+        )
+        if not any_payload {
+            let _ = b.push_str("        return Ordering.Equal\n    }\n")
+            return
+        }
+        let _ = b.push_str("        var r = Ordering.Equal\n        match self {\n")
+        for i in 0..vc {
+            let pc = vs[i].payloads.len as usize
+            if pc == 0 {
+                continue
+            }
+            let vname = m.text(vs[i].name.name, src)
+            let _ = b.push_str("            ")
+            push_variant_pattern(b, ename, vname, pc, 'a')
+            let _ = b.push_str(" => {\n                match other.* {\n                    ")
+            push_variant_pattern(b, ename, vname, pc, 'b')
+            let _ = b.push_str(" => {\n")
+            for j in 0..pc {
+                if j == 0 {
+                    let _ = b.push_str("                        r = a0.cmp(&b0)\n")
+                } else {
+                    let _ = b.push_str("                        if r == Ordering.Equal { r = a") and
+                        text.push_u64(b, j as u64) and b.push_str(".cmp(&b") and
+                        text.push_u64(b, j as u64) and b.push_str(") }\n")
+                }
+            }
+            let _ = b.push_str("                    }\n")
+            if vc > 1 {
+                let _ = b.push_str("                    _ => {}\n")
+            }
+            let _ = b.push_str("                }\n            }\n")
+        }
+        var all_payload = true
+        for i in 0..vc {
+            if vs[i].payloads.len == 0 {
+                all_payload = false
+            }
+        }
+        if not all_payload {
+            let _ = b.push_str("            _ => {}\n")
+        }
+        let _ = b.push_str("        }\n        return r\n    }\n")
+    } else {
+        let _ = b.push_str("    fn hash(self) -> u64 {\n")
+        if vc == 0 {
+            let _ = b.push_str("        return 0\n    }\n")
+            return
+        }
+        let _ = b.push_str("        var h: u64 = 0\n        match self {\n")
+        for i in 0..vc {
+            let vname = m.text(vs[i].name.name, src)
+            let pc = vs[i].payloads.len as usize
+            let _ = b.push_str("            ")
+            push_variant_pattern(b, ename, vname, pc, 'a')
+            let _ = b.push_str(" => {\n                h = (0xCBF29CE484222325 ^ ") and
+                text.push_u64(b, i as u64) and b.push_str(") *% 0x100000001B3\n")
+            for j in 0..pc {
+                let _ = b.push_str("                h = (h ^ a") and text.push_u64(b, j as u64) and
+                    b.push_str(".hash()) *% 0x100000001B3\n")
+            }
+            let _ = b.push_str("            }\n")
+        }
+        let _ = b.push_str("        }\n        return h\n    }\n")
+    }
+}
+
+pub fn collect_derives(ctx: *mut res.SemaCtx, item_id: ast.ItemId) {
+    let item_val = ctx.ast_mod().item(item_id).*
+    let iref = ctx.item_ref(item_id)
+    let ac = item_val.attrs.len as usize
+    for a in 0..ac {
+        let attr = ctx.ast_mod().attrs.get(item_val.attrs)[a]
+        let aname = ctx.intern_name(attr.name.name)
+        var is_derive = false
+        {
+            is_derive = ctx.env.res.strings.get(aname) == "derive"
+        }
+        if not is_derive {
+            continue
+        }
+        var is_struct = false
+        var is_enum = false
+        var is_extern_struct = false
+        match item_val.kind {
+            ast.ItemKind.Struct(sd) => {
+                is_struct = true
+                is_extern_struct = sd.is_extern
+            }
+            ast.ItemKind.Enum(_) => { is_enum = true }
+            _ => {}
+        }
+        if not is_struct and not is_enum {
+            sdiag.err(ctx, attr.span, "'@derive' applies to structs and enums")
+            continue
+        }
+        if is_extern_struct {
+            sdiag.err(ctx, attr.span, "'@derive' does not apply to 'extern struct' declarations")
+            continue
+        }
+        if attr.args.len == 0 {
+            sdiag.err(ctx, attr.span, "'@derive' expects interface names, e.g. '@derive(Eq, Hash)'")
+            continue
+        }
+        let arg_count = attr.args.len as usize
+        for i in 0..arg_count {
+            let arg_id = ctx.ast_mod().expr_lists.get(attr.args)[i]
+            let arg = ctx.ast_mod().expr(arg_id).*
+            var kind: u8 = DERIVE_EQ
+            var known = false
+            var arg_name_id = strpool.EMPTY
+            match arg.kind {
+                ast.ExprKind.Ident(aid) => {
+                    arg_name_id = ctx.intern_name(aid.name)
+                    let an = ctx.env.res.strings.get(arg_name_id)
+                    if an == "Eq" {
+                        kind = DERIVE_EQ
+                        known = true
+                    } else if an == "Ord" {
+                        kind = DERIVE_ORD
+                        known = true
+                    } else if an == "Hash" {
+                        kind = DERIVE_HASH
+                        known = true
+                    }
+                }
+                _ => {}
+            }
+            if not known {
+                sdiag.err(ctx, arg.span, "'@derive' supports 'Eq', 'Ord' and 'Hash'")
+                continue
+            }
+            for j in 0..i {
+                let prev_id = ctx.ast_mod().expr_lists.get(attr.args)[j]
+                match ctx.ast_mod().expr(prev_id).kind {
+                    ast.ExprKind.Ident(pid) => {
+                        if ctx.intern_name(pid.name) == arg_name_id {
+                            var msg = vec.ByteBuf.new()
+                            let _ = msg.push_str("interface '") and
+                                msg.push_str(ctx.env.res.strings.get(arg_name_id)) and
+                                msg.push_str("' is derived twice")
+                            sdiag.err_buf(ctx, arg.span, msg)
+                            known = false
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if not known {
+                continue
+            }
+
+            var gen_text = vec.ByteBuf.new()
+            var type_name = vec.ByteBuf.new()
+            {
+                let m = ctx.ast_mod()
+                let src = ctx.src_text()
+                match item_val.kind {
+                    ast.ItemKind.Struct(sd) => {
+                        let nm = m.text(sd.name.name, src)
+                        let _ = type_name.push_str(nm)
+                        derive_header(&mut gen_text, kind, nm, m, src, sd.generic_params)
+                        derive_struct(&mut gen_text, kind, m, src, sd)
+                    }
+                    ast.ItemKind.Enum(ed) => {
+                        let nm = m.text(ed.name.name, src)
+                        let _ = type_name.push_str(nm)
+                        derive_header(&mut gen_text, kind, nm, m, src, ed.generic_params)
+                        derive_enum(&mut gen_text, kind, m, src, ed)
+                    }
+                    _ => {}
+                }
+            }
+            let _ = gen_text.push_str("}\n")
+
+            var path_buf = vec.ByteBuf.new()
+            let _ = path_buf.push_str("<derive ") and
+                path_buf.push_str(DERIVE_NAMES[kind as usize]) and path_buf.push_str(" for ") and
+                path_buf.push_str(type_name.as_str()) and path_buf.push('>')
+            type_name.deinit()
+
+            let gidx_opt = compile_generated(ctx, path_buf.as_str(), gen_text.as_str())
+            path_buf.deinit()
+            gen_text.deinit()
+            let gidx = gidx_opt orelse { continue }
+
+            let saved_file = ctx.mod_ctx.file
+            let saved_mod_id = ctx.mod_ctx.mod_id
+            let gm_file = ctx.env.res.gen_modules.as_slice()[gidx].file
+            let gm_mod_id = ctx.env.res.gen_modules.as_slice()[gidx].mod_id
+            let gm_items = ctx.env.res.gen_modules.as_slice()[gidx].ast.items
+            let gic = gm_items.len as usize
+            for k in 0..gic {
+                let gi_id = ctx.env.res.gen_modules.as_slice()[gidx].ast.item_lists.get(gm_items)[k]
+                var is_impl = false
+                match ctx.env.res.gen_modules.as_slice()[gidx].ast.item(gi_id).kind {
+                    ast.ItemKind.Impl(_) => { is_impl = true }
+                    _ => {}
+                }
+                if not is_impl {
+                    continue
+                }
+                ctx.mod_ctx.file = gm_file
+                ctx.mod_ctx.mod_id = gm_mod_id
+                let imp_id = collect_impl(ctx, gi_id)
+                ctx.mod_ctx.file = saved_file
+                ctx.mod_ctx.mod_id = saved_mod_id
+                let origin = res.DeriveOrigin {
+                    decl: iref,
+                    decl_file: saved_file,
+                    kind: kind,
+                    attr_span: arg.span,
+                }
+                let _ = ctx.env.res.derive_origins.insert(imp_id, origin)
+            }
+        }
+    }
+}
+
+fn field_supports(ctx: *mut res.SemaCtx, ft: ty.TypeId, iid_opt: ?ty.IfaceId) -> bool {
+    if ty.is_error(ft) {
+        return true
+    }
+    let iid = iid_opt orelse { return true }
+    return find_impl(ctx, ft, iid) != null
+}
+
+fn check_derive_fields(ctx: *mut res.SemaCtx, impl_id: res.ImplId) {
+    let origin = if let op = ctx.env.res.derive_origins.get(&impl_id) { op.* } else { return }
+    let imp = ctx.env.res.impls.get(impl_id).*
+    let tgt = imp.target orelse { return }
+    let saved_file = ctx.mod_ctx.file
+    ctx.mod_ctx.file = origin.decl_file
+    let dname = DERIVE_NAMES[origin.kind as usize]
+
+    match ctx.env.res.types.get(tgt).* {
+        ty.TypeKind.Struct(sid) => {
+            let si = ctx.env.res.types.struct_info(sid).*
+            let fc = si.fields.len as usize
+            for f in 0..fc {
+                let fi = ctx.env.res.types.fields.get(si.fields)[f]
+                if not field_supports(ctx, fi.ty, imp.iface) {
+                    var msg = vec.ByteBuf.new()
+                    let _ = msg.push_str("cannot derive '") and msg.push_str(dname) and
+                        msg.push_str("' for '") and
+                        msg.push_str(ctx.env.res.strings.get(si.name)) and
+                        msg.push_str("': field '") and
+                        msg.push_str(ctx.env.res.strings.get(fi.name)) and
+                        msg.push_str("' of type '")
+                    ctx.env.res.types.format(&ctx.env.res.strings, fi.ty, &mut msg)
+                    let _ = msg.push_str("' does not implement '") and msg.push_str(dname) and
+                        msg.push('\'')
+                    sdiag.err_buf(ctx, fi.span, msg)
+                    ctx.env.res.impls.get_mut(impl_id).bad = true
+                }
+            }
+        }
+        ty.TypeKind.Enum(eid) => {
+            let ei = ctx.env.res.types.enum_info(eid).*
+            let vc = ei.variants.len as usize
+            for v in 0..vc {
+                let vi = ctx.env.res.types.variants.get(ei.variants)[v]
+                let pc = vi.payload_types.len as usize
+                for p in 0..pc {
+                    let pt = ctx.env.res.types.type_lists.get(vi.payload_types)[p]
+                    if not ty.is_error(pt) and ctx.env.res.is_owning(pt) {
+                        var msg = vec.ByteBuf.new()
+                        let _ = msg.push_str("cannot derive '") and msg.push_str(dname) and
+                            msg.push_str("' for '") and
+                            msg.push_str(ctx.env.res.strings.get(ei.name)) and
+                            msg.push_str("': variant '") and
+                            msg.push_str(ctx.env.res.strings.get(vi.name)) and
+                            msg.push_str("' has an owning payload of type '")
+                        ctx.env.res.types.format(&ctx.env.res.strings, pt, &mut msg)
+                        let _ = msg.push('\'')
+                        sdiag.err_buf(ctx, vi.span, msg)
+                        ctx.env.res.impls.get_mut(impl_id).bad = true
+                    } else if not field_supports(ctx, pt, imp.iface) {
+                        var msg = vec.ByteBuf.new()
+                        let _ = msg.push_str("cannot derive '") and msg.push_str(dname) and
+                            msg.push_str("' for '") and
+                            msg.push_str(ctx.env.res.strings.get(ei.name)) and
+                            msg.push_str("': variant '") and
+                            msg.push_str(ctx.env.res.strings.get(vi.name)) and
+                            msg.push_str("' has a payload of type '")
+                        ctx.env.res.types.format(&ctx.env.res.strings, pt, &mut msg)
+                        let _ = msg.push_str("', which does not implement '") and
+                            msg.push_str(dname) and msg.push('\'')
+                        sdiag.err_buf(ctx, vi.span, msg)
+                        ctx.env.res.impls.get_mut(impl_id).bad = true
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    ctx.mod_ctx.file = saved_file
+}

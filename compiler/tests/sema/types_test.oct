@@ -1,0 +1,139 @@
+import std.testing as t
+import std.vec
+import compiler.common.source
+import compiler.common.strpool
+import compiler.frontend.ast
+import compiler.sema.types as ty
+
+fn expect_ty(tt: *ty.TypeTable, pool: *strpool.StrPool, id: ty.TypeId, want: str) {
+    var buf = vec.ByteBuf.new()
+    defer buf.deinit()
+    tt.format(pool, id, &mut buf)
+    t.expect_str_eq(buf.as_str(), want)
+}
+
+fn test_interning_and_formatting() {
+    var pool = strpool.StrPool.new()
+    defer pool.deinit()
+    var tt = ty.TypeTable.new()
+    defer tt.deinit()
+
+    let p1 = tt.ptr(ty.TY_I64, false)
+    let p2 = tt.ptr(ty.TY_I64, false)
+    let pm = tt.ptr(ty.TY_I64, true)
+    t.expect_eq(p1.v, p2.v)
+    t.expect_true(p1.v != pm.v)
+
+    let arr = tt.array(ty.TY_U8, 16)
+    let opt = tt.optional(p1)
+    let eu_inferred = tt.error_union(ty.TY_I32, null)
+    let params: [2]ty.TypeId = [ty.TY_I32, ty.TY_STR]
+    let fty = tt.fn_type(params[0..2], ty.TY_BOOL)
+    let fty2 = tt.fn_type(params[0..2], ty.TY_BOOL)
+    t.expect_eq(fty.v, fty2.v)
+
+    expect_ty(&tt, &pool, pm, "*mut i64")
+    expect_ty(&tt, &pool, arr, "[16]u8")
+    expect_ty(&tt, &pool, opt, "?*i64")
+    expect_ty(&tt, &pool, eu_inferred, "!i32")
+    expect_ty(&tt, &pool, fty, "fn(i32, str) -> bool")
+}
+
+fn test_int_eval_and_bounds() {
+    let r_add = ty.int_eval(ty.TY_I8, ty.IntOp.Add, 100, 27)
+    t.expect_true(r_add.status == ty.IntEvalStatus.Ok)
+    t.expect_eq(r_add.value, 127 as u64)
+
+    let r_ovf = ty.int_eval(ty.TY_I8, ty.IntOp.Add, 100, 28)
+    t.expect_true(r_ovf.status == ty.IntEvalStatus.Overflow)
+
+    let r_wrap = ty.int_eval(ty.TY_U8, ty.IntOp.WrapAdd, 250, 10)
+    t.expect_true(r_wrap.status == ty.IntEvalStatus.Ok)
+    t.expect_eq(r_wrap.value, 4 as u64)
+
+    let r_div0 = ty.int_eval(ty.TY_I64, ty.IntOp.Div, 10, 0)
+    t.expect_true(r_div0.status == ty.IntEvalStatus.DivZero)
+
+    let r_sh = ty.int_eval(ty.TY_U32, ty.IntOp.Shl, 1, 32)
+    t.expect_true(r_sh.status == ty.IntEvalStatus.ShiftRange)
+
+    // Arithmetic right shift of negative i8: -4 >> 1 == -2
+    let neg4 = (-4 as i64) as u64
+    let r_shr = ty.int_eval(ty.TY_I8, ty.IntOp.Shr, neg4, 1)
+    t.expect_true(r_shr.status == ty.IntEvalStatus.Ok)
+    t.expect_eq(r_shr.value as i64, -2 as i64)
+
+    t.expect_true(ty.int_type_fits_u64(ty.TY_I8, 128, true))
+    t.expect_false(ty.int_type_fits_u64(ty.TY_I8, 129, true))
+    t.expect_true(ty.int_type_fits_u64(ty.TY_U8, 255, false))
+    t.expect_false(ty.int_type_fits_u64(ty.TY_U8, 1, true))
+}
+
+fn test_struct_layout() {
+    var pool = strpool.StrPool.new()
+    defer pool.deinit()
+    var tt = ty.TypeTable.new()
+    defer tt.deinit()
+
+    let fields: [2]ty.StructFieldInfo = [
+        ty.StructFieldInfo {
+            name: pool.intern("a"),
+            module_prefix: strpool.EMPTY,
+            span: source.span(0, 1),
+            ty: ty.TY_U8,
+            offset: 0,
+            default_value: null,
+            is_pub: true,
+        },
+        ty.StructFieldInfo {
+            name: pool.intern("b"),
+            module_prefix: strpool.EMPTY,
+            span: source.span(2, 3),
+            ty: ty.TY_I64,
+            offset: 0,
+            default_value: null,
+            is_pub: true,
+        },
+    ]
+    let flist = tt.fields.add_all(fields[0..2])
+    let st = tt.new_struct(
+        ty.StructInfo {
+            name: pool.intern("Pair"),
+            base_name: pool.intern("Pair"),
+            mangled_name: pool.intern("Pair"),
+            module_prefix: strpool.EMPTY,
+            span: source.span(0, 4),
+            item: null,
+            self_type: ty.TY_ERROR,
+            def_file: null,
+            def_module_scope: null,
+            type_scope: null,
+            generic_template: null,
+            generic_args: ast.empty_list(),
+            is_extern: false,
+            is_packed: false,
+            is_union: false,
+            is_tuple: false,
+            explicit_align: 0,
+            fields: flist,
+            methods: ast.empty_list(),
+            members_ready: true,
+            layout_state: ty.LayoutState.Uncomputed,
+            size: 0,
+            align: 1,
+        },
+    )
+    let lay = tt.layout(st) orelse { t.fail("expected layout") }
+    t.expect_eq(lay.size, 16 as u64)
+    t.expect_eq(lay.align, 8 as u64)
+    t.expect_eq(tt.fields.get(flist)[0].offset, 0 as u64)
+    t.expect_eq(tt.fields.get(flist)[1].offset, 8 as u64)
+
+    // Null-pointer optimization for ?*i64 vs padded ?i64
+    let opt_ptr = tt.optional(tt.ptr(ty.TY_I64, false))
+    let opt_i64 = tt.optional(ty.TY_I64)
+    let lp = tt.layout(opt_ptr) orelse { t.fail("expected ?*i64 layout") }
+    let li = tt.layout(opt_i64) orelse { t.fail("expected ?i64 layout") }
+    t.expect_eq(lp.size, 8 as u64)
+    t.expect_eq(li.size, 16 as u64)
+}

@@ -1,0 +1,3950 @@
+// Post-typecheck Safety Analysis Pass (Pass B).
+//
+// Runs over an already type-checked function body (reading resolved types, symbols, calls,
+// coercions, and bindings from SemaResult) and enforces:
+//   1. Definite initialization
+//   2. Ownership, move tracking, `take self` field moves & must-consume `deinit`
+//   3. Borrow / loan tracking, aliasing & same-call argument aliasing
+//   4. Stack & temporary escape analysis
+
+import std.vec
+import compiler.common.source
+import compiler.common.strpool
+import compiler.frontend.ast
+import compiler.sema.result as res
+import compiler.sema.sema_borrow as sborrow
+import compiler.sema.sema_builtin as sbuiltin
+import compiler.sema.sema_diag as sdiag
+import compiler.sema.sema_narrow as snarrow
+import compiler.sema.symtab
+import compiler.sema.types as ty
+
+struct SafeYield {
+    scope_depth: u32,
+    merged_origin: res.RefOrigin,
+    has_origin: bool,
+}
+
+fn min_usize(a: usize, b: usize) -> usize {
+    return if a < b { a } else { b }
+}
+
+fn opt_sym_eq(a: ?symtab.SymId, b: ?symtab.SymId) -> bool {
+    if let av = a {
+        if let bv = b {
+            return av == bv
+        }
+        return false
+    }
+    return b == null
+}
+
+fn opt_iface_is(a: ?ty.IfaceId, b: ty.IfaceId) -> bool {
+    if let av = a {
+        return av == b
+    }
+    return false
+}
+
+fn opt_item_ref_is(a: ?ty.ItemRef, b: ty.ItemRef) -> bool {
+    if let av = a {
+        return av == b
+    }
+    return false
+}
+
+fn opt_struct_is(a: ?ty.StructId, b: ty.StructId) -> bool {
+    if let av = a {
+        return av == b
+    }
+    return false
+}
+
+// --- Loop Stack Helpers (Pass B) ---
+
+fn safety_push_loop(
+    ctx: *mut res.SemaCtx,
+    label: strpool.StrId,
+    is_loop: bool,
+    has_sy: bool,
+    sy_depth: u32,
+    scope_depth: u32,
+) {
+    let tr = res.LoopTrack {
+        has_break: false,
+        break_flow: res.FlowState.new(),
+        has_continue: false,
+        continue_flow: res.FlowState.new(),
+        scope_depth: scope_depth,
+        label: label,
+        is_loop: is_loop,
+        has_safety_yield: has_sy,
+        safety_yield_depth: sy_depth,
+        safety_yield_origin: res.origin_none(),
+        safety_yield_has_origin: false,
+    }
+    if not ctx.fn_ctx.loop_stack.push(tr) {
+        @panic("out of memory")
+    }
+    ctx.fn_ctx.loop_depth += 1
+}
+
+fn safety_pop_loop(ctx: *mut res.SemaCtx) -> res.LoopTrack {
+    ctx.fn_ctx.loop_depth -= 1
+    return ctx.fn_ctx.loop_stack.pop() orelse { @panic("loop stack underflow") }
+}
+
+fn safety_find_loop_idx(ctx: *mut res.SemaCtx, label: ast.Ident) -> ?usize {
+    let n = ctx.fn_ctx.loop_stack.len()
+    if n == 0 {
+        return null
+    }
+    if label.name.is_empty() {
+        return n - 1
+    }
+    let lbl_id = ctx.intern_name(label.name)
+    var i = n
+    while i > 0 {
+        i -= 1
+        if ctx.fn_ctx.loop_stack.as_slice()[i].label == lbl_id {
+            return i
+        }
+    }
+    return null
+}
+
+// --- Yield Escape Helper ---
+
+fn safety_check_yield_escape(
+    ctx: *mut res.SemaCtx,
+    sy_depth: u32,
+    o: res.RefOrigin,
+    span: source.Span,
+) {
+    if ctx.fn_ctx.unsafe_depth > 0 {
+        return
+    }
+    var root_opt: ?symtab.SymId = null
+    var borrow_span = span
+    var declared_note = false
+    if o.is_local {
+        if let loc_sid = o.local {
+            if o.scope_depth > sy_depth {
+                root_opt = loc_sid
+                borrow_span = ctx.env.res.symtab.sym(loc_sid).span
+                declared_note = true
+            }
+        }
+    } else {
+        var cur = o.loans
+        loop {
+            let lid = cur orelse { break }
+            let l = ctx.env.res.loans.get(lid).*
+            cur = l.next
+            if l.is_deref {
+                continue
+            }
+            if let rsid = sborrow.loan_root(ctx, l) {
+                if ctx.env.res.symtab.sym(rsid).scope_depth > sy_depth {
+                    root_opt = rsid
+                    borrow_span = l.span
+                    break
+                }
+            }
+        }
+    }
+    let rsid = root_opt orelse { return }
+    let rname = ctx.env.res.symtab.sym(rsid).name
+    var msg = vec.ByteBuf.new()
+    let _ = msg.push_str("this value borrows '") and
+        msg.push_str(ctx.env.res.strings.get(rname)) and
+        msg.push_str("', which does not live past the end of its block")
+    sdiag.err_buf(ctx, span, msg)
+    var nmsg = vec.ByteBuf.new()
+    let _ = nmsg.push('\'') and nmsg.push_str(ctx.env.res.strings.get(rname)) and
+        nmsg.push_str(
+            if declared_note {
+                "' is declared here, inside the block"
+            } else {
+                "' is borrowed here"
+            },
+        )
+    sdiag.note_buf(ctx, borrow_span, nmsg)
+}
+
+fn safety_yield_expr(ctx: *mut res.SemaCtx, sy_opt: ?*mut SafeYield, e_id: ast.ExprId) {
+    let espan = ctx.ast_mod().expr(e_id).span
+    let info = safety_check_rvalue(ctx, e_id)
+    if let sy = sy_opt {
+        if not ty.is_error(info.ty) and ctx.env.res.types.can_hold_ref(info.ty) {
+            safety_check_yield_escape(ctx, sy.scope_depth, info.origin, espan)
+        }
+        var is_noret = false
+        match ctx.env.res.types.get(info.ty).* {
+            ty.TypeKind.Noreturn => { is_noret = true }
+            _ => {}
+        }
+        if not is_noret {
+            sy.merged_origin = if sy.has_origin {
+                sborrow.origin_merge(ctx, sy.merged_origin, info.origin)
+            } else {
+                info.origin
+            }
+            sy.has_origin = true
+        }
+    }
+}
+
+fn mark_static_place(ctx: *res.SemaCtx, sym_id: symtab.SymId, info: *mut res.ExprInfo) -> bool {
+    let sym = ctx.env.res.symtab.sym(sym_id).*
+    let iref = sym.item_decl orelse { return false }
+    if sym.local_id != symtab.NO_LOCAL {
+        return false
+    }
+    let ikind = ctx.env.res.ast_mod(ctx.env.prog, iref.mod_id).item(iref.item).kind
+    var is_var = false
+    var is_data = false
+    match ikind {
+        ast.ItemKind.Var(_) => {
+            if sym.kind == symtab.SymbolKind.Var {
+                is_var = true
+            }
+        }
+        ast.ItemKind.Const(_) => {
+            if sym.kind == symtab.SymbolKind.Const and sym.const_val.kind == ty.ConstKind.None {
+                is_data = true
+            }
+        }
+        _ => {}
+    }
+    if not is_var and not is_data {
+        return false
+    }
+    info.sym = sym_id
+    info.is_lvalue = true
+    info.is_mut_lvalue = is_var
+    info.lvalue_root = sym_id
+    return true
+}
+
+// --- Local Activation Helper ---
+
+fn safety_activate_local(
+    ctx: *mut res.SemaCtx,
+    sym_id: symtab.SymId,
+    init: res.InitState,
+    origin: res.RefOrigin,
+    span: source.Span,
+    is_null_init: bool,
+) {
+    let sym = ctx.env.res.symtab.sym(sym_id).*
+    if sym.local_id == symtab.NO_LOCAL or (sym.local_id as usize) >= ctx.fn_ctx.flow.vars.len() {
+        return
+    }
+    let id = sym.local_id
+    var lf = res.empty_local_flow()
+    lf.init = init
+    lf.known_null = is_null_init
+    var owns = false
+    if init != res.InitState.Uninit and not is_null_init {
+        if let st = sym.ty {
+            if not ty.is_error(st) and ctx.env.res.is_owning(st) {
+                owns = true
+            }
+        }
+    }
+    if sym.is_self and sym.self_kind != ast.SelfKind.Take {
+        owns = false
+    }
+    lf.may_hold_resource = owns
+    ctx.fn_ctx.flow.vars.as_mut_slice()[id as usize] = lf
+    if init != res.InitState.Uninit {
+        sborrow.flow_set_origin(ctx, id, origin, span)
+    }
+}
+
+fn safety_apply_coerce_origin(
+    ctx: *mut res.SemaCtx,
+    expr_id: ast.ExprId,
+    er_opt: ?res.ExprRes,
+    info: *mut res.ExprInfo,
+) {
+    let er = er_opt orelse { return }
+    if not er.coerce_array_slice {
+        return
+    }
+    let span = ctx.ast_mod().expr(expr_id).span
+    if not info.lvalue_through_deref {
+        if let lroot = info.lvalue_root {
+            let lsym = ctx.env.res.symtab.sym(lroot).*
+            if lsym.local_id != symtab.NO_LOCAL {
+                let _ = sborrow.check_borrow(
+                    ctx,
+                    lroot,
+                    info.has_lvalue_field,
+                    info.lvalue_field,
+                    er.coerce_mut_slice,
+                    span,
+                )
+                info.origin = res.RefOrigin {
+                    is_local: true,
+                    scope_depth: lsym.scope_depth,
+                    local: lroot,
+                    field_name: info.lvalue_field,
+                    has_field: info.has_lvalue_field,
+                    loans: null,
+                    is_temp: false,
+                    temp_span: source.span(0, 0),
+                }
+                return
+            }
+        }
+    }
+    if not info.is_lvalue {
+        info.origin.is_temp = true
+        info.origin.temp_span = span
+    }
+}
+
+// --- References a Call May Store ---
+
+const LEAF_MAX: usize = 256
+
+struct RefLeaf {
+    key: ty.TypeId,
+    is_dyn: bool,
+    from_ptr: bool,
+}
+
+@derive(Eq)
+enum SeenNom {
+    Struct(ty.StructId),
+    Enum(ty.EnumId),
+}
+
+struct LeafSet {
+    items: vec.Vec[RefLeaf],
+    any: bool,
+    seen: vec.Vec[SeenNom],
+
+    fn new() -> LeafSet {
+        return LeafSet { items: vec.Vec[RefLeaf].new(), any: false, seen: vec.Vec[SeenNom].new() }
+    }
+
+    fn deinit(take self) {
+        self.items.deinit()
+        self.seen.deinit()
+    }
+}
+
+fn leaf_add(tt: *ty.TypeTable, s: *mut LeafSet, key: ty.TypeId, is_dyn: bool, from_ptr: bool) {
+    if s.any {
+        return
+    }
+    {
+        let sl = s.items.as_mut_slice()
+        for i in 0..sl.len {
+            if sl[i].is_dyn == is_dyn and tt.type_eq(sl[i].key, key) {
+                sl[i].from_ptr = sl[i].from_ptr or from_ptr
+                return
+            }
+        }
+    }
+    if s.items.len() >= LEAF_MAX {
+        s.any = true
+        return
+    }
+    if not s.items.push(RefLeaf { key: key, is_dyn: is_dyn, from_ptr: from_ptr }) {
+        @panic("out of memory")
+    }
+}
+
+fn leaf_seen(s: *mut LeafSet, nom: SeenNom) -> bool {
+    {
+        let sl = s.seen.as_slice()
+        for x in sl {
+            if x == nom {
+                return true
+            }
+        }
+    }
+    if s.seen.len() >= LEAF_MAX {
+        s.any = true
+        return true
+    }
+    if not s.seen.push(nom) {
+        @panic("out of memory")
+    }
+    return false
+}
+
+fn collect_leaves(
+    ctx: *res.SemaCtx,
+    s: *mut LeafSet,
+    t: ty.TypeId,
+    through_refs: bool,
+    depth: u32,
+) {
+    let tt = &ctx.env.res.types
+    if s.any or not tt.can_hold_ref(t) {
+        return
+    }
+    if depth > 32 {
+        s.any = true
+        return
+    }
+    match tt.get(t).* {
+        ty.TypeKind.Ptr(p) => {
+            match tt.get(p.elem).* {
+                ty.TypeKind.Array(a) => { leaf_add(tt, s, a.elem, false, false) }
+                _ => {}
+            }
+            leaf_add(tt, s, p.elem, false, true)
+            if through_refs {
+                collect_leaves(ctx, s, p.elem, true, depth + 1)
+            }
+        }
+        ty.TypeKind.Slice(p) => {
+            leaf_add(tt, s, p.elem, false, false)
+            if through_refs {
+                collect_leaves(ctx, s, p.elem, true, depth + 1)
+            }
+        }
+        ty.TypeKind.Str => { leaf_add(tt, s, ty.TY_U8, false, false) }
+        ty.TypeKind.DynPtr(p) => { leaf_add(tt, s, p.elem, true, false) }
+        ty.TypeKind.ManyPtr(p) => {
+            if through_refs {
+                collect_leaves(ctx, s, p.elem, true, depth + 1)
+            }
+        }
+        ty.TypeKind.Array(a) => { collect_leaves(ctx, s, a.elem, through_refs, depth + 1) }
+        ty.TypeKind.Optional(inner) => { collect_leaves(ctx, s, inner, through_refs, depth + 1) }
+        ty.TypeKind.ErrorUnion(eu) => {
+            collect_leaves(ctx, s, eu.ok_type, through_refs, depth + 1)
+        }
+        ty.TypeKind.Struct(sid) => {
+            if leaf_seen(s, SeenNom.Struct(sid)) {
+                return
+            }
+            let flist = tt.struct_info(sid).fields
+            for i in 0..(flist.len as usize) {
+                let ft = tt.fields.get(flist)[i].ty
+                collect_leaves(ctx, s, ft, through_refs, depth + 1)
+            }
+        }
+        ty.TypeKind.Enum(eid) => {
+            if leaf_seen(s, SeenNom.Enum(eid)) {
+                return
+            }
+            let vlist = tt.enum_info(eid).variants
+            for i in 0..(vlist.len as usize) {
+                let plist = tt.variants.get(vlist)[i].payload_types
+                for j in 0..(plist.len as usize) {
+                    let pt = tt.type_lists.get(plist)[j]
+                    collect_leaves(ctx, s, pt, through_refs, depth + 1)
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_storage_keys(ctx: *res.SemaCtx, s: *mut LeafSet, t: ty.TypeId, depth: u32) {
+    let tt = &ctx.env.res.types
+    if s.any {
+        return
+    }
+    if depth > 32 {
+        s.any = true
+        return
+    }
+    leaf_add(tt, s, t, false, true)
+    match tt.get(t).* {
+        ty.TypeKind.Array(a) => { collect_storage_keys(ctx, s, a.elem, depth + 1) }
+        ty.TypeKind.Optional(inner) => { collect_storage_keys(ctx, s, inner, depth + 1) }
+        ty.TypeKind.Struct(sid) => {
+            if leaf_seen(s, SeenNom.Struct(sid)) {
+                return
+            }
+            let fs = tt.fields.get(tt.struct_info(sid).fields)
+            for f in fs {
+                collect_storage_keys(ctx, s, f.ty, depth + 1)
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_owned_keys(ctx: *res.SemaCtx, s: *mut LeafSet, t: ty.TypeId, depth: u32) {
+    let tt = &ctx.env.res.types
+    if s.any {
+        return
+    }
+    if depth > 32 {
+        s.any = true
+        return
+    }
+    match tt.get(t).* {
+        ty.TypeKind.ManyPtr(p) => { collect_storage_keys(ctx, s, p.elem, depth + 1) }
+        ty.TypeKind.Array(a) => { collect_owned_keys(ctx, s, a.elem, depth + 1) }
+        ty.TypeKind.Optional(inner) => { collect_owned_keys(ctx, s, inner, depth + 1) }
+        ty.TypeKind.ErrorUnion(eu) => { collect_owned_keys(ctx, s, eu.ok_type, depth + 1) }
+        ty.TypeKind.Struct(sid) => {
+            if leaf_seen(s, SeenNom.Struct(sid)) {
+                return
+            }
+            let flist = tt.struct_info(sid).fields
+            for i in 0..(flist.len as usize) {
+                let ft = tt.fields.get(flist)[i].ty
+                collect_owned_keys(ctx, s, ft, depth + 1)
+            }
+        }
+        ty.TypeKind.Enum(eid) => {
+            if leaf_seen(s, SeenNom.Enum(eid)) {
+                return
+            }
+            let vlist = tt.enum_info(eid).variants
+            for i in 0..(vlist.len as usize) {
+                let plist = tt.variants.get(vlist)[i].payload_types
+                for j in 0..(plist.len as usize) {
+                    let pt = tt.type_lists.get(plist)[j]
+                    collect_owned_keys(ctx, s, pt, depth + 1)
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_dyn_leaves(ctx: *res.SemaCtx, s: *mut LeafSet, iface_ty: ty.TypeId) {
+    let iid = match ctx.env.res.types.get(iface_ty).* {
+        ty.TypeKind.Interface(i) => i
+        _ => {
+            s.any = true
+            return
+        }
+    }
+    let tmpl = ctx.env.res.types.iface_info(iid).template_item
+    let n = ctx.env.res.impls.len()
+    for i in 0..n {
+        if s.any {
+            break
+        }
+        let imp = ctx.env.res.impls.get(res.ImplId { v: i as u32 }).*
+        if imp.bad {
+            continue
+        }
+        if imp.is_generic {
+            if opt_item_ref_is(imp.iface_template, tmpl) {
+                s.any = true
+            }
+            continue
+        }
+        if opt_iface_is(imp.iface, iid) {
+            if let tgt = imp.target {
+                collect_leaves(ctx, s, tgt, true, 0)
+            }
+        }
+    }
+}
+
+fn collect_mut_targets(ctx: *res.SemaCtx, s: *mut LeafSet, t: ty.TypeId, depth: u32) {
+    let tt = &ctx.env.res.types
+    if s.any {
+        return
+    }
+    if depth > 32 {
+        s.any = true
+        return
+    }
+    match tt.get(t).* {
+        ty.TypeKind.Ptr(p) => {
+            if p.is_mut {
+                collect_leaves(ctx, s, p.elem, true, depth + 1)
+            } else {
+                collect_mut_targets(ctx, s, p.elem, depth + 1)
+            }
+        }
+        ty.TypeKind.Slice(p) => {
+            if p.is_mut {
+                collect_leaves(ctx, s, p.elem, true, depth + 1)
+            } else {
+                collect_mut_targets(ctx, s, p.elem, depth + 1)
+            }
+        }
+        ty.TypeKind.DynPtr(p) => {
+            if p.is_mut {
+                collect_dyn_leaves(ctx, s, p.elem)
+            }
+        }
+        ty.TypeKind.Array(a) => { collect_mut_targets(ctx, s, a.elem, depth + 1) }
+        ty.TypeKind.Optional(inner) => { collect_mut_targets(ctx, s, inner, depth + 1) }
+        ty.TypeKind.ErrorUnion(eu) => { collect_mut_targets(ctx, s, eu.ok_type, depth + 1) }
+        ty.TypeKind.Struct(sid) => {
+            if leaf_seen(s, SeenNom.Struct(sid)) {
+                return
+            }
+            let flist = tt.struct_info(sid).fields
+            for i in 0..(flist.len as usize) {
+                let ft = tt.fields.get(flist)[i].ty
+                collect_mut_targets(ctx, s, ft, depth + 1)
+            }
+        }
+        ty.TypeKind.Enum(eid) => {
+            if leaf_seen(s, SeenNom.Enum(eid)) {
+                return
+            }
+            let vlist = tt.enum_info(eid).variants
+            for i in 0..(vlist.len as usize) {
+                let plist = tt.variants.get(vlist)[i].payload_types
+                for j in 0..(plist.len as usize) {
+                    let pt = tt.type_lists.get(plist)[j]
+                    collect_mut_targets(ctx, s, pt, depth + 1)
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn type_may_implement(ctx: *res.SemaCtx, t: ty.TypeId, iface_ty: ty.TypeId) -> bool {
+    let iid = match ctx.env.res.types.get(iface_ty).* {
+        ty.TypeKind.Interface(i) => i
+        _ => { return true }
+    }
+    let tmpl = ctx.env.res.types.iface_info(iid).template_item
+    let n = ctx.env.res.impls.len()
+    for i in 0..n {
+        let imp = ctx.env.res.impls.get(res.ImplId { v: i as u32 }).*
+        if imp.bad {
+            continue
+        }
+        if imp.is_generic {
+            if opt_item_ref_is(imp.iface_template, tmpl) {
+                return true
+            }
+            continue
+        }
+        if opt_iface_is(imp.iface, iid) {
+            if let tgt = imp.target {
+                if ctx.env.res.types.type_eq(tgt, t) {
+                    return true
+                }
+            }
+        }
+    }
+    return false
+}
+
+fn leaves_match(ctx: *res.SemaCtx, place: *LeafSet, value: *LeafSet) -> bool {
+    if place.any {
+        return value.any or value.items.len() > 0
+    }
+    if value.any {
+        return place.items.len() > 0
+    }
+    let ps = place.items.as_slice()
+    let vs = value.items.as_slice()
+    for p in ps {
+        for v in vs {
+            if p.is_dyn == v.is_dyn and ctx.env.res.types.type_eq(p.key, v.key) {
+                return true
+            }
+            if p.is_dyn and not v.is_dyn and v.from_ptr and type_may_implement(ctx, v.key, p.key) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+fn ref_pointee_of(tt: *ty.TypeTable, t_in: ty.TypeId) -> ?ty.TypeId {
+    let t = match tt.get(t_in).* {
+        ty.TypeKind.Optional(inner) => inner
+        _ => t_in
+    }
+    match tt.get(t).* {
+        ty.TypeKind.Ptr(p) => { return p.elem }
+        ty.TypeKind.Slice(p) => { return p.elem }
+        _ => { return null }
+    }
+}
+
+fn may_point_into_owned(ctx: *res.SemaCtx, psid: symtab.SymId, t: ty.TypeId) -> bool {
+    let p = ctx.env.res.symtab.sym(psid).*
+    var pointee_opt: ?ty.TypeId = null
+    if p.is_self {
+        pointee_opt = p.ty
+    } else {
+        let pt_raw = p.ty orelse { return true }
+        let pt = match ctx.env.res.types.get(pt_raw).* {
+            ty.TypeKind.Optional(inner) => inner
+            _ => pt_raw
+        }
+        match ctx.env.res.types.get(pt).* {
+            ty.TypeKind.DynPtr(_) => { return true }
+            _ => {}
+        }
+        pointee_opt = ref_pointee_of(&ctx.env.res.types, pt)
+    }
+    let pointee = pointee_opt orelse { return true }
+
+    var owned = LeafSet.new()
+    var leaves = LeafSet.new()
+    collect_owned_keys(ctx, &mut owned, pointee, 0)
+    collect_leaves(ctx, &mut leaves, t, false, 0)
+    var ans = false
+    if owned.any {
+        ans = leaves.any or leaves.items.len() > 0
+    } else if leaves.any {
+        ans = owned.items.len() > 0
+    } else {
+        let os = owned.items.as_slice()
+        let ls = leaves.items.as_slice()
+        for o in os {
+            if ans {
+                break
+            }
+            for v in ls {
+                if not v.is_dyn and ctx.env.res.types.type_eq(o.key, v.key) {
+                    ans = true
+                    break
+                }
+                if v.is_dyn and type_may_implement(ctx, o.key, v.key) {
+                    ans = true
+                    break
+                }
+            }
+        }
+    }
+    owned.deinit()
+    leaves.deinit()
+    return ans
+}
+
+fn type_has_safe_mut_ref(tt: *ty.TypeTable, t: ty.TypeId, depth: u32) -> bool {
+    if depth > 32 {
+        return false
+    }
+    match tt.get(t).* {
+        ty.TypeKind.Ptr(p) => { return p.is_mut or type_has_safe_mut_ref(tt, p.elem, depth + 1) }
+        ty.TypeKind.Slice(p) => { return p.is_mut or type_has_safe_mut_ref(tt, p.elem, depth + 1) }
+        ty.TypeKind.DynPtr(p) => { return p.is_mut }
+        ty.TypeKind.Array(a) => { return type_has_safe_mut_ref(tt, a.elem, depth + 1) }
+        ty.TypeKind.Optional(inner) => { return type_has_safe_mut_ref(tt, inner, depth + 1) }
+        ty.TypeKind.ErrorUnion(eu) => { return type_has_safe_mut_ref(tt, eu.ok_type, depth + 1) }
+        ty.TypeKind.Struct(sid) => {
+            let fs = tt.fields.get(tt.struct_info(sid).fields)
+            for f in fs {
+                if type_has_safe_mut_ref(tt, f.ty, depth + 1) {
+                    return true
+                }
+            }
+            return false
+        }
+        ty.TypeKind.Enum(eid) => {
+            let vs = tt.variants.get(tt.enum_info(eid).variants)
+            for v in vs {
+                let ps = tt.type_lists.get(v.payload_types)
+                for pt in ps {
+                    if type_has_safe_mut_ref(tt, pt, depth + 1) {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+        _ => { return false }
+    }
+}
+
+struct CallVal {
+    ty: ?ty.TypeId,
+    pointee: ?ty.TypeId,
+    origin: res.RefOrigin,
+    span: source.Span,
+    is_target: bool,
+    has_targets: bool,
+    targets: LeafSet,
+    place: ?symtab.SymId,
+    target_origin: res.RefOrigin,
+    base: ?symtab.SymId,
+
+    fn new(span: source.Span) -> CallVal {
+        return CallVal {
+            ty: null,
+            pointee: null,
+            origin: res.origin_none(),
+            span: span,
+            is_target: false,
+            has_targets: false,
+            targets: LeafSet.new(),
+            place: null,
+            target_origin: res.origin_none(),
+            base: null,
+        }
+    }
+
+    pub fn deinit(take self) {
+        self.targets.deinit()
+    }
+}
+
+fn place_base(
+    ctx: *mut res.SemaCtx,
+    e_in: ast.ExprId,
+    is_ref: *mut bool,
+    has_field: *mut bool,
+    field: *mut strpool.StrId,
+) -> ?symtab.SymId {
+    is_ref.* = false
+    has_field.* = false
+    field.* = strpool.EMPTY
+    let e0 = ctx.unwrap_group(e_in)
+    var e_opt: ?ast.ExprId = null
+    e_opt = e0
+    match ctx.ast_mod().expr(e0).kind {
+        ast.ExprKind.Unary(op, inner) => {
+            if op == ast.UnaryOp.Addr or op == ast.UnaryOp.AddrMut {
+                e_opt = inner
+            }
+        }
+        _ => {}
+    }
+    var have_field = false
+    var last_field = strpool.EMPTY
+    var sym_opt: ?symtab.SymId = null
+    var guard: u32 = 0
+    while guard < 256 and sym_opt == null {
+        guard += 1
+        let eid = e_opt orelse { break }
+        match ctx.ast_mod().expr(eid).kind {
+            ast.ExprKind.Group(inner) => { e_opt = inner }
+            ast.ExprKind.Field(tgt, fld) => {
+                if let tr = ctx.env.res.expr_res_get(ctx.expr_ref(tgt)) {
+                    if let tsid = tr.sym {
+                        let k = ctx.env.res.symtab.sym(tsid).kind
+                        if k == symtab.SymbolKind.Import or k == symtab.SymbolKind.Type {
+                            return null
+                        }
+                    }
+                }
+                have_field = true
+                last_field = ctx.intern_name(fld.name)
+                e_opt = tgt
+            }
+            ast.ExprKind.Index(tgt, _) => {
+                have_field = false
+                e_opt = tgt
+            }
+            ast.ExprKind.Deref(tgt) => {
+                have_field = false
+                e_opt = tgt
+            }
+            ast.ExprKind.SelfValue => {
+                sym_opt = ctx.fn_ctx.self_sym
+                if sym_opt == null {
+                    return null
+                }
+            }
+            ast.ExprKind.Ident(_) => {
+                if let er = ctx.env.res.expr_res_get(ctx.expr_ref(eid)) {
+                    sym_opt = er.sym
+                }
+                if sym_opt == null {
+                    return null
+                }
+            }
+            _ => { return null }
+        }
+    }
+    let sid = sym_opt orelse { return null }
+    let lid = ctx.env.res.symtab.sym(sid).local_id
+    if lid == symtab.NO_LOCAL or (lid as usize) >= ctx.fn_ctx.flow.vars.len() {
+        return null
+    }
+    is_ref.* = sborrow.is_ref_local(ctx, sid)
+    if is_ref.* and have_field {
+        has_field.* = true
+        field.* = last_field
+    }
+    return sid
+}
+
+fn collect_store_roots(ctx: *res.SemaCtx, o: res.RefOrigin, roots: *mut vec.Vec[symtab.SymId]) {
+    var second: ?res.LoanId = null
+    if o.is_local {
+        if let loc_sid = o.local {
+            let lid = ctx.env.res.symtab.sym(loc_sid).local_id
+            if lid != symtab.NO_LOCAL and roots.len() < 16 {
+                let _ = roots.push(loc_sid)
+                if (lid as usize) < ctx.fn_ctx.flow.vars.len() {
+                    second = ctx.fn_ctx.flow.vars.as_slice()[lid as usize].origin.loans
+                }
+            }
+        }
+    }
+    for pass in 0..2 {
+        var cur: ?res.LoanId = if pass == 0 { o.loans } else { second }
+        while let lid = cur {
+            let l = ctx.env.res.loans.get(lid).*
+            cur = l.next
+            if l.is_deref or not l.is_mut {
+                continue
+            }
+            let rsid = sborrow.loan_root(ctx, l) orelse { continue }
+            var dup = false
+            for x in roots.as_slice() {
+                if x == rsid {
+                    dup = true
+                    break
+                }
+            }
+            if not dup and roots.len() < 16 {
+                let _ = roots.push(rsid)
+            }
+        }
+    }
+}
+
+fn note_store_source(
+    ctx: *mut res.SemaCtx,
+    src_root: symtab.SymId,
+    at_decl: bool,
+    borrow_span: source.Span,
+) {
+    let rname = ctx.env.res.symtab.sym(src_root).name
+    var nmsg = vec.ByteBuf.new()
+    if at_decl {
+        let _ = nmsg.push('\'') and nmsg.push_str(ctx.env.res.strings.get(rname)) and
+            nmsg.push_str("' is declared here")
+    } else {
+        let _ = nmsg.push_str("borrow of '") and nmsg.push_str(ctx.env.res.strings.get(rname)) and
+            nmsg.push_str("' created here")
+    }
+    sdiag.note_buf(ctx, borrow_span, nmsg)
+}
+
+fn report_store_escape(
+    ctx: *mut res.SemaCtx,
+    src_root_opt: ?symtab.SymId,
+    src_is_temp: bool,
+    into_opt: ?symtab.SymId,
+    at_decl: bool,
+    borrow_span: source.Span,
+    span: source.Span,
+) {
+    if src_is_temp {
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push_str(
+            "this call may store a reference to a temporary array in memory that outlives function '",
+        ) and msg.push_str(ctx.env.res.strings.get(ctx.fn_ctx.name)) and msg.push('\'')
+        sdiag.err_buf(ctx, span, msg)
+        sdiag.note(ctx, borrow_span, "the temporary is created here")
+        return
+    }
+    let src_sid = src_root_opt orelse { return }
+    let src_sym = ctx.env.res.symtab.sym(src_sid).*
+    if let into_sid = into_opt {
+        let into = ctx.env.res.symtab.sym(into_sid).*
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push_str("this call may store a reference ") and
+            msg.push_str(
+                if src_sym.is_scoped_resource { "allocated from scoped resource " } else { "to " },
+            ) and msg.push('\'') and msg.push_str(ctx.env.res.strings.get(src_sym.name)) and
+            msg.push_str("' in '") and msg.push_str(ctx.env.res.strings.get(into.name)) and
+            msg.push_str("', which outlives it")
+        sdiag.err_buf(ctx, span, msg)
+        note_store_source(ctx, src_sid, at_decl, borrow_span)
+        var nmsg = vec.ByteBuf.new()
+        let _ = nmsg.push('\'') and nmsg.push_str(ctx.env.res.strings.get(into.name)) and
+            nmsg.push_str("' can hold a reference of this type, so the call is assumed to keep it")
+        sdiag.note_buf(ctx, into.span, nmsg)
+    } else {
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push_str("this call may store a reference to ") and
+            msg.push_str(
+                if src_sym.is_scoped_resource { "scoped resource" } else { "local variable" },
+            ) and msg.push_str(" '") and msg.push_str(ctx.env.res.strings.get(src_sym.name)) and
+            msg.push_str("' in memory that outlives function '") and
+            msg.push_str(ctx.env.res.strings.get(ctx.fn_ctx.name)) and msg.push('\'')
+        sdiag.err_buf(ctx, span, msg)
+        note_store_source(ctx, src_sid, at_decl, borrow_span)
+    }
+}
+
+fn check_store(
+    ctx: *mut res.SemaCtx,
+    into_opt: ?symtab.SymId,
+    stored: res.RefOrigin,
+    span: source.Span,
+) -> bool {
+    if into_opt == null and stored.is_temp {
+        report_store_escape(ctx, null, true, null, false, stored.temp_span, span)
+        return false
+    }
+    if stored.is_local {
+        if let loc_sid = stored.local {
+            if not opt_sym_eq(stored.local, into_opt) {
+                let loc = ctx.env.res.symtab.sym(loc_sid).*
+                let escapes = if let isid = into_opt {
+                    loc.scope_depth > ctx.env.res.symtab.sym(isid).scope_depth
+                } else {
+                    not sborrow.root_outlives_function(ctx, loc_sid)
+                }
+                if escapes {
+                    report_store_escape(ctx, loc_sid, false, into_opt, true, loc.span, span)
+                    return false
+                }
+            }
+        }
+    }
+    var cur = stored.loans
+    while let lid = cur {
+        let l = ctx.env.res.loans.get(lid).*
+        cur = l.next
+        if l.is_deref {
+            continue
+        }
+        let rsid = sborrow.loan_root(ctx, l) orelse { continue }
+        if opt_sym_eq(rsid, into_opt) {
+            continue
+        }
+        let r = ctx.env.res.symtab.sym(rsid).*
+        let escapes = if let isid = into_opt {
+            r.scope_depth > ctx.env.res.symtab.sym(isid).scope_depth
+        } else {
+            not sborrow.root_outlives_function(ctx, rsid) and
+                not ((r.is_param or r.is_self) and not l.is_storage)
+        }
+        if escapes {
+            report_store_escape(ctx, rsid, false, into_opt, false, l.span, span)
+            return false
+        }
+    }
+    return true
+}
+
+fn store_into_local(
+    ctx: *mut res.SemaCtx,
+    into_sid: symtab.SymId,
+    stored: res.RefOrigin,
+    span: source.Span,
+) {
+    if sborrow.root_outlives_function(ctx, into_sid) {
+        let _ = check_store(ctx, null, stored, span)
+        return
+    }
+    if not check_store(ctx, into_sid, stored, span) {
+        return
+    }
+    let into_id = ctx.env.res.symtab.sym(into_sid).local_id
+    if (into_id as usize) >= ctx.fn_ctx.flow.vars.len() {
+        return
+    }
+    var cur = sborrow.value_loans(ctx, stored, null, span)
+    while let lid = cur {
+        let l = ctx.env.res.loans.get(lid).*
+        cur = l.next
+        if l.root_id == into_id {
+            continue
+        }
+        let rsid = sborrow.loan_root(ctx, l) orelse { continue }
+        let cur_loans = ctx.fn_ctx.flow.vars.as_slice()[into_id as usize].origin.loans
+        let next_loans = if l.is_deref {
+            sborrow.loans_add_deref(ctx, cur_loans, rsid, l.is_owned, l.has_field, l.field, l.span)
+        } else {
+            sborrow.loans_add(
+                ctx,
+                cur_loans,
+                rsid,
+                l.is_mut,
+                l.is_storage,
+                l.has_field,
+                l.field,
+                l.span,
+            )
+        }
+        ctx.fn_ctx.flow.vars.as_mut_slice()[into_id as usize].origin.loans = next_loans
+    }
+}
+
+fn store_reborrows_into_base(
+    ctx: *mut res.SemaCtx,
+    base_opt: ?symtab.SymId,
+    stored: res.RefOrigin,
+) {
+    let bsid = base_opt orelse { return }
+    let bid = ctx.env.res.symtab.sym(bsid).local_id
+    if (bid as usize) >= ctx.fn_ctx.flow.vars.len() {
+        return
+    }
+    var cur = stored.loans
+    while let lid = cur {
+        let l = ctx.env.res.loans.get(lid).*
+        cur = l.next
+        if not l.is_deref or l.root_id == bid {
+            continue
+        }
+        if let rsid = sborrow.loan_root(ctx, l) {
+            let cur_loans = ctx.fn_ctx.flow.vars.as_slice()[bid as usize].origin.loans
+            let next_loans = sborrow.loans_add_deref(
+                ctx,
+                cur_loans,
+                rsid,
+                l.is_owned,
+                l.has_field,
+                l.field,
+                l.span,
+            )
+            ctx.fn_ctx.flow.vars.as_mut_slice()[bid as usize].origin.loans = next_loans
+        }
+    }
+}
+
+fn safety_check_call_stores(ctx: *mut res.SemaCtx, vals: []CallVal) {
+    if ctx.fn_ctx.unsafe_depth > 0 {
+        return
+    }
+    let count = vals.len
+    for t in 0..count {
+        if not vals[t].is_target {
+            continue
+        }
+
+        var roots = vec.Vec[symtab.SymId].new()
+        if let pl = vals[t].place {
+            let _ = roots.push(pl)
+        } else {
+            collect_store_roots(ctx, vals[t].target_origin, &mut roots)
+        }
+
+        var place_leaves = LeafSet.new()
+        var use_tv_targets = false
+        if roots.len() > 0 {
+            for r in roots.as_slice() {
+                if let rty = ctx.env.res.symtab.sym(r).ty {
+                    collect_leaves(ctx, &mut place_leaves, rty, true, 0)
+                }
+            }
+        } else if vals[t].has_targets {
+            use_tv_targets = true
+        }
+        var abort_all = false
+        {
+            let place_ptr: *LeafSet = if use_tv_targets { &vals[t].targets } else { &place_leaves }
+            if place_ptr.any or place_ptr.items.len() > 0 {
+                for si in 0..count {
+                    if si == t {
+                        continue
+                    }
+                    let sv = &vals[si]
+                    var stored = res.origin_none()
+                    var any_stored = false
+
+                    var top = LeafSet.new()
+                    let pointee_opt = if let svt = sv.ty {
+                        ref_pointee_of(&ctx.env.res.types, svt)
+                    } else {
+                        sv.pointee
+                    }
+                    if let svt = sv.ty {
+                        collect_leaves(ctx, &mut top, svt, false, 0)
+                    } else if let svp = sv.pointee {
+                        leaf_add(&ctx.env.res.types, &mut top, svp, false, true)
+                    }
+                    if leaves_match(ctx, place_ptr, &top) {
+                        stored = sv.origin
+                        any_stored = true
+                    }
+                    top.deinit()
+
+                    if let pointee = pointee_opt {
+                        var inner = LeafSet.new()
+                        collect_leaves(ctx, &mut inner, pointee, false, 0)
+                        var owned = LeafSet.new()
+                        collect_owned_keys(ctx, &mut owned, pointee, 0)
+                        let inner_hit = leaves_match(ctx, place_ptr, &inner)
+                        let owned_hit = leaves_match(ctx, place_ptr, &owned)
+                        inner.deinit()
+                        owned.deinit()
+
+                        var pl_opt: ?symtab.SymId = null
+                        if sv.origin.is_local {
+                            if let lsid = sv.origin.local {
+                                let llid = ctx.env.res.symtab.sym(lsid).local_id
+                                if (llid as usize) < ctx.fn_ctx.flow.vars.len() {
+                                    pl_opt = lsid
+                                }
+                            }
+                        }
+                        if inner_hit or owned_hit {
+                            var held = res.origin_none()
+                            var cur = sv.origin.loans
+                            while let lid = cur {
+                                let l = ctx.env.res.loans.get(lid).*
+                                cur = l.next
+                                if l.is_deref {
+                                    if let rsid = sborrow.loan_root(ctx, l) {
+                                        held.loans = sborrow.loans_add_deref(
+                                            ctx,
+                                            held.loans,
+                                            rsid,
+                                            l.is_owned,
+                                            l.has_field,
+                                            l.field,
+                                            l.span,
+                                        )
+                                    }
+                                }
+                            }
+                            if let pl = pl_opt {
+                                let pl_id = ctx.env.res.symtab.sym(pl).local_id
+                                if inner_hit {
+                                    let pl_orig = ctx.fn_ctx.flow.vars.as_slice()[pl_id as usize].origin
+                                    held = sborrow.origin_merge(ctx, held, pl_orig)
+                                }
+                                if owned_hit {
+                                    held.loans = sborrow.loans_add(
+                                        ctx,
+                                        held.loans,
+                                        pl,
+                                        false,
+                                        false,
+                                        sv.origin.has_field,
+                                        sv.origin.field_name,
+                                        sv.span,
+                                    )
+                                }
+                            }
+                            stored = if any_stored {
+                                sborrow.origin_merge(ctx, stored, held)
+                            } else {
+                                held
+                            }
+                            any_stored = true
+                        }
+                    }
+                    if not any_stored {
+                        continue
+                    }
+
+                    if roots.len() == 0 {
+                        if not check_store(ctx, null, stored, sv.span) {
+                            abort_all = true
+                            break
+                        }
+                        store_reborrows_into_base(ctx, vals[t].base, stored)
+                        continue
+                    }
+                    for r in roots.as_slice() {
+                        if opt_sym_eq(r, stored.local) and not stored.is_temp and
+                                stored.loans == null {
+                            continue
+                        }
+                        store_into_local(ctx, r, stored, sv.span)
+                    }
+                }
+            }
+        }
+        place_leaves.deinit()
+        roots.deinit()
+        if abort_all {
+            return
+        }
+    }
+}
+
+fn safety_call_result_info(
+    ctx: *res.SemaCtx,
+    ret: ty.TypeId,
+    arg_loans: ?res.LoanId,
+) -> res.ExprInfo {
+    var r = res.make_expr_info(ret)
+    if ctx.env.res.types.can_hold_ref(ret) {
+        r.origin.loans = arg_loans
+    }
+    return r
+}
+
+fn safety_check_mut_arg_use(ctx: *mut res.SemaCtx, arg_id: ast.ExprId, span: source.Span) {
+    var is_ref = false
+    var has_field = false
+    var field = strpool.EMPTY
+    let base = place_base(ctx, arg_id, &mut is_ref, &mut has_field, &mut field) orelse { return }
+    let au = ctx.unwrap_group(arg_id)
+    var is_addr = false
+    var addr_inner_opt: ?ast.ExprId = null
+    match ctx.ast_mod().expr(au).kind {
+        ast.ExprKind.Unary(op, inner) => {
+            if op == ast.UnaryOp.Addr or op == ast.UnaryOp.AddrMut {
+                is_addr = true
+                addr_inner_opt = inner
+            }
+        }
+        _ => {}
+    }
+    if is_addr and not is_ref {
+        var through = false
+        var e_opt: ?ast.ExprId = if let ai = addr_inner_opt { ctx.unwrap_group(ai) } else { null }
+        while let eid = e_opt {
+            match ctx.ast_mod().expr(eid).kind {
+                ast.ExprKind.Deref(tgt) => {
+                    through = true
+                    e_opt = ctx.unwrap_group(tgt)
+                }
+                ast.ExprKind.Field(tgt, _) => {
+                    if let r = ctx.env.res.expr_res_get(ctx.expr_ref(eid)) {
+                        if r.field_through_deref {
+                            through = true
+                        }
+                    }
+                    e_opt = ctx.unwrap_group(tgt)
+                }
+                ast.ExprKind.Index(tgt, _) => {
+                    if let tr = ctx.env.res.expr_res_get(ctx.expr_ref(tgt)) {
+                        if let tt = tr.ty {
+                            match ctx.env.res.types.get(tt).* {
+                                ty.TypeKind.Array(_) => {}
+                                _ => { through = true }
+                            }
+                        }
+                    }
+                    e_opt = ctx.unwrap_group(tgt)
+                }
+                _ => { break }
+            }
+        }
+        if not through {
+            return
+        }
+    }
+    let bid = ctx.env.res.symtab.sym(base).local_id
+    let borig = ctx.fn_ctx.flow.vars.as_slice()[bid as usize].origin
+    sborrow.check_mut_use_through(ctx, base, is_ref, has_field, field, borig, span)
+}
+
+fn safety_check_call(
+    ctx: *mut res.SemaCtx,
+    expr_id: ast.ExprId,
+    er_opt: ?res.ExprRes,
+) -> res.ExprInfo {
+    let res_ty = if let er = er_opt { er.ty orelse ty.TY_ERROR } else { ty.TY_ERROR }
+    var info = res.make_expr_info(res_ty)
+    let (callee_id, args_list) = match ctx.ast_mod().expr(expr_id).kind {
+        ast.ExprKind.Call(c, al) => (c, al)
+        _ => { return info }
+    }
+    let argc = args_list.len as usize
+
+    // Enum variant constructor (`Enum.Variant(args...)`)
+    var fty_opt: ?ty.TypeId = null
+    if let er = er_opt {
+        if let cft = er.call_fn_type {
+            match ctx.env.res.types.get(cft).* {
+                ty.TypeKind.Fn(_) => { fty_opt = cft }
+                _ => {}
+            }
+        }
+    }
+    let fty = fty_opt orelse {
+        var merged = res.origin_none()
+        for i in 0..argc {
+            let aid = ctx.ast_mod().expr_lists.get(args_list)[i]
+            let ai = safety_check_rvalue(ctx, aid)
+            merged = sborrow.origin_merge(ctx, merged, ai.origin)
+        }
+        info.origin = merged
+        return info
+    }
+    let er = er_opt orelse { return info }
+    let fti = match ctx.env.res.types.get(fty).* {
+        ty.TypeKind.Fn(f) => f
+        _ => { return info }
+    }
+    let pc = fti.params.len as usize
+
+    var call_borrows = vec.Vec[sborrow.CallArgBorrow].new()
+    var arg_loans: ?res.LoanId = null
+    var vals = vec.Vec[CallVal].with_capacity(argc + 1)
+
+    // Instance method call (`receiver.method(...)`)
+    if let recv_ref = er.call_receiver {
+        let target_id = recv_ref.expr
+        let target_span = ctx.ast_mod().expr(target_id).span
+        let tinfo = safety_check_expr(ctx, target_id, true)
+        let sk = er.call_self_kind
+        let tu_id = ctx.unwrap_group(target_id)
+        var tu_is_self = false
+        match ctx.ast_mod().expr(tu_id).kind {
+            ast.ExprKind.SelfValue => { tu_is_self = true }
+            _ => {}
+        }
+        var recv_is_ptr = false
+        var recv_is_dyn = false
+        var recv_elem = tinfo.ty
+        match ctx.env.res.types.get(tinfo.ty).* {
+            ty.TypeKind.Ptr(p) => {
+                recv_is_ptr = true
+                recv_elem = p.elem
+            }
+            ty.TypeKind.DynPtr(p) => {
+                recv_is_ptr = true
+                recv_is_dyn = true
+                recv_elem = p.elem
+            }
+            _ => {}
+        }
+
+        var base_is_ref = false
+        var base_has_field = false
+        var base_field = strpool.EMPTY
+        let base_opt = place_base(
+            ctx,
+            target_id,
+            &mut base_is_ref,
+            &mut base_has_field,
+            &mut base_field,
+        )
+        var direct_place = false
+        if not recv_is_ptr and not tinfo.lvalue_through_deref {
+            if let lroot = tinfo.lvalue_root {
+                if ctx.env.res.symtab.sym(lroot).local_id != symtab.NO_LOCAL {
+                    direct_place = true
+                }
+            }
+        }
+
+        if sk == ast.SelfKind.Take {
+            if tu_is_self {
+                let _ = sborrow.check_self_no_moved_fields(ctx, target_span)
+            }
+            if not ty.is_error(tinfo.ty) and ctx.env.res.is_owning(tinfo.ty) {
+                sborrow.consume_value(ctx, target_id, &tinfo)
+            }
+        } else if sk == ast.SelfKind.MutRef {
+            if tu_is_self {
+                let _ = sborrow.check_self_no_moved_fields(ctx, target_span)
+            }
+            var pushed_recv_borrow = false
+            if not tinfo.lvalue_through_deref {
+                if let lroot = tinfo.lvalue_root {
+                    let lsym = ctx.env.res.symtab.sym(lroot).*
+                    if lsym.local_id != symtab.NO_LOCAL {
+                        let _ = sborrow.check_borrow(
+                            ctx,
+                            lroot,
+                            tinfo.has_lvalue_field,
+                            tinfo.lvalue_field,
+                            true,
+                            target_span,
+                        )
+                        sborrow.call_borrow_push(
+                            &mut call_borrows,
+                            sborrow.CallArgBorrow {
+                                root_id: lsym.local_id,
+                                has_field: tinfo.has_lvalue_field,
+                                field: tinfo.lvalue_field,
+                                is_mut: true,
+                                span: target_span,
+                                root_name: lsym.name,
+                            },
+                        )
+                        pushed_recv_borrow = true
+                    }
+                }
+            }
+            if not pushed_recv_borrow and recv_is_ptr {
+                if let tsid = tinfo.sym {
+                    let tsym = ctx.env.res.symtab.sym(tsid).*
+                    if tsym.local_id != symtab.NO_LOCAL {
+                        sborrow.call_borrow_push(
+                            &mut call_borrows,
+                            sborrow.CallArgBorrow {
+                                root_id: tsym.local_id,
+                                has_field: false,
+                                field: strpool.EMPTY,
+                                is_mut: true,
+                                span: target_span,
+                                root_name: tsym.name,
+                            },
+                        )
+                    }
+                }
+            }
+            if not direct_place {
+                if let bsid = base_opt {
+                    let bid = ctx.env.res.symtab.sym(bsid).local_id
+                    let borig = ctx.fn_ctx.flow.vars.as_slice()[bid as usize].origin
+                    sborrow.check_mut_use_through(
+                        ctx,
+                        bsid,
+                        base_is_ref,
+                        base_has_field,
+                        base_field,
+                        borig,
+                        target_span,
+                    )
+                }
+            }
+        } else if sk == ast.SelfKind.Ref {
+            let auto_deref = recv_is_ptr
+            let recv_ty = if auto_deref { recv_elem } else { tinfo.ty }
+            if not auto_deref and not tinfo.is_lvalue and not ty.is_error(recv_ty) and
+                    ctx.env.res.is_owning(recv_ty) {
+                var msg = vec.ByteBuf.new()
+                let _ = msg.push_str("cannot borrow temporary owning value of type '")
+                ctx.env.res.types.format(&ctx.env.res.strings, recv_ty, &mut msg)
+                let _ = msg.push_str("' without binding it; the temporary would be leaked")
+                sdiag.err_buf(ctx, target_span, msg)
+            }
+            if tu_is_self {
+                let _ = sborrow.check_self_no_moved_fields(ctx, target_span)
+            }
+            if not auto_deref {
+                if let lroot = tinfo.lvalue_root {
+                    let lsym = ctx.env.res.symtab.sym(lroot).*
+                    if lsym.local_id != symtab.NO_LOCAL {
+                        let _ = sborrow.check_borrow(
+                            ctx,
+                            lroot,
+                            tinfo.has_lvalue_field,
+                            tinfo.lvalue_field,
+                            false,
+                            target_span,
+                        )
+                        sborrow.call_borrow_push(
+                            &mut call_borrows,
+                            sborrow.CallArgBorrow {
+                                root_id: lsym.local_id,
+                                has_field: tinfo.has_lvalue_field,
+                                field: tinfo.lvalue_field,
+                                is_mut: false,
+                                span: target_span,
+                                root_name: lsym.name,
+                            },
+                        )
+                    }
+                }
+            }
+        }
+
+        // Receiver as a CallVal
+        var rv = CallVal.new(target_span)
+        if sk == ast.SelfKind.Take or recv_is_ptr {
+            rv.ty = tinfo.ty
+            rv.origin = tinfo.origin
+        } else if direct_place {
+            let lroot = tinfo.lvalue_root orelse { unreachable }
+            rv.pointee = tinfo.ty
+            rv.origin = res.RefOrigin {
+                is_local: true,
+                scope_depth: ctx.env.res.symtab.sym(lroot).scope_depth,
+                local: lroot,
+                field_name: tinfo.lvalue_field,
+                has_field: tinfo.has_lvalue_field,
+                loans: null,
+                is_temp: false,
+                temp_span: source.span(0, 0),
+            }
+        } else {
+            rv.pointee = tinfo.ty
+            rv.origin = tinfo.origin
+        }
+        if sk == ast.SelfKind.MutRef and not ty.is_error(tinfo.ty) {
+            rv.is_target = true
+            if direct_place {
+                rv.place = tinfo.lvalue_root
+            } else {
+                rv.base = if base_is_ref { base_opt } else { null }
+                rv.target_origin = if let bsid = base_opt {
+                    let bid = ctx.env.res.symtab.sym(bsid).local_id
+                    ctx.fn_ctx.flow.vars.as_slice()[bid as usize].origin
+                } else {
+                    tinfo.origin
+                }
+                rv.has_targets = true
+                if recv_is_dyn {
+                    collect_dyn_leaves(ctx, &mut rv.targets, recv_elem)
+                } else {
+                    collect_leaves(
+                        ctx,
+                        &mut rv.targets,
+                        if recv_is_ptr { recv_elem } else { tinfo.ty },
+                        true,
+                        0,
+                    )
+                }
+            }
+        }
+        let _ = vals.push(rv)
+
+        for i in 0..argc {
+            let arg_id = ctx.ast_mod().expr_lists.get(args_list)[i]
+            let arg_span = ctx.ast_mod().expr(arg_id).span
+            let ai = safety_check_rvalue(ctx, arg_id)
+            let pt_opt: ?ty.TypeId = if i < pc {
+                ctx.env.res.types.type_lists.get(fti.params)[i]
+            } else {
+                null
+            }
+            sborrow.record_arg_borrow_if_any(
+                ctx,
+                &ai,
+                pt_opt,
+                arg_span,
+                &mut call_borrows,
+                &mut arg_loans,
+            )
+            var av = CallVal.new(arg_span)
+            av.ty = pt_opt orelse ai.ty
+            av.origin = ai.origin
+            if let pt = pt_opt {
+                if type_has_safe_mut_ref(&ctx.env.res.types, pt, 0) {
+                    safety_check_mut_arg_use(ctx, arg_id, arg_span)
+                    var a_is_ref = false
+                    var a_has_field = false
+                    var a_field = strpool.EMPTY
+                    let ab = place_base(ctx, arg_id, &mut a_is_ref, &mut a_has_field, &mut a_field)
+                    av.is_target = true
+                    av.base = if a_is_ref { ab } else { null }
+                    av.target_origin = ai.origin
+                    av.has_targets = true
+                    collect_mut_targets(ctx, &mut av.targets, pt, 0)
+                }
+            }
+            let _ = vals.push(av)
+        }
+
+        sborrow.check_call_arg_aliasing(ctx, call_borrows.as_slice())
+        if sk == ast.SelfKind.MutRef and not direct_place and not recv_is_ptr and base_is_ref and
+                ctx.fn_ctx.unsafe_depth == 0 {
+            if let bsid = base_opt {
+                let bsym = ctx.env.res.symtab.sym(bsid).*
+                var reported = false
+                let vsl = vals.as_slice()
+                var i: usize = 1
+                while i < vsl.len and not reported {
+                    var cur = vsl[i].origin.loans
+                    while let lid = cur {
+                        let l = ctx.env.res.loans.get(lid).*
+                        cur = l.next
+                        if not l.is_deref or not l.is_owned or l.root_id != bsym.local_id {
+                            continue
+                        }
+                        if base_has_field and l.has_field and base_field != l.field {
+                            continue
+                        }
+                        var msg = vec.ByteBuf.new()
+                        let _ = msg.push_str("cannot mutate through '") and
+                            msg.push_str(ctx.env.res.strings.get(bsym.name)) and
+                            msg.push_str("' while this argument borrows from it")
+                        sdiag.err_buf(ctx, vsl[i].span, msg)
+                        var nmsg = vec.ByteBuf.new()
+                        let _ = nmsg.push_str("mutable use of '") and
+                            nmsg.push_str(ctx.env.res.strings.get(bsym.name)) and
+                            nmsg.push_str("' in the same call")
+                        sdiag.note_buf(ctx, target_span, nmsg)
+                        reported = true
+                        break
+                    }
+                    i += 1
+                }
+            }
+        }
+
+        safety_check_call_stores(ctx, vals.as_slice())
+        vals.deinit()
+        call_borrows.deinit()
+
+        let ret = fti.ret_type
+        match ctx.env.res.types.get(ret).* {
+            ty.TypeKind.Noreturn => { ctx.fn_ctx.flow.terminated = true }
+            _ => {}
+        }
+        info = safety_call_result_info(ctx, ret, arg_loans)
+        if ctx.env.res.types.can_hold_ref(ret) {
+            var rl = sborrow.value_loans(ctx, tinfo.origin, tinfo.ty, target_span)
+            if base_is_ref and not direct_place {
+                rl = sborrow.loans_add_deref(
+                    ctx,
+                    rl,
+                    base_opt,
+                    false,
+                    base_has_field,
+                    base_field,
+                    target_span,
+                )
+            }
+            if sk != ast.SelfKind.Take and not recv_is_ptr {
+                if let lroot = tinfo.lvalue_root {
+                    if ctx.env.res.symtab.sym(lroot).local_id != symtab.NO_LOCAL {
+                        let mut_loan = sk == ast.SelfKind.MutRef
+                        rl = sborrow.loans_add(
+                            ctx,
+                            rl,
+                            lroot,
+                            mut_loan,
+                            true,
+                            tinfo.has_lvalue_field,
+                            tinfo.lvalue_field,
+                            target_span,
+                        )
+                    }
+                }
+            }
+            info.origin.loans = sborrow.loans_merge(ctx, info.origin.loans, rl)
+            info.origin.loans = sborrow.loans_mark_owned(
+                ctx,
+                info.origin.loans,
+                ret,
+                may_point_into_owned,
+            )
+        }
+        if let lroot = tinfo.lvalue_root {
+            let lsym = ctx.env.res.symtab.sym(lroot).*
+            if lsym.is_scoped_resource and ctx.env.res.types.can_hold_ref(ret) {
+                info.origin = res.RefOrigin {
+                    is_local: true,
+                    scope_depth: lsym.scope_depth,
+                    local: lroot,
+                    field_name: strpool.EMPTY,
+                    has_field: false,
+                    loans: info.origin.loans,
+                    is_temp: false,
+                    temp_span: source.span(0, 0),
+                }
+            }
+        }
+        return info
+    }
+
+    // Free fn, static method, module fn, or indirect fn-pointer call
+    if er.call_eval_callee {
+        let _ = safety_check_expr(ctx, callee_id, true)
+    }
+    for i in 0..argc {
+        let arg_id = ctx.ast_mod().expr_lists.get(args_list)[i]
+        let arg_span = ctx.ast_mod().expr(arg_id).span
+        let ai = safety_check_rvalue(ctx, arg_id)
+        let pt_opt: ?ty.TypeId = if i < pc {
+            ctx.env.res.types.type_lists.get(fti.params)[i]
+        } else {
+            null
+        }
+        sborrow.record_arg_borrow_if_any(
+            ctx,
+            &ai,
+            pt_opt,
+            arg_span,
+            &mut call_borrows,
+            &mut arg_loans,
+        )
+        var av = CallVal.new(arg_span)
+        av.ty = pt_opt orelse ai.ty
+        av.origin = ai.origin
+        if let pt = pt_opt {
+            if type_has_safe_mut_ref(&ctx.env.res.types, pt, 0) and not fti.is_c_abi {
+                safety_check_mut_arg_use(ctx, arg_id, arg_span)
+                var a_is_ref = false
+                var a_has_field = false
+                var a_field = strpool.EMPTY
+                let ab = place_base(ctx, arg_id, &mut a_is_ref, &mut a_has_field, &mut a_field)
+                av.is_target = true
+                av.base = if a_is_ref { ab } else { null }
+                av.target_origin = ai.origin
+                av.has_targets = true
+                collect_mut_targets(ctx, &mut av.targets, pt, 0)
+            }
+        }
+        let _ = vals.push(av)
+    }
+    sborrow.check_call_arg_aliasing(ctx, call_borrows.as_slice())
+    if not fti.is_c_abi {
+        safety_check_call_stores(ctx, vals.as_slice())
+    }
+    vals.deinit()
+    call_borrows.deinit()
+
+    let ret = fti.ret_type
+    match ctx.env.res.types.get(ret).* {
+        ty.TypeKind.Noreturn => { ctx.fn_ctx.flow.terminated = true }
+        _ => {}
+    }
+    if fti.is_c_abi {
+        arg_loans = null
+    }
+    info = safety_call_result_info(ctx, ret, arg_loans)
+    if ctx.env.res.types.can_hold_ref(ret) {
+        info.origin.loans = sborrow.loans_mark_owned(
+            ctx,
+            info.origin.loans,
+            ret,
+            may_point_into_owned,
+        )
+    }
+    return info
+}
+
+fn safety_check_expr(ctx: *mut res.SemaCtx, expr_id: ast.ExprId, check_init: bool) -> res.ExprInfo {
+    let e = ctx.ast_mod().expr(expr_id).*
+    let er_opt: ?res.ExprRes = if let erp = ctx.env.res.expr_res_get(ctx.expr_ref(expr_id)) {
+        erp.*
+    } else {
+        null
+    }
+    let t = if let er = er_opt { er.ty orelse ty.TY_ERROR } else { ty.TY_ERROR }
+    var info = res.make_expr_info(t)
+    if let er = er_opt {
+        info.sym = er.sym
+    }
+
+    match e.kind {
+        ast.ExprKind.IntLit => {}
+        ast.ExprKind.FloatLit => {}
+        ast.ExprKind.CharLit => {}
+        ast.ExprKind.StringLit => {}
+        ast.ExprKind.BoolLit(_) => {}
+        ast.ExprKind.NullLit => {}
+        ast.ExprKind.SizeOf(_) => {}
+        ast.ExprKind.AlignOf(_) => {}
+        ast.ExprKind.GenericInst(_, _) => {}
+
+        ast.ExprKind.Unreachable => { ctx.fn_ctx.flow.terminated = true }
+
+        ast.ExprKind.SelfValue => {
+            if let ss_id = ctx.fn_ctx.self_sym {
+                let ss = ctx.env.res.symtab.sym(ss_id).*
+                if check_init and ss.local_id != symtab.NO_LOCAL and
+                        (ss.local_id as usize) < ctx.fn_ctx.flow.vars.len() {
+                    let lf = ctx.fn_ctx.flow.vars.as_slice()[ss.local_id as usize]
+                    if lf.moved == res.MoveState.Moved {
+                        sdiag.err(ctx, e.span, "use of moved value 'self'")
+                        sdiag.note(ctx, lf.move_span, "value moved here")
+                    } else if lf.moved == res.MoveState.Maybe {
+                        sdiag.err(ctx, e.span, "use of possibly moved value 'self'")
+                        sdiag.note(ctx, lf.move_span, "value may have been moved here")
+                    }
+                }
+                info.sym = ss_id
+                info.is_lvalue = true
+                info.is_mut_lvalue = ss.is_mut
+                info.lvalue_root = ss_id
+                info.lvalue_through_deref = ss.self_kind == ast.SelfKind.Ref or
+                    ss.self_kind == ast.SelfKind.MutRef
+                if info.lvalue_through_deref and ss.local_id != symtab.NO_LOCAL and
+                        (ss.local_id as usize) < ctx.fn_ctx.flow.vars.len() {
+                    info.origin = ctx.fn_ctx.flow.vars.as_slice()[ss.local_id as usize].origin
+                    info.origin.loans = sborrow.loans_add_deref(
+                        ctx,
+                        info.origin.loans,
+                        ss_id,
+                        false,
+                        false,
+                        strpool.EMPTY,
+                        e.span,
+                    )
+                }
+            }
+        }
+
+        ast.ExprKind.Ident(_) => {
+            if let sym_id = info.sym {
+                let sym = ctx.env.res.symtab.sym(sym_id).*
+                if sym.local_id == symtab.NO_LOCAL and mark_static_place(ctx, sym_id, &mut info) {
+                    // static global or data const
+                } else if sym.kind == symtab.SymbolKind.Var {
+                    info.is_lvalue = true
+                    info.is_mut_lvalue = sym.is_mut
+                    info.lvalue_root = sym_id
+                    if sym.local_id != symtab.NO_LOCAL and
+                            (sym.local_id as usize) < ctx.fn_ctx.flow.vars.len() {
+                        let lf = ctx.fn_ctx.flow.vars.as_slice()[sym.local_id as usize]
+                        if check_init {
+                            if lf.moved == res.MoveState.Moved {
+                                var msg = vec.ByteBuf.new()
+                                let _ = msg.push_str("use of moved value '") and
+                                    msg.push_str(ctx.env.res.strings.get(sym.name)) and
+                                    msg.push('\'')
+                                sdiag.err_buf(ctx, e.span, msg)
+                                sdiag.note(ctx, lf.move_span, "value moved here")
+                            } else if lf.moved == res.MoveState.Maybe {
+                                var msg = vec.ByteBuf.new()
+                                let _ = msg.push_str("use of possibly moved value '") and
+                                    msg.push_str(ctx.env.res.strings.get(sym.name)) and
+                                    msg.push('\'')
+                                sdiag.err_buf(ctx, e.span, msg)
+                                sdiag.note(ctx, lf.move_span, "value may have been moved here")
+                            } else if lf.init == res.InitState.Uninit {
+                                var msg = vec.ByteBuf.new()
+                                let _ = msg.push_str("use of uninitialized variable '") and
+                                    msg.push_str(ctx.env.res.strings.get(sym.name)) and
+                                    msg.push('\'')
+                                sdiag.err_buf(ctx, e.span, msg)
+                                var nmsg = vec.ByteBuf.new()
+                                let _ = nmsg.push('\'') and
+                                    nmsg.push_str(ctx.env.res.strings.get(sym.name)) and
+                                    nmsg.push_str("' was declared without an initializer here")
+                                sdiag.note_buf(ctx, sym.span, nmsg)
+                            } else if lf.init == res.InitState.Maybe {
+                                var msg = vec.ByteBuf.new()
+                                let _ = msg.push_str("use of possibly uninitialized variable '") and
+                                    msg.push_str(ctx.env.res.strings.get(sym.name)) and
+                                    msg.push('\'')
+                                sdiag.err_buf(ctx, e.span, msg)
+                                var nmsg = vec.ByteBuf.new()
+                                let _ = nmsg.push('\'') and
+                                    nmsg.push_str(ctx.env.res.strings.get(sym.name)) and
+                                    nmsg.push_str("' is not initialized on all control-flow paths")
+                                sdiag.note_buf(ctx, sym.span, nmsg)
+                            }
+                        }
+                        info.origin = lf.origin
+                        if sborrow.is_ref_local(ctx, sym_id) {
+                            info.origin.loans = sborrow.loans_add_deref(
+                                ctx,
+                                info.origin.loans,
+                                sym_id,
+                                false,
+                                false,
+                                strpool.EMPTY,
+                                e.span,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        ast.ExprKind.Group(inner_opt) => {
+            if let inner = inner_opt {
+                info = safety_check_expr(ctx, inner, check_init)
+            }
+        }
+
+        ast.ExprKind.Unary(op, operand_opt) => {
+            if let operand = operand_opt {
+                var skip_neg_lit = false
+                if op == ast.UnaryOp.Neg {
+                    match ctx.ast_mod().expr(operand).kind {
+                        ast.ExprKind.IntLit => { skip_neg_lit = true }
+                        _ => {}
+                    }
+                }
+                if skip_neg_lit {
+                    // negative integer literal
+                } else if op == ast.UnaryOp.Addr or op == ast.UnaryOp.AddrMut {
+                    let is_mut = op == ast.UnaryOp.AddrMut
+                    let oi = safety_check_expr(ctx, operand, true)
+                    if not ty.is_error(oi.ty) and oi.is_lvalue {
+                        let op_u = ctx.unwrap_group(operand)
+                        match ctx.ast_mod().expr(op_u).kind {
+                            ast.ExprKind.SelfValue => {
+                                let op_span = ctx.ast_mod().expr(operand).span
+                                let _ = sborrow.check_self_no_moved_fields(ctx, op_span)
+                            }
+                            _ => {}
+                        }
+                        if not is_mut or oi.is_mut_lvalue {
+                            var did_local = false
+                            if not oi.lvalue_through_deref {
+                                if let lroot = oi.lvalue_root {
+                                    let lsym = ctx.env.res.symtab.sym(lroot).*
+                                    if lsym.local_id != symtab.NO_LOCAL {
+                                        let _ = sborrow.check_borrow(
+                                            ctx,
+                                            lroot,
+                                            oi.has_lvalue_field,
+                                            oi.lvalue_field,
+                                            is_mut,
+                                            e.span,
+                                        )
+                                        info.origin = res.RefOrigin {
+                                            is_local: true,
+                                            scope_depth: lsym.scope_depth,
+                                            local: lroot,
+                                            field_name: oi.lvalue_field,
+                                            has_field: oi.has_lvalue_field,
+                                            loans: null,
+                                            is_temp: false,
+                                            temp_span: source.span(0, 0),
+                                        }
+                                        did_local = true
+                                    }
+                                }
+                            }
+                            if not did_local {
+                                info.origin = oi.origin
+                            }
+                        }
+                    }
+                } else if op == ast.UnaryOp.Try {
+                    let oi = safety_check_rvalue(ctx, operand)
+                    if not ty.is_error(oi.ty) {
+                        match ctx.env.res.types.get(oi.ty).* {
+                            ty.TypeKind.ErrorUnion(_) => {
+                                sborrow.check_try_exit_ownership(ctx, e.span)
+                                info.origin = oi.origin
+                            }
+                            _ => {}
+                        }
+                    }
+                } else {
+                    let _ = safety_check_rvalue(ctx, operand)
+                }
+            }
+        }
+
+        ast.ExprKind.Binary(op, lhs, rhs_opt) => {
+            if let rhs = rhs_opt {
+                if op == ast.BinaryOp.LogAnd or op == ast.BinaryOp.LogOr {
+                    let is_and = op == ast.BinaryOp.LogAnd
+                    let _ = safety_check_rvalue(ctx, lhs)
+                    var lhs_t = res.NarrowList.new()
+                    var lhs_f = res.NarrowList.new()
+                    snarrow.extract_null_facts(ctx, lhs, &mut lhs_t, &mut lhs_f)
+
+                    var saved = res.FlowState.new()
+                    var after_rhs = res.FlowState.new()
+                    sborrow.flow_copy(&mut saved, &ctx.fn_ctx.flow)
+                    if is_and {
+                        snarrow.apply_safety_null_facts(ctx, &lhs_t)
+                    } else {
+                        snarrow.apply_safety_null_facts(ctx, &lhs_f)
+                    }
+
+                    let _ = safety_check_rvalue(ctx, rhs)
+                    sborrow.flow_copy(&mut after_rhs, &ctx.fn_ctx.flow)
+                    sborrow.flow_merge_moves_into(&mut ctx.fn_ctx.flow, &saved, &after_rhs)
+                    after_rhs.deinit()
+                    saved.deinit()
+                    lhs_t.deinit()
+                    lhs_f.deinit()
+                } else {
+                    let lhs_u = ctx.unwrap_group(lhs)
+                    let rhs_u = ctx.unwrap_group(rhs)
+                    let l_null = match ctx.ast_mod().expr(lhs_u).kind {
+                        ast.ExprKind.NullLit => true
+                        _ => false
+                    }
+                    let r_null = match ctx.ast_mod().expr(rhs_u).kind {
+                        ast.ExprKind.NullLit => true
+                        _ => false
+                    }
+                    let is_null_cmp = (op == ast.BinaryOp.Eq or op == ast.BinaryOp.Neq) and
+                        (l_null != r_null)
+                    var has_op_call = false
+                    if let er = er_opt {
+                        has_op_call = er.op_call != null
+                    }
+                    if is_null_cmp {
+                        let _ = safety_check_expr(ctx, lhs, true)
+                        let _ = safety_check_expr(ctx, rhs, true)
+                    } else if has_op_call {
+                        let li = safety_check_expr(ctx, lhs, true)
+                        let ri = safety_check_expr(ctx, rhs, true)
+                        safety_check_op_operand(ctx, lhs, &li)
+                        safety_check_op_operand(ctx, rhs, &ri)
+                    } else {
+                        let li = safety_check_rvalue(ctx, lhs)
+                        let _ = safety_check_rvalue(ctx, rhs)
+                        if op == ast.BinaryOp.Add or op == ast.BinaryOp.Sub {
+                            match ctx.env.res.types.get(li.ty).* {
+                                ty.TypeKind.ManyPtr(_) => { info.origin = li.origin }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        ast.ExprKind.Cast(inner, _) => {
+            let oi = safety_check_rvalue(ctx, inner)
+            info.origin = if ctx.env.res.types.can_hold_ref(t) {
+                oi.origin
+            } else {
+                res.origin_none()
+            }
+        }
+
+        ast.ExprKind.Field(tgt, fld) => {
+            var is_import_or_type = false
+            var is_import = false
+            if let tr = ctx.env.res.expr_res_get(ctx.expr_ref(tgt)) {
+                if let tsid = tr.sym {
+                    let k = ctx.env.res.symtab.sym(tsid).kind
+                    if k == symtab.SymbolKind.Import {
+                        is_import_or_type = true
+                        is_import = true
+                    } else if k == symtab.SymbolKind.Type {
+                        is_import_or_type = true
+                    }
+                }
+            }
+            if is_import_or_type {
+                if is_import {
+                    if let er = er_opt {
+                        if let esid = er.sym {
+                            let _ = mark_static_place(ctx, esid, &mut info)
+                        }
+                    }
+                }
+            } else {
+                let tinfo = safety_check_expr(ctx, tgt, true)
+                if not ty.is_error(tinfo.ty) {
+                    let is_sf = if let er = er_opt { er.is_struct_field } else { false }
+                    if is_sf {
+                        let through_deref = if let er = er_opt {
+                            er.field_through_deref
+                        } else {
+                            false
+                        }
+                        var t_is_ptr = false
+                        var t_ptr_mut = false
+                        var base_ty = tinfo.ty
+                        match ctx.env.res.types.get(tinfo.ty).* {
+                            ty.TypeKind.Ptr(p) => {
+                                t_is_ptr = true
+                                t_ptr_mut = p.is_mut
+                                base_ty = p.elem
+                            }
+                            _ => {}
+                        }
+                        let is_lvalue = if through_deref { true } else { tinfo.is_lvalue }
+                        let is_mut_lvalue = if t_is_ptr { t_ptr_mut } else { tinfo.is_mut_lvalue }
+                        let fname_id = ctx.intern_name(fld.name)
+
+                        if not tinfo.is_lvalue and not t_is_ptr and ctx.env.res.is_owning(base_ty) {
+                            var msg = vec.ByteBuf.new()
+                            let _ = msg.push_str("accessing field '") and
+                                msg.push_str(ctx.env.res.strings.get(fname_id)) and
+                                msg.push_str("' of temporary owning value of type '")
+                            ctx.env.res.types.format(&ctx.env.res.strings, base_ty, &mut msg)
+                            let _ = msg.push_str("' would leak it; bind it to a variable first")
+                            sdiag.err_buf(ctx, e.span, msg)
+                        }
+
+                        let ft_u = ctx.unwrap_group(tgt)
+                        let ft_u_kind = ctx.ast_mod().expr(ft_u).kind
+                        var ft_is_self = false
+                        var ft_is_ident_or_self = false
+                        match ft_u_kind {
+                            ast.ExprKind.SelfValue => {
+                                ft_is_self = true
+                                ft_is_ident_or_self = true
+                            }
+                            ast.ExprKind.Ident(_) => { ft_is_ident_or_self = true }
+                            _ => {}
+                        }
+
+                        if ft_is_self {
+                            if let ss_id = ctx.fn_ctx.self_sym {
+                                if ctx.env.res.symtab.sym(ss_id).self_kind == ast.SelfKind.Take {
+                                    match ctx.env.res.types.get(base_ty).* {
+                                        ty.TypeKind.Struct(bsid) => {
+                                            if opt_struct_is(ctx.fn_ctx.owner_struct, bsid) {
+                                                if let fidx = ctx.env.res.types.struct_find_field_idx(
+                                                    bsid,
+                                                    fname_id,
+                                                ) {
+                                                    if fidx < ctx.fn_ctx.flow.self_fields.len() {
+                                                        let sf = ctx.fn_ctx.flow.self_fields.as_slice()[fidx]
+                                                        if sf.moved == res.MoveState.Moved {
+                                                            var msg = vec.ByteBuf.new()
+                                                            let _ = msg.push_str(
+                                                                "use of moved field 'self.",
+                                                            ) and
+                                                                msg.push_str(
+                                                                    ctx.env.res.strings.get(
+                                                                        fname_id,
+                                                                    ),
+                                                                ) and msg.push('\'')
+                                                            sdiag.err_buf(ctx, e.span, msg)
+                                                            sdiag.note(
+                                                                ctx,
+                                                                sf.move_span,
+                                                                "field moved here",
+                                                            )
+                                                        } else if sf.moved == res.MoveState.Maybe {
+                                                            var msg = vec.ByteBuf.new()
+                                                            let _ = msg.push_str(
+                                                                "use of possibly moved field 'self.",
+                                                            ) and
+                                                                msg.push_str(
+                                                                    ctx.env.res.strings.get(
+                                                                        fname_id,
+                                                                    ),
+                                                                ) and msg.push('\'')
+                                                            sdiag.err_buf(ctx, e.span, msg)
+                                                            sdiag.note(
+                                                                ctx,
+                                                                sf.move_span,
+                                                                "field may have been moved here",
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+
+                        info.is_lvalue = is_lvalue
+                        info.is_mut_lvalue = is_mut_lvalue
+                        info.lvalue_root = tinfo.lvalue_root
+                        info.lvalue_through_deref = through_deref
+                        if not through_deref and not tinfo.has_lvalue_field {
+                            info.has_lvalue_field = true
+                            info.lvalue_field = fname_id
+                        } else {
+                            info.has_lvalue_field = tinfo.has_lvalue_field
+                            info.lvalue_field = tinfo.lvalue_field
+                        }
+                        info.origin = if ctx.env.res.types.can_hold_ref(t) {
+                            tinfo.origin
+                        } else {
+                            res.origin_none()
+                        }
+                        if through_deref and ft_is_ident_or_self {
+                            if let tsid = tinfo.sym {
+                                if sborrow.is_ref_local(ctx, tsid) {
+                                    let tlid = ctx.env.res.symtab.sym(tsid).local_id
+                                    info.origin.loans = sborrow.loans_set_deref_field(
+                                        ctx,
+                                        info.origin.loans,
+                                        tlid,
+                                        fname_id,
+                                    )
+                                }
+                            }
+                        }
+                        if through_deref and ctx.env.res.types.can_hold_ref(t) {
+                            info.origin.loans = sborrow.loans_mark_owned(
+                                ctx,
+                                info.origin.loans,
+                                t,
+                                may_point_into_owned,
+                            )
+                        }
+                    } else {
+                        var is_slice_ptr = false
+                        match ctx.env.res.types.get(tinfo.ty).* {
+                            ty.TypeKind.Slice(_) => {
+                                if ctx.name_text(fld.name) == "ptr" {
+                                    is_slice_ptr = true
+                                }
+                            }
+                            _ => {}
+                        }
+                        if is_slice_ptr {
+                            info.origin = tinfo.origin
+                        }
+                    }
+                }
+            }
+        }
+
+        ast.ExprKind.Index(tgt, idx_opt) => {
+            let ti = safety_check_expr(ctx, tgt, true)
+            let tgt_span = ctx.ast_mod().expr(tgt).span
+            var is_range_idx = false
+            var rstart: ?ast.ExprId = null
+            var rend: ?ast.ExprId = null
+            if let idx_id = idx_opt {
+                match ctx.ast_mod().expr(idx_id).kind {
+                    ast.ExprKind.Range(rs, re, _) => {
+                        is_range_idx = true
+                        rstart = rs
+                        rend = re
+                    }
+                    _ => {}
+                }
+            }
+            if is_range_idx {
+                if let rs = rstart {
+                    let _ = safety_check_rvalue(ctx, rs)
+                }
+                if let re = rend {
+                    let _ = safety_check_rvalue(ctx, re)
+                }
+                if not ty.is_error(ti.ty) {
+                    match ctx.env.res.types.get(ti.ty).* {
+                        ty.TypeKind.Array(_) => {
+                            if not ti.is_lvalue and ctx.env.res.is_owning(ti.ty) {
+                                var msg = vec.ByteBuf.new()
+                                let _ = msg.push_str("slicing a temporary owning array of type '")
+                                ctx.env.res.types.format(&ctx.env.res.strings, ti.ty, &mut msg)
+                                let _ = msg.push_str(
+                                    "' would leak its elements; bind it to a variable first",
+                                )
+                                sdiag.err_buf(ctx, tgt_span, msg)
+                            }
+                            var did_local = false
+                            if not ti.lvalue_through_deref {
+                                if let lroot = ti.lvalue_root {
+                                    let lsym = ctx.env.res.symtab.sym(lroot).*
+                                    if lsym.local_id != symtab.NO_LOCAL {
+                                        info.origin = res.RefOrigin {
+                                            is_local: true,
+                                            scope_depth: lsym.scope_depth,
+                                            local: lroot,
+                                            field_name: ti.lvalue_field,
+                                            has_field: ti.has_lvalue_field,
+                                            loans: null,
+                                            is_temp: false,
+                                            temp_span: source.span(0, 0),
+                                        }
+                                        did_local = true
+                                    }
+                                }
+                            }
+                            if not did_local {
+                                info.origin = ti.origin
+                                if not ti.is_lvalue {
+                                    info.origin.is_temp = true
+                                    info.origin.temp_span = tgt_span
+                                }
+                            }
+                        }
+                        _ => { info.origin = ti.origin }
+                    }
+                }
+            } else {
+                if let idx_id = idx_opt {
+                    let _ = safety_check_rvalue(ctx, idx_id)
+                }
+                if not ty.is_error(ti.ty) {
+                    match ctx.env.res.types.get(ti.ty).* {
+                        ty.TypeKind.Array(_) => {
+                            if not ti.is_lvalue and ctx.env.res.is_owning(ti.ty) {
+                                var msg = vec.ByteBuf.new()
+                                let _ = msg.push_str("indexing a temporary owning array of type '")
+                                ctx.env.res.types.format(&ctx.env.res.strings, ti.ty, &mut msg)
+                                let _ = msg.push_str(
+                                    "' would leak its elements; bind it to a variable first",
+                                )
+                                sdiag.err_buf(ctx, tgt_span, msg)
+                            }
+                            info.is_lvalue = ti.is_lvalue
+                            info.is_mut_lvalue = ti.is_mut_lvalue
+                            info.lvalue_root = ti.lvalue_root
+                            info.lvalue_through_deref = ti.lvalue_through_deref
+                            info.origin = if ctx.env.res.types.can_hold_ref(t) {
+                                ti.origin
+                            } else {
+                                res.origin_none()
+                            }
+                        }
+                        ty.TypeKind.Slice(p) => {
+                            info.is_lvalue = true
+                            info.is_mut_lvalue = p.is_mut
+                            info.lvalue_root = ti.lvalue_root
+                            info.lvalue_through_deref = true
+                            info.origin = if ctx.env.res.types.can_hold_ref(t) {
+                                ti.origin
+                            } else {
+                                res.origin_none()
+                            }
+                        }
+                        ty.TypeKind.ManyPtr(p) => {
+                            info.is_lvalue = true
+                            info.is_mut_lvalue = p.is_mut
+                            info.lvalue_through_deref = true
+                            info.origin = if ctx.env.res.types.can_hold_ref(t) {
+                                ti.origin
+                            } else {
+                                res.origin_none()
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        ast.ExprKind.Deref(tgt) => {
+            let ti = safety_check_rvalue(ctx, tgt)
+            if not ty.is_error(ti.ty) {
+                match ctx.env.res.types.get(ti.ty).* {
+                    ty.TypeKind.Ptr(p) => {
+                        info.is_lvalue = true
+                        info.is_mut_lvalue = p.is_mut
+                        info.lvalue_root = ti.lvalue_root
+                        info.lvalue_through_deref = true
+                        info.origin = if ctx.env.res.types.can_hold_ref(t) {
+                            ti.origin
+                        } else {
+                            res.origin_none()
+                        }
+                    }
+                    ty.TypeKind.ManyPtr(p) => {
+                        info.is_lvalue = true
+                        info.is_mut_lvalue = p.is_mut
+                        info.lvalue_root = null
+                        info.lvalue_through_deref = true
+                        info.origin = if ctx.env.res.types.can_hold_ref(t) {
+                            ti.origin
+                        } else {
+                            res.origin_none()
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        ast.ExprKind.Call(_, _) => { info = safety_check_call(ctx, expr_id, er_opt) }
+
+        ast.ExprKind.Range(rs_opt, re_opt, _) => {
+            if let rs = rs_opt {
+                let _ = safety_check_rvalue(ctx, rs)
+            }
+            if let re = re_opt {
+                let _ = safety_check_rvalue(ctx, re)
+            }
+        }
+
+        ast.ExprKind.Tuple(elems) => {
+            var merged = res.origin_none()
+            let ec = elems.len as usize
+            for i in 0..ec {
+                let eid = ctx.ast_mod().expr_lists.get(elems)[i]
+                let ei = safety_check_rvalue(ctx, eid)
+                merged = sborrow.origin_merge(ctx, merged, ei.origin)
+            }
+            info.origin = merged
+        }
+
+        ast.ExprKind.ArrayLit(elems) => {
+            var merged = res.origin_none()
+            let ec = elems.len as usize
+            for i in 0..ec {
+                let eid = ctx.ast_mod().expr_lists.get(elems)[i]
+                let ei = safety_check_rvalue(ctx, eid)
+                merged = sborrow.origin_merge(ctx, merged, ei.origin)
+            }
+            info.origin = merged
+        }
+
+        ast.ExprKind.ArrayRepeat(val, _) => {
+            let vi = safety_check_rvalue(ctx, val)
+            info.origin = vi.origin
+        }
+
+        ast.ExprKind.StructLit(_, fields) => {
+            var merged = res.origin_none()
+            let fc = fields.len as usize
+            for i in 0..fc {
+                let fi = ctx.ast_mod().field_inits.get(fields)[i]
+                if let val = fi.value {
+                    let vi = safety_check_rvalue(ctx, val)
+                    merged = sborrow.origin_merge(ctx, merged, vi.origin)
+                }
+            }
+            info.origin = merged
+        }
+
+        ast.ExprKind.OrElse(lhs, fb_opt) => {
+            let li = safety_check_rvalue(ctx, lhs)
+            var is_opt = false
+            if not ty.is_error(li.ty) {
+                match ctx.env.res.types.get(li.ty).* {
+                    ty.TypeKind.Optional(_) => { is_opt = true }
+                    _ => {}
+                }
+            }
+            if is_opt {
+                var ok_flow = res.FlowState.new()
+                var merged = res.FlowState.new()
+                sborrow.flow_copy(&mut ok_flow, &ctx.fn_ctx.flow)
+
+                var ri = res.make_expr_info(ty.TY_ERROR)
+                if let fb = fb_opt {
+                    ri = safety_check_rvalue(ctx, fb)
+                }
+
+                sborrow.flow_merge(ctx, &mut merged, &ok_flow, &ctx.fn_ctx.flow)
+                sborrow.flow_copy(&mut ctx.fn_ctx.flow, &merged)
+                ok_flow.deinit()
+                merged.deinit()
+
+                info.origin = sborrow.origin_merge(ctx, li.origin, ri.origin)
+            }
+        }
+
+        ast.ExprKind.Catch(ce) => {
+            let li = safety_check_rvalue(ctx, ce.lhs)
+            var ok_ty_opt: ?ty.TypeId = null
+            if not ty.is_error(li.ty) {
+                match ctx.env.res.types.get(li.ty).* {
+                    ty.TypeKind.ErrorUnion(eu) => { ok_ty_opt = eu.ok_type }
+                    _ => {}
+                }
+            }
+            if let ok_ty = ok_ty_opt {
+                let cdepth = if let er = er_opt {
+                    er.catch_scope_depth
+                } else {
+                    ctx.fn_ctx.scope_depth + 1
+                }
+                var ok_flow = res.FlowState.new()
+                var merged = res.FlowState.new()
+                sborrow.flow_copy(&mut ok_flow, &ctx.fn_ctx.flow)
+
+                if let er = er_opt {
+                    if let esym = er.catch_err_sym {
+                        let bspan = if let b = ce.binding { b.span } else { e.span }
+                        safety_activate_local(
+                            ctx,
+                            esym,
+                            res.InitState.Init,
+                            res.origin_none(),
+                            bspan,
+                            false,
+                        )
+                    }
+                }
+
+                var origin = li.origin
+                if let hb = ce.handler_block {
+                    let hb_span = ctx.ast_mod().stmt(hb).span
+                    var ok_is_void = false
+                    match ctx.env.res.types.get(ok_ty).* {
+                        ty.TypeKind.Void => { ok_is_void = true }
+                        _ => {}
+                    }
+                    if ok_is_void {
+                        safety_check_block_stmts(ctx, hb, null)
+                    } else {
+                        var sy = SafeYield {
+                            scope_depth: if cdepth > 0 { cdepth - 1 } else { 0 },
+                            merged_origin: res.origin_none(),
+                            has_origin: false,
+                        }
+                        safety_check_block_stmts(ctx, hb, &mut sy)
+                        if sy.has_origin {
+                            origin = sborrow.origin_merge(ctx, origin, sy.merged_origin)
+                        }
+                    }
+                    sborrow.check_scope_exit(ctx, cdepth, hb_span)
+                    sborrow.flow_release_scope_borrows(ctx, cdepth)
+                } else if let he = ce.handler_expr {
+                    let he_span = ctx.ast_mod().expr(he).span
+                    let hi = safety_check_rvalue(ctx, he)
+                    origin = sborrow.origin_merge(ctx, origin, hi.origin)
+                    sborrow.check_scope_exit(ctx, cdepth, he_span)
+                    sborrow.flow_release_scope_borrows(ctx, cdepth)
+                }
+
+                sborrow.flow_merge(ctx, &mut merged, &ok_flow, &ctx.fn_ctx.flow)
+                sborrow.flow_copy(&mut ctx.fn_ctx.flow, &merged)
+                ok_flow.deinit()
+                merged.deinit()
+                info.origin = origin
+            }
+        }
+
+        ast.ExprKind.Comptime(inner_opt) => {
+            if let inner = inner_opt {
+                let _ = safety_check_rvalue(ctx, inner)
+            }
+        }
+
+        ast.ExprKind.Builtin(bn, _, args_list) => {
+            let bname_id = ctx.intern_name(bn.name)
+            var is_term = false
+            var is_rt = false
+            {
+                let bs = ctx.env.res.strings.get(bname_id)
+                is_term = bs == "panic" or bs == "trap"
+                is_rt = sbuiltin.is_runtime_builtin(bs)
+            }
+            if is_term {
+                ctx.fn_ctx.flow.terminated = true
+            }
+            if is_rt {
+                let ac = args_list.len as usize
+                for i in 0..ac {
+                    let aid = ctx.ast_mod().expr_lists.get(args_list)[i]
+                    let _ = safety_check_rvalue(ctx, aid)
+                }
+            }
+        }
+
+        ast.ExprKind.Stmt(st_id) => {
+            let enclosing_depth = if let sr = ctx.env.res.stmt_res_get(ctx.stmt_ref(st_id)) {
+                if sr.scope_depth > 0 { sr.scope_depth - 1 } else { ctx.fn_ctx.scope_depth }
+            } else {
+                ctx.fn_ctx.scope_depth
+            }
+            var sy = SafeYield {
+                scope_depth: enclosing_depth,
+                merged_origin: res.origin_none(),
+                has_origin: false,
+            }
+            safety_check_stmt(ctx, st_id, &mut sy)
+            if sy.has_origin {
+                info.origin = sy.merged_origin
+            }
+        }
+    }
+
+    safety_apply_coerce_origin(ctx, expr_id, er_opt, &mut info)
+    return info
+}
+
+fn safety_check_op_operand(ctx: *mut res.SemaCtx, operand_id: ast.ExprId, oi: *res.ExprInfo) {
+    let ospan = ctx.ast_mod().expr(operand_id).span
+    if not ty.is_error(oi.ty) and not oi.is_lvalue and ctx.env.res.is_owning(oi.ty) {
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push_str("cannot compare a temporary owning value of type '")
+        ctx.env.res.types.format(&ctx.env.res.strings, oi.ty, &mut msg)
+        let _ = msg.push_str("'; bind it to a variable first")
+        sdiag.err_buf(ctx, ospan, msg)
+    }
+    if oi.is_lvalue and not oi.lvalue_through_deref {
+        if let lroot = oi.lvalue_root {
+            if ctx.env.res.symtab.sym(lroot).local_id != symtab.NO_LOCAL {
+                let _ = sborrow.check_borrow(
+                    ctx,
+                    lroot,
+                    oi.has_lvalue_field,
+                    oi.lvalue_field,
+                    false,
+                    ospan,
+                )
+            }
+        }
+    }
+}
+
+fn safety_check_rvalue(ctx: *mut res.SemaCtx, expr_id: ast.ExprId) -> res.ExprInfo {
+    let info = safety_check_expr(ctx, expr_id, true)
+    if not ty.is_error(info.ty) and ctx.env.res.is_owning(info.ty) {
+        var is_gen_sym = false
+        if let sid = info.sym {
+            is_gen_sym = ctx.env.res.symtab.sym(sid).is_generic
+        }
+        if not is_gen_sym {
+            sborrow.consume_value(ctx, expr_id, &info)
+        }
+    }
+    return info
+}
+
+// --- Statement Safety Checking ---
+
+fn safety_check_scoped_block(ctx: *mut res.SemaCtx, blk_id: ast.StmtId, sy_opt: ?*mut SafeYield) {
+    let s = ctx.ast_mod().stmt(blk_id).*
+    match s.kind {
+        ast.StmtKind.Block(_) => {}
+        _ => { return }
+    }
+    let my_depth = if let sr = ctx.env.res.stmt_res_get(ctx.stmt_ref(blk_id)) {
+        sr.scope_depth
+    } else {
+        ctx.fn_ctx.scope_depth + 1
+    }
+    safety_check_block_stmts(ctx, blk_id, sy_opt)
+    if not ctx.fn_ctx.flow.terminated {
+        sborrow.check_scope_exit_ownership(
+            ctx,
+            my_depth,
+            sborrow.ExitKind.Scope,
+            s.span,
+            false,
+            false,
+        )
+    }
+    sborrow.flow_release_scope_borrows(ctx, my_depth)
+}
+
+fn safety_check_value_stmt(ctx: *mut res.SemaCtx, stmt_id: ast.StmtId, sy_opt: ?*mut SafeYield) {
+    match ctx.ast_mod().stmt(stmt_id).kind {
+        ast.StmtKind.Expr(ex) => { safety_yield_expr(ctx, sy_opt, ex) }
+        ast.StmtKind.Block(_) => { safety_check_stmt(ctx, stmt_id, sy_opt) }
+        ast.StmtKind.If(_) => { safety_check_stmt(ctx, stmt_id, sy_opt) }
+        ast.StmtKind.Match(_, _) => { safety_check_stmt(ctx, stmt_id, sy_opt) }
+        ast.StmtKind.Loop(_) => { safety_check_stmt(ctx, stmt_id, sy_opt) }
+        ast.StmtKind.Unsafe(_) => { safety_check_stmt(ctx, stmt_id, sy_opt) }
+        _ => { safety_check_stmt(ctx, stmt_id, null) }
+    }
+}
+
+fn safety_check_block_stmts(ctx: *mut res.SemaCtx, blk_id: ast.StmtId, sy_opt: ?*mut SafeYield) {
+    let stmts = match ctx.ast_mod().stmt(blk_id).kind {
+        ast.StmtKind.Block(ls) => ls
+        _ => { return }
+    }
+    let n = stmts.len as usize
+    for i in 0..n {
+        let sid = ctx.ast_mod().stmt_lists.get(stmts)[i]
+        if sy_opt != null and i + 1 == n {
+            safety_check_value_stmt(ctx, sid, sy_opt)
+        } else {
+            safety_check_stmt(ctx, sid, null)
+        }
+    }
+}
+
+fn safety_check_binding(
+    ctx: *mut res.SemaCtx,
+    stmt_id: ast.StmtId,
+    b: ast.Binding,
+    is_const: bool,
+) {
+    let stmt_span = ctx.ast_mod().stmt(stmt_id).span
+    let bname_id = ctx.intern_name(b.name.name)
+    var is_discard = false
+    {
+        is_discard = ctx.env.res.strings.get(bname_id) == "_"
+    }
+
+    var init_info = res.make_expr_info(ty.TY_ERROR)
+    if let init_id = b.init {
+        init_info = safety_check_rvalue(ctx, init_id)
+    }
+
+    if is_discard {
+        if let init_id = b.init {
+            if not ty.is_error(init_info.ty) and ctx.env.res.is_owning(init_info.ty) {
+                let ispan = ctx.ast_mod().expr(init_id).span
+                var msg = vec.ByteBuf.new()
+                let _ = msg.push_str("cannot discard owning value of type '")
+                ctx.env.res.types.format(&ctx.env.res.strings, init_info.ty, &mut msg)
+                let _ = msg.push_str("' with '_'")
+                sdiag.err_buf(ctx, ispan, msg)
+                sdiag.note(ctx, stmt_span, "bind it to a variable and consume or '.deinit()' it")
+            }
+        }
+        return
+    }
+    if is_const {
+        return
+    }
+
+    let sr = if let srp = ctx.env.res.stmt_res_get(ctx.stmt_ref(stmt_id)) { srp.* } else { return }
+    let sym_id = sr.binding_sym orelse { return }
+    let final_ty = sr.ty orelse { return }
+
+    if let init_id = b.init {
+        let init_unw = ctx.unwrap_group(init_id)
+        let init_is_ref_var = match ctx.ast_mod().expr(init_unw).kind {
+            ast.ExprKind.Ident(_) => true
+            _ => false
+        }
+        let final_is_mut_ref = match ctx.env.res.types.get(final_ty).* {
+            ty.TypeKind.Ptr(p) => p.is_mut
+            ty.TypeKind.Slice(p) => p.is_mut
+            ty.TypeKind.DynPtr(p) => p.is_mut
+            _ => false
+        }
+        if init_is_ref_var and final_is_mut_ref and init_info.origin.is_local {
+            let ispan = ctx.ast_mod().expr(init_id).span
+            let _ = sborrow.check_borrow(
+                ctx,
+                init_info.origin.local,
+                init_info.origin.has_field,
+                init_info.origin.field_name,
+                true,
+                ispan,
+            )
+        }
+        var final_is_opt = false
+        match ctx.env.res.types.get(final_ty).* {
+            ty.TypeKind.Optional(_) => { final_is_opt = true }
+            _ => {}
+        }
+        var init_is_null = false
+        if not ty.is_error(init_info.ty) {
+            match ctx.env.res.types.get(init_info.ty).* {
+                ty.TypeKind.Null => { init_is_null = true }
+                _ => {}
+            }
+            match ctx.ast_mod().expr(init_unw).kind {
+                ast.ExprKind.NullLit => { init_is_null = true }
+                _ => {}
+            }
+        }
+        let is_null_init = final_is_opt and init_is_null
+        safety_activate_local(
+            ctx,
+            sym_id,
+            res.InitState.Init,
+            init_info.origin,
+            stmt_span,
+            is_null_init,
+        )
+        let lid = ctx.env.res.symtab.sym(sym_id).local_id
+        if lid != symtab.NO_LOCAL {
+            sborrow.record_local_borrow(ctx, lid, final_ty, init_info.origin, stmt_span)
+        }
+    } else {
+        safety_activate_local(
+            ctx,
+            sym_id,
+            res.InitState.Uninit,
+            res.origin_none(),
+            stmt_span,
+            false,
+        )
+    }
+}
+
+fn safety_check_assign(
+    ctx: *mut res.SemaCtx,
+    stmt_id: ast.StmtId,
+    op: ast.AssignOp,
+    lhs: ast.ExprId,
+    rhs_opt: ?ast.ExprId,
+) {
+    let rhs = rhs_opt orelse { return }
+    let stmt_span = ctx.ast_mod().stmt(stmt_id).span
+    let lhs_span = ctx.ast_mod().expr(lhs).span
+    let rhs_span = ctx.ast_mod().expr(rhs).span
+    let lhs_unw = ctx.unwrap_group(lhs)
+    var is_bare_ident_plain_eq = false
+    var is_discard_lhs = false
+    if op == ast.AssignOp.Assign {
+        match ctx.ast_mod().expr(lhs_unw).kind {
+            ast.ExprKind.Ident(id) => {
+                is_bare_ident_plain_eq = true
+                if ctx.name_text(id.name) == "_" {
+                    is_discard_lhs = true
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if is_discard_lhs {
+        let ri = safety_check_rvalue(ctx, rhs)
+        if not ty.is_error(ri.ty) and ctx.env.res.is_owning(ri.ty) {
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("cannot discard owning value of type '")
+            ctx.env.res.types.format(&ctx.env.res.strings, ri.ty, &mut msg)
+            let _ = msg.push_str("' with '_'")
+            sdiag.err_buf(ctx, rhs_span, msg)
+            sdiag.note(ctx, stmt_span, "bind it to a variable and consume or '.deinit()' it")
+        }
+        return
+    }
+
+    let li = safety_check_expr(ctx, lhs, not is_bare_ident_plain_eq)
+    var expected_rhs = li.ty
+    if is_bare_ident_plain_eq {
+        if let lsid = li.sym {
+            if let st = ctx.env.res.symtab.sym(lsid).ty {
+                expected_rhs = st
+            }
+            let llid = ctx.env.res.symtab.sym(lsid).local_id
+            if llid != symtab.NO_LOCAL and (llid as usize) < ctx.fn_ctx.flow.vars.len() {
+                ctx.fn_ctx.flow.vars.as_mut_slice()[llid as usize].holds_borrow = false
+            }
+        }
+    }
+
+    let ri = safety_check_rvalue(ctx, rhs)
+    if ty.is_error(li.ty) or not li.is_lvalue or not li.is_mut_lvalue {
+        return
+    }
+
+    if not li.lvalue_through_deref {
+        if let lroot = li.lvalue_root {
+            let _ = sborrow.check_direct_mutation_while_borrowed(
+                ctx,
+                lroot,
+                li.has_lvalue_field,
+                li.lvalue_field,
+                lhs_span,
+            )
+        }
+    }
+
+    if op != ast.AssignOp.Assign {
+        return
+    }
+
+    let target_depth = if let lroot = li.lvalue_root {
+        ctx.env.res.symtab.sym(lroot).scope_depth
+    } else {
+        ctx.fn_ctx.scope_depth
+    }
+    sborrow.check_escape_assign(
+        ctx,
+        target_depth,
+        li.lvalue_root,
+        li.lvalue_through_deref,
+        ri.origin,
+        stmt_span,
+    )
+
+    if not is_bare_ident_plain_eq and not li.lvalue_through_deref {
+        if let lroot = li.lvalue_root {
+            let lid = ctx.env.res.symtab.sym(lroot).local_id
+            if lid != symtab.NO_LOCAL and (lid as usize) < ctx.fn_ctx.flow.vars.len() {
+                let vl = sborrow.value_loans(ctx, ri.origin, expected_rhs, stmt_span)
+                let cur_loans = ctx.fn_ctx.flow.vars.as_slice()[lid as usize].origin.loans
+                let merged = sborrow.loans_merge(ctx, cur_loans, vl)
+                ctx.fn_ctx.flow.vars.as_mut_slice()[lid as usize].origin.loans = merged
+            }
+        }
+    }
+
+    var bare_local_id = symtab.NO_LOCAL
+    if is_bare_ident_plain_eq {
+        if let lsid = li.sym {
+            bare_local_id = ctx.env.res.symtab.sym(lsid).local_id
+        }
+    }
+    if is_bare_ident_plain_eq and bare_local_id != symtab.NO_LOCAL and
+            (bare_local_id as usize) < ctx.fn_ctx.flow.vars.len() {
+        let lsid = li.sym orelse { unreachable }
+        let lsym = ctx.env.res.symtab.sym(lsid).*
+        let lf_snap = ctx.fn_ctx.flow.vars.as_slice()[bare_local_id as usize]
+        if not ty.is_error(expected_rhs) and ctx.env.res.is_owning(expected_rhs) {
+            if lsym.is_scoped_resource {
+                var msg = vec.ByteBuf.new()
+                let _ = msg.push_str("cannot reassign scoped resource '") and
+                    msg.push_str(ctx.env.res.strings.get(lsym.name)) and
+                    msg.push_str("' inside its 'with' block")
+                sdiag.err_buf(ctx, lhs_span, msg)
+            } else if lf_snap.defer_consumed {
+                var msg = vec.ByteBuf.new()
+                let _ = msg.push_str("cannot reassign '") and
+                    msg.push_str(ctx.env.res.strings.get(lsym.name)) and
+                    msg.push_str("' because it is consumed by 'defer' at scope exit")
+                sdiag.err_buf(ctx, lhs_span, msg)
+                sdiag.note(ctx, lf_snap.defer_span, "deferred consumption registered here")
+            } else if lf_snap.may_hold_resource {
+                var msg = vec.ByteBuf.new()
+                let _ = msg.push_str("cannot overwrite ") and
+                    msg.push_str(
+                        if lf_snap.moved == res.MoveState.Maybe { "possibly " } else { "" },
+                    ) and msg.push_str("unconsumed owning variable '") and
+                    msg.push_str(ctx.env.res.strings.get(lsym.name)) and msg.push('\'')
+                sdiag.err_buf(ctx, lhs_span, msg)
+                var nmsg = vec.ByteBuf.new()
+                let _ = nmsg.push_str("consume or deinit '") and
+                    nmsg.push_str(ctx.env.res.strings.get(lsym.name)) and
+                    nmsg.push_str("' before reassigning, or use 'mem.replace'")
+                sdiag.note_buf(ctx, lhs_span, nmsg)
+            }
+        }
+        let rhs_unw = ctx.unwrap_group(rhs)
+        var exp_is_opt = false
+        match ctx.env.res.types.get(expected_rhs).* {
+            ty.TypeKind.Optional(_) => { exp_is_opt = true }
+            _ => {}
+        }
+        var rhs_is_null = false
+        match ctx.env.res.types.get(ri.ty).* {
+            ty.TypeKind.Null => { rhs_is_null = true }
+            _ => {}
+        }
+        match ctx.ast_mod().expr(rhs_unw).kind {
+            ast.ExprKind.NullLit => { rhs_is_null = true }
+            _ => {}
+        }
+        let is_null_rhs = exp_is_opt and rhs_is_null
+        let owns = not ty.is_error(expected_rhs) and ctx.env.res.is_owning(expected_rhs) and
+            not is_null_rhs
+        {
+            let lf = &mut ctx.fn_ctx.flow.vars.as_mut_slice()[bare_local_id as usize]
+            lf.init = res.InitState.Init
+            lf.moved = res.MoveState.None
+            lf.known_null = is_null_rhs
+            lf.may_hold_resource = owns
+        }
+        sborrow.flow_set_origin(ctx, bare_local_id, ri.origin, stmt_span)
+        sborrow.record_local_borrow(ctx, bare_local_id, expected_rhs, ri.origin, stmt_span)
+    } else if not ty.is_error(expected_rhs) and ctx.env.res.is_owning(expected_rhs) {
+        var handled = false
+        match ctx.ast_mod().expr(lhs_unw).kind {
+            ast.ExprKind.Field(ftgt, fld) => {
+                if let ss_id = ctx.fn_ctx.self_sym {
+                    if let osid = ctx.fn_ctx.owner_struct {
+                        if ctx.env.res.symtab.sym(ss_id).self_kind == ast.SelfKind.Take {
+                            let ft_u = ctx.unwrap_group(ftgt)
+                            var is_self = false
+                            match ctx.ast_mod().expr(ft_u).kind {
+                                ast.ExprKind.SelfValue => { is_self = true }
+                                _ => {}
+                            }
+                            if is_self {
+                                let fname = ctx.intern_name(fld.name)
+                                if let fidx = ctx.env.res.types.struct_find_field_idx(osid, fname) {
+                                    if fidx < ctx.fn_ctx.flow.self_fields.len() and
+                                            ctx.fn_ctx.flow.self_fields.as_slice()[fidx].moved ==
+                                                res.MoveState.Moved {
+                                        ctx.fn_ctx.flow.self_fields.as_mut_slice()[fidx].moved = res.MoveState.None
+                                        handled = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        if not handled and not (ctx.fn_ctx.unsafe_depth > 0 and li.lvalue_through_deref) {
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("cannot overwrite owning value of type '")
+            ctx.env.res.types.format(&ctx.env.res.strings, expected_rhs, &mut msg)
+            let _ = msg.push_str("' without consuming the previous value")
+            sdiag.err_buf(ctx, lhs_span, msg)
+            sdiag.note(
+                ctx,
+                lhs_span,
+                "use 'mem.replace' or 'mem.take' to swap out the previous owning value",
+            )
+        }
+    }
+}
+
+fn safety_check_return(ctx: *mut res.SemaCtx, stmt_id: ast.StmtId, val_opt: ?ast.ExprId) {
+    if ctx.fn_ctx.defer_depth > 0 or not ctx.fn_ctx.in_fn {
+        return
+    }
+    let ret_ty = ctx.fn_ctx.ret_type orelse { return }
+    let stmt_span = ctx.ast_mod().stmt(stmt_id).span
+    var is_err_return = false
+    var is_ambig_err_return = false
+
+    if let val_id = val_opt {
+        let val_span = ctx.ast_mod().expr(val_id).span
+        let vi = safety_check_rvalue(ctx, val_id)
+        var ret_is_eu = false
+        var ret_is_void = false
+        match ctx.env.res.types.get(ret_ty).* {
+            ty.TypeKind.ErrorUnion(_) => { ret_is_eu = true }
+            ty.TypeKind.Void => { ret_is_void = true }
+            _ => {}
+        }
+        if ret_is_eu and not ty.is_error(vi.ty) {
+            match ctx.env.res.types.get(vi.ty).* {
+                ty.TypeKind.ErrorSet(_) => { is_err_return = true }
+                ty.TypeKind.AnyError => { is_err_return = true }
+                ty.TypeKind.ErrorUnion(_) => { is_ambig_err_return = true }
+                _ => {}
+            }
+        }
+        if not ret_is_void {
+            sborrow.check_escape_return(ctx, vi.origin, val_span)
+        }
+    }
+
+    sborrow.check_scope_exit_ownership(
+        ctx,
+        ctx.fn_ctx.scope_depth,
+        sborrow.ExitKind.Return,
+        stmt_span,
+        is_err_return,
+        is_ambig_err_return,
+    )
+    ctx.fn_ctx.flow.terminated = true
+}
+
+fn safety_check_if(
+    ctx: *mut res.SemaCtx,
+    stmt_id: ast.StmtId,
+    ifs: ast.If,
+    sy_opt: ?*mut SafeYield,
+) {
+    let stmt_span = ctx.ast_mod().stmt(stmt_id).span
+    let sr_opt: ?res.StmtRes = if let srp = ctx.env.res.stmt_res_get(ctx.stmt_ref(stmt_id)) {
+        srp.*
+    } else {
+        null
+    }
+
+    if ifs.is_let {
+        var ci = res.make_expr_info(ty.TY_ERROR)
+        if let cid = ifs.cond {
+            ci = safety_check_rvalue(ctx, cid)
+        }
+        var base_flow = res.FlowState.new()
+        var then_flow = res.FlowState.new()
+        var else_flow = res.FlowState.new()
+        sborrow.flow_copy(&mut base_flow, &ctx.fn_ctx.flow)
+
+        let block_depth = if let sr = sr_opt { sr.scope_depth } else { ctx.fn_ctx.scope_depth + 1 }
+        let bsym_opt = if let sr = sr_opt { sr.binding_sym } else { null }
+        if let bsym = bsym_opt {
+            safety_activate_local(ctx, bsym, res.InitState.Init, ci.origin, stmt_span, false)
+        } else if ctx.name_text(ifs.binding.name) == "_" and not ty.is_error(ci.ty) {
+            match ctx.env.res.types.get(ci.ty).* {
+                ty.TypeKind.Optional(unwrapped) => {
+                    if not ty.is_error(unwrapped) and ctx.env.res.is_owning(unwrapped) {
+                        var msg = vec.ByteBuf.new()
+                        let _ = msg.push_str("cannot discard owning value of type '")
+                        ctx.env.res.types.format(&ctx.env.res.strings, unwrapped, &mut msg)
+                        let _ = msg.push_str("' in 'if let _ = ...'")
+                        sdiag.err_buf(ctx, ifs.binding.span, msg)
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let tb = ifs.then_block {
+            let tb_span = ctx.ast_mod().stmt(tb).span
+            safety_check_block_stmts(ctx, tb, sy_opt)
+            if not ctx.fn_ctx.flow.terminated {
+                sborrow.check_scope_exit_ownership(
+                    ctx,
+                    block_depth,
+                    sborrow.ExitKind.Scope,
+                    tb_span,
+                    false,
+                    false,
+                )
+            }
+        }
+        sborrow.flow_release_scope_borrows(ctx, block_depth)
+        sborrow.flow_copy(&mut then_flow, &ctx.fn_ctx.flow)
+
+        sborrow.flow_copy(&mut ctx.fn_ctx.flow, &base_flow)
+        if let eb = ifs.else_branch {
+            if sy_opt != null {
+                safety_check_value_stmt(ctx, eb, sy_opt)
+            } else {
+                safety_check_stmt(ctx, eb, null)
+            }
+        }
+        sborrow.flow_copy(&mut else_flow, &ctx.fn_ctx.flow)
+
+        sborrow.flow_merge(ctx, &mut ctx.fn_ctx.flow, &then_flow, &else_flow)
+        base_flow.deinit()
+        then_flow.deinit()
+        else_flow.deinit()
+        return
+    }
+
+    var t_facts = res.NarrowList.new()
+    var f_facts = res.NarrowList.new()
+    if let cid = ifs.cond {
+        let _ = safety_check_rvalue(ctx, cid)
+        snarrow.extract_null_facts(ctx, cid, &mut t_facts, &mut f_facts)
+    }
+
+    var base_flow = res.FlowState.new()
+    var then_flow = res.FlowState.new()
+    var else_flow = res.FlowState.new()
+    sborrow.flow_copy(&mut base_flow, &ctx.fn_ctx.flow)
+
+    snarrow.apply_safety_null_facts(ctx, &t_facts)
+    if let tb = ifs.then_block {
+        safety_check_scoped_block(ctx, tb, sy_opt)
+    }
+    sborrow.flow_copy(&mut then_flow, &ctx.fn_ctx.flow)
+
+    sborrow.flow_copy(&mut ctx.fn_ctx.flow, &base_flow)
+    snarrow.apply_safety_null_facts(ctx, &f_facts)
+    if let eb = ifs.else_branch {
+        if sy_opt != null {
+            safety_check_value_stmt(ctx, eb, sy_opt)
+        } else {
+            safety_check_stmt(ctx, eb, null)
+        }
+    }
+    sborrow.flow_copy(&mut else_flow, &ctx.fn_ctx.flow)
+
+    sborrow.flow_merge(ctx, &mut ctx.fn_ctx.flow, &then_flow, &else_flow)
+    t_facts.deinit()
+    f_facts.deinit()
+    base_flow.deinit()
+    then_flow.deinit()
+    else_flow.deinit()
+}
+
+fn safety_check_while(ctx: *mut res.SemaCtx, stmt_id: ast.StmtId, ws: ast.While) {
+    let s = ctx.ast_mod().stmt(stmt_id).*
+    let sr_opt: ?res.StmtRes = if let srp = ctx.env.res.stmt_res_get(ctx.stmt_ref(stmt_id)) {
+        srp.*
+    } else {
+        null
+    }
+    var t_facts = res.NarrowList.new()
+    var f_facts = res.NarrowList.new()
+    var pre_cond_flow = res.FlowState.new()
+    var base_flow = res.FlowState.new()
+    var body_flow = res.FlowState.new()
+    sborrow.flow_copy(&mut pre_cond_flow, &ctx.fn_ctx.flow)
+
+    var ci = res.make_expr_info(ty.TY_ERROR)
+    if let cid = ws.cond {
+        ci = safety_check_rvalue(ctx, cid)
+        if not ws.is_let {
+            snarrow.extract_null_facts(ctx, cid, &mut t_facts, &mut f_facts)
+        }
+    }
+    sborrow.flow_copy(&mut base_flow, &ctx.fn_ctx.flow)
+
+    snarrow.apply_safety_null_facts(ctx, &t_facts)
+    let body_depth = if let sr = sr_opt { sr.scope_depth } else { ctx.fn_ctx.scope_depth + 1 }
+    let lbl_id = if s.label.name.is_empty() { strpool.EMPTY } else { ctx.intern_name(s.label.name) }
+    safety_push_loop(ctx, lbl_id, false, false, 0, body_depth)
+
+    if ws.is_let {
+        let bsym_opt = if let sr = sr_opt { sr.binding_sym } else { null }
+        if let bsym = bsym_opt {
+            safety_activate_local(ctx, bsym, res.InitState.Init, ci.origin, s.span, false)
+        } else if ctx.name_text(ws.binding.name) == "_" and not ty.is_error(ci.ty) {
+            match ctx.env.res.types.get(ci.ty).* {
+                ty.TypeKind.Optional(inner_ty) => {
+                    if not ty.is_error(inner_ty) and ctx.env.res.is_owning(inner_ty) {
+                        var msg = vec.ByteBuf.new()
+                        let _ = msg.push_str("cannot discard owning value of type '")
+                        ctx.env.res.types.format(&ctx.env.res.strings, inner_ty, &mut msg)
+                        let _ = msg.push_str("' in 'while let _ = ...'")
+                        sdiag.err_buf(ctx, ws.binding.span, msg)
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let body_id = ws.body {
+            let bspan = ctx.ast_mod().stmt(body_id).span
+            safety_check_block_stmts(ctx, body_id, null)
+            if not ctx.fn_ctx.flow.terminated {
+                sborrow.check_scope_exit_ownership(
+                    ctx,
+                    body_depth,
+                    sborrow.ExitKind.Scope,
+                    bspan,
+                    false,
+                    false,
+                )
+            }
+        }
+        sborrow.flow_release_scope_borrows(ctx, body_depth)
+    } else if let body_id = ws.body {
+        safety_check_scoped_block(ctx, body_id, null)
+    }
+
+    var track = safety_pop_loop(ctx)
+    sborrow.flow_copy(&mut body_flow, &ctx.fn_ctx.flow)
+    sborrow.check_loop_backedge_ownership(
+        ctx,
+        &pre_cond_flow,
+        &body_flow,
+        &track,
+        body_depth,
+        s.span,
+    )
+
+    sborrow.flow_copy(&mut ctx.fn_ctx.flow, &base_flow)
+    snarrow.apply_safety_null_facts(ctx, &f_facts)
+    if track.has_break {
+        var merged = res.FlowState.new()
+        sborrow.flow_merge(ctx, &mut merged, &ctx.fn_ctx.flow, &track.break_flow)
+        sborrow.flow_copy(&mut ctx.fn_ctx.flow, &merged)
+        merged.deinit()
+    }
+    let n = min_usize(ctx.fn_ctx.flow.vars.len(), body_flow.vars.len())
+    for i in 0..n {
+        if ctx.fn_ctx.flow.vars.as_slice()[i].init == res.InitState.Uninit and
+                body_flow.vars.as_slice()[i].init != res.InitState.Uninit {
+            ctx.fn_ctx.flow.vars.as_mut_slice()[i].init = res.InitState.Maybe
+        }
+    }
+
+    track.deinit()
+    pre_cond_flow.deinit()
+    base_flow.deinit()
+    body_flow.deinit()
+    t_facts.deinit()
+    f_facts.deinit()
+}
+
+fn safety_check_for(ctx: *mut res.SemaCtx, stmt_id: ast.StmtId, fs: ast.For) {
+    let s = ctx.ast_mod().stmt(stmt_id).*
+    let sr_opt: ?res.StmtRes = if let srp = ctx.env.res.stmt_res_get(ctx.stmt_ref(stmt_id)) {
+        srp.*
+    } else {
+        null
+    }
+    var iter_info = res.make_expr_info(ty.TY_ERROR)
+    if let it_id = fs.iterable {
+        iter_info = safety_check_expr(ctx, it_id, true)
+        if let sr = sr_opt {
+            if sr.for_iter != null and not ty.is_error(iter_info.ty) {
+                var through_ptr = false
+                var it_ty = iter_info.ty
+                match ctx.env.res.types.get(iter_info.ty).* {
+                    ty.TypeKind.Ptr(p) => {
+                        through_ptr = true
+                        it_ty = p.elem
+                    }
+                    _ => {}
+                }
+                if not through_ptr {
+                    let it_span = ctx.ast_mod().expr(it_id).span
+                    if iter_info.is_lvalue {
+                        if iter_info.is_mut_lvalue and not iter_info.lvalue_through_deref {
+                            if let lroot = iter_info.lvalue_root {
+                                if ctx.env.res.symtab.sym(lroot).local_id != symtab.NO_LOCAL {
+                                    let _ = sborrow.check_borrow(
+                                        ctx,
+                                        lroot,
+                                        iter_info.has_lvalue_field,
+                                        iter_info.lvalue_field,
+                                        true,
+                                        it_span,
+                                    )
+                                }
+                            }
+                        }
+                    } else if ctx.env.res.is_owning(it_ty) {
+                        var msg = vec.ByteBuf.new()
+                        let _ = msg.push_str(
+                            "cannot iterate over a temporary owning iterator of type '",
+                        )
+                        ctx.env.res.types.format(&ctx.env.res.strings, it_ty, &mut msg)
+                        let _ = msg.push_str("'; bind it to a 'var' first")
+                        sdiag.err_buf(ctx, it_span, msg)
+                    }
+                }
+            }
+        }
+    }
+
+    var base_flow = res.FlowState.new()
+    var body_flow = res.FlowState.new()
+    sborrow.flow_copy(&mut base_flow, &ctx.fn_ctx.flow)
+
+    let loop_depth = if let sr = sr_opt { sr.scope_depth } else { ctx.fn_ctx.scope_depth + 1 }
+    if let sr = sr_opt {
+        if let isym = sr.index_sym {
+            safety_activate_local(ctx, isym, res.InitState.Init, res.origin_none(), s.span, false)
+        }
+        if let bsym = sr.binding_sym {
+            var orig = res.origin_none()
+            if let bt = ctx.env.res.symtab.sym(bsym).ty {
+                if ctx.env.res.types.can_hold_ref(bt) {
+                    orig = iter_info.origin
+                }
+            }
+            safety_activate_local(ctx, bsym, res.InitState.Init, orig, s.span, false)
+        }
+    }
+
+    let lbl_id = if s.label.name.is_empty() { strpool.EMPTY } else { ctx.intern_name(s.label.name) }
+    safety_push_loop(ctx, lbl_id, false, false, 0, loop_depth)
+    if let body_id = fs.body {
+        let bspan = ctx.ast_mod().stmt(body_id).span
+        safety_check_block_stmts(ctx, body_id, null)
+        if not ctx.fn_ctx.flow.terminated {
+            sborrow.check_scope_exit_ownership(
+                ctx,
+                loop_depth,
+                sborrow.ExitKind.Scope,
+                bspan,
+                false,
+                false,
+            )
+        }
+    }
+    var track = safety_pop_loop(ctx)
+    sborrow.flow_copy(&mut body_flow, &ctx.fn_ctx.flow)
+    sborrow.flow_release_scope_borrows(ctx, loop_depth)
+
+    sborrow.check_loop_backedge_ownership(ctx, &base_flow, &body_flow, &track, loop_depth, s.span)
+
+    sborrow.flow_copy(&mut ctx.fn_ctx.flow, &base_flow)
+    if track.has_break {
+        var merged = res.FlowState.new()
+        sborrow.flow_merge(ctx, &mut merged, &ctx.fn_ctx.flow, &track.break_flow)
+        sborrow.flow_copy(&mut ctx.fn_ctx.flow, &merged)
+        merged.deinit()
+    }
+    let n = min_usize(ctx.fn_ctx.flow.vars.len(), body_flow.vars.len())
+    for i in 0..n {
+        if ctx.fn_ctx.flow.vars.as_slice()[i].init == res.InitState.Uninit and
+                body_flow.vars.as_slice()[i].init != res.InitState.Uninit {
+            ctx.fn_ctx.flow.vars.as_mut_slice()[i].init = res.InitState.Maybe
+        }
+    }
+
+    track.deinit()
+    base_flow.deinit()
+    body_flow.deinit()
+}
+
+fn safety_check_loop(
+    ctx: *mut res.SemaCtx,
+    stmt_id: ast.StmtId,
+    body_opt: ?ast.StmtId,
+    sy_opt: ?*mut SafeYield,
+) {
+    let s = ctx.ast_mod().stmt(stmt_id).*
+    let sr_opt: ?res.StmtRes = if let srp = ctx.env.res.stmt_res_get(ctx.stmt_ref(stmt_id)) {
+        srp.*
+    } else {
+        null
+    }
+    var base_flow = res.FlowState.new()
+    var body_flow = res.FlowState.new()
+    sborrow.flow_copy(&mut base_flow, &ctx.fn_ctx.flow)
+
+    let body_depth = if let sr = sr_opt { sr.scope_depth } else { ctx.fn_ctx.scope_depth + 1 }
+    let lbl_id = if s.label.name.is_empty() { strpool.EMPTY } else { ctx.intern_name(s.label.name) }
+    var has_sy = false
+    var sy_depth: u32 = 0
+    if let sy = sy_opt {
+        has_sy = true
+        sy_depth = sy.scope_depth
+    }
+    safety_push_loop(ctx, lbl_id, true, has_sy, sy_depth, body_depth)
+    if let body_id = body_opt {
+        safety_check_scoped_block(ctx, body_id, null)
+    }
+    var track = safety_pop_loop(ctx)
+    sborrow.flow_copy(&mut body_flow, &ctx.fn_ctx.flow)
+
+    sborrow.check_loop_backedge_ownership(ctx, &base_flow, &body_flow, &track, body_depth, s.span)
+
+    if let sy = sy_opt {
+        if track.safety_yield_has_origin {
+            sy.merged_origin = if sy.has_origin {
+                sborrow.origin_merge(ctx, sy.merged_origin, track.safety_yield_origin)
+            } else {
+                track.safety_yield_origin
+            }
+            sy.has_origin = true
+        }
+    }
+
+    if not track.has_break {
+        ctx.fn_ctx.flow.terminated = true
+    } else {
+        sborrow.flow_copy(&mut ctx.fn_ctx.flow, &track.break_flow)
+        ctx.fn_ctx.flow.terminated = false
+    }
+    track.deinit()
+    base_flow.deinit()
+    body_flow.deinit()
+}
+
+fn safety_check_match(
+    ctx: *mut res.SemaCtx,
+    stmt_id: ast.StmtId,
+    subj_opt: ?ast.ExprId,
+    arms_list: ast.List,
+    sy_opt: ?*mut SafeYield,
+) {
+    let stmt_span = ctx.ast_mod().stmt(stmt_id).span
+    let sr_opt: ?res.StmtRes = if let srp = ctx.env.res.stmt_res_get(ctx.stmt_ref(stmt_id)) {
+        srp.*
+    } else {
+        null
+    }
+    var subj = res.make_expr_info(ty.TY_ERROR)
+    if let sid = subj_opt {
+        subj = safety_check_rvalue(ctx, sid)
+    }
+    let arm_count = arms_list.len as usize
+
+    var base_flow = res.FlowState.new()
+    var merged_flow = res.FlowState.new()
+    sborrow.flow_copy(&mut base_flow, &ctx.fn_ctx.flow)
+    var have_merged = false
+
+    let arm_depth = if let sr = sr_opt { sr.scope_depth } else { ctx.fn_ctx.scope_depth + 1 }
+
+    for a in 0..arm_count {
+        let arm = ctx.ast_mod().arms.get(arms_list)[a]
+        sborrow.flow_copy(&mut ctx.fn_ctx.flow, &base_flow)
+
+        if let sr = sr_opt {
+            if sr.match_arm_offsets_len > a + 1 {
+                let lo = ctx.env.res.match_arm_offsets.as_slice()[sr.match_arm_offsets_start + a]
+                let hi = ctx.env.res.match_arm_offsets.as_slice()[sr.match_arm_offsets_start + a +
+                    1]
+                for k in lo..hi {
+                    if let bsym = ctx.env.res.match_arm_syms.as_slice()[sr.match_arm_syms_start +
+                        k] {
+                        var orig = res.origin_none()
+                        if let bt = ctx.env.res.symtab.sym(bsym).ty {
+                            if ctx.env.res.types.can_hold_ref(bt) {
+                                orig = subj.origin
+                            }
+                        }
+                        safety_activate_local(ctx, bsym, res.InitState.Init, orig, stmt_span, false)
+                    }
+                }
+            }
+        }
+
+        if let bb = arm.body_block {
+            safety_check_block_stmts(ctx, bb, sy_opt)
+        } else if let bs = arm.body_stmt {
+            safety_check_stmt(ctx, bs, null)
+        } else if let be = arm.body_expr {
+            if sy_opt != null {
+                safety_yield_expr(ctx, sy_opt, be)
+            } else {
+                match ctx.ast_mod().expr(be).kind {
+                    ast.ExprKind.Stmt(st) => { safety_check_stmt(ctx, st, null) }
+                    _ => {
+                        let _ = safety_check_rvalue(ctx, be)
+                    }
+                }
+            }
+        }
+
+        if not ctx.fn_ctx.flow.terminated {
+            sborrow.check_scope_exit_ownership(
+                ctx,
+                arm_depth,
+                sborrow.ExitKind.Scope,
+                arm.span,
+                false,
+                false,
+            )
+        }
+        sborrow.flow_release_scope_borrows(ctx, arm_depth)
+
+        if not have_merged {
+            sborrow.flow_copy(&mut merged_flow, &ctx.fn_ctx.flow)
+            have_merged = true
+        } else {
+            var next_m = res.FlowState.new()
+            sborrow.flow_merge(ctx, &mut next_m, &merged_flow, &ctx.fn_ctx.flow)
+            sborrow.flow_copy(&mut merged_flow, &next_m)
+            next_m.deinit()
+        }
+    }
+
+    let exhaustive = if let sr = sr_opt { sr.match_exhaustive } else { true }
+    if have_merged and exhaustive {
+        sborrow.flow_copy(&mut ctx.fn_ctx.flow, &merged_flow)
+    } else if have_merged {
+        var next_m = res.FlowState.new()
+        sborrow.flow_merge(ctx, &mut next_m, &base_flow, &merged_flow)
+        sborrow.flow_copy(&mut ctx.fn_ctx.flow, &next_m)
+        next_m.deinit()
+    } else {
+        sborrow.flow_copy(&mut ctx.fn_ctx.flow, &base_flow)
+    }
+
+    base_flow.deinit()
+    merged_flow.deinit()
+}
+
+fn safety_release_jump_borrows(ctx: *res.SemaCtx, flow: *mut res.FlowState, min_depth: u32) {
+    let n = min_usize(flow.vars.len(), ctx.fn_ctx.locals.len())
+    for i in 0..n {
+        let lsid = ctx.fn_ctx.locals.as_slice()[i]
+        if ctx.env.res.symtab.sym(lsid).scope_depth >= min_depth {
+            let lf = &mut flow.vars.as_mut_slice()[i]
+            lf.holds_borrow = false
+            lf.origin.loans = null
+        }
+    }
+}
+
+fn safety_check_defer(
+    ctx: *mut res.SemaCtx,
+    stmt_id: ast.StmtId,
+    body_opt: ?ast.StmtId,
+    is_errdefer: bool,
+) {
+    let stmt_span = ctx.ast_mod().stmt(stmt_id).span
+    let ddepth = if let sr = ctx.env.res.stmt_res_get(ctx.stmt_ref(stmt_id)) {
+        sr.scope_depth
+    } else {
+        ctx.fn_ctx.scope_depth
+    }
+
+    ctx.fn_ctx.defer_depth += 1
+    var saved = res.FlowState.new()
+    sborrow.flow_copy(&mut saved, &ctx.fn_ctx.flow)
+    if let body_id = body_opt {
+        safety_check_stmt(ctx, body_id, null)
+    }
+
+    let n = min_usize(saved.vars.len(), ctx.fn_ctx.flow.vars.len())
+    for i in 0..n {
+        if saved.vars.as_slice()[i].moved != res.MoveState.Moved and
+                ctx.fn_ctx.flow.vars.as_slice()[i].moved == res.MoveState.Moved {
+            if is_errdefer {
+                if saved.vars.as_slice()[i].defer_consumed or
+                        saved.vars.as_slice()[i].errdefer_consumed {
+                    if i < ctx.fn_ctx.locals.len() {
+                        let sname = ctx.env.res.symtab.sym(ctx.fn_ctx.locals.as_slice()[i]).name
+                        var msg = vec.ByteBuf.new()
+                        let _ = msg.push_str("owning variable '") and
+                            msg.push_str(ctx.env.res.strings.get(sname)) and
+                            msg.push_str("' is already consumed by another 'defer' or 'errdefer'")
+                        sdiag.err_buf(ctx, stmt_span, msg)
+                    }
+                } else {
+                    let v = &mut saved.vars.as_mut_slice()[i]
+                    v.errdefer_consumed = true
+                    v.errdefer_scope_depth = ddepth
+                    v.errdefer_span = stmt_span
+                }
+            } else {
+                if saved.vars.as_slice()[i].defer_consumed {
+                    if i < ctx.fn_ctx.locals.len() {
+                        let sname = ctx.env.res.symtab.sym(ctx.fn_ctx.locals.as_slice()[i]).name
+                        var msg = vec.ByteBuf.new()
+                        let _ = msg.push_str("owning variable '") and
+                            msg.push_str(ctx.env.res.strings.get(sname)) and
+                            msg.push_str("' is already consumed by another 'defer'")
+                        sdiag.err_buf(ctx, stmt_span, msg)
+                    }
+                } else {
+                    let v = &mut saved.vars.as_mut_slice()[i]
+                    v.defer_consumed = true
+                    v.defer_scope_depth = ddepth
+                    v.defer_span = stmt_span
+                }
+            }
+        }
+    }
+
+    let nf = min_usize(saved.self_fields.len(), ctx.fn_ctx.flow.self_fields.len())
+    for f in 0..nf {
+        if saved.self_fields.as_slice()[f].moved != res.MoveState.Moved and
+                ctx.fn_ctx.flow.self_fields.as_slice()[f].moved == res.MoveState.Moved {
+            let sf = &mut saved.self_fields.as_mut_slice()[f]
+            if is_errdefer {
+                if not sf.defer_consumed and not sf.errdefer_consumed {
+                    sf.errdefer_consumed = true
+                    sf.errdefer_scope_depth = ddepth
+                    sf.errdefer_span = stmt_span
+                }
+            } else {
+                if not sf.defer_consumed {
+                    sf.defer_consumed = true
+                    sf.defer_scope_depth = ddepth
+                    sf.defer_span = stmt_span
+                }
+            }
+        }
+    }
+
+    sborrow.flow_copy(&mut ctx.fn_ctx.flow, &saved)
+    saved.deinit()
+    ctx.fn_ctx.defer_depth -= 1
+}
+
+fn safety_check_stmt(ctx: *mut res.SemaCtx, stmt_id: ast.StmtId, sy_opt: ?*mut SafeYield) {
+    let s = ctx.ast_mod().stmt(stmt_id).*
+
+    match s.kind {
+        ast.StmtKind.Block(_) => { safety_check_scoped_block(ctx, stmt_id, sy_opt) }
+        ast.StmtKind.Let(b) => { safety_check_binding(ctx, stmt_id, b, false) }
+        ast.StmtKind.Var(b) => { safety_check_binding(ctx, stmt_id, b, false) }
+        ast.StmtKind.Const(b) => { safety_check_binding(ctx, stmt_id, b, true) }
+        ast.StmtKind.Return(val_opt) => { safety_check_return(ctx, stmt_id, val_opt) }
+        ast.StmtKind.Defer(body_opt) => { safety_check_defer(ctx, stmt_id, body_opt, false) }
+        ast.StmtKind.ErrDefer(body_opt) => { safety_check_defer(ctx, stmt_id, body_opt, true) }
+
+        ast.StmtKind.Break(lbl, bval_opt) => {
+            let tr_idx_opt: ?usize = if ctx.fn_ctx.defer_depth == 0 and ctx.fn_ctx.loop_depth > 0 {
+                safety_find_loop_idx(ctx, lbl)
+            } else {
+                null
+            }
+            if let bval = bval_opt {
+                var did_yield = false
+                if let tidx = tr_idx_opt {
+                    if ctx.fn_ctx.loop_stack.as_slice()[tidx].has_safety_yield {
+                        let ydepth = ctx.fn_ctx.loop_stack.as_slice()[tidx].safety_yield_depth
+                        let bspan = ctx.ast_mod().expr(bval).span
+                        let info = safety_check_rvalue(ctx, bval)
+                        if not ty.is_error(info.ty) and ctx.env.res.types.can_hold_ref(info.ty) {
+                            safety_check_yield_escape(ctx, ydepth, info.origin, bspan)
+                        }
+                        var is_noret = false
+                        match ctx.env.res.types.get(info.ty).* {
+                            ty.TypeKind.Noreturn => { is_noret = true }
+                            _ => {}
+                        }
+                        if not is_noret {
+                            let prev_has = ctx.fn_ctx.loop_stack.as_slice()[tidx].safety_yield_has_origin
+                            let prev_orig = ctx.fn_ctx.loop_stack.as_slice()[tidx].safety_yield_origin
+                            let merged = if prev_has {
+                                sborrow.origin_merge(ctx, prev_orig, info.origin)
+                            } else {
+                                info.origin
+                            }
+                            let tr = &mut ctx.fn_ctx.loop_stack.as_mut_slice()[tidx]
+                            tr.safety_yield_origin = merged
+                            tr.safety_yield_has_origin = true
+                        }
+                        did_yield = true
+                    }
+                }
+                if not did_yield {
+                    let _ = safety_check_rvalue(ctx, bval)
+                }
+            }
+            if let tidx = tr_idx_opt {
+                let tr_depth = ctx.fn_ctx.loop_stack.as_slice()[tidx].scope_depth
+                sborrow.check_scope_exit_ownership(
+                    ctx,
+                    tr_depth,
+                    sborrow.ExitKind.Break,
+                    s.span,
+                    false,
+                    false,
+                )
+                var cur_copy = res.FlowState.new()
+                sborrow.flow_copy(&mut cur_copy, &ctx.fn_ctx.flow)
+                cur_copy.terminated = false
+                safety_release_jump_borrows(ctx, &mut cur_copy, tr_depth)
+                let cn = min_usize(cur_copy.vars.len(), ctx.fn_ctx.locals.len())
+                for i in 0..cn {
+                    let lsid = ctx.fn_ctx.locals.as_slice()[i]
+                    if ctx.env.res.symtab.sym(lsid).scope_depth < tr_depth {
+                        let v = &mut cur_copy.vars.as_mut_slice()[i]
+                        if v.defer_consumed and v.defer_scope_depth >= tr_depth {
+                            v.moved = res.MoveState.Moved
+                            v.move_span = v.defer_span
+                            v.may_hold_resource = false
+                            v.defer_consumed = false
+                        }
+                        if v.errdefer_consumed and v.errdefer_scope_depth >= tr_depth {
+                            v.errdefer_consumed = false
+                        }
+                    }
+                }
+                sborrow.flow_merge_loop_target(ctx, tidx, true, &cur_copy)
+                cur_copy.deinit()
+            }
+            ctx.fn_ctx.flow.terminated = true
+        }
+
+        ast.StmtKind.Continue(lbl) => {
+            let tr_idx_opt: ?usize = if ctx.fn_ctx.defer_depth == 0 and ctx.fn_ctx.loop_depth > 0 {
+                safety_find_loop_idx(ctx, lbl)
+            } else {
+                null
+            }
+            if let tidx = tr_idx_opt {
+                let tr_depth = ctx.fn_ctx.loop_stack.as_slice()[tidx].scope_depth
+                sborrow.check_scope_exit_ownership(
+                    ctx,
+                    tr_depth,
+                    sborrow.ExitKind.Continue,
+                    s.span,
+                    false,
+                    false,
+                )
+                var cur_copy = res.FlowState.new()
+                sborrow.flow_copy(&mut cur_copy, &ctx.fn_ctx.flow)
+                cur_copy.terminated = false
+                safety_release_jump_borrows(ctx, &mut cur_copy, tr_depth)
+                sborrow.flow_merge_loop_target(ctx, tidx, false, &cur_copy)
+                cur_copy.deinit()
+            }
+            ctx.fn_ctx.flow.terminated = true
+        }
+
+        ast.StmtKind.Assert(cond_opt, _) => {
+            if let cond_id = cond_opt {
+                let _ = safety_check_rvalue(ctx, cond_id)
+                var diverges = false
+                if let sr = ctx.env.res.stmt_res_get(ctx.stmt_ref(stmt_id)) {
+                    diverges = sr.assert_diverges
+                }
+                if diverges {
+                    ctx.fn_ctx.flow.terminated = true
+                } else {
+                    var t_facts = res.NarrowList.new()
+                    var f_facts = res.NarrowList.new()
+                    snarrow.extract_null_facts(ctx, cond_id, &mut t_facts, &mut f_facts)
+                    snarrow.apply_safety_null_facts(ctx, &t_facts)
+                    t_facts.deinit()
+                    f_facts.deinit()
+                }
+            }
+        }
+
+        ast.StmtKind.If(ifs) => { safety_check_if(ctx, stmt_id, ifs, sy_opt) }
+        ast.StmtKind.While(ws) => { safety_check_while(ctx, stmt_id, ws) }
+        ast.StmtKind.For(fs) => { safety_check_for(ctx, stmt_id, fs) }
+        ast.StmtKind.Loop(body_opt) => { safety_check_loop(ctx, stmt_id, body_opt, sy_opt) }
+        ast.StmtKind.Match(subj_opt, arms) => {
+            safety_check_match(ctx, stmt_id, subj_opt, arms, sy_opt)
+        }
+
+        ast.StmtKind.Unsafe(body_opt) => {
+            ctx.fn_ctx.unsafe_depth += 1
+            if let body_id = body_opt {
+                safety_check_scoped_block(ctx, body_id, sy_opt)
+            }
+            ctx.fn_ctx.unsafe_depth -= 1
+        }
+
+        ast.StmtKind.With(_, init_opt, body_opt) => {
+            var init_info = res.make_expr_info(ty.TY_ERROR)
+            if let init_id = init_opt {
+                init_info = safety_check_rvalue(ctx, init_id)
+            }
+            let sr_opt: ?res.StmtRes = if let srp = ctx.env.res.stmt_res_get(
+                ctx.stmt_ref(stmt_id),
+            ) {
+                srp.*
+            } else {
+                null
+            }
+            let with_depth = if let sr = sr_opt {
+                sr.scope_depth
+            } else {
+                ctx.fn_ctx.scope_depth + 1
+            }
+            if let sr = sr_opt {
+                if let bsym = sr.binding_sym {
+                    safety_activate_local(
+                        ctx,
+                        bsym,
+                        res.InitState.Init,
+                        init_info.origin,
+                        s.span,
+                        false,
+                    )
+                }
+            }
+            if let body_id = body_opt {
+                match ctx.ast_mod().stmt(body_id).kind {
+                    ast.StmtKind.Block(stmts) => {
+                        let sc = stmts.len as usize
+                        for i in 0..sc {
+                            let sid = ctx.ast_mod().stmt_lists.get(stmts)[i]
+                            safety_check_stmt(ctx, sid, null)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if not ctx.fn_ctx.flow.terminated {
+                sborrow.check_scope_exit_ownership(
+                    ctx,
+                    with_depth,
+                    sborrow.ExitKind.Scope,
+                    s.span,
+                    false,
+                    false,
+                )
+            }
+            sborrow.flow_release_scope_borrows(ctx, with_depth)
+        }
+
+        ast.StmtKind.ComptimeIf(_, then_opt, else_opt) => {
+            if let sr = ctx.env.res.stmt_res_get(ctx.stmt_ref(stmt_id)) {
+                if sr.has_comptime_if {
+                    if sr.comptime_if_taken {
+                        if let tb = then_opt {
+                            safety_check_scoped_block(ctx, tb, null)
+                        }
+                    } else if let eb = else_opt {
+                        safety_check_stmt(ctx, eb, null)
+                    }
+                }
+            }
+        }
+
+        ast.StmtKind.ComptimeAssert(_, _) => {}
+
+        ast.StmtKind.Assign(op, lhs, rhs_opt) => {
+            safety_check_assign(ctx, stmt_id, op, lhs, rhs_opt)
+        }
+
+        ast.StmtKind.Expr(ex) => {
+            let ei = safety_check_rvalue(ctx, ex)
+            if not ty.is_error(ei.ty) and ctx.env.res.is_owning(ei.ty) {
+                let espan = ctx.ast_mod().expr(ex).span
+                var msg = vec.ByteBuf.new()
+                let _ = msg.push_str("owning value of type '")
+                ctx.env.res.types.format(&ctx.env.res.strings, ei.ty, &mut msg)
+                let _ = msg.push_str("' is discarded without being consumed")
+                sdiag.err_buf(ctx, espan, msg)
+                sdiag.note(ctx, s.span, "bind it to a variable and consume or '.deinit()' it")
+            }
+        }
+    }
+}
+
+// --- Entry Point ---
+
+pub fn check_fn_safety(ctx: *mut res.SemaCtx, fn_item: ty.ItemRef) {
+    let fd = match ctx.env.res.ast_mod(ctx.env.prog, fn_item.mod_id).item(fn_item.item).kind {
+        ast.ItemKind.Fn(f) => f
+        _ => { return }
+    }
+    let body_id = fd.body orelse { return }
+
+    let lcount = ctx.fn_ctx.locals.len()
+    ctx.fn_ctx.flow.vars.clear()
+    sborrow.flow_ensure(&mut ctx.fn_ctx.flow, lcount)
+    ctx.fn_ctx.flow.terminated = false
+    ctx.fn_ctx.flow.warned_unreachable = false
+    ctx.fn_ctx.loop_depth = 0
+    ctx.fn_ctx.defer_depth = 0
+    ctx.fn_ctx.unsafe_depth = 0
+    ctx.fn_ctx.loop_stack.clear()
+
+    for i in 0..lcount {
+        let sym = ctx.env.res.symtab.sym(ctx.fn_ctx.locals.as_slice()[i]).*
+        var lf = res.empty_local_flow()
+        if sym.is_param {
+            lf.init = res.InitState.Init
+            var owns = false
+            if let st = sym.ty {
+                if not ty.is_error(st) and ctx.env.res.is_owning(st) {
+                    owns = true
+                }
+            }
+            if sym.is_self and sym.self_kind != ast.SelfKind.Take {
+                owns = false
+            }
+            lf.may_hold_resource = owns
+        } else {
+            lf.init = res.InitState.Uninit
+        }
+        ctx.fn_ctx.flow.vars.as_mut_slice()[i] = lf
+    }
+
+    var sf_count: usize = 0
+    if let ss_id = ctx.fn_ctx.self_sym {
+        if ctx.env.res.symtab.sym(ss_id).self_kind == ast.SelfKind.Take {
+            if let osid = ctx.fn_ctx.owner_struct {
+                sf_count = ctx.env.res.types.struct_info(osid).fields.len as usize
+            }
+        }
+    }
+    sborrow.flow_ensure_self_fields(&mut ctx.fn_ctx.flow, sf_count)
+
+    match ctx.ast_mod().stmt(body_id).kind {
+        ast.StmtKind.Block(stmts) => {
+            let sc = stmts.len as usize
+            for i in 0..sc {
+                let sid = ctx.ast_mod().stmt_lists.get(stmts)[i]
+                safety_check_stmt(ctx, sid, null)
+            }
+        }
+        _ => {}
+    }
+
+    if not ctx.fn_ctx.flow.terminated {
+        sborrow.check_scope_exit_ownership(
+            ctx,
+            ctx.fn_ctx.scope_depth,
+            sborrow.ExitKind.Scope,
+            fd.name.span,
+            false,
+            false,
+        )
+    }
+}

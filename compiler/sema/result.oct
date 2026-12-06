@@ -1,0 +1,1429 @@
+// Semantic analysis result tables, dense AST resolution side-tables, per-function flow/narrowing
+// state, program-wide environment, and active checker context.
+
+import std.map
+import std.mem
+import std.vec
+import compiler.common.diag
+import compiler.common.ids
+import compiler.common.source
+import compiler.common.strpool
+import compiler.frontend.ast
+import compiler.frontend.loader
+import compiler.frontend.token
+import compiler.sema.symtab
+import compiler.sema.types as ty
+
+// --- Result & Side-Table IDs ---
+
+@derive(Eq, Hash)
+pub struct ImplId {
+    pub v: u32,
+}
+
+impl ids.Id for ImplId {
+    fn from_index(i: u32) -> ImplId {
+        return ImplId { v: i }
+    }
+
+    fn index(self) -> u32 {
+        return self.v
+    }
+}
+
+@derive(Eq, Hash)
+pub struct VtableId {
+    pub v: u32,
+}
+
+impl ids.Id for VtableId {
+    fn from_index(i: u32) -> VtableId {
+        return VtableId { v: i }
+    }
+
+    fn index(self) -> u32 {
+        return self.v
+    }
+}
+
+@derive(Eq, Hash)
+pub struct MethodCallId {
+    pub v: u32,
+}
+
+impl ids.Id for MethodCallId {
+    fn from_index(i: u32) -> MethodCallId {
+        return MethodCallId { v: i }
+    }
+
+    fn index(self) -> u32 {
+        return self.v
+    }
+}
+
+@derive(Eq, Hash)
+pub struct OpCallId {
+    pub v: u32,
+}
+
+impl ids.Id for OpCallId {
+    fn from_index(i: u32) -> OpCallId {
+        return OpCallId { v: i }
+    }
+
+    fn index(self) -> u32 {
+        return self.v
+    }
+}
+
+@derive(Eq, Hash)
+pub struct ForIterId {
+    pub v: u32,
+}
+
+impl ids.Id for ForIterId {
+    fn from_index(i: u32) -> ForIterId {
+        return ForIterId { v: i }
+    }
+
+    fn index(self) -> u32 {
+        return self.v
+    }
+}
+
+@derive(Eq, Hash)
+pub struct ExprResId {
+    pub v: u32,
+}
+
+impl ids.Id for ExprResId {
+    fn from_index(i: u32) -> ExprResId {
+        return ExprResId { v: i }
+    }
+
+    fn index(self) -> u32 {
+        return self.v
+    }
+}
+
+@derive(Eq, Hash)
+pub struct StmtResId {
+    pub v: u32,
+}
+
+impl ids.Id for StmtResId {
+    fn from_index(i: u32) -> StmtResId {
+        return StmtResId { v: i }
+    }
+
+    fn index(self) -> u32 {
+        return self.v
+    }
+}
+
+@derive(Eq, Hash)
+pub struct ItemResId {
+    pub v: u32,
+}
+
+impl ids.Id for ItemResId {
+    fn from_index(i: u32) -> ItemResId {
+        return ItemResId { v: i }
+    }
+
+    fn index(self) -> u32 {
+        return self.v
+    }
+}
+
+@derive(Eq, Hash)
+pub struct LoanId {
+    pub v: u32,
+}
+
+impl ids.Id for LoanId {
+    fn from_index(i: u32) -> LoanId {
+        return LoanId { v: i }
+    }
+
+    fn index(self) -> u32 {
+        return self.v
+    }
+}
+
+// --- Unsafe audit ---
+
+@derive(Eq)
+pub enum UnsafeKind {
+    Block,
+    ExternFn,
+    ExternStruct,
+}
+
+pub const UNSAFE_OP_NONE: u32 = 0
+pub const UNSAFE_OP_EXTERN_CALL: u32 = 1 << 0
+pub const UNSAFE_OP_RAW_DEREF: u32 = 1 << 1
+pub const UNSAFE_OP_RAW_INDEX: u32 = 1 << 2
+pub const UNSAFE_OP_PTR_ARITH: u32 = 1 << 3
+pub const UNSAFE_OP_PTR_CAST: u32 = 1 << 4
+pub const UNSAFE_OP_UNION_READ: u32 = 1 << 5
+
+pub struct UnsafeEntry {
+    pub kind: UnsafeKind,
+    pub file: ?source.FileId,
+    pub span: source.Span,
+    pub enclosing_fn: strpool.StrId,
+    pub detail: strpool.StrId,
+    pub op_flags: u32,
+}
+
+// --- Instantiated functions & generated modules ---
+
+pub struct InstFnEntry {
+    pub item: ty.ItemRef,
+    pub owner_struct: ?ty.StructId,
+    pub file: ?source.FileId,
+    pub mod_scope: ?ty.ScopeId,
+    pub mod_prefix: strpool.StrId,
+    pub symbol_name: strpool.StrId,
+    pub self_type: ?ty.TypeId,
+}
+
+pub struct GenModule {
+    pub file: source.FileId,
+    pub mod_id: ty.AstModId,
+    pub tokens: vec.Vec[token.Token],
+    pub ast: ast.Module,
+
+    pub fn deinit(take self) {
+        self.tokens.deinit()
+        self.ast.deinit()
+    }
+}
+
+// --- Interfaces, impls, vtables, dispatch records ---
+
+pub struct ImplInfo {
+    pub item: ty.ItemRef,
+    pub template_item: ty.ItemRef,
+    pub iface: ?ty.IfaceId,
+    pub iface_template: ?ty.ItemRef,
+    pub target: ?ty.TypeId,
+    pub scope: ?ty.ScopeId,
+    pub def_file: ?source.FileId,
+    pub def_module_scope: ?ty.ScopeId,
+    pub module_prefix: strpool.StrId,
+    pub symbol_base: strpool.StrId,
+    pub methods: ast.List, // MethodInfo in TypeTable.methods
+    pub vtable: ?VtableId,
+    pub is_generic: bool,
+    pub is_builtin: bool,
+    pub resolved: bool,
+    pub members_ready: bool,
+    pub bad: bool,
+}
+
+pub struct VtableInfo {
+    pub label: strpool.StrId,
+    pub entries: ast.List, // StrId in SemaResult.str_lists
+}
+
+@derive(Eq)
+pub enum MethodCallKind {
+    Static,
+    Dyn,
+}
+
+pub struct MethodCall {
+    pub kind: MethodCallKind,
+    pub symbol: strpool.StrId,
+    pub self_kind: ast.SelfKind,
+    pub fn_type: ty.TypeId,
+    pub self_type: ty.TypeId,
+    pub vtable_index: u32,
+}
+
+pub struct OpCall {
+    pub call: MethodCall,
+    pub is_cmp: bool,
+    pub ordering: ty.TypeId,
+}
+
+pub struct ForIter {
+    pub next: MethodCall,
+    pub iter_type: ty.TypeId,
+    pub item_type: ty.TypeId,
+}
+
+// --- Consolidated AST side-table records ---
+
+pub struct ExprRes {
+    pub ty: ?ty.TypeId,
+    pub sym: ?symtab.SymId,
+    pub method_call: ?MethodCallId,
+    pub op_call: ?OpCallId,
+    pub dyn_vtable: ?VtableId,
+
+    pub call_receiver: ?ty.ExprRef,
+    pub call_fn_type: ?ty.TypeId,
+    pub call_self_kind: ast.SelfKind,
+    pub call_eval_callee: bool,
+    pub is_struct_field: bool,
+    pub field_through_deref: bool,
+    pub catch_err_sym: ?symtab.SymId,
+    pub catch_scope_depth: u32,
+
+    pub const_u64: u64,
+    pub const_str: strpool.StrId,
+    pub has_const_u64: bool,
+    pub has_const_str: bool,
+    pub is_folded: bool,
+    pub const_val: ty.ConstVal,
+    pub coerce_array_slice: bool,
+    pub coerce_mut_slice: bool,
+
+    pub format_parts: ast.List, // ExprRef in SemaResult.format_parts
+}
+
+pub fn empty_expr_res() -> ExprRes {
+    return ExprRes {
+        ty: null,
+        sym: null,
+        method_call: null,
+        op_call: null,
+        dyn_vtable: null,
+        call_receiver: null,
+        call_fn_type: null,
+        call_self_kind: ast.SelfKind.NotSelf,
+        call_eval_callee: false,
+        is_struct_field: false,
+        field_through_deref: false,
+        catch_err_sym: null,
+        catch_scope_depth: 0,
+        const_u64: 0,
+        const_str: strpool.EMPTY,
+        has_const_u64: false,
+        has_const_str: false,
+        is_folded: false,
+        const_val: ty.const_none(),
+        coerce_array_slice: false,
+        coerce_mut_slice: false,
+        format_parts: ast.empty_list(),
+    }
+}
+
+pub struct StmtRes {
+    pub ty: ?ty.TypeId,
+    pub binding_sym: ?symtab.SymId,
+    pub index_sym: ?symtab.SymId,
+    pub for_iter: ?ForIterId,
+    pub match_arm_syms_start: usize,
+    pub match_arm_syms_len: usize,
+    pub match_arm_offsets_start: usize,
+    pub match_arm_offsets_len: usize,
+    pub scope_depth: u32,
+    pub has_comptime_if: bool,
+    pub comptime_if_taken: bool,
+    pub assert_diverges: bool,
+    pub match_exhaustive: bool,
+}
+
+pub fn empty_stmt_res() -> StmtRes {
+    return StmtRes {
+        ty: null,
+        binding_sym: null,
+        index_sym: null,
+        for_iter: null,
+        match_arm_syms_start: 0,
+        match_arm_syms_len: 0,
+        match_arm_offsets_start: 0,
+        match_arm_offsets_len: 0,
+        scope_depth: 0,
+        has_comptime_if: false,
+        comptime_if_taken: false,
+        assert_diverges: false,
+        match_exhaustive: false,
+    }
+}
+
+pub struct ItemRes {
+    pub ty: ?ty.TypeId,
+    pub impl_owner: ?ImplId,
+}
+
+pub fn empty_item_res() -> ItemRes {
+    return ItemRes { ty: null, impl_owner: null }
+}
+
+// Dense per-AstModId maps from AST node index -> side-table id + 1 (0 = unrecorded)
+pub struct ModResTable {
+    exprs: vec.Vec[u32],
+    stmts: vec.Vec[u32],
+    items: vec.Vec[u32],
+
+    pub fn new() -> ModResTable {
+        return ModResTable {
+            exprs: vec.Vec[u32].new(),
+            stmts: vec.Vec[u32].new(),
+            items: vec.Vec[u32].new(),
+        }
+    }
+
+    pub fn deinit(take self) {
+        self.exprs.deinit()
+        self.stmts.deinit()
+        self.items.deinit()
+    }
+}
+
+fn ensure_u32_slot(v: *mut vec.Vec[u32], idx: usize) {
+    if idx < v.len() {
+        return
+    }
+    let need = idx + 1
+    if not v.reserve(need) {
+        @panic("out of memory")
+    }
+    while v.len() < need {
+        let _ = v.push(0)
+    }
+}
+
+@derive(Eq, Hash)
+pub struct PatternKey {
+    pub mod_id: ty.AstModId,
+    pub stmt: ast.StmtId,
+    pub arm_idx: u32,
+}
+
+// --- Flow, loans & narrowing state ---
+
+@derive(Eq)
+pub enum InitState {
+    Uninit,
+    Maybe,
+    Init,
+}
+
+@derive(Eq)
+pub enum MoveState {
+    None,
+    Maybe,
+    Moved,
+}
+
+pub struct Loan {
+    pub root_id: u32,
+    pub is_mut: bool,
+    pub is_storage: bool,
+    pub is_deref: bool,
+    pub is_owned: bool,
+    pub has_field: bool,
+    pub field: strpool.StrId,
+    pub span: source.Span,
+    pub next: ?LoanId,
+}
+
+pub struct RefOrigin {
+    pub is_local: bool,
+    pub scope_depth: u32,
+    pub local: ?symtab.SymId,
+    pub field_name: strpool.StrId,
+    pub has_field: bool,
+    pub loans: ?LoanId,
+    pub is_temp: bool,
+    pub temp_span: source.Span,
+}
+
+pub fn origin_none() -> RefOrigin {
+    return RefOrigin {
+        is_local: false,
+        scope_depth: 0,
+        local: null,
+        field_name: strpool.EMPTY,
+        has_field: false,
+        loans: null,
+        is_temp: false,
+        temp_span: source.span(0, 0),
+    }
+}
+
+pub struct LocalFlow {
+    pub init: InitState,
+    pub moved: MoveState,
+    pub move_span: source.Span,
+    pub known_null: bool,
+    pub may_hold_resource: bool,
+    pub defer_consumed: bool,
+    pub defer_scope_depth: u32,
+    pub defer_span: source.Span,
+    pub errdefer_consumed: bool,
+    pub errdefer_scope_depth: u32,
+    pub errdefer_span: source.Span,
+
+    pub narrowed_type: ?ty.TypeId,
+    pub origin: RefOrigin,
+
+    pub holds_borrow: bool,
+    pub borrow_is_mut: bool,
+    pub borrow_target_id: u32,
+    pub borrow_field: strpool.StrId,
+    pub borrow_has_field: bool,
+    pub borrow_span: source.Span,
+}
+
+pub fn empty_local_flow() -> LocalFlow {
+    return LocalFlow {
+        init: InitState.Uninit,
+        moved: MoveState.None,
+        move_span: source.span(0, 0),
+        known_null: false,
+        may_hold_resource: false,
+        defer_consumed: false,
+        defer_scope_depth: 0,
+        defer_span: source.span(0, 0),
+        errdefer_consumed: false,
+        errdefer_scope_depth: 0,
+        errdefer_span: source.span(0, 0),
+        narrowed_type: null,
+        origin: origin_none(),
+        holds_borrow: false,
+        borrow_is_mut: false,
+        borrow_target_id: 0,
+        borrow_field: strpool.EMPTY,
+        borrow_has_field: false,
+        borrow_span: source.span(0, 0),
+    }
+}
+
+pub struct SelfFieldFlow {
+    pub moved: MoveState,
+    pub move_span: source.Span,
+    pub defer_consumed: bool,
+    pub defer_scope_depth: u32,
+    pub defer_span: source.Span,
+    pub errdefer_consumed: bool,
+    pub errdefer_scope_depth: u32,
+    pub errdefer_span: source.Span,
+}
+
+pub fn empty_self_field_flow() -> SelfFieldFlow {
+    return SelfFieldFlow {
+        moved: MoveState.None,
+        move_span: source.span(0, 0),
+        defer_consumed: false,
+        defer_scope_depth: 0,
+        defer_span: source.span(0, 0),
+        errdefer_consumed: false,
+        errdefer_scope_depth: 0,
+        errdefer_span: source.span(0, 0),
+    }
+}
+
+pub struct FlowState {
+    pub vars: vec.Vec[LocalFlow],
+    pub self_fields: vec.Vec[SelfFieldFlow],
+    pub terminated: bool,
+    pub warned_unreachable: bool,
+
+    pub fn new() -> FlowState {
+        return FlowState {
+            vars: vec.Vec[LocalFlow].new(),
+            self_fields: vec.Vec[SelfFieldFlow].new(),
+            terminated: false,
+            warned_unreachable: false,
+        }
+    }
+
+    pub fn deinit(take self) {
+        self.vars.deinit()
+        self.self_fields.deinit()
+    }
+}
+
+pub struct ExprInfo {
+    pub ty: ty.TypeId,
+    pub is_lvalue: bool,
+    pub is_mut_lvalue: bool,
+    pub sym: ?symtab.SymId,
+    pub lvalue_root: ?symtab.SymId,
+    pub lvalue_field: strpool.StrId,
+    pub has_lvalue_field: bool,
+    pub lvalue_through_deref: bool,
+    pub origin: RefOrigin,
+    pub const_val: ty.ConstVal,
+    pub is_const: bool,
+}
+
+pub fn make_expr_info(t: ty.TypeId) -> ExprInfo {
+    return ExprInfo {
+        ty: t,
+        is_lvalue: false,
+        is_mut_lvalue: false,
+        sym: null,
+        lvalue_root: null,
+        lvalue_field: strpool.EMPTY,
+        has_lvalue_field: false,
+        lvalue_through_deref: false,
+        origin: origin_none(),
+        const_val: ty.const_none(),
+        is_const: false,
+    }
+}
+
+pub struct NarrowFact {
+    pub local_id: u32,
+    pub narrowed_type: ?ty.TypeId,
+    pub known_null: bool,
+}
+
+pub struct NarrowList {
+    pub items: vec.Vec[NarrowFact],
+
+    pub fn new() -> NarrowList {
+        return NarrowList { items: vec.Vec[NarrowFact].new() }
+    }
+
+    pub fn push(mut self, f: NarrowFact) {
+        if not self.items.push(f) {
+            @panic("out of memory")
+        }
+    }
+
+    pub fn deinit(take self) {
+        self.items.deinit()
+    }
+}
+
+pub struct NarrowState {
+    pub narrowed: vec.Vec[?ty.TypeId],
+    pub terminated: bool,
+    pub warned_unreachable: bool,
+
+    pub fn new() -> NarrowState {
+        return NarrowState {
+            narrowed: vec.Vec[?ty.TypeId].new(),
+            terminated: false,
+            warned_unreachable: false,
+        }
+    }
+
+    pub fn deinit(take self) {
+        self.narrowed.deinit()
+    }
+}
+
+pub struct Yield {
+    pub expected: ?ty.TypeId,
+    pub force_expected: bool,
+    pub what: strpool.StrId,
+    pub scope_depth: u32,
+    pub exprs: vec.Vec[ty.ExprRef],
+    pub infos: vec.Vec[ExprInfo],
+
+    pub fn new(expected: ?ty.TypeId, what: strpool.StrId, scope_depth: u32) -> Yield {
+        return Yield {
+            expected: expected,
+            force_expected: false,
+            what: what,
+            scope_depth: scope_depth,
+            exprs: vec.Vec[ty.ExprRef].new(),
+            infos: vec.Vec[ExprInfo].new(),
+        }
+    }
+
+    pub fn deinit(take self) {
+        self.exprs.deinit()
+        self.infos.deinit()
+    }
+}
+
+pub struct TypeLoopTrack {
+    pub has_break: bool,
+    pub break_narrow: NarrowState,
+    pub label: strpool.StrId,
+    pub is_loop: bool,
+    pub has_yield: bool,
+    pub yield_val: Yield,
+
+    pub fn deinit(take self) {
+        self.break_narrow.deinit()
+        self.yield_val.deinit()
+    }
+}
+
+pub struct LoopTrack {
+    pub has_break: bool,
+    pub break_flow: FlowState,
+    pub has_continue: bool,
+    pub continue_flow: FlowState,
+    pub scope_depth: u32,
+    pub label: strpool.StrId,
+    pub is_loop: bool,
+    pub has_safety_yield: bool,
+    pub safety_yield_depth: u32,
+    pub safety_yield_origin: RefOrigin,
+    pub safety_yield_has_origin: bool,
+
+    pub fn deinit(take self) {
+        self.break_flow.deinit()
+        self.continue_flow.deinit()
+    }
+}
+
+pub struct DeriveOrigin {
+    pub decl: ty.ItemRef,
+    pub decl_file: ?source.FileId,
+    pub kind: u8,
+    pub attr_span: source.Span,
+}
+
+pub struct ImplListNode {
+    pub impl_id: ImplId,
+    pub next: u32, // 0 = end, else index + 1
+}
+
+pub struct ImplList {
+    pub head: u32, // 0 = empty, else index + 1
+    pub tail: u32,
+}
+
+// --- SemaResult ---
+
+pub struct SemaResult {
+    pub strings: strpool.StrPool,
+    pub types: ty.TypeTable,
+    pub symtab: symtab.SymTab,
+
+    pub root_scope: ty.ScopeId,
+    pub module_scope: ty.ScopeId,
+    pub module_scopes: vec.Vec[ty.ScopeId],
+    pub root_file: ?source.FileId,
+
+    pub prog_mod_count: u32,
+    pub inst_mod_id: ty.AstModId,
+    pub inst_ast: ast.Module,
+    pub gen_modules: vec.Vec[GenModule],
+
+    pub mod_res: vec.Vec[ModResTable],
+    pub expr_res: ids.Store[ExprResId, ExprRes],
+    pub stmt_res: ids.Store[StmtResId, StmtRes],
+    pub item_res: ids.Store[ItemResId, ItemRes],
+
+    pub method_calls: ids.Store[MethodCallId, MethodCall],
+    pub op_calls: ids.Store[OpCallId, OpCall],
+    pub for_iters: ids.Store[ForIterId, ForIter],
+    pub match_arm_syms: vec.Vec[?symtab.SymId],
+    pub match_arm_offsets: vec.Vec[usize],
+    pub format_parts: ast.Pool[ty.ExprRef],
+    pub str_lists: ast.Pool[strpool.StrId],
+
+    pub inst_fns: vec.Vec[InstFnEntry],
+    pub unsafe_entries: vec.Vec[UnsafeEntry],
+
+    pub impls: ids.Store[ImplId, ImplInfo],
+    pub vtables: ids.Store[VtableId, VtableInfo],
+    pub derive_origins: map.HashMap[ImplId, DeriveOrigin],
+    pub tuple_types: vec.Vec[ty.TypeId],
+    pub pattern_error_sets: map.HashMap[PatternKey, ty.ErrorSetId],
+    pub error_sets: vec.Vec[ty.ErrorSetId],
+    pub error_code_count: u32,
+
+    pub ty_ordering: ?ty.TypeId,
+    pub iface_eq: ?ty.IfaceId,
+    pub iface_ord: ?ty.IfaceId,
+    pub iface_hash: ?ty.IfaceId,
+    pub iface_iterator_item: ?ty.ItemRef,
+
+    pub loans: ids.Store[LoanId, Loan],
+    pub str_deinit: strpool.StrId,
+    pub ok: bool,
+
+    pub fn new(prog_mod_count: u32) -> SemaResult {
+        var strings = strpool.StrPool.new()
+        let str_deinit = strings.intern("deinit")
+        var st = symtab.SymTab.new()
+        let root_scope = st.new_scope(null, symtab.ScopeKind.Root)
+        var mod_res = vec.Vec[ModResTable].new()
+        // Reserve one ModResTable per loaded module + 1 for `inst_ast`
+        let total = (prog_mod_count as usize) + 1
+        for _ in 0..total {
+            if not mod_res.push(ModResTable.new()) {
+                @panic("out of memory")
+            }
+        }
+        return SemaResult {
+            strings: strings,
+            types: ty.TypeTable.new(),
+            symtab: st,
+            root_scope: root_scope,
+            module_scope: root_scope,
+            module_scopes: vec.Vec[ty.ScopeId].new(),
+            root_file: null,
+            prog_mod_count: prog_mod_count,
+            inst_mod_id: ty.AstModId { v: prog_mod_count },
+            inst_ast: ast.Module.new(source.FileId { v: 0 }),
+            gen_modules: vec.Vec[GenModule].new(),
+            mod_res: mod_res,
+            expr_res: ids.Store[ExprResId, ExprRes].new(),
+            stmt_res: ids.Store[StmtResId, StmtRes].new(),
+            item_res: ids.Store[ItemResId, ItemRes].new(),
+            method_calls: ids.Store[MethodCallId, MethodCall].new(),
+            op_calls: ids.Store[OpCallId, OpCall].new(),
+            for_iters: ids.Store[ForIterId, ForIter].new(),
+            match_arm_syms: vec.Vec[?symtab.SymId].new(),
+            match_arm_offsets: vec.Vec[usize].new(),
+            format_parts: ast.Pool[ty.ExprRef].new(),
+            str_lists: ast.Pool[strpool.StrId].new(),
+            inst_fns: vec.Vec[InstFnEntry].new(),
+            unsafe_entries: vec.Vec[UnsafeEntry].new(),
+            impls: ids.Store[ImplId, ImplInfo].new(),
+            vtables: ids.Store[VtableId, VtableInfo].new(),
+            derive_origins: map.HashMap[ImplId, DeriveOrigin].new(),
+            tuple_types: vec.Vec[ty.TypeId].new(),
+            pattern_error_sets: map.HashMap[PatternKey, ty.ErrorSetId].new(),
+            error_sets: vec.Vec[ty.ErrorSetId].new(),
+            error_code_count: 0,
+            ty_ordering: null,
+            iface_eq: null,
+            iface_ord: null,
+            iface_hash: null,
+            iface_iterator_item: null,
+            loans: ids.Store[LoanId, Loan].new(),
+            str_deinit: str_deinit,
+            ok: false,
+        }
+    }
+
+    pub fn add_gen_module(
+        mut self,
+        file: source.FileId,
+        tokens: vec.Vec[token.Token],
+        m: ast.Module,
+    ) -> ty.AstModId {
+        let id = ty.AstModId { v: self.mod_res.len() as u32 }
+        if not self.mod_res.push(ModResTable.new()) {
+            @panic("out of memory")
+        }
+        if not self.gen_modules.push(GenModule { file: file, mod_id: id, tokens: tokens, ast: m }) {
+            @panic("out of memory")
+        }
+        return id
+    }
+
+    pub fn ast_mod(self, prog: *loader.Program, id: ty.AstModId) -> *ast.Module {
+        if id.v < self.prog_mod_count {
+            return &prog.module(loader.ModuleId { v: id.v }).ast
+        }
+        if id.v == self.inst_mod_id.v {
+            return &self.inst_ast
+        }
+        let gen_idx = (id.v - self.prog_mod_count - 1) as usize
+        return &self.gen_modules.as_slice()[gen_idx].ast
+    }
+
+    pub fn expr_res_id(self, r: ty.ExprRef) -> ?ExprResId {
+        let tbl = self.mod_res.get(r.mod_id.v as usize) orelse { return null }
+        let idx = r.expr.v as usize
+        if idx >= tbl.exprs.len() {
+            return null
+        }
+        let slot = tbl.exprs.as_slice()[idx]
+        if slot == 0 {
+            return null
+        }
+        return ExprResId { v: slot - 1 }
+    }
+
+    pub fn expr_res_get(self, r: ty.ExprRef) -> ?*ExprRes {
+        let id = self.expr_res_id(r) orelse { return null }
+        return self.expr_res.get(id)
+    }
+
+    pub fn expr_res_mut(mut self, r: ty.ExprRef) -> *mut ExprRes {
+        let mid = r.mod_id.v as usize
+        let idx = r.expr.v as usize
+        var existing: u32 = 0
+        {
+            let tbl = self.mod_res.get_mut(mid) orelse { @panic("invalid AstModId") }
+            ensure_u32_slot(&mut tbl.exprs, idx)
+            existing = tbl.exprs.as_slice()[idx]
+        }
+        if existing == 0 {
+            let id = self.expr_res.add(empty_expr_res())
+            let tbl = self.mod_res.get_mut(mid) orelse { @panic("invalid AstModId") }
+            tbl.exprs.as_mut_slice()[idx] = id.v + 1
+            return self.expr_res.get_mut(id)
+        }
+        return self.expr_res.get_mut(ExprResId { v: existing - 1 })
+    }
+
+    pub fn stmt_res_id(self, r: ty.StmtRef) -> ?StmtResId {
+        let tbl = self.mod_res.get(r.mod_id.v as usize) orelse { return null }
+        let idx = r.stmt.v as usize
+        if idx >= tbl.stmts.len() {
+            return null
+        }
+        let slot = tbl.stmts.as_slice()[idx]
+        if slot == 0 {
+            return null
+        }
+        return StmtResId { v: slot - 1 }
+    }
+
+    pub fn stmt_res_get(self, r: ty.StmtRef) -> ?*StmtRes {
+        let id = self.stmt_res_id(r) orelse { return null }
+        return self.stmt_res.get(id)
+    }
+
+    pub fn stmt_res_mut(mut self, r: ty.StmtRef) -> *mut StmtRes {
+        let mid = r.mod_id.v as usize
+        let idx = r.stmt.v as usize
+        var existing: u32 = 0
+        {
+            let tbl = self.mod_res.get_mut(mid) orelse { @panic("invalid AstModId") }
+            ensure_u32_slot(&mut tbl.stmts, idx)
+            existing = tbl.stmts.as_slice()[idx]
+        }
+        if existing == 0 {
+            let id = self.stmt_res.add(empty_stmt_res())
+            let tbl = self.mod_res.get_mut(mid) orelse { @panic("invalid AstModId") }
+            tbl.stmts.as_mut_slice()[idx] = id.v + 1
+            return self.stmt_res.get_mut(id)
+        }
+        return self.stmt_res.get_mut(StmtResId { v: existing - 1 })
+    }
+
+    pub fn item_res_id(self, r: ty.ItemRef) -> ?ItemResId {
+        let tbl = self.mod_res.get(r.mod_id.v as usize) orelse { return null }
+        let idx = r.item.v as usize
+        if idx >= tbl.items.len() {
+            return null
+        }
+        let slot = tbl.items.as_slice()[idx]
+        if slot == 0 {
+            return null
+        }
+        return ItemResId { v: slot - 1 }
+    }
+
+    pub fn item_res_get(self, r: ty.ItemRef) -> ?*ItemRes {
+        let id = self.item_res_id(r) orelse { return null }
+        return self.item_res.get(id)
+    }
+
+    pub fn item_res_mut(mut self, r: ty.ItemRef) -> *mut ItemRes {
+        let mid = r.mod_id.v as usize
+        let idx = r.item.v as usize
+        var existing: u32 = 0
+        {
+            let tbl = self.mod_res.get_mut(mid) orelse { @panic("invalid AstModId") }
+            ensure_u32_slot(&mut tbl.items, idx)
+            existing = tbl.items.as_slice()[idx]
+        }
+        if existing == 0 {
+            let id = self.item_res.add(empty_item_res())
+            let tbl = self.mod_res.get_mut(mid) orelse { @panic("invalid AstModId") }
+            tbl.items.as_mut_slice()[idx] = id.v + 1
+            return self.item_res.get_mut(id)
+        }
+        return self.item_res.get_mut(ItemResId { v: existing - 1 })
+    }
+
+    pub fn expr_type(self, r: ty.ExprRef) -> ?ty.TypeId {
+        let er = self.expr_res_get(r) orelse { return null }
+        return er.ty
+    }
+
+    pub fn expr_symbol(self, r: ty.ExprRef) -> ?symtab.SymId {
+        let er = self.expr_res_get(r) orelse { return null }
+        return er.sym
+    }
+
+    pub fn item_type(self, r: ty.ItemRef) -> ?ty.TypeId {
+        let ir = self.item_res_get(r) orelse { return null }
+        return ir.ty
+    }
+
+    pub fn stmt_type(self, r: ty.StmtRef) -> ?ty.TypeId {
+        let sr = self.stmt_res_get(r) orelse { return null }
+        return sr.ty
+    }
+
+    pub fn is_owning(self, t: ty.TypeId) -> bool {
+        return self.types.is_owning(t, self.str_deinit)
+    }
+
+    pub fn deinit(take self) {
+        self.strings.deinit()
+        self.types.deinit()
+        self.symtab.deinit()
+        self.module_scopes.deinit()
+        self.inst_ast.deinit()
+        self.gen_modules.deinit()
+        self.mod_res.deinit()
+        self.expr_res.deinit()
+        self.stmt_res.deinit()
+        self.item_res.deinit()
+        self.method_calls.deinit()
+        self.op_calls.deinit()
+        self.for_iters.deinit()
+        self.match_arm_syms.deinit()
+        self.match_arm_offsets.deinit()
+        self.format_parts.deinit()
+        self.str_lists.deinit()
+        self.inst_fns.deinit()
+        self.unsafe_entries.deinit()
+        self.impls.deinit()
+        self.vtables.deinit()
+        self.derive_origins.deinit()
+        self.tuple_types.deinit()
+        self.pattern_error_sets.deinit()
+        self.error_sets.deinit()
+        self.loans.deinit()
+    }
+}
+
+// --- Instantiation stack & generic cache ---
+
+pub const MAX_GENERIC_DEPTH: usize = 64
+
+pub struct InstStackFrame {
+    pub file: ?source.FileId,
+    pub span: source.Span,
+    pub desc: strpool.StrId,
+}
+
+pub struct InstStack {
+    pub frames: vec.Vec[InstStackFrame],
+
+    pub fn new() -> InstStack {
+        return InstStack { frames: vec.Vec[InstStackFrame].new() }
+    }
+
+    pub fn deinit(take self) {
+        self.frames.deinit()
+    }
+}
+
+pub struct GenericInstEntry {
+    pub template_item: ty.ItemRef,
+    pub owner_struct: ?ty.StructId,
+    pub args: ast.List, // GenericArgVal in TypeTable.generic_args
+    pub cloned_item: ty.ItemRef,
+    pub ty: ?ty.TypeId,
+    pub sym: ?symtab.SymId,
+    pub impl_id: ?ImplId,
+}
+
+pub struct GenericCache {
+    pub entries: vec.Vec[GenericInstEntry],
+
+    pub fn new() -> GenericCache {
+        return GenericCache { entries: vec.Vec[GenericInstEntry].new() }
+    }
+
+    pub fn deinit(take self) {
+        self.entries.deinit()
+    }
+}
+
+// --- Module / Function / Active Checker Context ---
+
+pub struct ModCtx {
+    pub mod_id: ty.AstModId,
+    pub file: ?source.FileId,
+    pub index: usize,
+    pub prefix: strpool.StrId,
+    pub scope: ty.ScopeId,
+    pub comptime_consts_ready: bool,
+}
+
+pub struct FnCtx {
+    pub name: strpool.StrId,
+    pub ret_type: ?ty.TypeId,
+    pub owner_struct: ?ty.StructId,
+    pub self_sym: ?symtab.SymId,
+    pub is_deinit: bool,
+    pub in_fn: bool,
+    pub scope_depth: u32,
+
+    pub locals: vec.Vec[symtab.SymId],
+
+    // Pass A state
+    pub narrow: NarrowState,
+    pub type_loops: vec.Vec[TypeLoopTrack],
+
+    // Pass B state
+    pub flow: FlowState,
+    pub loop_depth: u32,
+    pub defer_depth: u32,
+    pub unsafe_depth: u32,
+    pub active_unsafe_entry_idx: usize,
+    pub has_active_unsafe_entry: bool,
+    pub loop_stack: vec.Vec[LoopTrack],
+
+    pub union_write_target: ?ty.ExprRef,
+
+    pub fn new() -> FnCtx {
+        return FnCtx {
+            name: strpool.EMPTY,
+            ret_type: null,
+            owner_struct: null,
+            self_sym: null,
+            is_deinit: false,
+            in_fn: false,
+            scope_depth: 0,
+            locals: vec.Vec[symtab.SymId].new(),
+            narrow: NarrowState.new(),
+            type_loops: vec.Vec[TypeLoopTrack].new(),
+            flow: FlowState.new(),
+            loop_depth: 0,
+            defer_depth: 0,
+            unsafe_depth: 0,
+            active_unsafe_entry_idx: 0,
+            has_active_unsafe_entry: false,
+            loop_stack: vec.Vec[LoopTrack].new(),
+            union_write_target: null,
+        }
+    }
+
+    pub fn deinit(take self) {
+        self.locals.deinit()
+        self.narrow.deinit()
+        self.type_loops.deinit()
+        self.flow.deinit()
+        self.loop_stack.deinit()
+    }
+}
+
+pub struct InferredArg {
+    pub info: ExprInfo,
+    pub checked: bool,
+}
+
+// Function-pointer dispatch table breaking mutual recursion between Pass A / 3b / 3c modules.
+pub struct Hooks {
+    pub resolve_type: fn(*mut SemaCtx, ast.TypeId) -> ty.TypeId,
+    pub resolve_type_alias_sym: fn(*mut SemaCtx, symtab.SymId) -> ty.TypeId,
+    pub resolve_const_sym: fn(*mut SemaCtx, symtab.SymId),
+    pub check_expr_impl: fn(*mut SemaCtx, ast.ExprId, ?ty.TypeId, bool) -> ExprInfo,
+    pub check_call_expr: fn(*mut SemaCtx, ast.ExprId, ?ty.TypeId) -> ExprInfo,
+    pub check_stmt: fn(*mut SemaCtx, ast.StmtId),
+    pub check_value_stmt: fn(*mut SemaCtx, ast.StmtId, ?ty.TypeId) -> ExprInfo,
+    pub check_block: fn(*mut SemaCtx, ast.StmtId, symtab.ScopeKind),
+    pub check_block_stmts: fn(*mut SemaCtx, ast.StmtId, ?*mut Yield),
+    pub yield_finalize: fn(*mut SemaCtx, *mut Yield) -> ExprInfo,
+    pub check_fn_body: fn(*mut SemaCtx, ty.ItemRef, ty.TypeId, ?ty.StructId),
+    pub check_coerce: fn(*mut SemaCtx, ast.ExprId, *mut ExprInfo, ty.TypeId, str) -> bool,
+    pub eval_const_expr: fn(*mut SemaCtx, ast.ExprId, ?ty.TypeId, *mut ty.ConstVal, *mut ty.TypeId) -> bool,
+    pub check_runtime_builtin: fn(*mut SemaCtx, ast.ExprId, ?ty.TypeId, *mut ExprInfo) -> bool,
+    pub check_format_call: fn(*mut SemaCtx, ast.ExprId),
+    pub check_dyn_coerce: fn(*mut SemaCtx, ast.ExprId, *mut ExprInfo, ty.TypeId, str) -> bool,
+    pub check_fn_safety: fn(*mut SemaCtx, ty.ItemRef),
+    // 3b hooks (generics, interfaces, comptime)
+    pub instantiate_type: fn(*mut SemaCtx, symtab.SymId, []ast.GenericArg, source.Span) -> ty.TypeId,
+    pub instantiate_fn_explicit: fn(*mut SemaCtx, symtab.SymId, []ast.GenericArg, source.Span) -> ?symtab.SymId,
+    pub instantiate_fn_inferred: fn(*mut SemaCtx, symtab.SymId, ast.ExprId, *mut vec.Vec[InferredArg]) -> ?symtab.SymId,
+    pub instantiate_method_explicit: fn(*mut SemaCtx, ty.StructId, usize, []ast.GenericArg, source.Span) -> ?symtab.SymId,
+    pub instantiate_method_inferred: fn(*mut SemaCtx, ty.StructId, usize, ast.ExprId, *mut vec.Vec[InferredArg]) -> ?symtab.SymId,
+    pub ensure_inst_method_checked: fn(*mut SemaCtx, ty.StructId, usize, source.Span),
+    pub resolve_iface_ref: fn(*mut SemaCtx, ast.TypeId) -> ?ty.IfaceId,
+    pub iface_dyn_ready: fn(*mut SemaCtx, ty.IfaceId, source.Span) -> bool,
+    pub find_impl: fn(*mut SemaCtx, ty.TypeId, ty.IfaceId) -> ?ImplId,
+    pub find_impl_of: fn(*mut SemaCtx, ty.TypeId, ty.ItemRef) -> ?ImplId,
+    pub find_impl_method: fn(*mut SemaCtx, ty.TypeId, strpool.StrId, source.Span, *mut ?ImplId, *mut usize) -> bool,
+    pub use_impl_method: fn(*mut SemaCtx, ImplId, usize, source.Span),
+    pub fill_method_call: fn(*mut SemaCtx, *mut MethodCall, ImplId, usize),
+    pub eval_comptime_expr: fn(*mut SemaCtx, ast.ExprId, *mut ty.ConstVal) -> bool,
+    pub eval_comptime_builtin: fn(*mut SemaCtx, ast.ExprId, *mut ty.TypeId, *mut ty.ConstVal) -> bool,
+    pub check_expr_rvalue: fn(*mut SemaCtx, ast.ExprId, ?ty.TypeId) -> ExprInfo,
+    pub check_bounds: fn(*mut SemaCtx, ty.AstModId, ast.List, []ty.GenericArgVal, ty.ScopeId, ?source.FileId, source.Span) -> bool,
+    pub new_interface_type: fn(*mut SemaCtx, ty.ItemRef, ty.ItemRef, strpool.StrId, strpool.StrId, strpool.StrId, strpool.StrId, bool, ?source.FileId, ty.ScopeId, ?ty.ScopeId, ast.List) -> ty.TypeId,
+}
+
+@derive(Eq, Hash)
+pub struct ConcreteImplKey {
+    pub target: ty.TypeId,
+    pub iface_template: ty.ItemRef,
+}
+
+pub struct SemaEnv {
+    pub prog: *loader.Program,
+    pub sources: *mut source.SourceMap,
+    pub diag: *mut diag.DiagEngine,
+    pub res: *mut SemaResult,
+    pub hooks: Hooks,
+
+    // 1 = checking, 2 = done
+    pub body_state: map.HashMap[ty.ItemRef, u8],
+    pub inst_fn_seen: map.HashMap[ty.ItemRef, bool],
+
+    pub concrete_impl_index: map.HashMap[ConcreteImplKey, ImplId],
+    pub impls_by_target: map.HashMap[ty.TypeId, ImplList],
+    pub generic_impls_by_iface: map.HashMap[ty.ItemRef, ImplList],
+    pub impl_list_nodes: vec.Vec[ImplListNode],
+    pub generic_impls: vec.Vec[ImplId],
+
+    pub generic_cache: GenericCache,
+    pub inst_stack: InstStack,
+
+    pub had_error: bool,
+
+    pub fn new(
+        prog: *loader.Program,
+        sources: *mut source.SourceMap,
+        diag_eng: *mut diag.DiagEngine,
+        res: *mut SemaResult,
+        hooks: Hooks,
+    ) -> SemaEnv {
+        return SemaEnv {
+            prog: prog,
+            sources: sources,
+            diag: diag_eng,
+            res: res,
+            hooks: hooks,
+            body_state: map.HashMap[ty.ItemRef, u8].with_capacity(256),
+            inst_fn_seen: map.HashMap[ty.ItemRef, bool].with_capacity(64),
+            concrete_impl_index: map.HashMap[ConcreteImplKey, ImplId].new(),
+            impls_by_target: map.HashMap[ty.TypeId, ImplList].new(),
+            generic_impls_by_iface: map.HashMap[ty.ItemRef, ImplList].new(),
+            impl_list_nodes: vec.Vec[ImplListNode].new(),
+            generic_impls: vec.Vec[ImplId].new(),
+            generic_cache: GenericCache.new(),
+            inst_stack: InstStack.new(),
+            had_error: false,
+        }
+    }
+
+    pub fn deinit(take self) {
+        self.body_state.deinit()
+        self.inst_fn_seen.deinit()
+        self.concrete_impl_index.deinit()
+        self.impls_by_target.deinit()
+        self.generic_impls_by_iface.deinit()
+        self.impl_list_nodes.deinit()
+        self.generic_impls.deinit()
+        self.generic_cache.deinit()
+        self.inst_stack.deinit()
+    }
+}
+
+pub struct SemaCtx {
+    pub env: *mut SemaEnv,
+    pub mod_ctx: ModCtx,
+    pub fn_ctx: FnCtx,
+    pub scope: ty.ScopeId,
+
+    pub allow_iface_type: bool,
+    pub sig_allows_self: bool,
+    pub call_expected: ?ty.TypeId,
+
+    pub fn make(env: *mut SemaEnv, mod_ctx: ModCtx, scope: ty.ScopeId) -> SemaCtx {
+        return SemaCtx {
+            env: env,
+            mod_ctx: mod_ctx,
+            fn_ctx: FnCtx.new(),
+            scope: scope,
+            allow_iface_type: false,
+            sig_allows_self: false,
+            call_expected: null,
+        }
+    }
+
+    pub fn ast_mod(self) -> *ast.Module {
+        return self.env.res.ast_mod(self.env.prog, self.mod_ctx.mod_id)
+    }
+
+    pub fn src_text(self) -> str {
+        if let fid = self.mod_ctx.file {
+            if let f = self.env.sources.get(fid) {
+                return f.text()
+            }
+        }
+        return ""
+    }
+
+    pub fn name_text(self, n: ast.Name) -> str {
+        return self.ast_mod().text(n, self.src_text())
+    }
+
+    pub fn intern_name(mut self, n: ast.Name) -> strpool.StrId {
+        // Copy out short-lived slice via scratch or direct lookup: `ast_mod` and `sources` are
+        // disjoint from `res.strings` only when `mod_id < prog_mod_count`; for `inst_ast` /
+        // `gen_modules` inside `res`, copy into a temporary buffer to keep the borrow checker happy.
+        if self.mod_ctx.mod_id.v < self.env.res.prog_mod_count {
+            let s = self.env.prog.module(loader.ModuleId { v: self.mod_ctx.mod_id.v }).ast.text(
+                n,
+                self.src_text(),
+            )
+            return self.env.res.strings.intern(s)
+        }
+        var tmp = vec.ByteBuf.new()
+        defer tmp.deinit()
+        {
+            let s = self.ast_mod().text(n, self.src_text())
+            if not tmp.push_str(s) {
+                @panic("out of memory")
+            }
+        }
+        return self.env.res.strings.intern(tmp.as_str())
+    }
+
+    pub fn expr_ref(self, e: ast.ExprId) -> ty.ExprRef {
+        return ty.ExprRef { mod_id: self.mod_ctx.mod_id, expr: e }
+    }
+
+    pub fn stmt_ref(self, s: ast.StmtId) -> ty.StmtRef {
+        return ty.StmtRef { mod_id: self.mod_ctx.mod_id, stmt: s }
+    }
+
+    pub fn item_ref(self, it: ast.ItemId) -> ty.ItemRef {
+        return ty.ItemRef { mod_id: self.mod_ctx.mod_id, item: it }
+    }
+
+    pub fn unwrap_group(self, e_in: ast.ExprId) -> ast.ExprId {
+        let m = self.ast_mod()
+        var e = e_in
+        loop {
+            match m.expr(e).kind {
+                ast.ExprKind.Group(inner) => { if let id = inner { e = id } else { return e } }
+                _ => { return e }
+            }
+        }
+    }
+
+    pub fn register_local(mut self, sym_id: symtab.SymId) -> u32 {
+        let id = self.fn_ctx.locals.len() as u32
+        if not self.fn_ctx.locals.push(sym_id) {
+            @panic("out of memory")
+        }
+        self.env.res.symtab.sym_mut(sym_id).local_id = id
+        // Keep narrow state sized to match local_count
+        while self.fn_ctx.narrow.narrowed.len() <= (id as usize) {
+            if not self.fn_ctx.narrow.narrowed.push(null) {
+                @panic("out of memory")
+            }
+        }
+        return id
+    }
+
+    pub fn record_expr_result(mut self, e: ast.ExprId, info: *ExprInfo) {
+        let r = self.env.res.expr_res_mut(self.expr_ref(e))
+        r.ty = info.ty
+        if let s = info.sym {
+            r.sym = s
+        }
+        if info.is_const and info.const_val.kind != ty.ConstKind.None {
+            r.is_folded = true
+            r.const_val = info.const_val
+        }
+    }
+
+    // Convenience wrappers over `env.hooks` so callers stay concise and borrow-checker clean
+    pub fn check_expr_impl(
+        mut self,
+        e: ast.ExprId,
+        expected: ?ty.TypeId,
+        check_init: bool,
+    ) -> ExprInfo {
+        let f = self.env.hooks.check_expr_impl
+        return f(&mut self, e, expected, check_init)
+    }
+
+    pub fn check_expr(mut self, e: ast.ExprId, expected: ?ty.TypeId) -> ExprInfo {
+        let f = self.env.hooks.check_expr_impl
+        return f(&mut self, e, expected, false)
+    }
+
+    pub fn check_expr_rvalue(mut self, e: ast.ExprId, expected: ?ty.TypeId) -> ExprInfo {
+        let f = self.env.hooks.check_expr_rvalue
+        return f(&mut self, e, expected)
+    }
+
+    pub fn check_expr_place(mut self, e: ast.ExprId) -> ExprInfo {
+        let f = self.env.hooks.check_expr_impl
+        return f(&mut self, e, null, true)
+    }
+
+    pub fn check_coerce(
+        mut self,
+        e: ast.ExprId,
+        info: *mut ExprInfo,
+        expected: ty.TypeId,
+        context: str,
+    ) -> bool {
+        let f = self.env.hooks.check_coerce
+        return f(&mut self, e, info, expected, context)
+    }
+
+    pub fn resolve_type(mut self, node: ast.TypeId) -> ty.TypeId {
+        let f = self.env.hooks.resolve_type
+        return f(&mut self, node)
+    }
+
+    pub fn eval_const_expr(
+        mut self,
+        e: ast.ExprId,
+        expected: ?ty.TypeId,
+        out_val: *mut ty.ConstVal,
+        out_type: *mut ty.TypeId,
+    ) -> bool {
+        let f = self.env.hooks.eval_const_expr
+        return f(&mut self, e, expected, out_val, out_type)
+    }
+
+    pub fn ensure_fn_body_checked_in_scope(
+        mut self,
+        fn_item: ty.ItemRef,
+        fn_type: ty.TypeId,
+        owner_struct: ?ty.StructId,
+        fn_parent_scope: ?ty.ScopeId,
+    ) -> bool {
+        var is_fn = false
+        match self.env.res.types.get(fn_type).* {
+            ty.TypeKind.Fn(_) => { is_fn = true }
+            _ => {}
+        }
+        if not is_fn {
+            return true
+        }
+        if let state_ptr = self.env.body_state.get(&fn_item) {
+            let state = state_ptr.*
+            if state == 2 {
+                return true
+            }
+            if state == 1 {
+                return false
+            }
+        }
+        let _ = self.env.body_state.insert(fn_item, 1)
+
+        let parent_sc = fn_parent_scope orelse self.mod_ctx.scope
+        var sub = SemaCtx.make(self.env, self.mod_ctx, parent_sc)
+        let f = self.env.hooks.check_fn_body
+        f(&mut sub, fn_item, fn_type, owner_struct)
+        sub.deinit()
+
+        let _ = self.env.body_state.insert(fn_item, 2)
+        return true
+    }
+
+    pub fn ensure_fn_body_checked(
+        mut self,
+        fn_item: ty.ItemRef,
+        fn_type: ty.TypeId,
+        owner_struct: ?ty.StructId,
+    ) -> bool {
+        return self.ensure_fn_body_checked_in_scope(
+            fn_item,
+            fn_type,
+            owner_struct,
+            self.mod_ctx.scope,
+        )
+    }
+
+    pub fn deinit(take self) {
+        self.fn_ctx.deinit()
+    }
+}

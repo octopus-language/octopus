@@ -144,6 +144,11 @@ pub struct Pool[T] {
         return self.items.as_slice()[s..s + l.len as usize]
     }
 
+    pub fn get_mut(mut self, l: List) -> []mut T {
+        let s = l.start as usize
+        return self.items.as_mut_slice()[s..s + l.len as usize]
+    }
+
     pub fn deinit(take self) {
         self.items.deinit()
     }
@@ -635,6 +640,16 @@ pub struct Module {
             @panic("out of memory")
         }
         return Name { start: start as u32, len: (self.synth.len() - start) as u32 | SYNTH }
+    }
+
+    // Copies `n` from another module into this one (non-synthetic names stay source offsets)
+    pub fn copy_name_from(mut self, src: *Module, n: Name) -> Name {
+        if (n.len & SYNTH) == 0 {
+            return n
+        }
+        let len = (n.len & ~SYNTH) as usize
+        let start = n.start as usize
+        return self.add_name(src.synth.as_str()[start..start + len])
     }
 
     // The text of `n`; `src` is the module's source text

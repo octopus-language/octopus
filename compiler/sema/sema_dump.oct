@@ -1,0 +1,1031 @@
+// `--dump-types`: the resolved types and resolutions sema recorded, in a stable text form.
+//
+// The walk follows the order lowering uses: every module of the program (load order), then
+// instantiated generic functions and impl methods, then the modules the compiler generates
+// (prelude, `@derive`), then impls, vtables and error codes.
+
+import std.vec
+import compiler.common.source
+import compiler.common.strpool
+import compiler.common.text
+import compiler.frontend.ast
+import compiler.frontend.loader
+import compiler.sema.result as res
+import compiler.sema.symtab
+import compiler.sema.types as ty
+
+struct DumpCtx {
+    prog: *loader.Program,
+    sources: *source.SourceMap,
+    r: *res.SemaResult,
+    file: ?source.FileId,
+    out: *mut vec.ByteBuf,
+}
+
+fn expr_kind_name(k: ast.ExprKind) -> str {
+    match k {
+        ast.ExprKind.IntLit => { return "IntLit" }
+        ast.ExprKind.FloatLit => { return "FloatLit" }
+        ast.ExprKind.CharLit => { return "CharLit" }
+        ast.ExprKind.StringLit => { return "StringLit" }
+        ast.ExprKind.BoolLit(_) => { return "BoolLit" }
+        ast.ExprKind.NullLit => { return "NullLit" }
+        ast.ExprKind.SelfValue => { return "Self" }
+        ast.ExprKind.Ident(_) => { return "Ident" }
+        ast.ExprKind.Unary(_, _) => { return "Unary" }
+        ast.ExprKind.Binary(_, _, _) => { return "Binary" }
+        ast.ExprKind.Cast(_, _) => { return "Cast" }
+        ast.ExprKind.Call(_, _) => { return "Call" }
+        ast.ExprKind.Index(_, _) => { return "Index" }
+        ast.ExprKind.GenericInst(_, _) => { return "GenericInst" }
+        ast.ExprKind.Field(_, _) => { return "Field" }
+        ast.ExprKind.Deref(_) => { return "Deref" }
+        ast.ExprKind.Range(_, _, _) => { return "Range" }
+        ast.ExprKind.ArrayLit(_) => { return "ArrayLit" }
+        ast.ExprKind.StructLit(_, _) => { return "StructLit" }
+        ast.ExprKind.OrElse(_, _) => { return "OrElse" }
+        ast.ExprKind.Catch(_) => { return "Catch" }
+        ast.ExprKind.SizeOf(_) => { return "SizeOf" }
+        ast.ExprKind.AlignOf(_) => { return "AlignOf" }
+        ast.ExprKind.Comptime(_) => { return "Comptime" }
+        ast.ExprKind.Builtin(_, _, _) => { return "Builtin" }
+        ast.ExprKind.Group(_) => { return "Group" }
+        ast.ExprKind.Stmt(_) => { return "StmtExpr" }
+        ast.ExprKind.Unreachable => { return "Unreachable" }
+        ast.ExprKind.ArrayRepeat(_, _) => { return "ArrayRepeat" }
+        ast.ExprKind.Tuple(_) => { return "Tuple" }
+    }
+}
+
+fn stmt_kind_name(k: ast.StmtKind) -> str {
+    match k {
+        ast.StmtKind.Block(_) => { return "Block" }
+        ast.StmtKind.Let(_) => { return "Let" }
+        ast.StmtKind.Var(_) => { return "Var" }
+        ast.StmtKind.Const(_) => { return "Const" }
+        ast.StmtKind.Return(_) => { return "Return" }
+        ast.StmtKind.Defer(_) => { return "Defer" }
+        ast.StmtKind.ErrDefer(_) => { return "ErrDefer" }
+        ast.StmtKind.Break(_, _) => { return "Break" }
+        ast.StmtKind.Continue(_) => { return "Continue" }
+        ast.StmtKind.If(_) => { return "If" }
+        ast.StmtKind.While(_) => { return "While" }
+        ast.StmtKind.For(_) => { return "For" }
+        ast.StmtKind.Loop(_) => { return "Loop" }
+        ast.StmtKind.Match(_, _) => { return "Match" }
+        ast.StmtKind.Unsafe(_) => { return "Unsafe" }
+        ast.StmtKind.With(_, _, _) => { return "With" }
+        ast.StmtKind.ComptimeIf(_, _, _) => { return "ComptimeIf" }
+        ast.StmtKind.ComptimeAssert(_, _) => { return "ComptimeAssert" }
+        ast.StmtKind.Assign(_, _, _) => { return "Assign" }
+        ast.StmtKind.Expr(_) => { return "ExprStmt" }
+        ast.StmtKind.Assert(_, _) => { return "Assert" }
+    }
+}
+
+fn item_kind_name(k: ast.ItemKind) -> str {
+    match k {
+        ast.ItemKind.Import(_) => { return "Import" }
+        ast.ItemKind.Fn(_) => { return "Fn" }
+        ast.ItemKind.ExternFn(_) => { return "ExternFn" }
+        ast.ItemKind.Struct(_) => { return "Struct" }
+        ast.ItemKind.Enum(_) => { return "Enum" }
+        ast.ItemKind.Error(_) => { return "Error" }
+        ast.ItemKind.Const(_) => { return "Const" }
+        ast.ItemKind.Var(_) => { return "GlobalVar" }
+        ast.ItemKind.TypeAlias(_) => { return "TypeAlias" }
+        ast.ItemKind.Interface(_) => { return "Interface" }
+        ast.ItemKind.Impl(_) => { return "Impl" }
+    }
+}
+
+fn sym_kind_name(k: symtab.SymbolKind) -> str {
+    match k {
+        symtab.SymbolKind.Var => { return "var" }
+        symtab.SymbolKind.Const => { return "const" }
+        symtab.SymbolKind.Fn => { return "fn" }
+        symtab.SymbolKind.Type => { return "type" }
+        symtab.SymbolKind.Import => { return "import" }
+    }
+}
+
+fn self_kind_name(k: ast.SelfKind) -> str {
+    match k {
+        ast.SelfKind.NotSelf => { return "none" }
+        ast.SelfKind.Ref => { return "self" }
+        ast.SelfKind.MutRef => { return "mut self" }
+        ast.SelfKind.Take => { return "take self" }
+    }
+}
+
+fn push_i64(out: *mut vec.ByteBuf, v: i64) {
+    if v < 0 {
+        let _ = out.push('-')
+        let mag: u64 = 0 -% (v as u64)
+        let _ = text.push_u64(out, mag)
+    } else {
+        let _ = text.push_u64(out, v as u64)
+    }
+}
+
+fn push_hex2_lower(out: *mut vec.ByteBuf, b: u8) {
+    let digits = "0123456789abcdef"
+    let _ = out.push(digits[(b >> 4) as usize])
+    let _ = out.push(digits[(b & 15) as usize])
+}
+
+fn indent(c: *mut DumpCtx, depth: usize) {
+    for _ in 0..depth {
+        let _ = c.out.push_str("  ")
+    }
+}
+
+fn put_pos(c: *mut DumpCtx, span: source.Span) {
+    if let fid = c.file {
+        if let f = c.sources.get(fid) {
+            let lc = f.line_col(span.start)
+            let _ = text.push_u64(c.out, lc.line as u64)
+            let _ = c.out.push(':')
+            let _ = text.push_u64(c.out, lc.col as u64)
+            return
+        }
+    }
+    let _ = c.out.push('@')
+    let _ = text.push_u64(c.out, span.start as u64)
+}
+
+fn put_type(c: *mut DumpCtx, t: ?ty.TypeId) {
+    if let tid = t {
+        c.r.types.format(&c.r.strings, tid, c.out)
+    } else {
+        let _ = c.out.push('-')
+    }
+}
+
+fn put_quoted(out: *mut vec.ByteBuf, s: str) {
+    let _ = out.push('"')
+    for i in 0..s.len {
+        let ch = s[i]
+        if ch == '"' or ch == '\\' {
+            let _ = out.push('\\')
+            let _ = out.push(ch)
+        } else if ch >= 0x20 and ch < 0x7f {
+            let _ = out.push(ch)
+        } else {
+            let _ = out.push_str("\\x")
+            push_hex2_lower(out, ch)
+        }
+    }
+    let _ = out.push('"')
+}
+
+fn put_sym(c: *mut DumpCtx, label: str, sym_opt: ?symtab.SymId) {
+    let sid = sym_opt orelse { return }
+    let sym = c.r.symtab.sym(sid)
+    let _ = c.out.push(' ')
+    let _ = c.out.push_str(label)
+    let _ = c.out.push('=')
+    let _ = c.out.push_str(c.r.strings.get(sym.name))
+    let _ = c.out.push('(')
+    let _ = c.out.push_str(sym_kind_name(sym.kind))
+    if let tid = sym.ty {
+        let _ = c.out.push_str(": ")
+        c.r.types.format(&c.r.strings, tid, c.out)
+    }
+    if sym.is_mut {
+        let _ = c.out.push_str(", mut")
+    }
+    let _ = c.out.push(')')
+}
+
+fn put_const_val(c: *mut DumpCtx, v: ty.ConstVal) {
+    match v.kind {
+        ty.ConstKind.None => {
+            let _ = c.out.push_str("none")
+        }
+        ty.ConstKind.Int => {
+            if v.is_negative {
+                push_i64(c.out, v.i64_val)
+            } else {
+                let _ = text.push_u64(c.out, v.u64_val)
+            }
+        }
+        ty.ConstKind.Bool => {
+            let _ = c.out.push_str(if v.bool_val { "true" } else { "false" })
+        }
+        ty.ConstKind.Str => { put_quoted(c.out, c.r.strings.get(v.str_val)) }
+    }
+}
+
+fn put_method_call(c: *mut DumpCtx, label: str, mc: res.MethodCall) {
+    let _ = c.out.push(' ')
+    let _ = c.out.push_str(label)
+    let _ = c.out.push('=')
+    if mc.kind == res.MethodCallKind.Dyn {
+        let _ = c.out.push_str("dyn#")
+        let _ = text.push_u64(c.out, mc.vtable_index as u64)
+    } else {
+        let _ = c.out.push_str(c.r.strings.get(mc.symbol))
+    }
+    let _ = c.out.push('(')
+    let _ = c.out.push_str(self_kind_name(mc.self_kind))
+    let _ = c.out.push_str("; ")
+    put_type(c, mc.self_type)
+    let _ = c.out.push_str("; ")
+    put_type(c, mc.fn_type)
+    let _ = c.out.push(')')
+}
+
+fn src_text_for(c: *DumpCtx) -> str {
+    if let fid = c.file {
+        if let f = c.sources.get(fid) {
+            return f.text()
+        }
+    }
+    return ""
+}
+
+fn walk_expr_list(c: *mut DumpCtx, mod_id: ty.AstModId, list: ast.List, depth: usize) {
+    let m = c.r.ast_mod(c.prog, mod_id)
+    let xs = m.expr_lists.get(list)
+    for eid in xs {
+        walk_expr(c, ty.ExprRef { mod_id: mod_id, expr: eid }, depth)
+    }
+}
+
+fn walk_generic_args(c: *mut DumpCtx, mod_id: ty.AstModId, list: ast.List, depth: usize) {
+    let m = c.r.ast_mod(c.prog, mod_id)
+    let args = m.generic_args.get(list)
+    for a in args {
+        if a.is_type {
+            if let tn = a.type_node {
+                walk_type_node(c, mod_id, tn, depth)
+            }
+        } else {
+            if let en = a.expr_node {
+                walk_expr(c, ty.ExprRef { mod_id: mod_id, expr: en }, depth)
+            }
+        }
+    }
+}
+
+fn walk_type_node(c: *mut DumpCtx, mod_id: ty.AstModId, tid: ast.TypeId, depth: usize) {
+    let m = c.r.ast_mod(c.prog, mod_id)
+    let tn = m.type_node(tid)
+    match tn.kind {
+        ast.TypeKind.Named(_) => {}
+        ast.TypeKind.Instance(_, args) => { walk_generic_args(c, mod_id, args, depth) }
+        ast.TypeKind.Ptr(elem, _) => { walk_type_node(c, mod_id, elem, depth) }
+        ast.TypeKind.ManyPtr(elem, _) => { walk_type_node(c, mod_id, elem, depth) }
+        ast.TypeKind.Slice(elem, _) => { walk_type_node(c, mod_id, elem, depth) }
+        ast.TypeKind.Array(elem, len_opt) => {
+            if let le = len_opt {
+                walk_expr(c, ty.ExprRef { mod_id: mod_id, expr: le }, depth)
+            }
+            walk_type_node(c, mod_id, elem, depth)
+        }
+        ast.TypeKind.Optional(inner) => { walk_type_node(c, mod_id, inner, depth) }
+        ast.TypeKind.ErrorUnion(ok_t, err_opt) => {
+            walk_type_node(c, mod_id, ok_t, depth)
+            if let et = err_opt {
+                walk_type_node(c, mod_id, et, depth)
+            }
+        }
+        ast.TypeKind.Fn(params, ret_opt, _) => {
+            let ps = m.type_lists.get(params)
+            for pt in ps {
+                walk_type_node(c, mod_id, pt, depth)
+            }
+            if let rt = ret_opt {
+                walk_type_node(c, mod_id, rt, depth)
+            }
+        }
+        ast.TypeKind.Dyn(iface) => { walk_type_node(c, mod_id, iface, depth) }
+        ast.TypeKind.Tuple(elems) => {
+            let es = m.type_lists.get(elems)
+            for et in es {
+                walk_type_node(c, mod_id, et, depth)
+            }
+        }
+    }
+}
+
+fn print_expr_res(c: *mut DumpCtx, e: *ast.Expr, er: *res.ExprRes, depth: usize) {
+    indent(c, depth)
+    put_pos(c, e.span)
+    let _ = c.out.push(' ')
+    let _ = c.out.push_str(expr_kind_name(e.kind))
+    let _ = c.out.push_str(" : ")
+    put_type(c, er.ty)
+    put_sym(c, "sym", er.sym)
+    if let mcid = er.method_call {
+        let mc = c.r.method_calls.get(mcid).*
+        put_method_call(c, "call", mc)
+    }
+    if let ocid = er.op_call {
+        let oc = c.r.op_calls.get(ocid).*
+        put_method_call(c, if oc.is_cmp { "cmp" } else { "eq" }, oc.call)
+    }
+    if let vtid = er.dyn_vtable {
+        let vt = c.r.vtables.get(vtid)
+        let _ = c.out.push_str(" dyn=")
+        let _ = c.out.push_str(c.r.strings.get(vt.label))
+    }
+    if let cft = er.call_fn_type {
+        let _ = c.out.push_str(" fn=")
+        c.r.types.format(&c.r.strings, cft, c.out)
+        let _ = c.out.push('(')
+        let _ = c.out.push_str(self_kind_name(er.call_self_kind))
+        let _ = c.out.push(')')
+    }
+    if er.call_receiver != null {
+        let _ = c.out.push_str(" receiver")
+    }
+    if er.call_eval_callee {
+        let _ = c.out.push_str(" callee-value")
+    }
+    if er.is_struct_field {
+        let _ = c.out.push_str(" struct-field")
+    }
+    if er.field_through_deref {
+        let _ = c.out.push_str(" through-deref")
+    }
+    put_sym(c, "catch", er.catch_err_sym)
+    if er.has_const_u64 {
+        let _ = c.out.push_str(" u64=")
+        let _ = text.push_u64(c.out, er.const_u64)
+    }
+    if er.has_const_str {
+        let _ = c.out.push_str(" str=")
+        put_quoted(c.out, c.r.strings.get(er.const_str))
+    }
+    if er.is_folded {
+        let _ = c.out.push_str(" folded=")
+        put_const_val(c, er.const_val)
+    }
+    if er.coerce_array_slice {
+        let _ = c.out.push_str(" array-to-slice")
+    }
+    if er.coerce_mut_slice {
+        let _ = c.out.push_str(" mut-to-const-slice")
+    }
+    let _ = c.out.push('\n')
+    let parts = c.r.format_parts.get(er.format_parts)
+    for i in 0..parts.len {
+        indent(c, depth + 1)
+        let _ = c.out.push_str("format part ")
+        let _ = text.push_u64(c.out, i as u64)
+        let _ = c.out.push('\n')
+        walk_expr(c, parts[i], depth + 2)
+    }
+}
+
+fn walk_expr(c: *mut DumpCtx, eref: ty.ExprRef, depth: usize) {
+    let m = c.r.ast_mod(c.prog, eref.mod_id)
+    let e = m.expr(eref.expr)
+    if let er = c.r.expr_res_get(eref) {
+        print_expr_res(c, e, er, depth)
+    }
+    let d = depth + 1
+    let mid = eref.mod_id
+    match e.kind {
+        ast.ExprKind.IntLit => {}
+        ast.ExprKind.FloatLit => {}
+        ast.ExprKind.CharLit => {}
+        ast.ExprKind.StringLit => {}
+        ast.ExprKind.BoolLit(_) => {}
+        ast.ExprKind.NullLit => {}
+        ast.ExprKind.SelfValue => {}
+        ast.ExprKind.Ident(_) => {}
+        ast.ExprKind.Unreachable => {}
+        ast.ExprKind.Unary(_, op_opt) => {
+            if let op = op_opt {
+                walk_expr(c, ty.ExprRef { mod_id: mid, expr: op }, d)
+            }
+        }
+        ast.ExprKind.Binary(_, lhs, rhs_opt) => {
+            var lhs_is_bin = false
+            match m.expr(lhs).kind {
+                ast.ExprKind.Binary(_, _, _) => { lhs_is_bin = true }
+                _ => {}
+            }
+            if not lhs_is_bin {
+                walk_expr(c, ty.ExprRef { mod_id: mid, expr: lhs }, d)
+                if let rhs = rhs_opt {
+                    walk_expr(c, ty.ExprRef { mod_id: mid, expr: rhs }, d)
+                }
+            } else {
+                var r_stack = vec.Vec[?ast.ExprId].new()
+                var d_stack = vec.Vec[usize].new()
+                let _ = r_stack.push(rhs_opt)
+                let _ = d_stack.push(d)
+                var cur = lhs
+                var cur_d = d
+                loop {
+                    let ce = m.expr(cur)
+                    match ce.kind {
+                        ast.ExprKind.Binary(_, cl, cr) => {
+                            if let cer = c.r.expr_res_get(ty.ExprRef { mod_id: mid, expr: cur }) {
+                                print_expr_res(c, ce, cer, cur_d)
+                            }
+                            cur_d += 1
+                            let _ = r_stack.push(cr)
+                            let _ = d_stack.push(cur_d)
+                            cur = cl
+                        }
+                        _ => {
+                            walk_expr(c, ty.ExprRef { mod_id: mid, expr: cur }, cur_d)
+                            break
+                        }
+                    }
+                }
+                var ri = r_stack.len()
+                while ri > 0 {
+                    ri -= 1
+                    if let rhs = r_stack.as_slice()[ri] {
+                        walk_expr(c, ty.ExprRef { mod_id: mid, expr: rhs }, d_stack.as_slice()[ri])
+                    }
+                }
+                r_stack.deinit()
+                d_stack.deinit()
+            }
+        }
+        ast.ExprKind.Cast(inner, t_opt) => {
+            walk_expr(c, ty.ExprRef { mod_id: mid, expr: inner }, d)
+            if let tn = t_opt {
+                walk_type_node(c, mid, tn, d)
+            }
+        }
+        ast.ExprKind.Call(callee, args) => {
+            walk_expr(c, ty.ExprRef { mod_id: mid, expr: callee }, d)
+            walk_expr_list(c, mid, args, d)
+        }
+        ast.ExprKind.Index(target, idx_opt) => {
+            walk_expr(c, ty.ExprRef { mod_id: mid, expr: target }, d)
+            if let idx = idx_opt {
+                walk_expr(c, ty.ExprRef { mod_id: mid, expr: idx }, d)
+            }
+        }
+        ast.ExprKind.GenericInst(target, args) => {
+            walk_expr(c, ty.ExprRef { mod_id: mid, expr: target }, d)
+            walk_generic_args(c, mid, args, d)
+        }
+        ast.ExprKind.Field(target, _) => {
+            walk_expr(c, ty.ExprRef { mod_id: mid, expr: target }, d)
+        }
+        ast.ExprKind.Deref(target) => { walk_expr(c, ty.ExprRef { mod_id: mid, expr: target }, d) }
+        ast.ExprKind.Range(s_opt, e_opt, _) => {
+            if let s = s_opt {
+                walk_expr(c, ty.ExprRef { mod_id: mid, expr: s }, d)
+            }
+            if let en = e_opt {
+                walk_expr(c, ty.ExprRef { mod_id: mid, expr: en }, d)
+            }
+        }
+        ast.ExprKind.ArrayLit(elems) => { walk_expr_list(c, mid, elems, d) }
+        ast.ExprKind.Tuple(elems) => { walk_expr_list(c, mid, elems, d) }
+        ast.ExprKind.StructLit(tp, fields) => {
+            walk_type_node(c, mid, tp, d)
+            let fs = m.field_inits.get(fields)
+            for fi in fs {
+                if let val = fi.value {
+                    walk_expr(c, ty.ExprRef { mod_id: mid, expr: val }, d)
+                }
+            }
+        }
+        ast.ExprKind.OrElse(lhs, fb_opt) => {
+            walk_expr(c, ty.ExprRef { mod_id: mid, expr: lhs }, d)
+            if let fb = fb_opt {
+                walk_expr(c, ty.ExprRef { mod_id: mid, expr: fb }, d)
+            }
+        }
+        ast.ExprKind.Catch(ce) => {
+            walk_expr(c, ty.ExprRef { mod_id: mid, expr: ce.lhs }, d)
+            if let hb = ce.handler_block {
+                walk_stmt(c, ty.StmtRef { mod_id: mid, stmt: hb }, d)
+            }
+            if let he = ce.handler_expr {
+                walk_expr(c, ty.ExprRef { mod_id: mid, expr: he }, d)
+            }
+        }
+        ast.ExprKind.SizeOf(t_opt) => {
+            if let tn = t_opt {
+                walk_type_node(c, mid, tn, d)
+            }
+        }
+        ast.ExprKind.AlignOf(t_opt) => {
+            if let tn = t_opt {
+                walk_type_node(c, mid, tn, d)
+            }
+        }
+        ast.ExprKind.Comptime(inner_opt) => {
+            if let inner = inner_opt {
+                walk_expr(c, ty.ExprRef { mod_id: mid, expr: inner }, d)
+            }
+        }
+        ast.ExprKind.Builtin(_, t_opt, args) => {
+            if let tn = t_opt {
+                walk_type_node(c, mid, tn, d)
+            }
+            walk_expr_list(c, mid, args, d)
+        }
+        ast.ExprKind.Group(inner_opt) => {
+            if let inner = inner_opt {
+                walk_expr(c, ty.ExprRef { mod_id: mid, expr: inner }, d)
+            }
+        }
+        ast.ExprKind.Stmt(st) => { walk_stmt(c, ty.StmtRef { mod_id: mid, stmt: st }, d) }
+        ast.ExprKind.ArrayRepeat(val, cnt_opt) => {
+            walk_expr(c, ty.ExprRef { mod_id: mid, expr: val }, d)
+            if let cnt = cnt_opt {
+                walk_expr(c, ty.ExprRef { mod_id: mid, expr: cnt }, d)
+            }
+        }
+    }
+}
+
+fn print_stmt_res(c: *mut DumpCtx, s: *ast.Stmt, sr: *res.StmtRes, depth: usize) {
+    indent(c, depth)
+    put_pos(c, s.span)
+    let _ = c.out.push(' ')
+    let _ = c.out.push_str(stmt_kind_name(s.kind))
+    let _ = c.out.push_str(" : ")
+    put_type(c, sr.ty)
+    put_sym(c, "binding", sr.binding_sym)
+    put_sym(c, "index", sr.index_sym)
+    if let fiid = sr.for_iter {
+        let fi = c.r.for_iters.get(fiid).*
+        put_method_call(c, "next", fi.next)
+        let _ = c.out.push_str(" iter=")
+        put_type(c, fi.iter_type)
+        let _ = c.out.push_str(" item=")
+        put_type(c, fi.item_type)
+    }
+    if sr.has_comptime_if {
+        let _ = c.out.push_str(
+            if sr.comptime_if_taken { " comptime-taken" } else { " comptime-not-taken" },
+        )
+    }
+    if sr.assert_diverges {
+        let _ = c.out.push_str(" diverges")
+    }
+    if sr.match_exhaustive {
+        let _ = c.out.push_str(" exhaustive")
+    }
+    let _ = c.out.push('\n')
+    match s.kind {
+        ast.StmtKind.Match(_, arms) => {
+            if sr.match_arm_offsets_len > 0 {
+                let arm_count = arms.len as usize
+                let offsets = c.r.match_arm_offsets.as_slice()
+                let syms = c.r.match_arm_syms.as_slice()
+                for a in 0..arm_count {
+                    let lo = offsets[sr.match_arm_offsets_start + a]
+                    let hi = offsets[sr.match_arm_offsets_start + a + 1]
+                    if lo == hi {
+                        continue
+                    }
+                    indent(c, depth + 1)
+                    let _ = c.out.push_str("arm ")
+                    let _ = text.push_u64(c.out, a as u64)
+                    let _ = c.out.push_str(" bindings")
+                    for k in lo..hi {
+                        put_sym(c, "b", syms[sr.match_arm_syms_start + k])
+                    }
+                    let _ = c.out.push('\n')
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn walk_stmt(c: *mut DumpCtx, sref: ty.StmtRef, depth: usize) {
+    let m = c.r.ast_mod(c.prog, sref.mod_id)
+    let s = m.stmt(sref.stmt)
+    if let sr = c.r.stmt_res_get(sref) {
+        print_stmt_res(c, s, sr, depth)
+    }
+    let d = depth + 1
+    let mid = sref.mod_id
+    match s.kind {
+        ast.StmtKind.Block(stmts) => {
+            let ss = m.stmt_lists.get(stmts)
+            for sid in ss {
+                walk_stmt(c, ty.StmtRef { mod_id: mid, stmt: sid }, d)
+            }
+        }
+        ast.StmtKind.Let(b) => {
+            if let ta = b.type_ann {
+                walk_type_node(c, mid, ta, d)
+            }
+            if let init = b.init {
+                walk_expr(c, ty.ExprRef { mod_id: mid, expr: init }, d)
+            }
+        }
+        ast.StmtKind.Var(b) => {
+            if let ta = b.type_ann {
+                walk_type_node(c, mid, ta, d)
+            }
+            if let init = b.init {
+                walk_expr(c, ty.ExprRef { mod_id: mid, expr: init }, d)
+            }
+        }
+        ast.StmtKind.Const(b) => {
+            if let ta = b.type_ann {
+                walk_type_node(c, mid, ta, d)
+            }
+            if let init = b.init {
+                walk_expr(c, ty.ExprRef { mod_id: mid, expr: init }, d)
+            }
+        }
+        ast.StmtKind.Return(val_opt) => {
+            if let val = val_opt {
+                walk_expr(c, ty.ExprRef { mod_id: mid, expr: val }, d)
+            }
+        }
+        ast.StmtKind.Defer(body_opt) => {
+            if let body = body_opt {
+                walk_stmt(c, ty.StmtRef { mod_id: mid, stmt: body }, d)
+            }
+        }
+        ast.StmtKind.ErrDefer(body_opt) => {
+            if let body = body_opt {
+                walk_stmt(c, ty.StmtRef { mod_id: mid, stmt: body }, d)
+            }
+        }
+        ast.StmtKind.Break(_, val_opt) => {
+            if let val = val_opt {
+                walk_expr(c, ty.ExprRef { mod_id: mid, expr: val }, d)
+            }
+        }
+        ast.StmtKind.Continue(_) => {}
+        ast.StmtKind.If(ifs) => {
+            if let cond = ifs.cond {
+                walk_expr(c, ty.ExprRef { mod_id: mid, expr: cond }, d)
+            }
+            if let tb = ifs.then_block {
+                walk_stmt(c, ty.StmtRef { mod_id: mid, stmt: tb }, d)
+            }
+            if let eb = ifs.else_branch {
+                walk_stmt(c, ty.StmtRef { mod_id: mid, stmt: eb }, d)
+            }
+        }
+        ast.StmtKind.While(ws) => {
+            if let cond = ws.cond {
+                walk_expr(c, ty.ExprRef { mod_id: mid, expr: cond }, d)
+            }
+            if let body = ws.body {
+                walk_stmt(c, ty.StmtRef { mod_id: mid, stmt: body }, d)
+            }
+        }
+        ast.StmtKind.For(fs) => {
+            if let it = fs.iterable {
+                walk_expr(c, ty.ExprRef { mod_id: mid, expr: it }, d)
+            }
+            if let body = fs.body {
+                walk_stmt(c, ty.StmtRef { mod_id: mid, stmt: body }, d)
+            }
+        }
+        ast.StmtKind.Loop(body_opt) => {
+            if let body = body_opt {
+                walk_stmt(c, ty.StmtRef { mod_id: mid, stmt: body }, d)
+            }
+        }
+        ast.StmtKind.Match(subj_opt, arms_list) => {
+            if let subj = subj_opt {
+                walk_expr(c, ty.ExprRef { mod_id: mid, expr: subj }, d)
+            }
+            let arms = m.arms.get(arms_list)
+            for arm in arms {
+                match arm.pattern.kind {
+                    ast.PatternKind.Lit(le_opt) => {
+                        if let le = le_opt {
+                            walk_expr(c, ty.ExprRef { mod_id: mid, expr: le }, d)
+                        }
+                    }
+                    ast.PatternKind.Path(_, gargs, _) => { walk_generic_args(c, mid, gargs, d) }
+                    ast.PatternKind.Wildcard => {}
+                }
+                if let bb = arm.body_block {
+                    walk_stmt(c, ty.StmtRef { mod_id: mid, stmt: bb }, d)
+                }
+                if let bs = arm.body_stmt {
+                    walk_stmt(c, ty.StmtRef { mod_id: mid, stmt: bs }, d)
+                }
+                if let be = arm.body_expr {
+                    walk_expr(c, ty.ExprRef { mod_id: mid, expr: be }, d)
+                }
+            }
+        }
+        ast.StmtKind.Unsafe(body_opt) => {
+            if let body = body_opt {
+                walk_stmt(c, ty.StmtRef { mod_id: mid, stmt: body }, d)
+            }
+        }
+        ast.StmtKind.With(_, init_opt, body_opt) => {
+            if let init = init_opt {
+                walk_expr(c, ty.ExprRef { mod_id: mid, expr: init }, d)
+            }
+            if let body = body_opt {
+                walk_stmt(c, ty.StmtRef { mod_id: mid, stmt: body }, d)
+            }
+        }
+        ast.StmtKind.ComptimeIf(cond_opt, then_opt, else_opt) => {
+            if let cond = cond_opt {
+                walk_expr(c, ty.ExprRef { mod_id: mid, expr: cond }, d)
+            }
+            if let tb = then_opt {
+                walk_stmt(c, ty.StmtRef { mod_id: mid, stmt: tb }, d)
+            }
+            if let eb = else_opt {
+                walk_stmt(c, ty.StmtRef { mod_id: mid, stmt: eb }, d)
+            }
+        }
+        ast.StmtKind.ComptimeAssert(cond_opt, _) => {
+            if let cond = cond_opt {
+                walk_expr(c, ty.ExprRef { mod_id: mid, expr: cond }, d)
+            }
+        }
+        ast.StmtKind.Assign(_, lhs, rhs_opt) => {
+            walk_expr(c, ty.ExprRef { mod_id: mid, expr: lhs }, d)
+            if let rhs = rhs_opt {
+                walk_expr(c, ty.ExprRef { mod_id: mid, expr: rhs }, d)
+            }
+        }
+        ast.StmtKind.Expr(ex) => { walk_expr(c, ty.ExprRef { mod_id: mid, expr: ex }, d) }
+        ast.StmtKind.Assert(cond_opt, msg_opt) => {
+            if let cond = cond_opt {
+                walk_expr(c, ty.ExprRef { mod_id: mid, expr: cond }, d)
+            }
+            if let msg = msg_opt {
+                walk_expr(c, ty.ExprRef { mod_id: mid, expr: msg }, d)
+            }
+        }
+    }
+}
+
+fn item_name(m: *ast.Module, src: str, item: *ast.Item) -> str {
+    match item.kind {
+        ast.ItemKind.Fn(f) => { return m.text(f.name.name, src) }
+        ast.ItemKind.ExternFn(f) => { return m.text(f.name.name, src) }
+        ast.ItemKind.Struct(s) => { return m.text(s.name.name, src) }
+        ast.ItemKind.Enum(e) => { return m.text(e.name.name, src) }
+        ast.ItemKind.Error(e) => { return m.text(e.name.name, src) }
+        ast.ItemKind.Const(cd) => { return m.text(cd.name.name, src) }
+        ast.ItemKind.Var(cd) => { return m.text(cd.name.name, src) }
+        ast.ItemKind.TypeAlias(ta) => { return m.text(ta.name.name, src) }
+        ast.ItemKind.Interface(id) => { return m.text(id.name.name, src) }
+        ast.ItemKind.Import(_) => { return "" }
+        ast.ItemKind.Impl(_) => { return "" }
+    }
+}
+
+fn walk_fn_signature(c: *mut DumpCtx, mod_id: ty.AstModId, fd: ast.FnDecl, depth: usize) {
+    let m = c.r.ast_mod(c.prog, mod_id)
+    let ps = m.params.get(fd.params)
+    for p in ps {
+        if let ta = p.type_ann {
+            walk_type_node(c, mod_id, ta, depth)
+        }
+    }
+    if let rt = fd.ret_type {
+        walk_type_node(c, mod_id, rt, depth)
+    }
+}
+
+fn walk_item(c: *mut DumpCtx, iref: ty.ItemRef, depth: usize) {
+    let m = c.r.ast_mod(c.prog, iref.mod_id)
+    let item = m.item(iref.item)
+    if let ir = c.r.item_res_get(iref) {
+        indent(c, depth)
+        put_pos(c, item.span)
+        let _ = c.out.push(' ')
+        let _ = c.out.push_str(item_kind_name(item.kind))
+        let _ = c.out.push(' ')
+        let _ = c.out.push_str(item_name(m, src_text_for(c), item))
+        let _ = c.out.push_str(" : ")
+        put_type(c, ir.ty)
+        if let imp_id = ir.impl_owner {
+            let imp = c.r.impls.get(imp_id)
+            let _ = c.out.push_str(" impl=")
+            let _ = c.out.push_str(c.r.strings.get(imp.symbol_base))
+        }
+        let _ = c.out.push('\n')
+    }
+    let d = depth + 1
+    let mid = iref.mod_id
+    let attrs = m.attrs.get(item.attrs)
+    for attr in attrs {
+        walk_expr_list(c, mid, attr.args, d)
+    }
+    match item.kind {
+        ast.ItemKind.Import(_) => {}
+        ast.ItemKind.Error(_) => {}
+        ast.ItemKind.Fn(fd) => {
+            walk_fn_signature(c, mid, fd, d)
+            if let body = fd.body {
+                walk_stmt(c, ty.StmtRef { mod_id: mid, stmt: body }, d)
+            }
+        }
+        ast.ItemKind.ExternFn(fd) => {
+            walk_fn_signature(c, mid, fd, d)
+            if let body = fd.body {
+                walk_stmt(c, ty.StmtRef { mod_id: mid, stmt: body }, d)
+            }
+        }
+        ast.ItemKind.Struct(sd) => {
+            let fs = m.fields.get(sd.fields)
+            for f in fs {
+                if let ta = f.type_ann {
+                    walk_type_node(c, mid, ta, d)
+                }
+                if let dv = f.default_value {
+                    walk_expr(c, ty.ExprRef { mod_id: mid, expr: dv }, d)
+                }
+            }
+            let ms = m.item_lists.get(sd.methods)
+            for meth in ms {
+                walk_item(c, ty.ItemRef { mod_id: mid, item: meth }, d)
+            }
+        }
+        ast.ItemKind.Enum(ed) => {
+            let vs = m.variants.get(ed.variants)
+            for v in vs {
+                let ps = m.type_lists.get(v.payloads)
+                for pt in ps {
+                    walk_type_node(c, mid, pt, d)
+                }
+                if let val = v.value {
+                    walk_expr(c, ty.ExprRef { mod_id: mid, expr: val }, d)
+                }
+            }
+        }
+        ast.ItemKind.Const(cd) => {
+            if let ta = cd.type_ann {
+                walk_type_node(c, mid, ta, d)
+            }
+            if let val = cd.value {
+                walk_expr(c, ty.ExprRef { mod_id: mid, expr: val }, d)
+            }
+        }
+        ast.ItemKind.Var(cd) => {
+            if let ta = cd.type_ann {
+                walk_type_node(c, mid, ta, d)
+            }
+            if let val = cd.value {
+                walk_expr(c, ty.ExprRef { mod_id: mid, expr: val }, d)
+            }
+        }
+        ast.ItemKind.TypeAlias(ta) => {
+            if let tgt = ta.target {
+                walk_type_node(c, mid, tgt, d)
+            }
+        }
+        ast.ItemKind.Interface(id) => {
+            let ms = m.item_lists.get(id.methods)
+            for meth in ms {
+                walk_item(c, ty.ItemRef { mod_id: mid, item: meth }, d)
+            }
+        }
+        ast.ItemKind.Impl(imp) => {
+            let ms = m.item_lists.get(imp.methods)
+            for meth in ms {
+                walk_item(c, ty.ItemRef { mod_id: mid, item: meth }, d)
+            }
+        }
+    }
+}
+
+fn walk_module(c: *mut DumpCtx, mod_id: ty.AstModId, file: ?source.FileId) {
+    c.file = file
+    let m = c.r.ast_mod(c.prog, mod_id)
+    let items = m.item_lists.get(m.items)
+    for iid in items {
+        walk_item(c, ty.ItemRef { mod_id: mod_id, item: iid }, 1)
+    }
+}
+
+fn file_path(sources: *source.SourceMap, file: ?source.FileId) -> str {
+    if let fid = file {
+        if let f = sources.get(fid) {
+            return f.path()
+        }
+    }
+    return "?"
+}
+
+pub fn dump_types(
+    prog: *loader.Program,
+    sources: *source.SourceMap,
+    r: *res.SemaResult,
+    out: *mut vec.ByteBuf,
+) {
+    var c = DumpCtx { prog: prog, sources: sources, r: r, file: null, out: out }
+
+    let mcount = prog.len()
+    for i in 0..mcount {
+        let mid = loader.ModuleId { v: i as u32 }
+        let m = prog.module(mid)
+        let _ = out.push_str("module ")
+        let _ = out.push_str(if m.is_root { "<root>" } else { prog.module_name(mid) })
+        let _ = out.push_str(" (")
+        let _ = out.push_str(file_path(sources, m.file))
+        let _ = out.push_str(")\n")
+        walk_module(&mut c, ty.AstModId { v: i as u32 }, m.file)
+    }
+
+    let inst_fns = r.inst_fns.as_slice()
+    for e in inst_fns {
+        let _ = out.push_str("instance ")
+        let _ = out.push_str(r.strings.get(e.symbol_name))
+        if let st = e.self_type {
+            let _ = out.push_str(" self=")
+            r.types.format(&r.strings, st, out)
+        }
+        let _ = out.push_str(" (")
+        let _ = out.push_str(file_path(sources, e.file))
+        let _ = out.push_str(")\n")
+        c.file = e.file
+        walk_item(&mut c, e.item, 1)
+    }
+
+    let gen_mods = r.gen_modules.as_slice()
+    for i in 0..gen_mods.len {
+        let gm = &gen_mods[i]
+        let _ = out.push_str("generated module ")
+        let _ = text.push_u64(out, i as u64)
+        let _ = out.push_str(" (")
+        let _ = out.push_str(file_path(sources, gm.file))
+        let _ = out.push_str(")\n")
+        walk_module(&mut c, gm.mod_id, gm.file)
+    }
+
+    let impl_count = r.impls.len()
+    for i in 0..impl_count {
+        let imp = r.impls.get(res.ImplId { v: i as u32 })
+        let _ = out.push_str("impl ")
+        if let iid = imp.iface {
+            let _ = out.push_str(r.strings.get(r.types.iface_info(iid).name))
+        } else {
+            let _ = out.push('-')
+        }
+        let _ = out.push_str(" for ")
+        put_type(&mut c, imp.target)
+        let _ = out.push_str(" symbol=")
+        let _ = out.push_str(r.strings.get(imp.symbol_base))
+        if imp.is_generic {
+            let _ = out.push_str(" generic")
+        }
+        if imp.is_builtin {
+            let _ = out.push_str(" builtin")
+        }
+        if imp.bad {
+            let _ = out.push_str(" bad")
+        }
+        let _ = out.push('\n')
+        let meths = r.types.methods.get(imp.methods)
+        for m in meths {
+            let _ = out.push_str("  method ")
+            let _ = out.push_str(r.strings.get(m.name))
+            let _ = out.push_str(" : ")
+            if m.name == strpool.EMPTY and ty.is_error(m.fn_type) {
+                let _ = out.push('-')
+            } else {
+                put_type(&mut c, m.fn_type)
+            }
+            let _ = out.push('\n')
+        }
+    }
+
+    let vt_count = r.vtables.len()
+    for i in 0..vt_count {
+        let vt = r.vtables.get(res.VtableId { v: i as u32 })
+        let _ = out.push_str("vtable ")
+        let _ = out.push_str(r.strings.get(vt.label))
+        let _ = out.push('\n')
+        let entries = r.str_lists.get(vt.entries)
+        for ent in entries {
+            let _ = out.push_str("  ")
+            let _ = out.push_str(r.strings.get(ent))
+            let _ = out.push('\n')
+        }
+    }
+
+    let es_list = r.error_sets.as_slice()
+    for esid in es_list {
+        let es = r.types.error_set_info(esid)
+        let _ = out.push_str("error set ")
+        let _ = out.push_str(r.strings.get(es.module_prefix))
+        let _ = out.push_str(r.strings.get(es.name))
+        let _ = out.push('\n')
+        let vars = r.types.error_variants.get(es.variants)
+        for k in 0..vars.len {
+            let _ = out.push_str("  ")
+            let _ = text.push_u64(out, (es.first_code + (k as u32)) as u64)
+            let _ = out.push(' ')
+            let _ = out.push_str(r.strings.get(vars[k].name))
+            let _ = out.push('\n')
+        }
+    }
+}

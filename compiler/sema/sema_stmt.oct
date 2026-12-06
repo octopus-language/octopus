@@ -1,0 +1,2561 @@
+// Statement checking, value-producing statements (`if`/`match`/`loop`/block/`unsafe`),
+// bindings, assignments, control flow, pattern matching & exhaustiveness, `with`,
+// `comptime if`/`assert`, and function body entry (Pass A -> Pass B).
+
+import std.vec
+import compiler.common.source
+import compiler.common.strpool
+import compiler.common.text
+import compiler.frontend.ast
+import compiler.sema.result as res
+import compiler.sema.sema_const as sconst
+import compiler.sema.sema_diag as sdiag
+import compiler.sema.sema_expr as sexpr
+import compiler.sema.sema_narrow as snarrow
+import compiler.sema.sema_types as stypes
+import compiler.sema.symtab
+import compiler.sema.types as ty
+
+// --- Loop Stack Helpers (Pass A) ---
+
+fn push_loop_track(
+    ctx: *mut res.SemaCtx,
+    label: strpool.StrId,
+    is_loop: bool,
+    y_opt: ?*mut res.Yield,
+) {
+    var has_y = false
+    var yv = res.Yield.new(null, strpool.EMPTY, 0)
+    if let y = y_opt {
+        has_y = true
+        yv.expected = y.expected
+        yv.force_expected = y.force_expected
+        yv.what = y.what
+        yv.scope_depth = y.scope_depth
+    }
+    let tr = res.TypeLoopTrack {
+        has_break: false,
+        break_narrow: res.NarrowState.new(),
+        label: label,
+        is_loop: is_loop,
+        has_yield: has_y,
+        yield_val: yv,
+    }
+    if not ctx.fn_ctx.type_loops.push(tr) {
+        @panic("out of memory")
+    }
+    ctx.fn_ctx.loop_depth += 1
+}
+
+fn find_loop_track_idx(ctx: *mut res.SemaCtx, label: ast.Ident) -> ?usize {
+    let n = ctx.fn_ctx.type_loops.len()
+    if n == 0 {
+        return null
+    }
+    if label.name.is_empty() {
+        return n - 1
+    }
+    let lname = ctx.intern_name(label.name)
+    var i = n
+    while i > 0 {
+        i -= 1
+        if ctx.fn_ctx.type_loops.as_slice()[i].label.v == lname.v {
+            return i
+        }
+    }
+    var msg = vec.ByteBuf.new()
+    let _ = msg.push_str("no enclosing loop is labeled '")
+    let _ = msg.push_str(ctx.env.res.strings.get(lname)) and msg.push('\'')
+    sdiag.err_buf(ctx, label.span, msg)
+    return null
+}
+
+fn pop_loop_track(ctx: *mut res.SemaCtx) -> res.TypeLoopTrack {
+    ctx.fn_ctx.loop_depth -= 1
+    return ctx.fn_ctx.type_loops.pop() orelse { @panic("empty loop stack") }
+}
+
+// --- Yield (values of `if` / `match` / blocks / `loop`) ---
+
+fn yield_push(y: *mut res.Yield, e: ty.ExprRef, info: res.ExprInfo) {
+    if not y.exprs.push(e) or not y.infos.push(info) {
+        @panic("out of memory")
+    }
+}
+
+fn yield_hint(y: *res.Yield) -> ?ty.TypeId {
+    if y.expected != null {
+        return y.expected
+    }
+    for info in y.infos.as_slice() {
+        let t = info.ty
+        if ty.is_error(t) or t.v == ty.TY_NORETURN.v or t.v == ty.TY_NULL.v or
+                t.v == ty.TY_UNTYPED_INT.v or t.v == ty.TY_UNTYPED_FLOAT.v {
+            continue
+        }
+        return t
+    }
+    return null
+}
+
+fn yield_expr(ctx: *mut res.SemaCtx, y: *mut res.Yield, expr_id: ast.ExprId) {
+    var info = sexpr.check_expr_rvalue(ctx, expr_id, yield_hint(y))
+    if not ty.is_error(info.ty) and info.ty.v == ty.TY_VOID.v {
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push_str("this expression has no value, but the ")
+        let _ = msg.push_str(ctx.env.res.strings.get(y.what))
+        let _ = msg.push_str(" needs one here")
+        sdiag.err_buf(ctx, ctx.ast_mod().expr(expr_id).span, msg)
+        info.ty = ty.TY_ERROR
+    }
+    yield_push(y, ctx.expr_ref(expr_id), info)
+}
+
+fn join_yield_types(ctx: *mut res.SemaCtx, a: ty.TypeId, b: ty.TypeId) -> ?ty.TypeId {
+    if ctx.env.res.types.type_eq(a, b) {
+        return a
+    }
+    if a.v == ty.TY_UNTYPED_INT.v and ty.is_int(b) {
+        return b
+    }
+    if b.v == ty.TY_UNTYPED_INT.v and ty.is_int(a) {
+        return a
+    }
+    if a.v == ty.TY_UNTYPED_FLOAT.v and ty.is_float(b) {
+        return b
+    }
+    if b.v == ty.TY_UNTYPED_FLOAT.v and ty.is_float(a) {
+        return a
+    }
+    if a.v == ty.TY_NULL.v or b.v == ty.TY_NULL.v {
+        let other = if a.v == ty.TY_NULL.v { b } else { a }
+        match ctx.env.res.types.get(other).* {
+            ty.TypeKind.Optional(_) => { return other }
+            ty.TypeKind.Void => { return null }
+            _ => {}
+        }
+        return ctx.env.res.types.optional(sconst.default_type(other))
+    }
+    if sdiag.is_assignable(&ctx.env.res.types, a, b) {
+        return a
+    }
+    if sdiag.is_assignable(&ctx.env.res.types, b, a) {
+        return b
+    }
+    return null
+}
+
+pub fn yield_finalize(ctx: *mut res.SemaCtx, y: *mut res.Yield) -> res.ExprInfo {
+    var out = res.make_expr_info(ty.TY_ERROR)
+    let count = y.infos.len()
+    var live: usize = 0
+    for i in 0..count {
+        let t = y.infos.as_slice()[i].ty
+        if ty.is_error(t) {
+            return out
+        }
+        if t.v != ty.TY_NORETURN.v {
+            live += 1
+        }
+    }
+    if live == 0 {
+        if ctx.fn_ctx.narrow.terminated {
+            out.ty = ty.TY_NORETURN
+        }
+        return out
+    }
+
+    var target_opt: ?ty.TypeId = null
+    if let exp = y.expected {
+        if not ty.is_error(exp) {
+            var all = true
+            for i in 0..count {
+                let t = y.infos.as_slice()[i].ty
+                if t.v != ty.TY_NORETURN.v and not sdiag.is_assignable(&ctx.env.res.types, exp, t) {
+                    all = false
+                }
+            }
+            if all or y.force_expected {
+                target_opt = exp
+            }
+        }
+    }
+
+    var target = ty.TY_ERROR
+    if let tgt = target_opt {
+        target = tgt
+    } else {
+        var first: usize = 0
+        while first < count and y.infos.as_slice()[first].ty.v == ty.TY_NORETURN.v {
+            first += 1
+        }
+        target = y.infos.as_slice()[first].ty
+        for i in first + 1..count {
+            let t = y.infos.as_slice()[i].ty
+            if t.v == ty.TY_NORETURN.v {
+                continue
+            }
+            if let j = join_yield_types(ctx, target, t) {
+                target = j
+            } else {
+                let ispan = ctx.ast_mod().expr(y.exprs.as_slice()[i].expr).span
+                let fspan = ctx.ast_mod().expr(y.exprs.as_slice()[first].expr).span
+                var msg = vec.ByteBuf.new()
+                let _ = msg.push_str("the branches of this ")
+                let _ = msg.push_str(ctx.env.res.strings.get(y.what))
+                let _ = msg.push_str(" have different types: '")
+                ctx.env.res.types.format(&ctx.env.res.strings, target, &mut msg)
+                let _ = msg.push_str("' and '")
+                ctx.env.res.types.format(&ctx.env.res.strings, t, &mut msg)
+                let _ = msg.push('\'')
+                sdiag.err_buf(ctx, ispan, msg)
+                var nmsg = vec.ByteBuf.new()
+                let _ = nmsg.push_str("the first value has type '")
+                ctx.env.res.types.format(&ctx.env.res.strings, target, &mut nmsg)
+                let _ = nmsg.push('\'')
+                sdiag.note_buf(ctx, fspan, nmsg)
+                return out
+            }
+        }
+        target = sconst.default_type(target)
+    }
+
+    var ok = true
+    var what_buf = vec.ByteBuf.new()
+    defer what_buf.deinit()
+    let _ = what_buf.push_str(ctx.env.res.strings.get(y.what))
+    for i in 0..count {
+        if y.infos.as_slice()[i].ty.v == ty.TY_NORETURN.v {
+            continue
+        }
+        var cur_info = y.infos.as_slice()[i]
+        let eid = y.exprs.as_slice()[i].expr
+        if not ctx.check_coerce(eid, &mut cur_info, target, what_buf.as_str()) {
+            ok = false
+        }
+        y.infos.as_mut_slice()[i] = cur_info
+    }
+    if ok {
+        out.ty = target
+    }
+    return out
+}
+
+fn check_value_stmt_inner(ctx: *mut res.SemaCtx, stmt_id: ast.StmtId, y: *mut res.Yield) {
+    let snode = ctx.ast_mod().stmt(stmt_id).*
+    match snode.kind {
+        ast.StmtKind.Expr(e) => {
+            if ctx.fn_ctx.narrow.terminated and not ctx.fn_ctx.narrow.warned_unreachable {
+                sdiag.warning(ctx, snode.span, "unreachable statement")
+                ctx.fn_ctx.narrow.warned_unreachable = true
+            }
+            yield_expr(ctx, y, e)
+        }
+        ast.StmtKind.Block(_) => { check_stmt_impl(ctx, stmt_id, y) }
+        ast.StmtKind.If(_) => { check_stmt_impl(ctx, stmt_id, y) }
+        ast.StmtKind.Match(_, _) => { check_stmt_impl(ctx, stmt_id, y) }
+        ast.StmtKind.Loop(_) => { check_stmt_impl(ctx, stmt_id, y) }
+        ast.StmtKind.Unsafe(_) => { check_stmt_impl(ctx, stmt_id, y) }
+        _ => {
+            check_stmt(ctx, stmt_id)
+            if not ctx.fn_ctx.narrow.terminated {
+                var msg = vec.ByteBuf.new()
+                let _ = msg.push_str("the ") and msg.push_str(ctx.env.res.strings.get(y.what))
+                let _ = msg.push_str(" needs a value here: end the block with an expression")
+                sdiag.err_buf(ctx, snode.span, msg)
+            }
+        }
+    }
+}
+
+pub fn check_block_stmts(ctx: *mut res.SemaCtx, blk_id: ast.StmtId, y_opt: ?*mut res.Yield) {
+    let snode = ctx.ast_mod().stmt(blk_id).*
+    let stmts = match snode.kind {
+        ast.StmtKind.Block(l) => l
+        _ => { return }
+    }
+    let n = stmts.len as usize
+    for i in 0..n {
+        let sid = ctx.ast_mod().stmt_lists.get(stmts)[i]
+        if i + 1 == n {
+            if let y = y_opt {
+                check_value_stmt_inner(ctx, sid, y)
+                continue
+            }
+        }
+        check_stmt(ctx, sid)
+    }
+    if n == 0 and not ctx.fn_ctx.narrow.terminated {
+        if let y = y_opt {
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("this block is empty, but the ")
+            let _ = msg.push_str(ctx.env.res.strings.get(y.what))
+            let _ = msg.push_str(" needs a value here")
+            sdiag.err_buf(ctx, snode.span, msg)
+        }
+    }
+}
+
+fn check_scoped_block(
+    ctx: *mut res.SemaCtx,
+    blk_id: ast.StmtId,
+    scope_kind: symtab.ScopeKind,
+    y_opt: ?*mut res.Yield,
+) {
+    match ctx.ast_mod().stmt(blk_id).kind {
+        ast.StmtKind.Block(_) => {}
+        _ => { return }
+    }
+    let prev_scope = ctx.scope
+    let new_sc = ctx.env.res.symtab.new_scope(prev_scope, scope_kind)
+    ctx.scope = new_sc
+    ctx.env.res.stmt_res_mut(ctx.stmt_ref(blk_id)).scope_depth = ctx.env.res.symtab.scope(
+        new_sc,
+    ).depth
+    check_block_stmts(ctx, blk_id, y_opt)
+    ctx.scope = prev_scope
+}
+
+pub fn check_value_stmt(
+    ctx: *mut res.SemaCtx,
+    stmt_id: ast.StmtId,
+    expected: ?ty.TypeId,
+) -> res.ExprInfo {
+    let what_str = match ctx.ast_mod().stmt(stmt_id).kind {
+        ast.StmtKind.If(_) => "'if' expression"
+        ast.StmtKind.Match(_, _) => "'match' expression"
+        ast.StmtKind.Loop(_) => "'loop' expression"
+        ast.StmtKind.Unsafe(_) => "'unsafe' block"
+        _ => "block"
+    }
+    let what_id = ctx.env.res.strings.intern(what_str)
+    let depth = ctx.env.res.symtab.scope(ctx.scope).depth
+    var y = res.Yield.new(expected, what_id, depth)
+    check_stmt_impl(ctx, stmt_id, &mut y)
+    let info = yield_finalize(ctx, &mut y)
+    y.deinit()
+    return info
+}
+
+// --- Bindings, Assignments, Return ---
+
+fn check_binding_stmt(
+    ctx: *mut res.SemaCtx,
+    stmt_id: ast.StmtId,
+    b: ast.Binding,
+    is_var: bool,
+    is_const: bool,
+) {
+    let span = ctx.ast_mod().stmt(stmt_id).span
+    let name_id = ctx.intern_name(b.name.name)
+    var is_discard = false
+    {
+        is_discard = ctx.env.res.strings.get(name_id) == "_"
+    }
+
+    let ann_ty: ?ty.TypeId = if let tn = b.type_ann { stypes.resolve_type(ctx, tn) } else { null }
+    var init_info = res.make_expr_info(ty.TY_ERROR)
+    let has_init = b.init != null
+    if let init_e = b.init {
+        init_info = sexpr.check_expr_rvalue(ctx, init_e, ann_ty)
+    }
+
+    var final_ty = ty.TY_ERROR
+    if let aty = ann_ty {
+        if let init_e = b.init {
+            let _ = ctx.check_coerce(
+                init_e,
+                &mut init_info,
+                aty,
+                if is_const { "constant declaration" } else { "variable initialization" },
+            )
+        }
+        final_ty = aty
+    } else if let init_e = b.init {
+        let ispan = ctx.ast_mod().expr(init_e).span
+        final_ty = sconst.default_type(init_info.ty)
+        if init_info.ty.v == ty.TY_UNTYPED_INT.v and init_info.is_const and
+                init_info.const_val.kind == ty.ConstKind.Int and
+                not ty.int_type_fits_u64(
+                    final_ty,
+                    init_info.const_val.u64_val,
+                    init_info.const_val.is_negative,
+                ) {
+            sdiag.err(
+                ctx,
+                ispan,
+                "integer literal overflows default type 'i32'; add an explicit type annotation (e.g. ': i64' or ': u64')",
+            )
+        }
+        if final_ty.v == ty.TY_NULL.v {
+            sdiag.err(
+                ctx,
+                ispan,
+                "cannot infer type of 'null'; add an explicit optional type annotation (e.g. ': ?T')",
+            )
+            final_ty = ty.TY_ERROR
+        } else if final_ty.v == ty.TY_VOID.v {
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("cannot bind variable '") and
+                msg.push_str(ctx.env.res.strings.get(name_id))
+            let _ = msg.push_str("' to 'void' expression")
+            sdiag.err_buf(ctx, ispan, msg)
+            final_ty = ty.TY_ERROR
+        }
+    } else {
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push_str("variable '") and msg.push_str(ctx.env.res.strings.get(name_id))
+        let _ = msg.push_str("' requires either a type annotation or an initializer")
+        sdiag.err_buf(ctx, span, msg)
+    }
+
+    if b.tuple_arity > 0 and not ty.is_error(final_ty) {
+        let want = b.tuple_arity as usize
+        var is_tuple = false
+        var fcount: usize = 0
+        match ctx.env.res.types.get(final_ty).* {
+            ty.TypeKind.Struct(sid) => {
+                let si = ctx.env.res.types.struct_info(sid)
+                if si.is_tuple {
+                    is_tuple = true
+                    fcount = si.fields.len as usize
+                }
+            }
+            _ => {}
+        }
+        if not is_tuple or fcount != want {
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("cannot destructure a value of type '")
+            ctx.env.res.types.format(&ctx.env.res.strings, final_ty, &mut msg)
+            let _ = msg.push_str("' into ") and text.push_u64(&mut msg, want as u64)
+            let _ = msg.push_str(" names")
+            let _ = msg.push_str(
+                if is_tuple {
+                    " (the tuple has a different number of elements)"
+                } else {
+                    " (it is not a tuple)"
+                },
+            )
+            sdiag.err_buf(ctx, span, msg)
+            final_ty = ty.TY_ERROR
+        }
+    }
+
+    if is_discard {
+        return
+    }
+
+    ctx.env.res.stmt_res_mut(ctx.stmt_ref(stmt_id)).ty = final_ty
+
+    if let existing_id = ctx.env.res.symtab.lookup_local(ctx.scope, name_id) {
+        let existing = ctx.env.res.symtab.sym(existing_id).*
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push_str("duplicate declaration of '") and
+            msg.push_str(ctx.env.res.strings.get(name_id))
+        let _ = msg.push_str("' in this scope")
+        sdiag.err_buf(ctx, b.name.span, msg)
+        var nmsg = vec.ByteBuf.new()
+        let _ = nmsg.push_str("previous declaration of '") and
+            nmsg.push_str(ctx.env.res.strings.get(existing.name))
+        let _ = nmsg.push_str("' is here")
+        sdiag.note_buf(ctx, existing.span, nmsg)
+        return
+    }
+
+    let skind = if is_const { symtab.SymbolKind.Const } else { symtab.SymbolKind.Var }
+    let sym_id = ctx.env.res.symtab.alloc_symbol(skind, name_id, b.name.span)
+    {
+        let sym = ctx.env.res.symtab.sym_mut(sym_id)
+        sym.ty = final_ty
+        sym.is_mut = is_var
+        sym.stmt_decl = ctx.stmt_ref(stmt_id)
+        sym.is_resolved = true
+    }
+
+    if is_const and not ty.is_error(final_ty) and ctx.env.res.is_owning(final_ty) {
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push_str("constant '") and msg.push_str(ctx.env.res.strings.get(name_id))
+        let _ = msg.push_str("' cannot have owning type '")
+        ctx.env.res.types.format(&ctx.env.res.strings, final_ty, &mut msg)
+        let _ = msg.push('\'')
+        sdiag.err_buf(ctx, b.name.span, msg)
+    } else if is_const and has_init and init_info.is_const and
+            sconst.const_val_fits(final_ty, init_info.const_val) {
+        ctx.env.res.symtab.sym_mut(sym_id).const_val = init_info.const_val
+    } else if is_const and not init_info.is_const and not ty.is_error(final_ty) {
+        if let init_e = b.init {
+            let _ = sconst.check_const_initializer(ctx, init_e, name_id)
+        }
+    }
+
+    let _ = ctx.env.res.symtab.insert(ctx.scope, sym_id)
+    ctx.env.res.stmt_res_mut(ctx.stmt_ref(stmt_id)).binding_sym = sym_id
+
+    if not is_const {
+        let local_id = ctx.register_local(sym_id)
+        if let init_e = b.init {
+            if not ty.is_error(init_info.ty) {
+                match ctx.env.res.types.get(final_ty).* {
+                    ty.TypeKind.Optional(inner) => {
+                        let init_unw = ctx.unwrap_group(init_e)
+                        var is_null_lit = false
+                        match ctx.ast_mod().expr(init_unw).kind {
+                            ast.ExprKind.NullLit => { is_null_lit = true }
+                            _ => {}
+                        }
+                        var init_is_opt = false
+                        match ctx.env.res.types.get(init_info.ty).* {
+                            ty.TypeKind.Optional(_) => { init_is_opt = true }
+                            _ => {}
+                        }
+                        if init_info.ty.v != ty.TY_NULL.v and not is_null_lit and not init_is_opt {
+                            ctx.fn_ctx.narrow.narrowed.as_mut_slice()[local_id as usize] = inner
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn check_assign_stmt(
+    ctx: *mut res.SemaCtx,
+    stmt_id: ast.StmtId,
+    op: ast.AssignOp,
+    lhs: ast.ExprId,
+    rhs_opt: ?ast.ExprId,
+) {
+    let rhs = rhs_opt orelse { return }
+    let sspan = ctx.ast_mod().stmt(stmt_id).span
+    let lspan = ctx.ast_mod().expr(lhs).span
+    let rspan = ctx.ast_mod().expr(rhs).span
+    let lhs_unw = ctx.unwrap_group(lhs)
+
+    var bare_ident_opt: ?ast.Ident = null
+    if op == ast.AssignOp.Assign {
+        match ctx.ast_mod().expr(lhs_unw).kind {
+            ast.ExprKind.Ident(id) => { bare_ident_opt = id }
+            _ => {}
+        }
+    }
+    let is_bare_ident_plain_eq = bare_ident_opt != null
+
+    if let bid = bare_ident_opt {
+        let bname = ctx.intern_name(bid.name)
+        var is_under = false
+        {
+            is_under = ctx.env.res.strings.get(bname) == "_"
+        }
+        if is_under {
+            let _ = sexpr.check_expr_rvalue(ctx, rhs, null)
+            return
+        }
+    }
+
+    var li = res.make_expr_info(ty.TY_ERROR)
+    var expected_rhs = ty.TY_ERROR
+    if is_bare_ident_plain_eq {
+        li = sexpr.check_expr(ctx, lhs, null)
+        if let lsid = li.sym {
+            if let decl_ty = ctx.env.res.symtab.sym(lsid).ty {
+                expected_rhs = decl_ty
+                li.ty = decl_ty
+            } else {
+                expected_rhs = li.ty
+            }
+        } else {
+            expected_rhs = li.ty
+        }
+    } else {
+        let prev_target = ctx.fn_ctx.union_write_target
+        if op == ast.AssignOp.Assign {
+            ctx.fn_ctx.union_write_target = ctx.expr_ref(lhs_unw)
+        }
+        li = sexpr.check_expr_place(ctx, lhs)
+        ctx.fn_ctx.union_write_target = prev_target
+        expected_rhs = li.ty
+    }
+
+    var ri = sexpr.check_expr_rvalue(ctx, rhs, expected_rhs)
+    if ty.is_error(li.ty) {
+        return
+    }
+
+    if not li.is_lvalue {
+        if let lsid = li.sym {
+            let lsym = ctx.env.res.symtab.sym(lsid).*
+            if lsym.kind == symtab.SymbolKind.Const {
+                var msg = vec.ByteBuf.new()
+                let _ = msg.push_str("cannot assign to constant '")
+                let _ = msg.push_str(ctx.env.res.strings.get(lsym.name)) and msg.push('\'')
+                sdiag.err_buf(ctx, lspan, msg)
+                return
+            }
+        }
+        sdiag.err(ctx, lspan, "cannot assign to non-lvalue expression")
+        return
+    }
+
+    if not li.is_mut_lvalue and not li.lvalue_through_deref {
+        if let rsid = li.lvalue_root {
+            let rsym = ctx.env.res.symtab.sym(rsid).*
+            if rsym.kind == symtab.SymbolKind.Const {
+                var msg = vec.ByteBuf.new()
+                let _ = msg.push_str("cannot assign to constant '")
+                let _ = msg.push_str(ctx.env.res.strings.get(rsym.name)) and msg.push('\'')
+                sdiag.err_buf(ctx, lspan, msg)
+                var nmsg = vec.ByteBuf.new()
+                let _ = nmsg.push_str("help: declare a mutable global with 'var ")
+                let _ = nmsg.push_str(ctx.env.res.strings.get(rsym.name)) and nmsg.push_str(" ...'")
+                sdiag.note_buf(ctx, rsym.span, nmsg)
+                return
+            }
+        }
+    }
+
+    if not li.is_mut_lvalue {
+        if li.lvalue_through_deref {
+            var is_index = false
+            match ctx.ast_mod().expr(lhs_unw).kind {
+                ast.ExprKind.Index(_, _) => { is_index = true }
+                _ => {}
+            }
+            if is_index {
+                sdiag.err(
+                    ctx,
+                    lspan,
+                    "cannot assign to element of immutable slice; use '[]mut T' to allow mutation",
+                )
+            } else if let rsid = li.lvalue_root {
+                if ctx.env.res.symtab.sym(rsid).is_self {
+                    sdiag.err(
+                        ctx,
+                        lspan,
+                        "cannot mutate field through immutable 'self'; use 'mut self' in method signature",
+                    )
+                } else {
+                    sdiag.err(
+                        ctx,
+                        lspan,
+                        "cannot assign through immutable pointer; use '*mut T' to allow mutation",
+                    )
+                }
+            } else {
+                sdiag.err(
+                    ctx,
+                    lspan,
+                    "cannot assign through immutable pointer; use '*mut T' to allow mutation",
+                )
+            }
+        } else if let rsid = li.lvalue_root {
+            let rsym = ctx.env.res.symtab.sym(rsid).*
+            if rsym.is_self {
+                sdiag.err(
+                    ctx,
+                    lspan,
+                    "cannot mutate through immutable 'self'; use 'mut self' in method signature",
+                )
+            } else if rsym.is_param {
+                var msg = vec.ByteBuf.new()
+                let _ = msg.push_str("cannot assign to immutable parameter '")
+                let _ = msg.push_str(ctx.env.res.strings.get(rsym.name)) and msg.push('\'')
+                sdiag.err_buf(ctx, lspan, msg)
+            } else {
+                var msg = vec.ByteBuf.new()
+                let _ = msg.push_str("cannot assign to immutable variable '")
+                let _ = msg.push_str(ctx.env.res.strings.get(rsym.name)) and msg.push('\'')
+                sdiag.err_buf(ctx, lspan, msg)
+                var nmsg = vec.ByteBuf.new()
+                {
+                    let rn = ctx.env.res.strings.get(rsym.name)
+                    let _ = nmsg.push_str("help: declare '") and nmsg.push_str(rn)
+                    let _ = nmsg.push_str("' as mutable with 'var ") and nmsg.push_str(rn)
+                    let _ = nmsg.push_str(" ...'")
+                }
+                sdiag.note_buf(ctx, rsym.span, nmsg)
+            }
+        } else {
+            sdiag.err(ctx, lspan, "cannot assign to immutable location")
+        }
+        return
+    }
+
+    // Compound assignment validation
+    if op != ast.AssignOp.Assign {
+        let int_only = op == ast.AssignOp.Mod or op == ast.AssignOp.BitAnd or
+            op == ast.AssignOp.BitOr or op == ast.AssignOp.BitXor or op == ast.AssignOp.Shl or
+            op == ast.AssignOp.Shr
+        if int_only and not ty.is_int(li.ty) {
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("compound assignment '") and msg.push_str(ast.assign_op_str(op))
+            let _ = msg.push_str("' requires integer type, found '")
+            ctx.env.res.types.format(&ctx.env.res.strings, li.ty, &mut msg)
+            let _ = msg.push('\'')
+            sdiag.err_buf(ctx, sspan, msg)
+            return
+        }
+        if not int_only and not ty.is_numeric(li.ty) {
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("compound assignment '") and msg.push_str(ast.assign_op_str(op))
+            let _ = msg.push_str("' requires numeric type, found '")
+            ctx.env.res.types.format(&ctx.env.res.strings, li.ty, &mut msg)
+            let _ = msg.push('\'')
+            sdiag.err_buf(ctx, sspan, msg)
+            return
+        }
+        if op == ast.AssignOp.Shl or op == ast.AssignOp.Shr {
+            if not ty.is_error(ri.ty) and not ty.is_int(ri.ty) {
+                var msg = vec.ByteBuf.new()
+                let _ = msg.push_str("shift amount must be an integer, found '")
+                ctx.env.res.types.format(&ctx.env.res.strings, ri.ty, &mut msg)
+                let _ = msg.push('\'')
+                sdiag.err_buf(ctx, rspan, msg)
+            }
+            return
+        }
+    }
+
+    let _ = ctx.check_coerce(rhs, &mut ri, expected_rhs, "assignment")
+
+    // Update flow-sensitive narrowing on bare local optional reassignment
+    if is_bare_ident_plain_eq {
+        if let lsid = li.sym {
+            let lid = ctx.env.res.symtab.sym(lsid).local_id
+            if lid != symtab.NO_LOCAL and (lid as usize) < ctx.fn_ctx.narrow.narrowed.len() {
+                match ctx.env.res.types.get(expected_rhs).* {
+                    ty.TypeKind.Optional(inner) => {
+                        let rhs_unw = ctx.unwrap_group(rhs)
+                        var is_null_lit = false
+                        match ctx.ast_mod().expr(rhs_unw).kind {
+                            ast.ExprKind.NullLit => { is_null_lit = true }
+                            _ => {}
+                        }
+                        var ri_is_opt = false
+                        match ctx.env.res.types.get(ri.ty).* {
+                            ty.TypeKind.Optional(_) => { ri_is_opt = true }
+                            _ => {}
+                        }
+                        let is_null_rhs = ri.ty.v == ty.TY_NULL.v or is_null_lit
+                        if not ty.is_error(ri.ty) and not is_null_rhs and not ri_is_opt {
+                            ctx.fn_ctx.narrow.narrowed.as_mut_slice()[lid as usize] = inner
+                        } else {
+                            ctx.fn_ctx.narrow.narrowed.as_mut_slice()[lid as usize] = null
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn check_return_stmt(ctx: *mut res.SemaCtx, stmt_id: ast.StmtId, val_opt: ?ast.ExprId) {
+    let sspan = ctx.ast_mod().stmt(stmt_id).span
+    if ctx.fn_ctx.defer_depth > 0 {
+        sdiag.err(ctx, sspan, "'return' is not allowed inside 'defer' or 'errdefer'")
+        return
+    }
+    if not ctx.fn_ctx.in_fn {
+        sdiag.err(ctx, sspan, "'return' outside of function")
+        return
+    }
+    let ret_ty = ctx.fn_ctx.ret_type orelse {
+        sdiag.err(ctx, sspan, "'return' outside of function")
+        return
+    }
+
+    var accepts_bare = ret_ty.v == ty.TY_VOID.v
+    match ctx.env.res.types.get(ret_ty).* {
+        ty.TypeKind.ErrorUnion(eu) => {
+            if eu.ok_type.v == ty.TY_VOID.v {
+                accepts_bare = true
+            }
+        }
+        _ => {}
+    }
+
+    if let val_e = val_opt {
+        var vi = sexpr.check_expr_rvalue(ctx, val_e, ret_ty)
+        if ret_ty.v == ty.TY_VOID.v and not ty.is_error(vi.ty) and vi.ty.v != ty.TY_VOID.v and
+                vi.ty.v != ty.TY_NORETURN.v {
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("function '") and
+                msg.push_str(ctx.env.res.strings.get(ctx.fn_ctx.name))
+            let _ = msg.push_str("' returns 'void' and cannot return a value of type '")
+            ctx.env.res.types.format(&ctx.env.res.strings, vi.ty, &mut msg)
+            let _ = msg.push('\'')
+            sdiag.err_buf(ctx, ctx.ast_mod().expr(val_e).span, msg)
+        } else {
+            let _ = ctx.check_coerce(val_e, &mut vi, ret_ty, "return statement")
+        }
+    } else {
+        if not accepts_bare and not ty.is_error(ret_ty) {
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("expected return value of type '")
+            ctx.env.res.types.format(&ctx.env.res.strings, ret_ty, &mut msg)
+            let _ = msg.push('\'')
+            sdiag.err_buf(ctx, sspan, msg)
+        }
+    }
+    ctx.fn_ctx.narrow.terminated = true
+}
+
+// --- Control flow: if, while, for, loop, match ---
+
+fn check_if_stmt(ctx: *mut res.SemaCtx, stmt_id: ast.StmtId, ifs: ast.If, y_opt: ?*mut res.Yield) {
+    let sspan = ctx.ast_mod().stmt(stmt_id).span
+    if y_opt != null and ifs.else_branch == null {
+        sdiag.err(ctx, sspan, "an 'if' used as a value needs an 'else' branch")
+    }
+
+    if ifs.is_let {
+        var unwrapped = ty.TY_ERROR
+        if let cond_e = ifs.cond {
+            let ci = sexpr.check_expr_rvalue(ctx, cond_e, null)
+            if not ty.is_error(ci.ty) {
+                match ctx.env.res.types.get(ci.ty).* {
+                    ty.TypeKind.Optional(inner) => { unwrapped = inner }
+                    _ => {
+                        var msg = vec.ByteBuf.new()
+                        let _ = msg.push_str("'if let' expects an optional expression, found '")
+                        ctx.env.res.types.format(&ctx.env.res.strings, ci.ty, &mut msg)
+                        let _ = msg.push('\'')
+                        sdiag.err_buf(ctx, ctx.ast_mod().expr(cond_e).span, msg)
+                    }
+                }
+            }
+        }
+
+        var base_narrow = res.NarrowState.new()
+        var then_narrow = res.NarrowState.new()
+        var else_narrow = res.NarrowState.new()
+        snarrow.narrow_state_copy(&mut base_narrow, &ctx.fn_ctx.narrow)
+
+        let prev_scope = ctx.scope
+        let new_sc = ctx.env.res.symtab.new_scope(prev_scope, symtab.ScopeKind.Block)
+        ctx.scope = new_sc
+        ctx.env.res.stmt_res_mut(ctx.stmt_ref(stmt_id)).scope_depth = ctx.env.res.symtab.scope(
+            new_sc,
+        ).depth
+
+        let bname = ctx.intern_name(ifs.binding.name)
+        var is_under = false
+        {
+            is_under = ctx.env.res.strings.get(bname) == "_"
+        }
+        if not is_under {
+            let sym_id = ctx.env.res.symtab.alloc_symbol(
+                symtab.SymbolKind.Var,
+                bname,
+                ifs.binding.span,
+            )
+            {
+                let sym = ctx.env.res.symtab.sym_mut(sym_id)
+                sym.ty = unwrapped
+                sym.is_mut = false
+            }
+            let _ = ctx.env.res.symtab.insert(new_sc, sym_id)
+            let _ = ctx.register_local(sym_id)
+            ctx.env.res.stmt_res_mut(ctx.stmt_ref(stmt_id)).binding_sym = sym_id
+        }
+        if let tb = ifs.then_block {
+            check_block_stmts(ctx, tb, y_opt)
+        }
+        ctx.scope = prev_scope
+        snarrow.narrow_state_copy(&mut then_narrow, &ctx.fn_ctx.narrow)
+
+        snarrow.narrow_state_copy(&mut ctx.fn_ctx.narrow, &base_narrow)
+        if let eb = ifs.else_branch {
+            if let y = y_opt {
+                check_value_stmt_inner(ctx, eb, y)
+            } else {
+                check_stmt(ctx, eb)
+            }
+        }
+        snarrow.narrow_state_copy(&mut else_narrow, &ctx.fn_ctx.narrow)
+
+        snarrow.narrow_state_merge(
+            &ctx.env.res.types,
+            &mut ctx.fn_ctx.narrow,
+            &then_narrow,
+            &else_narrow,
+        )
+        base_narrow.deinit()
+        then_narrow.deinit()
+        else_narrow.deinit()
+        return
+    }
+
+    var t_facts = res.NarrowList.new()
+    var f_facts = res.NarrowList.new()
+    if let cond_e = ifs.cond {
+        let ci = snarrow.check_cond_with_narrowing(ctx, cond_e, &mut t_facts, &mut f_facts)
+        if not ty.is_error(ci.ty) and ci.ty.v != ty.TY_BOOL.v {
+            sdiag.report_type_mismatch(
+                ctx,
+                ctx.ast_mod().expr(cond_e).span,
+                "'if' condition",
+                ty.TY_BOOL,
+                ci.ty,
+            )
+        }
+    }
+
+    let cur_depth = ctx.env.res.symtab.scope(ctx.scope).depth
+    ctx.env.res.stmt_res_mut(ctx.stmt_ref(stmt_id)).scope_depth = cur_depth + 1
+
+    var base_narrow = res.NarrowState.new()
+    var then_narrow = res.NarrowState.new()
+    var else_narrow = res.NarrowState.new()
+    snarrow.narrow_state_copy(&mut base_narrow, &ctx.fn_ctx.narrow)
+
+    snarrow.apply_narrowing(ctx, &t_facts)
+    if let tb = ifs.then_block {
+        check_scoped_block(ctx, tb, symtab.ScopeKind.Block, y_opt)
+    }
+    snarrow.narrow_state_copy(&mut then_narrow, &ctx.fn_ctx.narrow)
+
+    snarrow.narrow_state_copy(&mut ctx.fn_ctx.narrow, &base_narrow)
+    snarrow.apply_narrowing(ctx, &f_facts)
+    if let eb = ifs.else_branch {
+        if let y = y_opt {
+            check_value_stmt_inner(ctx, eb, y)
+        } else {
+            check_stmt(ctx, eb)
+        }
+    }
+    snarrow.narrow_state_copy(&mut else_narrow, &ctx.fn_ctx.narrow)
+
+    snarrow.narrow_state_merge(
+        &ctx.env.res.types,
+        &mut ctx.fn_ctx.narrow,
+        &then_narrow,
+        &else_narrow,
+    )
+
+    t_facts.deinit()
+    f_facts.deinit()
+    base_narrow.deinit()
+    then_narrow.deinit()
+    else_narrow.deinit()
+}
+
+fn check_while_stmt(ctx: *mut res.SemaCtx, stmt_id: ast.StmtId, ws: ast.While) {
+    var t_facts = res.NarrowList.new()
+    var f_facts = res.NarrowList.new()
+    var base_narrow = res.NarrowState.new()
+    var body_narrow = res.NarrowState.new()
+
+    var cond_ty = ty.TY_ERROR
+    if ws.is_let {
+        if let cond_e = ws.cond {
+            let ci = sexpr.check_expr_rvalue(ctx, cond_e, null)
+            cond_ty = ci.ty
+            if not ty.is_error(ci.ty) {
+                var is_opt = false
+                match ctx.env.res.types.get(ci.ty).* {
+                    ty.TypeKind.Optional(_) => { is_opt = true }
+                    _ => {}
+                }
+                if not is_opt {
+                    var msg = vec.ByteBuf.new()
+                    let _ = msg.push_str("'while let' expects an optional expression, found '")
+                    ctx.env.res.types.format(&ctx.env.res.strings, ci.ty, &mut msg)
+                    let _ = msg.push('\'')
+                    sdiag.err_buf(ctx, ctx.ast_mod().expr(cond_e).span, msg)
+                    cond_ty = ty.TY_ERROR
+                }
+            }
+        }
+    } else {
+        if let cond_e = ws.cond {
+            let ci = snarrow.check_cond_with_narrowing(ctx, cond_e, &mut t_facts, &mut f_facts)
+            cond_ty = ci.ty
+            if not ty.is_error(ci.ty) and ci.ty.v != ty.TY_BOOL.v {
+                sdiag.report_type_mismatch(
+                    ctx,
+                    ctx.ast_mod().expr(cond_e).span,
+                    "'while' condition",
+                    ty.TY_BOOL,
+                    ci.ty,
+                )
+            }
+        }
+    }
+
+    snarrow.narrow_state_copy(&mut base_narrow, &ctx.fn_ctx.narrow)
+    snarrow.apply_narrowing(ctx, &t_facts)
+
+    let cur_depth = ctx.env.res.symtab.scope(ctx.scope).depth
+    ctx.env.res.stmt_res_mut(ctx.stmt_ref(stmt_id)).scope_depth = cur_depth + 1
+    let label_id = ctx.intern_name(ctx.ast_mod().stmt(stmt_id).label.name)
+    push_loop_track(ctx, label_id, false, null)
+
+    if ws.is_let {
+        let prev_scope = ctx.scope
+        let new_sc = ctx.env.res.symtab.new_scope(prev_scope, symtab.ScopeKind.Loop)
+        ctx.scope = new_sc
+        ctx.env.res.stmt_res_mut(ctx.stmt_ref(stmt_id)).scope_depth = ctx.env.res.symtab.scope(
+            new_sc,
+        ).depth
+        let inner_ty: ty.TypeId = match ctx.env.res.types.get(cond_ty).* {
+            ty.TypeKind.Optional(i) => i
+            _ => ty.TY_ERROR
+        }
+        let bname = ctx.intern_name(ws.binding.name)
+        var is_under = false
+        {
+            is_under = ctx.env.res.strings.get(bname) == "_"
+        }
+        if not is_under {
+            let sym_id = ctx.env.res.symtab.alloc_symbol(
+                symtab.SymbolKind.Var,
+                bname,
+                ws.binding.span,
+            )
+            {
+                let sym = ctx.env.res.symtab.sym_mut(sym_id)
+                sym.ty = inner_ty
+                sym.is_mut = false
+            }
+            let _ = ctx.env.res.symtab.insert(new_sc, sym_id)
+            let _ = ctx.register_local(sym_id)
+            ctx.env.res.stmt_res_mut(ctx.stmt_ref(stmt_id)).binding_sym = sym_id
+        }
+        if let body_id = ws.body {
+            check_block_stmts(ctx, body_id, null)
+        }
+        ctx.scope = prev_scope
+    } else if let body_id = ws.body {
+        check_block(ctx, body_id, symtab.ScopeKind.Loop)
+    }
+
+    var track = pop_loop_track(ctx)
+    snarrow.narrow_state_copy(&mut body_narrow, &ctx.fn_ctx.narrow)
+
+    snarrow.narrow_state_copy(&mut ctx.fn_ctx.narrow, &base_narrow)
+    snarrow.apply_narrowing(ctx, &f_facts)
+    if track.has_break {
+        var merged = res.NarrowState.new()
+        snarrow.narrow_state_merge(
+            &ctx.env.res.types,
+            &mut merged,
+            &ctx.fn_ctx.narrow,
+            &track.break_narrow,
+        )
+        snarrow.narrow_state_copy(&mut ctx.fn_ctx.narrow, &merged)
+        merged.deinit()
+    }
+    let na = ctx.fn_ctx.narrow.narrowed.len()
+    let nb = body_narrow.narrowed.len()
+    let n: usize = if na < nb { na } else { nb }
+    for i in 0..n {
+        if body_narrow.narrowed.as_slice()[i] == null and i < base_narrow.narrowed.len() and
+                base_narrow.narrowed.as_slice()[i] != null {
+            ctx.fn_ctx.narrow.narrowed.as_mut_slice()[i] = null
+        }
+    }
+
+    track.deinit()
+    base_narrow.deinit()
+    body_narrow.deinit()
+    t_facts.deinit()
+    f_facts.deinit()
+}
+
+fn check_for_iterator(
+    ctx: *mut res.SemaCtx,
+    stmt_id: ast.StmtId,
+    iterable: ast.ExprId,
+    iter_info: *res.ExprInfo,
+    out_elem: *mut ty.TypeId,
+) -> bool {
+    var it_ty = iter_info.ty
+    var through_ptr = false
+    var ptr_is_mut = false
+    match ctx.env.res.types.get(it_ty).* {
+        ty.TypeKind.Ptr(p) => {
+            through_ptr = true
+            ptr_is_mut = p.is_mut
+            it_ty = p.elem
+        }
+        _ => {}
+    }
+    let iter_iface_item = ctx.env.res.iface_iterator_item orelse { return false }
+    let f_find = ctx.env.hooks.find_impl_of
+    let imp_id = f_find(ctx, it_ty, iter_iface_item) orelse { return false }
+    let imp = ctx.env.res.impls.get(imp_id).*
+    if imp.bad or not imp.members_ready or imp.methods.len != 1 {
+        return false
+    }
+    let m = ctx.env.res.types.methods.get(imp.methods)[0]
+    let ret = match ctx.env.res.types.get(m.fn_type).* {
+        ty.TypeKind.Fn(f) => f.ret_type
+        _ => { return false }
+    }
+    let inner = match ctx.env.res.types.get(ret).* {
+        ty.TypeKind.Optional(i) => i
+        _ => { return false }
+    }
+    out_elem.* = inner
+
+    let ispan = ctx.ast_mod().expr(iterable).span
+    if through_ptr {
+        if not ptr_is_mut {
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("cannot iterate through immutable pointer '")
+            ctx.env.res.types.format(&ctx.env.res.strings, iter_info.ty, &mut msg)
+            let _ = msg.push_str("'; 'next' needs '*mut ")
+            ctx.env.res.types.format(&ctx.env.res.strings, it_ty, &mut msg)
+            let _ = msg.push('\'')
+            sdiag.err_buf(ctx, ispan, msg)
+        }
+    } else if iter_info.is_lvalue and not iter_info.is_mut_lvalue {
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push_str("cannot iterate over immutable iterator of type '")
+        ctx.env.res.types.format(&ctx.env.res.strings, it_ty, &mut msg)
+        let _ = msg.push('\'')
+        sdiag.err_buf(ctx, ispan, msg)
+        if let rsid = iter_info.lvalue_root {
+            let rsym = ctx.env.res.symtab.sym(rsid).*
+            if not rsym.is_param {
+                var nmsg = vec.ByteBuf.new()
+                {
+                    let rn = ctx.env.res.strings.get(rsym.name)
+                    let _ = nmsg.push_str("help: declare '") and nmsg.push_str(rn)
+                    let _ = nmsg.push_str("' as mutable with 'var ") and nmsg.push_str(rn)
+                    let _ = nmsg.push_str(" ...'")
+                }
+                sdiag.note_buf(ctx, rsym.span, nmsg)
+            }
+        }
+    }
+
+    let f_use = ctx.env.hooks.use_impl_method
+    f_use(ctx, imp_id, 0, ispan)
+    var mc = res.MethodCall {
+        kind: res.MethodCallKind.Static,
+        symbol: strpool.EMPTY,
+        self_kind: m.self_kind,
+        fn_type: m.fn_type,
+        self_type: it_ty,
+        vtable_index: 0,
+    }
+    let f_fill = ctx.env.hooks.fill_method_call
+    f_fill(ctx, &mut mc, imp_id, 0)
+    let fi_id = ctx.env.res.for_iters.add(
+        res.ForIter { next: mc, iter_type: iter_info.ty, item_type: ret },
+    )
+    ctx.env.res.stmt_res_mut(ctx.stmt_ref(stmt_id)).for_iter = fi_id
+    return true
+}
+
+fn check_for_stmt(ctx: *mut res.SemaCtx, stmt_id: ast.StmtId, fs: ast.For) {
+    let sspan = ctx.ast_mod().stmt(stmt_id).span
+    var elem_ty = ty.TY_ERROR
+    if let iter_e = fs.iterable {
+        let iter_info = sexpr.check_expr_place(ctx, iter_e)
+        let ispan = ctx.ast_mod().expr(iter_e).span
+        if not ty.is_error(iter_info.ty) {
+            match ctx.env.res.types.get(iter_info.ty).* {
+                ty.TypeKind.Range(r) => { elem_ty = r.elem }
+                ty.TypeKind.Slice(s) => { elem_ty = s.elem }
+                ty.TypeKind.Array(a) => { elem_ty = a.elem }
+                ty.TypeKind.Str => { elem_ty = ty.TY_U8 }
+                _ => {
+                    if not check_for_iterator(ctx, stmt_id, iter_e, &iter_info, &mut elem_ty) {
+                        var msg = vec.ByteBuf.new()
+                        let _ = msg.push_str("cannot iterate over type '")
+                        ctx.env.res.types.format(&ctx.env.res.strings, iter_info.ty, &mut msg)
+                        let _ = msg.push_str(
+                            "'; expected range, slice, array, 'str', or a type that implements 'Iterator'",
+                        )
+                        sdiag.err_buf(ctx, ispan, msg)
+                    }
+                }
+            }
+        }
+        if not ty.is_error(elem_ty) and ctx.env.res.is_owning(elem_ty) {
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("cannot iterate by value over owning element type '")
+            ctx.env.res.types.format(&ctx.env.res.strings, elem_ty, &mut msg)
+            let _ = msg.push('\'')
+            sdiag.err_buf(ctx, ispan, msg)
+            sdiag.note(
+                ctx,
+                sspan,
+                "iterate by index (e.g. 'for i in 0..xs.len') and borrow each element",
+            )
+            elem_ty = ty.TY_ERROR
+        }
+    }
+
+    var base_narrow = res.NarrowState.new()
+    snarrow.narrow_state_copy(&mut base_narrow, &ctx.fn_ctx.narrow)
+
+    let prev_scope = ctx.scope
+    let new_sc = ctx.env.res.symtab.new_scope(prev_scope, symtab.ScopeKind.Loop)
+    ctx.scope = new_sc
+    ctx.env.res.stmt_res_mut(ctx.stmt_ref(stmt_id)).scope_depth = ctx.env.res.symtab.scope(
+        new_sc,
+    ).depth
+
+    var ix_name_id = strpool.EMPTY
+    if fs.has_index {
+        ix_name_id = ctx.intern_name(fs.index_var.name)
+        var is_under = false
+        {
+            is_under = ctx.env.res.strings.get(ix_name_id) == "_"
+        }
+        if not is_under {
+            let isym_id = ctx.env.res.symtab.alloc_symbol(
+                symtab.SymbolKind.Var,
+                ix_name_id,
+                fs.index_var.span,
+            )
+            {
+                let isym = ctx.env.res.symtab.sym_mut(isym_id)
+                isym.ty = ty.TY_USIZE
+                isym.is_mut = false
+            }
+            let _ = ctx.env.res.symtab.insert(new_sc, isym_id)
+            let _ = ctx.register_local(isym_id)
+            ctx.env.res.stmt_res_mut(ctx.stmt_ref(stmt_id)).index_sym = isym_id
+        }
+    }
+
+    let iv_name_id = ctx.intern_name(fs.iter_var.name)
+    var iv_under = false
+    {
+        iv_under = ctx.env.res.strings.get(iv_name_id) == "_"
+    }
+    if not iv_under {
+        let sym_id = ctx.env.res.symtab.alloc_symbol(
+            symtab.SymbolKind.Var,
+            iv_name_id,
+            fs.iter_var.span,
+        )
+        {
+            let sym = ctx.env.res.symtab.sym_mut(sym_id)
+            sym.ty = elem_ty
+            sym.is_mut = false
+        }
+        if fs.has_index and iv_name_id.v == ix_name_id.v {
+            sdiag.err(
+                ctx,
+                fs.iter_var.span,
+                "the index and the element of a 'for' loop need different names",
+            )
+        }
+        let _ = ctx.env.res.symtab.insert(new_sc, sym_id)
+        let _ = ctx.register_local(sym_id)
+        ctx.env.res.stmt_res_mut(ctx.stmt_ref(stmt_id)).binding_sym = sym_id
+    }
+
+    let label_id = ctx.intern_name(ctx.ast_mod().stmt(stmt_id).label.name)
+    push_loop_track(ctx, label_id, false, null)
+    if let body_id = fs.body {
+        check_block_stmts(ctx, body_id, null)
+    }
+    var track = pop_loop_track(ctx)
+    ctx.scope = prev_scope
+
+    snarrow.narrow_state_copy(&mut ctx.fn_ctx.narrow, &base_narrow)
+    if track.has_break {
+        var merged = res.NarrowState.new()
+        snarrow.narrow_state_merge(
+            &ctx.env.res.types,
+            &mut merged,
+            &ctx.fn_ctx.narrow,
+            &track.break_narrow,
+        )
+        snarrow.narrow_state_copy(&mut ctx.fn_ctx.narrow, &merged)
+        merged.deinit()
+    }
+
+    track.deinit()
+    base_narrow.deinit()
+}
+
+fn check_loop_stmt(
+    ctx: *mut res.SemaCtx,
+    stmt_id: ast.StmtId,
+    body_opt: ?ast.StmtId,
+    y_opt: ?*mut res.Yield,
+) {
+    let body_depth = ctx.env.res.symtab.scope(ctx.scope).depth + 1
+    ctx.env.res.stmt_res_mut(ctx.stmt_ref(stmt_id)).scope_depth = body_depth
+    let label_id = ctx.intern_name(ctx.ast_mod().stmt(stmt_id).label.name)
+    push_loop_track(ctx, label_id, true, y_opt)
+    if let body_id = body_opt {
+        check_block(ctx, body_id, symtab.ScopeKind.Loop)
+    }
+    var track = pop_loop_track(ctx)
+    if let y = y_opt {
+        for i in 0..track.yield_val.exprs.len() {
+            yield_push(y, track.yield_val.exprs.as_slice()[i], track.yield_val.infos.as_slice()[i])
+        }
+    }
+    if not track.has_break {
+        ctx.fn_ctx.narrow.terminated = true
+    } else {
+        snarrow.narrow_state_copy(&mut ctx.fn_ctx.narrow, &track.break_narrow)
+        ctx.fn_ctx.narrow.terminated = false
+    }
+    track.deinit()
+}
+
+fn check_match_stmt(
+    ctx: *mut res.SemaCtx,
+    stmt_id: ast.StmtId,
+    subj_opt: ?ast.ExprId,
+    arms_list: ast.List,
+    y_opt: ?*mut res.Yield,
+) {
+    let sspan = ctx.ast_mod().stmt(stmt_id).span
+    let sty: ty.TypeId = if let se = subj_opt {
+        sexpr.check_expr_rvalue(ctx, se, null).ty
+    } else {
+        ty.TY_ERROR
+    }
+    let arm_count = arms_list.len as usize
+
+    // Detect optional local subject for null-pattern narrowing
+    var subj_opt_local: ?symtab.SymId = null
+    if let se = subj_opt {
+        if not ty.is_error(sty) {
+            var is_opt = false
+            match ctx.env.res.types.get(sty).* {
+                ty.TypeKind.Optional(_) => { is_opt = true }
+                _ => {}
+            }
+            if is_opt {
+                let unw = ctx.unwrap_group(se)
+                match ctx.ast_mod().expr(unw).kind {
+                    ast.ExprKind.Ident(id) => {
+                        let sname = ctx.intern_name(id.name)
+                        if let sid = ctx.env.res.symtab.lookup(ctx.scope, sname) {
+                            let s = ctx.env.res.symtab.sym(sid).*
+                            if s.kind == symtab.SymbolKind.Var and s.local_id != symtab.NO_LOCAL {
+                                subj_opt_local = sid
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    var enum_vcount: usize = 0
+    if not ty.is_error(sty) {
+        match ctx.env.res.types.get(sty).* {
+            ty.TypeKind.Enum(eid) => {
+                enum_vcount = ctx.env.res.types.enum_info(eid).variants.len as usize
+            }
+            ty.TypeKind.ErrorSet(esid) => {
+                enum_vcount = ctx.env.res.types.error_set_info(esid).variants.len as usize
+            }
+            _ => {}
+        }
+    }
+    var enum_covered = vec.Vec[u8].new()
+    for _ in 0..enum_vcount {
+        let _ = enum_covered.push(0)
+    }
+
+    var has_wildcard = false
+    var seen_true = false
+    var seen_false = false
+    var seen_null = false
+
+    var base_narrow = res.NarrowState.new()
+    var merged_narrow = res.NarrowState.new()
+    snarrow.narrow_state_copy(&mut base_narrow, &ctx.fn_ctx.narrow)
+    var have_merged = false
+
+    var arm_depth = ctx.env.res.symtab.scope(ctx.scope).depth + 1
+    var arm_offsets = vec.Vec[usize].new()
+    var arm_syms = vec.Vec[?symtab.SymId].new()
+
+    for i in 0..arm_count {
+        let arm = ctx.ast_mod().arms.get(arms_list)[i]
+        let pat = arm.pattern
+        let _ = arm_offsets.push(arm_syms.len())
+
+        if has_wildcard {
+            sdiag.warning(ctx, arm.span, "unreachable match arm")
+        }
+
+        snarrow.narrow_state_copy(&mut ctx.fn_ctx.narrow, &base_narrow)
+        let prev_scope = ctx.scope
+        let arm_sc = ctx.env.res.symtab.new_scope(prev_scope, symtab.ScopeKind.Block)
+        ctx.scope = arm_sc
+        arm_depth = ctx.env.res.symtab.scope(arm_sc).depth
+
+        match pat.kind {
+            ast.PatternKind.Wildcard => {
+                has_wildcard = true
+                if not ty.is_error(sty) and ctx.env.res.is_owning(sty) {
+                    match ctx.env.res.types.get(sty).* {
+                        ty.TypeKind.Enum(eid) => {
+                            let ei = ctx.env.res.types.enum_info(eid).*
+                            let vc = ei.variants.len as usize
+                            for v in 0..vc {
+                                if v < enum_covered.len() and enum_covered.as_slice()[v] != 0 {
+                                    continue
+                                }
+                                let vi = ctx.env.res.types.variants.get(ei.variants)[v]
+                                var has_own = false
+                                for p in 0..(vi.payload_types.len as usize) {
+                                    let pt = ctx.env.res.types.type_lists.get(vi.payload_types)[p]
+                                    if ctx.env.res.is_owning(pt) {
+                                        has_own = true
+                                        break
+                                    }
+                                }
+                                if has_own {
+                                    var msg = vec.ByteBuf.new()
+                                    let _ = msg.push_str(
+                                        "wildcard '_' cannot discard owning variant '",
+                                    )
+                                    let _ = msg.push_str(ctx.env.res.strings.get(ei.name)) and
+                                        msg.push('.')
+                                    let _ = msg.push_str(ctx.env.res.strings.get(vi.name))
+                                    let _ = msg.push_str(
+                                        "'; match and consume its payload explicitly",
+                                    )
+                                    sdiag.err_buf(ctx, pat.span, msg)
+                                }
+                            }
+                        }
+                        _ => {
+                            var msg = vec.ByteBuf.new()
+                            let _ = msg.push_str(
+                                "wildcard '_' cannot discard owning value of type '",
+                            )
+                            ctx.env.res.types.format(&ctx.env.res.strings, sty, &mut msg)
+                            let _ = msg.push_str("'; bind and consume it")
+                            sdiag.err_buf(ctx, pat.span, msg)
+                        }
+                    }
+                }
+                if seen_null {
+                    if let lsid = subj_opt_local {
+                        let lid = ctx.env.res.symtab.sym(lsid).local_id as usize
+                        if lid < ctx.fn_ctx.narrow.narrowed.len() {
+                            match ctx.env.res.types.get(sty).* {
+                                ty.TypeKind.Optional(inner) => {
+                                    ctx.fn_ctx.narrow.narrowed.as_mut_slice()[lid] = inner
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+
+            ast.PatternKind.Lit(lit_opt) => {
+                if let lit_e = lit_opt {
+                    var li = sexpr.check_expr_rvalue(ctx, lit_e, sty)
+                    let _ = ctx.check_coerce(lit_e, &mut li, sty, "match pattern")
+                    match ctx.ast_mod().expr(lit_e).kind {
+                        ast.ExprKind.NullLit => { seen_null = true }
+                        ast.ExprKind.BoolLit(bv) => {
+                            if bv { seen_true = true } else { seen_false = true }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            ast.PatternKind.Path(segs_list, gargs_list, binds_list) => {
+                let sc = segs_list.len as usize
+                let bc = binds_list.len as usize
+                let gc = gargs_list.len as usize
+
+                var handled = false
+                if not ty.is_error(sty) {
+                    match ctx.env.res.types.get(sty).* {
+                        ty.TypeKind.Enum(eid) => {
+                            handled = true
+                            let ei = ctx.env.res.types.enum_info(eid).*
+                            let vident = ctx.ast_mod().idents.get(segs_list)[sc - 1]
+                            let vname_id = ctx.intern_name(vident.name)
+
+                            if gc > 0 and sc >= 2 {
+                                var p_segs = vec.Vec[ast.Ident].new()
+                                var p_gargs = vec.Vec[ast.GenericArg].new()
+                                {
+                                    let all_s = ctx.ast_mod().idents.get(segs_list)
+                                    for k in 0..sc - 1 {
+                                        let _ = p_segs.push(all_s[k])
+                                    }
+                                    for g in ctx.ast_mod().generic_args.get(gargs_list) {
+                                        let _ = p_gargs.push(g)
+                                    }
+                                }
+                                let pat_ty = stypes.resolve_instance_path(
+                                    ctx,
+                                    p_segs.as_slice(),
+                                    p_gargs.as_slice(),
+                                    pat.span,
+                                )
+                                p_segs.deinit()
+                                p_gargs.deinit()
+                                if not ty.is_error(pat_ty) and
+                                        not ctx.env.res.types.type_eq(pat_ty, sty) {
+                                    var msg = vec.ByteBuf.new()
+                                    let _ = msg.push_str("pattern enum '")
+                                    ctx.env.res.types.format(&ctx.env.res.strings, pat_ty, &mut msg)
+                                    let _ = msg.push_str("' does not match subject type '")
+                                    let _ = msg.push_str(ctx.env.res.strings.get(ei.name)) and
+                                        msg.push('\'')
+                                    sdiag.err_buf(ctx, pat.span, msg)
+                                }
+                            } else if sc == 2 {
+                                let seg0 = ctx.ast_mod().idents.get(segs_list)[0]
+                                let s0_id = ctx.intern_name(seg0.name)
+                                let exp_base = if ei.base_name.v != strpool.EMPTY.v {
+                                    ei.base_name
+                                } else {
+                                    ei.name
+                                }
+                                if s0_id.v != exp_base.v and s0_id.v != ei.name.v {
+                                    var msg = vec.ByteBuf.new()
+                                    let _ = msg.push_str("pattern enum '")
+                                    let _ = msg.push_str(ctx.env.res.strings.get(s0_id))
+                                    let _ = msg.push_str("' does not match subject type '")
+                                    let _ = msg.push_str(ctx.env.res.strings.get(ei.name)) and
+                                        msg.push('\'')
+                                    sdiag.err_buf(ctx, seg0.span, msg)
+                                }
+                            } else if sc == 3 {
+                                let seg1 = ctx.ast_mod().idents.get(segs_list)[1]
+                                let s1_id = ctx.intern_name(seg1.name)
+                                let exp_base = if ei.base_name.v != strpool.EMPTY.v {
+                                    ei.base_name
+                                } else {
+                                    ei.name
+                                }
+                                if s1_id.v != exp_base.v {
+                                    var msg = vec.ByteBuf.new()
+                                    let _ = msg.push_str("pattern enum '")
+                                    let _ = msg.push_str(ctx.env.res.strings.get(s1_id))
+                                    let _ = msg.push_str("' does not match subject type '")
+                                    let _ = msg.push_str(ctx.env.res.strings.get(ei.name)) and
+                                        msg.push('\'')
+                                    sdiag.err_buf(ctx, seg1.span, msg)
+                                }
+                            } else if sc > 3 {
+                                sdiag.err(ctx, pat.span, "invalid enum pattern path")
+                            }
+
+                            if let vpos = ctx.env.res.types.enum_find_variant_idx(eid, vname_id) {
+                                let v = ctx.env.res.types.variants.get(ei.variants)[vpos]
+                                if vpos < enum_covered.len() {
+                                    if enum_covered.as_slice()[vpos] != 0 {
+                                        var msg = vec.ByteBuf.new()
+                                        let _ = msg.push_str("duplicate match arm for variant '")
+                                        let _ = msg.push_str(ctx.env.res.strings.get(ei.name)) and
+                                            msg.push('.')
+                                        let _ = msg.push_str(ctx.env.res.strings.get(v.name)) and
+                                            msg.push('\'')
+                                        sdiag.warn_buf(ctx, pat.span, msg)
+                                    }
+                                    enum_covered.as_mut_slice()[vpos] = 1
+                                }
+                                let pcount = v.payload_types.len as usize
+                                if bc != pcount {
+                                    var msg = vec.ByteBuf.new()
+                                    let _ = msg.push_str("variant '")
+                                    let _ = msg.push_str(ctx.env.res.strings.get(ei.name)) and
+                                        msg.push('.')
+                                    let _ = msg.push_str(ctx.env.res.strings.get(v.name))
+                                    let _ = msg.push_str("' has ") and
+                                        text.push_u64(&mut msg, pcount as u64)
+                                    let _ = msg.push_str(
+                                        if pcount == 1 {
+                                            " payload, but pattern binds "
+                                        } else {
+                                            " payloads, but pattern binds "
+                                        },
+                                    )
+                                    let _ = text.push_u64(&mut msg, bc as u64)
+                                    sdiag.err_buf(ctx, pat.span, msg)
+                                }
+                                let nbind: usize = if bc < pcount { bc } else { pcount }
+                                for b in 0..nbind {
+                                    let bid = ctx.ast_mod().idents.get(binds_list)[b]
+                                    let bname_id = ctx.intern_name(bid.name)
+                                    let pty = ctx.env.res.types.type_lists.get(v.payload_types)[b]
+                                    var is_under = false
+                                    {
+                                        is_under = ctx.env.res.strings.get(bname_id) == "_"
+                                    }
+                                    if is_under {
+                                        if ctx.env.res.is_owning(pty) {
+                                            var msg = vec.ByteBuf.new()
+                                            let _ = msg.push_str(
+                                                "cannot discard owning payload of type '",
+                                            )
+                                            ctx.env.res.types.format(
+                                                &ctx.env.res.strings,
+                                                pty,
+                                                &mut msg,
+                                            )
+                                            let _ = msg.push_str("' with '_'; bind and consume it")
+                                            sdiag.err_buf(ctx, bid.span, msg)
+                                        }
+                                        continue
+                                    }
+                                    let bsym_id = ctx.env.res.symtab.alloc_symbol(
+                                        symtab.SymbolKind.Var,
+                                        bname_id,
+                                        bid.span,
+                                    )
+                                    {
+                                        let bsym = ctx.env.res.symtab.sym_mut(bsym_id)
+                                        bsym.ty = pty
+                                        bsym.is_mut = false
+                                    }
+                                    if not ctx.env.res.symtab.insert(arm_sc, bsym_id) {
+                                        var msg = vec.ByteBuf.new()
+                                        let _ = msg.push_str("duplicate pattern binding '")
+                                        let _ = msg.push_str(ctx.env.res.strings.get(bname_id)) and
+                                            msg.push('\'')
+                                        sdiag.err_buf(ctx, bid.span, msg)
+                                    } else {
+                                        let _ = ctx.register_local(bsym_id)
+                                        let _ = arm_syms.push(bsym_id)
+                                    }
+                                }
+                            } else {
+                                var vstr = vec.ByteBuf.new()
+                                let _ = vstr.push_str(ctx.env.res.strings.get(vname_id))
+                                sdiag.report_unknown_enum_variant(
+                                    ctx,
+                                    vident.span,
+                                    eid,
+                                    vstr.as_str(),
+                                )
+                                vstr.deinit()
+                            }
+                        }
+
+                        ty.TypeKind.AnyError => {
+                            if sc >= 2 {
+                                handled = true
+                                let vident = ctx.ast_mod().idents.get(segs_list)[sc - 1]
+                                let vname_id = ctx.intern_name(vident.name)
+                                var p_segs = vec.Vec[ast.Ident].new()
+                                {
+                                    let all_s = ctx.ast_mod().idents.get(segs_list)
+                                    for k in 0..sc - 1 {
+                                        let _ = p_segs.push(all_s[k])
+                                    }
+                                }
+                                let set_ty = stypes.resolve_named_path(
+                                    ctx,
+                                    p_segs.as_slice(),
+                                    pat.span,
+                                )
+                                p_segs.deinit()
+                                if not ty.is_error(set_ty) {
+                                    match ctx.env.res.types.get(set_ty).* {
+                                        ty.TypeKind.ErrorSet(esid) => {
+                                            if bc > 0 {
+                                                sdiag.err(
+                                                    ctx,
+                                                    pat.span,
+                                                    "error set variants carry no payload to bind",
+                                                )
+                                            } else if not ctx.env.res.types.error_set_has_variant(
+                                                esid,
+                                                vname_id,
+                                            ) {
+                                                let esname = ctx.env.res.types.error_set_info(
+                                                    esid,
+                                                ).name
+                                                var msg = vec.ByteBuf.new()
+                                                let _ = msg.push_str("error set '")
+                                                let _ = msg.push_str(
+                                                    ctx.env.res.strings.get(esname),
+                                                )
+                                                let _ = msg.push_str("' has no variant '")
+                                                let _ = msg.push_str(
+                                                    ctx.env.res.strings.get(vname_id),
+                                                ) and msg.push('\'')
+                                                sdiag.err_buf(ctx, vident.span, msg)
+                                            } else {
+                                                let pk = res.PatternKey {
+                                                    mod_id: ctx.mod_ctx.mod_id,
+                                                    stmt: stmt_id,
+                                                    arm_idx: i as u32,
+                                                }
+                                                let _ = ctx.env.res.pattern_error_sets.insert(
+                                                    pk,
+                                                    esid,
+                                                )
+                                            }
+                                        }
+                                        _ => {
+                                            var msg = vec.ByteBuf.new()
+                                            let _ = msg.push_str("pattern '")
+                                            ctx.env.res.types.format(
+                                                &ctx.env.res.strings,
+                                                set_ty,
+                                                &mut msg,
+                                            )
+                                            let _ = msg.push_str(
+                                                "' is not an error set; a match on 'anyerror' names errors as 'Set.Variant'",
+                                            )
+                                            sdiag.err_buf(ctx, pat.span, msg)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        ty.TypeKind.ErrorSet(esid) => {
+                            handled = true
+                            let ei = ctx.env.res.types.error_set_info(esid).*
+                            let vident = ctx.ast_mod().idents.get(segs_list)[sc - 1]
+                            let vname_id = ctx.intern_name(vident.name)
+                            if sc >= 2 {
+                                let pseg = ctx.ast_mod().idents.get(segs_list)[sc - 2]
+                                let pname_id = ctx.intern_name(pseg.name)
+                                if pname_id.v != ei.name.v {
+                                    var msg = vec.ByteBuf.new()
+                                    let _ = msg.push_str("pattern error set '")
+                                    let _ = msg.push_str(ctx.env.res.strings.get(pname_id))
+                                    let _ = msg.push_str("' does not match subject type '")
+                                    let _ = msg.push_str(ctx.env.res.strings.get(ei.name)) and
+                                        msg.push('\'')
+                                    sdiag.err_buf(ctx, pseg.span, msg)
+                                } else if bc > 0 {
+                                    sdiag.err(
+                                        ctx,
+                                        pat.span,
+                                        "error set variants carry no payload to bind",
+                                    )
+                                }
+                            } else if bc > 0 {
+                                sdiag.err(
+                                    ctx,
+                                    pat.span,
+                                    "error set variants carry no payload to bind",
+                                )
+                            }
+
+                            let vc = ei.variants.len as usize
+                            var vidx = vc
+                            {
+                                let vs = ctx.env.res.types.error_variants.get(ei.variants)
+                                for k in 0..vc {
+                                    if vs[k].name.v == vname_id.v {
+                                        vidx = k
+                                        break
+                                    }
+                                }
+                            }
+                            if vidx == vc {
+                                var msg = vec.ByteBuf.new()
+                                let _ = msg.push_str("error set '")
+                                let _ = msg.push_str(ctx.env.res.strings.get(ei.name))
+                                let _ = msg.push_str("' has no variant '")
+                                let _ = msg.push_str(ctx.env.res.strings.get(vname_id)) and
+                                    msg.push('\'')
+                                sdiag.err_buf(ctx, vident.span, msg)
+                            } else if vidx < enum_covered.len() {
+                                if enum_covered.as_slice()[vidx] != 0 {
+                                    var msg = vec.ByteBuf.new()
+                                    let _ = msg.push_str("duplicate match arm for error '")
+                                    let _ = msg.push_str(ctx.env.res.strings.get(ei.name)) and
+                                        msg.push('.')
+                                    let _ = msg.push_str(ctx.env.res.strings.get(vname_id)) and
+                                        msg.push('\'')
+                                    sdiag.warn_buf(ctx, pat.span, msg)
+                                }
+                                enum_covered.as_mut_slice()[vidx] = 1
+                            }
+                        }
+
+                        _ => {}
+                    }
+                }
+
+                if not handled {
+                    if sc == 1 and bc == 0 {
+                        has_wildcard = true
+                        let bid = ctx.ast_mod().idents.get(segs_list)[0]
+                        let bname_id = ctx.intern_name(bid.name)
+                        var bind_ty = sty
+                        if seen_null and not ty.is_error(sty) {
+                            match ctx.env.res.types.get(sty).* {
+                                ty.TypeKind.Optional(inner) => { bind_ty = inner }
+                                _ => {}
+                            }
+                        }
+                        let bsym_id = ctx.env.res.symtab.alloc_symbol(
+                            symtab.SymbolKind.Var,
+                            bname_id,
+                            bid.span,
+                        )
+                        {
+                            let bsym = ctx.env.res.symtab.sym_mut(bsym_id)
+                            bsym.ty = bind_ty
+                            bsym.is_mut = false
+                        }
+                        let _ = ctx.env.res.symtab.insert(arm_sc, bsym_id)
+                        let _ = ctx.register_local(bsym_id)
+                        let _ = arm_syms.push(bsym_id)
+                    } else if not ty.is_error(sty) {
+                        var msg = vec.ByteBuf.new()
+                        let _ = msg.push_str("path pattern cannot match value of type '")
+                        ctx.env.res.types.format(&ctx.env.res.strings, sty, &mut msg)
+                        let _ = msg.push('\'')
+                        sdiag.err_buf(ctx, pat.span, msg)
+                    }
+                }
+            }
+        }
+
+        if let bblk = arm.body_block {
+            check_block_stmts(ctx, bblk, y_opt)
+        } else if let bstmt = arm.body_stmt {
+            check_stmt(ctx, bstmt)
+        } else if let bexpr = arm.body_expr {
+            if let y = y_opt {
+                yield_expr(ctx, y, bexpr)
+            } else {
+                var inner_stmt_opt: ?ast.StmtId = null
+                match ctx.ast_mod().expr(bexpr).kind {
+                    ast.ExprKind.Stmt(st) => { inner_stmt_opt = st }
+                    _ => {}
+                }
+                if let st = inner_stmt_opt {
+                    check_stmt(ctx, st)
+                } else {
+                    let _ = sexpr.check_expr_rvalue(ctx, bexpr, null)
+                }
+            }
+        }
+
+        ctx.scope = prev_scope
+
+        if not have_merged {
+            snarrow.narrow_state_copy(&mut merged_narrow, &ctx.fn_ctx.narrow)
+            have_merged = true
+        } else {
+            var next_m = res.NarrowState.new()
+            snarrow.narrow_state_merge(
+                &ctx.env.res.types,
+                &mut next_m,
+                &merged_narrow,
+                &ctx.fn_ctx.narrow,
+            )
+            snarrow.narrow_state_copy(&mut merged_narrow, &next_m)
+            next_m.deinit()
+        }
+    }
+    let _ = arm_offsets.push(arm_syms.len())
+
+    // Exhaustiveness verification
+    var exhaustive = has_wildcard
+    if not ty.is_error(sty) {
+        if not has_wildcard {
+            match ctx.env.res.types.get(sty).* {
+                ty.TypeKind.Enum(eid) => {
+                    let ei = ctx.env.res.types.enum_info(eid).*
+                    var missing = vec.ByteBuf.new()
+                    var miss_count: usize = 0
+                    for v in 0..enum_vcount {
+                        if enum_covered.as_slice()[v] == 0 {
+                            if miss_count > 0 {
+                                let _ = missing.push_str(", ")
+                            }
+                            let _ = missing.push_str(ctx.env.res.strings.get(ei.name)) and
+                                missing.push('.')
+                            let vn = ctx.env.res.types.variants.get(ei.variants)[v].name
+                            let _ = missing.push_str(ctx.env.res.strings.get(vn))
+                            miss_count += 1
+                        }
+                    }
+                    if miss_count > 0 {
+                        var msg = vec.ByteBuf.new()
+                        let _ = msg.push_str("non-exhaustive match on enum '")
+                        let _ = msg.push_str(ctx.env.res.strings.get(ei.name))
+                        let _ = msg.push_str("': missing ") and msg.push_str(missing.as_str())
+                        sdiag.err_buf(ctx, sspan, msg)
+                    } else {
+                        exhaustive = true
+                    }
+                    missing.deinit()
+                }
+                ty.TypeKind.ErrorSet(esid) => {
+                    let ei = ctx.env.res.types.error_set_info(esid).*
+                    var missing = vec.ByteBuf.new()
+                    var miss_count: usize = 0
+                    for v in 0..enum_vcount {
+                        if enum_covered.as_slice()[v] == 0 {
+                            if miss_count > 0 {
+                                let _ = missing.push_str(", ")
+                            }
+                            let _ = missing.push_str(ctx.env.res.strings.get(ei.name)) and
+                                missing.push('.')
+                            let vn = ctx.env.res.types.error_variants.get(ei.variants)[v].name
+                            let _ = missing.push_str(ctx.env.res.strings.get(vn))
+                            miss_count += 1
+                        }
+                    }
+                    if miss_count > 0 {
+                        var msg = vec.ByteBuf.new()
+                        let _ = msg.push_str("non-exhaustive match on error set '")
+                        let _ = msg.push_str(ctx.env.res.strings.get(ei.name))
+                        let _ = msg.push_str("': missing ") and msg.push_str(missing.as_str())
+                        sdiag.err_buf(ctx, sspan, msg)
+                    } else {
+                        exhaustive = true
+                    }
+                    missing.deinit()
+                }
+                ty.TypeKind.Bool => {
+                    if seen_true and seen_false {
+                        exhaustive = true
+                    } else {
+                        var msg = vec.ByteBuf.new()
+                        let _ = msg.push_str("non-exhaustive match on 'bool': missing '")
+                        let _ = msg.push_str(if seen_true { "false" } else { "true" }) and
+                            msg.push('\'')
+                        sdiag.err_buf(ctx, sspan, msg)
+                    }
+                }
+                _ => {
+                    var msg = vec.ByteBuf.new()
+                    let _ = msg.push_str("non-exhaustive match on '")
+                    ctx.env.res.types.format(&ctx.env.res.strings, sty, &mut msg)
+                    let _ = msg.push_str("'; add a '_' wildcard arm")
+                    sdiag.err_buf(ctx, sspan, msg)
+                }
+            }
+        }
+    } else {
+        exhaustive = true
+    }
+
+    // Store match arm bindings & offsets into flat pools on SemaResult
+    let syms_start = ctx.env.res.match_arm_syms.len()
+    for s_opt in arm_syms.as_slice() {
+        let _ = ctx.env.res.match_arm_syms.push(s_opt)
+    }
+    let offs_start = ctx.env.res.match_arm_offsets.len()
+    for off in arm_offsets.as_slice() {
+        let _ = ctx.env.res.match_arm_offsets.push(off)
+    }
+    {
+        let sr = ctx.env.res.stmt_res_mut(ctx.stmt_ref(stmt_id))
+        sr.scope_depth = arm_depth
+        sr.match_exhaustive = exhaustive
+        sr.match_arm_syms_start = syms_start
+        sr.match_arm_syms_len = arm_syms.len()
+        sr.match_arm_offsets_start = offs_start
+        sr.match_arm_offsets_len = arm_offsets.len()
+    }
+
+    if have_merged and exhaustive {
+        snarrow.narrow_state_copy(&mut ctx.fn_ctx.narrow, &merged_narrow)
+    } else if have_merged {
+        var next_m = res.NarrowState.new()
+        snarrow.narrow_state_merge(&ctx.env.res.types, &mut next_m, &base_narrow, &merged_narrow)
+        snarrow.narrow_state_copy(&mut ctx.fn_ctx.narrow, &next_m)
+        next_m.deinit()
+    } else {
+        snarrow.narrow_state_copy(&mut ctx.fn_ctx.narrow, &base_narrow)
+    }
+
+    arm_offsets.deinit()
+    arm_syms.deinit()
+    enum_covered.deinit()
+    base_narrow.deinit()
+    merged_narrow.deinit()
+}
+
+// --- Statement Dispatcher ---
+
+pub fn check_block(ctx: *mut res.SemaCtx, blk_id: ast.StmtId, scope_kind: symtab.ScopeKind) {
+    check_scoped_block(ctx, blk_id, scope_kind, null)
+}
+
+pub fn check_stmt(ctx: *mut res.SemaCtx, stmt_id: ast.StmtId) {
+    check_stmt_impl(ctx, stmt_id, null)
+}
+
+fn check_stmt_impl(ctx: *mut res.SemaCtx, stmt_id: ast.StmtId, y_opt: ?*mut res.Yield) {
+    let snode = ctx.ast_mod().stmt(stmt_id).*
+    let sspan = snode.span
+
+    if ctx.fn_ctx.narrow.terminated and not ctx.fn_ctx.narrow.warned_unreachable {
+        sdiag.warning(ctx, sspan, "unreachable statement")
+        ctx.fn_ctx.narrow.warned_unreachable = true
+    }
+
+    match snode.kind {
+        ast.StmtKind.Block(_) => { check_scoped_block(ctx, stmt_id, symtab.ScopeKind.Block, y_opt) }
+        ast.StmtKind.Let(b) => { check_binding_stmt(ctx, stmt_id, b, false, false) }
+        ast.StmtKind.Var(b) => { check_binding_stmt(ctx, stmt_id, b, true, false) }
+        ast.StmtKind.Const(b) => { check_binding_stmt(ctx, stmt_id, b, false, true) }
+        ast.StmtKind.Return(val_opt) => { check_return_stmt(ctx, stmt_id, val_opt) }
+
+        ast.StmtKind.Defer(body_opt) => {
+            ctx.env.res.stmt_res_mut(ctx.stmt_ref(stmt_id)).scope_depth = ctx.env.res.symtab.scope(
+                ctx.scope,
+            ).depth
+            ctx.fn_ctx.defer_depth += 1
+            var saved = res.NarrowState.new()
+            snarrow.narrow_state_copy(&mut saved, &ctx.fn_ctx.narrow)
+            if let b = body_opt {
+                check_stmt(ctx, b)
+            }
+            snarrow.narrow_state_copy(&mut ctx.fn_ctx.narrow, &saved)
+            saved.deinit()
+            ctx.fn_ctx.defer_depth -= 1
+        }
+
+        ast.StmtKind.ErrDefer(body_opt) => {
+            var fn_is_eu = false
+            if ctx.fn_ctx.in_fn {
+                if let rt = ctx.fn_ctx.ret_type {
+                    match ctx.env.res.types.get(rt).* {
+                        ty.TypeKind.ErrorUnion(_) => { fn_is_eu = true }
+                        _ => {}
+                    }
+                }
+            }
+            if not fn_is_eu {
+                sdiag.err(
+                    ctx,
+                    sspan,
+                    "'errdefer' can only be used in functions returning an error union",
+                )
+            }
+            ctx.env.res.stmt_res_mut(ctx.stmt_ref(stmt_id)).scope_depth = ctx.env.res.symtab.scope(
+                ctx.scope,
+            ).depth
+            ctx.fn_ctx.defer_depth += 1
+            var saved = res.NarrowState.new()
+            snarrow.narrow_state_copy(&mut saved, &ctx.fn_ctx.narrow)
+            if let b = body_opt {
+                check_stmt(ctx, b)
+            }
+            snarrow.narrow_state_copy(&mut ctx.fn_ctx.narrow, &saved)
+            saved.deinit()
+            ctx.fn_ctx.defer_depth -= 1
+        }
+
+        ast.StmtKind.Break(label, bval_opt) => {
+            var tr_idx_opt: ?usize = null
+            if ctx.fn_ctx.defer_depth > 0 {
+                sdiag.err(ctx, sspan, "'break' is not allowed inside 'defer' or 'errdefer'")
+            } else if ctx.fn_ctx.loop_depth == 0 {
+                sdiag.err(ctx, sspan, "'break' outside of loop")
+            } else {
+                tr_idx_opt = find_loop_track_idx(ctx, label)
+            }
+
+            if let bval = bval_opt {
+                var tr_has_yield = false
+                var tr_is_loop = false
+                var hint_opt: ?ty.TypeId = null
+                var what_id = strpool.EMPTY
+                if let idx = tr_idx_opt {
+                    let tr = &ctx.fn_ctx.type_loops.as_slice()[idx]
+                    tr_has_yield = tr.has_yield
+                    tr_is_loop = tr.is_loop
+                    if tr_has_yield {
+                        hint_opt = yield_hint(&tr.yield_val)
+                        what_id = tr.yield_val.what
+                    }
+                }
+                if tr_has_yield {
+                    var info = sexpr.check_expr_rvalue(ctx, bval, hint_opt)
+                    if not ty.is_error(info.ty) and info.ty.v == ty.TY_VOID.v {
+                        var msg = vec.ByteBuf.new()
+                        let _ = msg.push_str("this expression has no value, but the ")
+                        let _ = msg.push_str(ctx.env.res.strings.get(what_id))
+                        let _ = msg.push_str(" needs one here")
+                        sdiag.err_buf(ctx, ctx.ast_mod().expr(bval).span, msg)
+                        info.ty = ty.TY_ERROR
+                    }
+                    if let idx = tr_idx_opt {
+                        let bref = ctx.expr_ref(bval)
+                        yield_push(
+                            &mut ctx.fn_ctx.type_loops.as_mut_slice()[idx].yield_val,
+                            bref,
+                            info,
+                        )
+                    }
+                } else {
+                    if tr_idx_opt != null {
+                        let bspan = ctx.ast_mod().expr(bval).span
+                        if not tr_is_loop {
+                            sdiag.err(
+                                ctx,
+                                bspan,
+                                "only 'loop' can produce a value with 'break', not 'for' or 'while'",
+                            )
+                        } else {
+                            sdiag.err(
+                                ctx,
+                                bspan,
+                                "'break' has a value, but this 'loop' is not used as a value",
+                            )
+                        }
+                    }
+                    let _ = sexpr.check_expr_rvalue(ctx, bval, null)
+                }
+            } else if let idx = tr_idx_opt {
+                if ctx.fn_ctx.type_loops.as_slice()[idx].has_yield {
+                    sdiag.err(
+                        ctx,
+                        sspan,
+                        "this 'loop' is used as a value, so 'break' needs one: 'break <value>'",
+                    )
+                }
+            }
+
+            if let idx = tr_idx_opt {
+                var cur_copy = res.NarrowState.new()
+                snarrow.narrow_state_copy(&mut cur_copy, &ctx.fn_ctx.narrow)
+                cur_copy.terminated = false
+                if not ctx.fn_ctx.type_loops.as_slice()[idx].has_break {
+                    snarrow.narrow_state_copy(
+                        &mut ctx.fn_ctx.type_loops.as_mut_slice()[idx].break_narrow,
+                        &cur_copy,
+                    )
+                    ctx.fn_ctx.type_loops.as_mut_slice()[idx].has_break = true
+                } else {
+                    snarrow.narrow_state_merge_into(
+                        &ctx.env.res.types,
+                        &mut ctx.fn_ctx.type_loops.as_mut_slice()[idx].break_narrow,
+                        &cur_copy,
+                    )
+                }
+                cur_copy.deinit()
+            }
+            ctx.fn_ctx.narrow.terminated = true
+        }
+
+        ast.StmtKind.Continue(label) => {
+            if ctx.fn_ctx.defer_depth > 0 {
+                sdiag.err(ctx, sspan, "'continue' is not allowed inside 'defer' or 'errdefer'")
+            } else if ctx.fn_ctx.loop_depth == 0 {
+                sdiag.err(ctx, sspan, "'continue' outside of loop")
+            } else {
+                let _ = find_loop_track_idx(ctx, label)
+            }
+            ctx.fn_ctx.narrow.terminated = true
+        }
+
+        ast.StmtKind.Assert(cond_opt, msg_opt) => {
+            var t_facts = res.NarrowList.new()
+            var f_facts = res.NarrowList.new()
+            var ci = res.make_expr_info(ty.TY_ERROR)
+            if let cond_e = cond_opt {
+                ci = snarrow.check_cond_with_narrowing(ctx, cond_e, &mut t_facts, &mut f_facts)
+                if not ty.is_error(ci.ty) and ci.ty.v != ty.TY_BOOL.v {
+                    sdiag.report_type_mismatch(
+                        ctx,
+                        ctx.ast_mod().expr(cond_e).span,
+                        "'assert' condition",
+                        ty.TY_BOOL,
+                        ci.ty,
+                    )
+                }
+            }
+            if let m = msg_opt {
+                let _ = sexpr.check_panic_message(ctx, m)
+            }
+            if ci.is_const and ci.const_val.kind == ty.ConstKind.Bool and
+                    not ci.const_val.bool_val {
+                ctx.env.res.stmt_res_mut(ctx.stmt_ref(stmt_id)).assert_diverges = true
+                ctx.fn_ctx.narrow.terminated = true
+            } else {
+                snarrow.apply_narrowing(ctx, &t_facts)
+            }
+            t_facts.deinit()
+            f_facts.deinit()
+        }
+
+        ast.StmtKind.If(ifs) => { check_if_stmt(ctx, stmt_id, ifs, y_opt) }
+        ast.StmtKind.While(ws) => { check_while_stmt(ctx, stmt_id, ws) }
+        ast.StmtKind.For(fs) => { check_for_stmt(ctx, stmt_id, fs) }
+        ast.StmtKind.Loop(body_opt) => { check_loop_stmt(ctx, stmt_id, body_opt, y_opt) }
+        ast.StmtKind.Match(subj_opt, arms) => {
+            check_match_stmt(ctx, stmt_id, subj_opt, arms, y_opt)
+        }
+
+        ast.StmtKind.Unsafe(body_opt) => {
+            ctx.env.res.stmt_res_mut(ctx.stmt_ref(stmt_id)).scope_depth = ctx.env.res.symtab.scope(
+                ctx.scope,
+            ).depth + 1
+            let entry_idx = sdiag.add_unsafe_entry(
+                ctx,
+                res.UnsafeKind.Block,
+                sspan,
+                ctx.fn_ctx.name,
+                strpool.EMPTY,
+            )
+            let prev_idx = ctx.fn_ctx.active_unsafe_entry_idx
+            let prev_has = ctx.fn_ctx.has_active_unsafe_entry
+            ctx.fn_ctx.active_unsafe_entry_idx = entry_idx
+            ctx.fn_ctx.has_active_unsafe_entry = true
+            ctx.fn_ctx.unsafe_depth += 1
+
+            if let b = body_opt {
+                check_scoped_block(ctx, b, symtab.ScopeKind.Block, y_opt)
+            }
+
+            ctx.fn_ctx.unsafe_depth -= 1
+            ctx.fn_ctx.active_unsafe_entry_idx = prev_idx
+            ctx.fn_ctx.has_active_unsafe_entry = prev_has
+        }
+
+        ast.StmtKind.With(bname_id_ast, init_opt, body_opt) => {
+            var res_ty = ty.TY_ERROR
+            if let init_e = init_opt {
+                let init_info = sexpr.check_expr_rvalue(ctx, init_e, null)
+                res_ty = sconst.default_type(init_info.ty)
+
+                var has_valid_deinit = false
+                match ctx.env.res.types.get(res_ty).* {
+                    ty.TypeKind.Struct(sid) => {
+                        if let midx = ctx.env.res.types.struct_find_method_idx(
+                            sid,
+                            ctx.env.res.str_deinit,
+                        ) {
+                            let dm = ctx.env.res.types.methods.get(
+                                ctx.env.res.types.struct_info(sid).methods,
+                            )[midx]
+                            if not dm.is_generic and dm.self_kind == ast.SelfKind.Take {
+                                match ctx.env.res.types.get(dm.fn_type).* {
+                                    ty.TypeKind.Fn(ft) => {
+                                        if ft.params.len == 0 {
+                                            let f_ens = ctx.env.hooks.ensure_inst_method_checked
+                                            f_ens(ctx, sid, midx, sspan)
+                                            has_valid_deinit = true
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                if not ty.is_error(res_ty) and ctx.env.res.is_owning(res_ty) and
+                        not has_valid_deinit {
+                    var msg = vec.ByteBuf.new()
+                    let _ = msg.push_str(
+                        "'with' requires a struct with 'fn deinit(take self)', but '",
+                    )
+                    ctx.env.res.types.format(&ctx.env.res.strings, res_ty, &mut msg)
+                    let _ = msg.push_str("' has none")
+                    sdiag.err_buf(ctx, ctx.ast_mod().expr(init_e).span, msg)
+                }
+            }
+
+            let prev_scope = ctx.scope
+            let new_sc = ctx.env.res.symtab.new_scope(prev_scope, symtab.ScopeKind.Block)
+            ctx.scope = new_sc
+            {
+                let sr = ctx.env.res.stmt_res_mut(ctx.stmt_ref(stmt_id))
+                sr.ty = res_ty
+                sr.scope_depth = ctx.env.res.symtab.scope(new_sc).depth
+            }
+
+            let bname = ctx.intern_name(bname_id_ast.name)
+            var is_under = false
+            {
+                is_under = ctx.env.res.strings.get(bname) == "_"
+            }
+            if not is_under {
+                let sym_id = ctx.env.res.symtab.alloc_symbol(
+                    symtab.SymbolKind.Var,
+                    bname,
+                    bname_id_ast.span,
+                )
+                {
+                    let sym = ctx.env.res.symtab.sym_mut(sym_id)
+                    sym.ty = res_ty
+                    sym.is_mut = true
+                    sym.is_scoped_resource = true
+                    sym.stmt_decl = ctx.stmt_ref(stmt_id)
+                    sym.is_resolved = true
+                }
+                let _ = ctx.env.res.symtab.insert(new_sc, sym_id)
+                let _ = ctx.register_local(sym_id)
+                ctx.env.res.stmt_res_mut(ctx.stmt_ref(stmt_id)).binding_sym = sym_id
+            }
+
+            if let body_id = body_opt {
+                check_block_stmts(ctx, body_id, null)
+            }
+            ctx.scope = prev_scope
+        }
+
+        ast.StmtKind.ComptimeIf(cond_opt, then_opt, else_opt) => {
+            var taken = false
+            if let cond_e = cond_opt {
+                let ci = sexpr.check_expr_rvalue(ctx, cond_e, ty.TY_BOOL)
+                if not ty.is_error(ci.ty) and ci.ty.v != ty.TY_BOOL.v {
+                    sdiag.report_type_mismatch(
+                        ctx,
+                        ctx.ast_mod().expr(cond_e).span,
+                        "'comptime if' condition",
+                        ty.TY_BOOL,
+                        ci.ty,
+                    )
+                }
+                var cv = ty.const_none()
+                let f_ct = ctx.env.hooks.eval_comptime_expr
+                if f_ct(ctx, cond_e, &mut cv) {
+                    taken = if cv.kind == ty.ConstKind.Bool { cv.bool_val } else { cv.u64_val != 0 }
+                }
+            }
+            {
+                let sr = ctx.env.res.stmt_res_mut(ctx.stmt_ref(stmt_id))
+                sr.has_comptime_if = true
+                sr.comptime_if_taken = taken
+            }
+            if taken {
+                if let tb = then_opt {
+                    check_block(ctx, tb, symtab.ScopeKind.Block)
+                }
+            } else if let eb = else_opt {
+                check_stmt(ctx, eb)
+            }
+        }
+
+        ast.StmtKind.ComptimeAssert(cond_opt, msg_opt) => {
+            if let cond_e = cond_opt {
+                let ci = sexpr.check_expr_rvalue(ctx, cond_e, ty.TY_BOOL)
+                if not ty.is_error(ci.ty) and ci.ty.v != ty.TY_BOOL.v {
+                    sdiag.report_type_mismatch(
+                        ctx,
+                        ctx.ast_mod().expr(cond_e).span,
+                        "'comptime assert' condition",
+                        ty.TY_BOOL,
+                        ci.ty,
+                    )
+                } else {
+                    var cv = ty.const_none()
+                    let f_ct = ctx.env.hooks.eval_comptime_expr
+                    if f_ct(ctx, cond_e, &mut cv) {
+                        let ok = if cv.kind == ty.ConstKind.Bool {
+                            cv.bool_val
+                        } else {
+                            cv.u64_val != 0
+                        }
+                        if not ok {
+                            if let mn = msg_opt {
+                                let mid = ctx.intern_name(mn)
+                                var msg = vec.ByteBuf.new()
+                                let _ = msg.push_str("comptime assertion failed: ")
+                                let _ = msg.push_str(ctx.env.res.strings.get(mid))
+                                sdiag.err_buf(ctx, sspan, msg)
+                            } else {
+                                sdiag.err(ctx, sspan, "comptime assertion failed")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        ast.StmtKind.Assign(op, lhs, rhs_opt) => {
+            check_assign_stmt(ctx, stmt_id, op, lhs, rhs_opt)
+        }
+
+        ast.StmtKind.Expr(e) => {
+            let _ = sexpr.check_expr_rvalue(ctx, e, null)
+        }
+    }
+}
+
+// --- Function & Method Body Entry ---
+
+pub fn check_fn_body(
+    ctx: *mut res.SemaCtx,
+    fn_ref: ty.ItemRef,
+    fn_type: ty.TypeId,
+    owner_struct: ?ty.StructId,
+) {
+    let fd = match ctx.ast_mod().item(fn_ref.item).kind {
+        ast.ItemKind.Fn(f) => f
+        _ => { return }
+    }
+    let body_id = fd.body orelse { return }
+
+    let prev_scope = ctx.scope
+    let fn_sc = ctx.env.res.symtab.new_scope(prev_scope, symtab.ScopeKind.Fn)
+    ctx.scope = fn_sc
+    ctx.fn_ctx.scope_depth = ctx.env.res.symtab.scope(fn_sc).depth
+
+    // Reset per-function local table and Pass A narrowing state
+    ctx.fn_ctx.locals.clear()
+    ctx.fn_ctx.narrow.narrowed.clear()
+    ctx.fn_ctx.narrow.terminated = false
+    ctx.fn_ctx.narrow.warned_unreachable = false
+    while let tr = ctx.fn_ctx.type_loops.pop() {
+        tr.deinit()
+    }
+    ctx.fn_ctx.loop_depth = 0
+    ctx.fn_ctx.defer_depth = 0
+    ctx.fn_ctx.unsafe_depth = 0
+    ctx.fn_ctx.has_active_unsafe_entry = false
+
+    let fn_name = ctx.intern_name(fd.name.name)
+    let fn_info = match ctx.env.res.types.get(fn_type).* {
+        ty.TypeKind.Fn(f) => f
+        _ => {
+            ctx.scope = prev_scope
+            return
+        }
+    }
+
+    ctx.fn_ctx.in_fn = true
+    ctx.fn_ctx.name = fn_name
+    ctx.fn_ctx.ret_type = fn_info.ret_type
+    ctx.fn_ctx.owner_struct = owner_struct
+    ctx.fn_ctx.self_sym = null
+    ctx.fn_ctx.is_deinit = owner_struct != null and fn_name.v == ctx.env.res.str_deinit.v
+
+    if let osid = owner_struct {
+        var qname = vec.ByteBuf.new()
+        let _ = qname.push_str(ctx.env.res.strings.get(ctx.env.res.types.struct_info(osid).name))
+        let _ = qname.push('.')
+        let _ = qname.push_str(ctx.env.res.strings.get(fn_name))
+        ctx.fn_ctx.name = ctx.env.res.strings.intern(qname.as_str())
+        qname.deinit()
+    }
+
+    // Bind parameters into function scope
+    let self_str_id = ctx.env.res.strings.intern("self")
+    let pc = fd.params.len as usize
+    let sig_pc = fn_info.params.len as usize
+    var sig_idx: usize = 0
+    for i in 0..pc {
+        let p = ctx.ast_mod().params.get(fd.params)[i]
+        if p.self_kind != ast.SelfKind.NotSelf {
+            var impl_opt: ?res.ImplId = null
+            if let ir = ctx.env.res.item_res_get(fn_ref) {
+                impl_opt = ir.impl_owner
+            }
+            if owner_struct != null or impl_opt != null {
+                var self_ty = ty.TY_ERROR
+                if let imp_id = impl_opt {
+                    self_ty = ctx.env.res.impls.get(imp_id).target orelse ty.TY_ERROR
+                } else if let osid = owner_struct {
+                    let st = ctx.env.res.types.struct_info(osid).self_type
+                    if not ty.is_error(st) {
+                        self_ty = st
+                    } else {
+                        let sname = ctx.env.res.types.struct_info(osid).name
+                        if let ssym_id = ctx.env.res.symtab.lookup(ctx.mod_ctx.scope, sname) {
+                            self_ty = ctx.env.res.symtab.sym(ssym_id).ty orelse ty.TY_ERROR
+                        }
+                    }
+                }
+                let ss_id = ctx.env.res.symtab.alloc_symbol(
+                    symtab.SymbolKind.Var,
+                    self_str_id,
+                    p.span,
+                )
+                {
+                    let ss = ctx.env.res.symtab.sym_mut(ss_id)
+                    ss.ty = self_ty
+                    ss.is_mut = p.self_kind == ast.SelfKind.MutRef or
+                        p.self_kind == ast.SelfKind.Take
+                    ss.is_param = true
+                    ss.is_self = true
+                    ss.self_kind = p.self_kind
+                }
+                let _ = ctx.env.res.symtab.insert(fn_sc, ss_id)
+                let _ = ctx.register_local(ss_id)
+                ctx.fn_ctx.self_sym = ss_id
+            }
+            continue
+        }
+
+        let pty: ty.TypeId = if sig_idx < sig_pc {
+            ctx.env.res.types.type_lists.get(fn_info.params)[sig_idx]
+        } else {
+            ty.TY_ERROR
+        }
+        sig_idx += 1
+
+        let pname = ctx.intern_name(p.name.name)
+        var is_under = false
+        {
+            is_under = ctx.env.res.strings.get(pname) == "_"
+        }
+        if is_under {
+            if not ty.is_error(pty) and ctx.env.res.is_owning(pty) {
+                var msg = vec.ByteBuf.new()
+                let _ = msg.push_str("cannot discard owning parameter of type '")
+                ctx.env.res.types.format(&ctx.env.res.strings, pty, &mut msg)
+                let _ = msg.push_str("' with '_'")
+                sdiag.err_buf(ctx, p.name.span, msg)
+            }
+            continue
+        }
+        let ps_id = ctx.env.res.symtab.alloc_symbol(symtab.SymbolKind.Var, pname, p.name.span)
+        {
+            let ps = ctx.env.res.symtab.sym_mut(ps_id)
+            ps.ty = pty
+            ps.is_mut = false
+            ps.is_param = true
+        }
+        if ctx.env.res.symtab.insert(fn_sc, ps_id) {
+            let _ = ctx.register_local(ps_id)
+        }
+    }
+
+    // Pass A: check body statements
+    check_block_stmts(ctx, body_id, null)
+
+    // Missing return check for non-void functions
+    let ret = fn_info.ret_type
+    var needs_ret = not ty.is_error(ret) and ret.v != ty.TY_VOID.v
+    if needs_ret {
+        match ctx.env.res.types.get(ret).* {
+            ty.TypeKind.ErrorUnion(eu) => {
+                if eu.ok_type.v == ty.TY_VOID.v {
+                    needs_ret = false
+                }
+            }
+            _ => {}
+        }
+    }
+    if needs_ret and not ctx.fn_ctx.narrow.terminated {
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push_str("function '") and
+            msg.push_str(ctx.env.res.strings.get(ctx.fn_ctx.name))
+        let _ = msg.push_str("' may exit without returning a value of type '")
+        ctx.env.res.types.format(&ctx.env.res.strings, ret, &mut msg)
+        let _ = msg.push('\'')
+        sdiag.err_buf(ctx, fd.name.span, msg)
+    }
+
+    // Pass B: post-typecheck safety analysis
+    let f_safe = ctx.env.hooks.check_fn_safety
+    f_safe(ctx, fn_ref)
+
+    ctx.fn_ctx.in_fn = false
+    ctx.fn_ctx.owner_struct = null
+    ctx.fn_ctx.self_sym = null
+    ctx.fn_ctx.is_deinit = false
+    ctx.scope = prev_scope
+}

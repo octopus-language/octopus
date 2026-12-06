@@ -1,0 +1,395 @@
+// Lexical scopes, symbol entries, and Damerau-Levenshtein typo suggestions.
+//
+// Symbols and scopes live in flat `Store`s addressed by `SymId` and `ScopeId`. One shared
+// hash table maps `(ScopeId, StrId) -> SymId` so creating a block/fn/loop scope does zero
+// heap allocations, while `Scope.head` / `Symbol.next_in_scope` preserves C's reverse
+// insertion order for `find_closest` tie-breaking.
+
+import std.map
+import compiler.common.ids
+import compiler.common.source
+import compiler.common.strpool
+import compiler.frontend.ast
+import compiler.sema.types as ty
+
+@derive(Eq, Hash)
+pub struct SymId {
+    pub v: u32,
+}
+
+impl ids.Id for SymId {
+    fn from_index(i: u32) -> SymId {
+        return SymId { v: i }
+    }
+
+    fn index(self) -> u32 {
+        return self.v
+    }
+}
+
+@derive(Eq)
+pub enum SymbolKind {
+    Var,
+    Const,
+    Fn,
+    Type,
+    Import,
+}
+
+pub const NO_LOCAL: u32 = 0xFFFF_FFFF
+
+pub struct Symbol {
+    pub kind: SymbolKind,
+    pub name: strpool.StrId,
+    pub span: source.Span,
+    pub ty: ?ty.TypeId,
+
+    pub local_id: u32, // Dense index within enclosing fn (NO_LOCAL if non-local)
+    pub scope_depth: u32, // Lexical nesting depth (0 = root, 1 = module, 2+ = fn/block)
+
+    pub is_mut: bool,
+    pub is_scoped_resource: bool,
+    pub is_param: bool,
+    pub is_self: bool,
+    pub self_kind: ast.SelfKind,
+    pub is_extern: bool,
+    pub is_export: bool,
+    pub is_pub: bool,
+    pub is_generic: bool,
+    pub is_resolving: bool,
+    pub is_resolved: bool,
+
+    pub const_val: ty.ConstVal,
+    pub module_scope: ?ty.ScopeId,
+    pub def_file: ?source.FileId,
+    pub def_module_scope: ?ty.ScopeId,
+    pub module_prefix: strpool.StrId,
+    pub item_decl: ?ty.ItemRef,
+    pub stmt_decl: ?ty.StmtRef,
+
+    next_in_scope: ?SymId,
+}
+
+pub fn make_symbol(kind: SymbolKind, name: strpool.StrId, span: source.Span) -> Symbol {
+    return Symbol {
+        kind: kind,
+        name: name,
+        span: span,
+        ty: null,
+        local_id: NO_LOCAL,
+        scope_depth: 0,
+        is_mut: false,
+        is_scoped_resource: false,
+        is_param: false,
+        is_self: false,
+        self_kind: ast.SelfKind.NotSelf,
+        is_extern: false,
+        is_export: false,
+        is_pub: false,
+        is_generic: false,
+        is_resolving: false,
+        is_resolved: false,
+        const_val: ty.const_none(),
+        module_scope: null,
+        def_file: null,
+        def_module_scope: null,
+        module_prefix: strpool.EMPTY,
+        item_decl: null,
+        stmt_decl: null,
+        next_in_scope: null,
+    }
+}
+
+@derive(Eq)
+pub enum ScopeKind {
+    Root,
+    Module,
+    Fn,
+    Block,
+    Loop,
+}
+
+pub struct Scope {
+    pub kind: ScopeKind,
+    pub depth: u32,
+    pub parent: ?ty.ScopeId,
+    pub head: ?SymId,
+    pub count: usize,
+}
+
+@derive(Eq, Hash)
+struct ScopeKey {
+    scope: ty.ScopeId,
+    name: strpool.StrId,
+}
+
+pub struct SymTab {
+    pub syms: ids.Store[SymId, Symbol],
+    pub scopes: ids.Store[ty.ScopeId, Scope],
+    index: map.HashMap[ScopeKey, SymId],
+
+    pub fn new() -> SymTab {
+        return SymTab {
+            syms: ids.Store[SymId, Symbol].new(),
+            scopes: ids.Store[ty.ScopeId, Scope].new(),
+            index: map.HashMap[ScopeKey, SymId].with_capacity(256),
+        }
+    }
+
+    pub fn new_scope(mut self, parent: ?ty.ScopeId, kind: ScopeKind) -> ty.ScopeId {
+        let depth: u32 = if let p = parent { self.scopes.get(p).depth + 1 } else { 0 }
+        return self.scopes.add(
+            Scope { kind: kind, depth: depth, parent: parent, head: null, count: 0 },
+        )
+    }
+
+    pub fn add_symbol(mut self, sym: Symbol) -> SymId {
+        return self.syms.add(sym)
+    }
+
+    pub fn alloc_symbol(
+        mut self,
+        kind: SymbolKind,
+        name: strpool.StrId,
+        span: source.Span,
+    ) -> SymId {
+        return self.syms.add(make_symbol(kind, name, span))
+    }
+
+    pub fn sym(self, id: SymId) -> *Symbol {
+        return self.syms.get(id)
+    }
+
+    pub fn sym_mut(mut self, id: SymId) -> *mut Symbol {
+        return self.syms.get_mut(id)
+    }
+
+    pub fn scope(self, id: ty.ScopeId) -> *Scope {
+        return self.scopes.get(id)
+    }
+
+    pub fn lookup_local(self, scope: ty.ScopeId, name: strpool.StrId) -> ?SymId {
+        if name.v == strpool.EMPTY.v {
+            return null
+        }
+        let key = ScopeKey { scope: scope, name: name }
+        if let p = self.index.get(&key) {
+            return p.*
+        }
+        return null
+    }
+
+    pub fn lookup(self, scope: ty.ScopeId, name: strpool.StrId) -> ?SymId {
+        var cur = scope
+        loop {
+            if let found = self.lookup_local(cur, name) {
+                return found
+            }
+            if let p = self.scopes.get(cur).parent {
+                cur = p
+            } else {
+                return null
+            }
+        }
+    }
+
+    // Inserts `sym` into `scope`. Returns false if a symbol with the same name already exists in `scope`.
+    pub fn insert(mut self, scope: ty.ScopeId, sym_id: SymId) -> bool {
+        let name = self.syms.get(sym_id).name
+        if self.lookup_local(scope, name) != null {
+            return false
+        }
+        let depth = self.scopes.get(scope).depth
+        let old_head = self.scopes.get(scope).head
+        {
+            let s = self.syms.get_mut(sym_id)
+            s.scope_depth = depth
+            s.next_in_scope = old_head
+        }
+        {
+            let sc = self.scopes.get_mut(scope)
+            sc.head = sym_id
+            sc.count += 1
+        }
+        if not self.index.insert(ScopeKey { scope: scope, name: name }, sym_id) {
+            @panic("out of memory")
+        }
+        return true
+    }
+
+    pub fn next_in_scope(self, id: SymId) -> ?SymId {
+        return self.syms.get(id).next_in_scope
+    }
+
+    // Finds the closest visible symbol name in the lexical scope chain.
+    pub fn find_closest(
+        self,
+        pool: *strpool.StrPool,
+        scope: ty.ScopeId,
+        query: str,
+        require_type: bool,
+    ) -> str {
+        let max_dist = max_typo_distance(query.len)
+        if max_dist == 0 {
+            return ""
+        }
+        var best = ""
+        var best_dist = max_dist + 1
+        var cur = scope
+        loop {
+            var s_opt = self.scopes.get(cur).head
+            while let sid = s_opt {
+                let s = self.syms.get(sid)
+                let is_type = s.kind == SymbolKind.Type
+                if (require_type and is_type) or (not require_type and not is_type) {
+                    let cand = pool.get(s.name)
+                    if cand.len > 0 and not str_eq_exact(query, cand) {
+                        let len_diff: usize = if query.len > cand.len {
+                            query.len - cand.len
+                        } else {
+                            cand.len - query.len
+                        }
+                        if len_diff <= max_dist {
+                            let d = edit_distance(query, cand)
+                            if d < best_dist {
+                                best_dist = d
+                                best = cand
+                            }
+                        }
+                    }
+                }
+                s_opt = s.next_in_scope
+            }
+            if let p = self.scopes.get(cur).parent {
+                cur = p
+            } else {
+                break
+            }
+        }
+        return best
+    }
+
+    pub fn deinit(take self) {
+        self.syms.deinit()
+        self.scopes.deinit()
+        self.index.deinit()
+    }
+}
+
+// --- Edit distance & typo suggestions ---
+
+fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' and b <= 'Z' {
+        return b + 32
+    }
+    return b
+}
+
+fn str_eq_exact(a: str, b: str) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+// Optimal string alignment (Damerau-Levenshtein) distance, ASCII case-insensitive.
+pub fn edit_distance(a: str, b: str) -> usize {
+    if a.len == 0 {
+        return b.len
+    }
+    if b.len == 0 {
+        return a.len
+    }
+    if a.len > 64 or b.len > 64 {
+        return if a.len > b.len { a.len - b.len } else { b.len - a.len }
+    }
+
+    var prev2: [65]usize = [0; 65]
+    var prev1: [65]usize = [0; 65]
+    var curr: [65]usize = [0; 65]
+
+    for j in 0..=b.len {
+        prev1[j] = j
+        prev2[j] = j
+    }
+
+    for i in 1..=a.len {
+        curr[0] = i
+        let ca = ascii_lower(a[i - 1])
+        for j in 1..=b.len {
+            let cb = ascii_lower(b[j - 1])
+            let cost: usize = if ca == cb { 0 } else { 1 }
+
+            let del_cost = prev1[j] + 1
+            let ins_cost = curr[j - 1] + 1
+            let sub_cost = prev1[j - 1] + cost
+            var best = if del_cost < ins_cost { del_cost } else { ins_cost }
+            if sub_cost < best {
+                best = sub_cost
+            }
+
+            if i > 1 and j > 1 {
+                let ca_prev = ascii_lower(a[i - 2])
+                let cb_prev = ascii_lower(b[j - 2])
+                if ca == cb_prev and ca_prev == cb {
+                    let trans_cost = prev2[j - 2] + 1
+                    if trans_cost < best {
+                        best = trans_cost
+                    }
+                }
+            }
+            curr[j] = best
+        }
+        for j in 0..=b.len {
+            prev2[j] = prev1[j]
+            prev1[j] = curr[j]
+        }
+    }
+    return prev1[b.len]
+}
+
+fn max_typo_distance(query_len: usize) -> usize {
+    if query_len <= 1 {
+        return 0
+    }
+    if query_len <= 3 {
+        return 1
+    }
+    if query_len <= 7 {
+        return 2
+    }
+    return 3
+}
+
+pub fn find_closest_name(query: str, candidates: []str) -> str {
+    let max_dist = max_typo_distance(query.len)
+    if max_dist == 0 or candidates.len == 0 {
+        return ""
+    }
+    var best = ""
+    var best_dist = max_dist + 1
+    for cand in candidates {
+        if cand.len == 0 or str_eq_exact(query, cand) {
+            continue
+        }
+        let len_diff: usize = if query.len > cand.len {
+            query.len - cand.len
+        } else {
+            cand.len - query.len
+        }
+        if len_diff > max_dist {
+            continue
+        }
+        let d = edit_distance(query, cand)
+        if d < best_dist {
+            best_dist = d
+            best = cand
+        }
+    }
+    return best
+}

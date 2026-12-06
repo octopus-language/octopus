@@ -1,0 +1,1896 @@
+// Semantic type system: interned `TypeId`s, nominal type tables (structs, enums, error sets,
+// interfaces), 64-bit target layout computation, integer evaluation semantics (shared by
+// constant folding and comptime), ownership/reference queries, and type formatting.
+
+import std.mem
+import std.vec
+import compiler.common.ids
+import compiler.common.source
+import compiler.common.strpool
+import compiler.common.text
+import compiler.frontend.ast
+
+// --- Core Sema IDs ---
+
+@derive(Eq, Hash)
+pub struct TypeId {
+    pub v: u32,
+}
+
+impl ids.Id for TypeId {
+    fn from_index(i: u32) -> TypeId {
+        return TypeId { v: i }
+    }
+
+    fn index(self) -> u32 {
+        return self.v
+    }
+}
+
+@derive(Eq, Hash)
+pub struct StructId {
+    pub v: u32,
+}
+
+impl ids.Id for StructId {
+    fn from_index(i: u32) -> StructId {
+        return StructId { v: i }
+    }
+
+    fn index(self) -> u32 {
+        return self.v
+    }
+}
+
+@derive(Eq, Hash)
+pub struct EnumId {
+    pub v: u32,
+}
+
+impl ids.Id for EnumId {
+    fn from_index(i: u32) -> EnumId {
+        return EnumId { v: i }
+    }
+
+    fn index(self) -> u32 {
+        return self.v
+    }
+}
+
+@derive(Eq, Hash)
+pub struct ErrorSetId {
+    pub v: u32,
+}
+
+impl ids.Id for ErrorSetId {
+    fn from_index(i: u32) -> ErrorSetId {
+        return ErrorSetId { v: i }
+    }
+
+    fn index(self) -> u32 {
+        return self.v
+    }
+}
+
+@derive(Eq, Hash)
+pub struct IfaceId {
+    pub v: u32,
+}
+
+impl ids.Id for IfaceId {
+    fn from_index(i: u32) -> IfaceId {
+        return IfaceId { v: i }
+    }
+
+    fn index(self) -> u32 {
+        return self.v
+    }
+}
+
+@derive(Eq, Hash)
+pub struct ScopeId {
+    pub v: u32,
+}
+
+impl ids.Id for ScopeId {
+    fn from_index(i: u32) -> ScopeId {
+        return ScopeId { v: i }
+    }
+
+    fn index(self) -> u32 {
+        return self.v
+    }
+}
+
+// Identifies an AST module across loaded program modules, generated modules (prelude /
+// `@derive`), and the instantiation AST store used for monomorphized generics.
+@derive(Eq, Hash)
+pub struct AstModId {
+    pub v: u32,
+}
+
+impl ids.Id for AstModId {
+    fn from_index(i: u32) -> AstModId {
+        return AstModId { v: i }
+    }
+
+    fn index(self) -> u32 {
+        return self.v
+    }
+}
+
+@derive(Eq, Hash)
+pub struct ItemRef {
+    pub mod_id: AstModId,
+    pub item: ast.ItemId,
+}
+
+@derive(Eq, Hash)
+pub struct ExprRef {
+    pub mod_id: AstModId,
+    pub expr: ast.ExprId,
+}
+
+@derive(Eq, Hash)
+pub struct StmtRef {
+    pub mod_id: AstModId,
+    pub stmt: ast.StmtId,
+}
+
+// Fixed `TypeId` constants for the 21 built-in primitive / special types.
+pub const TY_ERROR: TypeId = TypeId { v: 0 }
+pub const TY_VOID: TypeId = TypeId { v: 1 }
+pub const TY_NORETURN: TypeId = TypeId { v: 2 }
+pub const TY_BOOL: TypeId = TypeId { v: 3 }
+pub const TY_STR: TypeId = TypeId { v: 4 }
+pub const TY_I8: TypeId = TypeId { v: 5 }
+pub const TY_I16: TypeId = TypeId { v: 6 }
+pub const TY_I32: TypeId = TypeId { v: 7 }
+pub const TY_I64: TypeId = TypeId { v: 8 }
+pub const TY_ISIZE: TypeId = TypeId { v: 9 }
+pub const TY_U8: TypeId = TypeId { v: 10 }
+pub const TY_U16: TypeId = TypeId { v: 11 }
+pub const TY_U32: TypeId = TypeId { v: 12 }
+pub const TY_U64: TypeId = TypeId { v: 13 }
+pub const TY_USIZE: TypeId = TypeId { v: 14 }
+pub const TY_F32: TypeId = TypeId { v: 15 }
+pub const TY_F64: TypeId = TypeId { v: 16 }
+pub const TY_UNTYPED_INT: TypeId = TypeId { v: 17 }
+pub const TY_UNTYPED_FLOAT: TypeId = TypeId { v: 18 }
+pub const TY_NULL: TypeId = TypeId { v: 19 }
+pub const TY_ANY_ERROR: TypeId = TypeId { v: 20 }
+
+// --- Compile-time values & generic argument values ---
+
+@derive(Eq)
+pub enum ConstKind {
+    None,
+    Int,
+    Bool,
+    Str,
+}
+
+pub struct ConstVal {
+    pub kind: ConstKind,
+    pub i64_val: i64,
+    pub u64_val: u64,
+    pub is_negative: bool,
+    pub bool_val: bool,
+    pub str_val: strpool.StrId,
+}
+
+pub fn const_none() -> ConstVal {
+    return ConstVal {
+        kind: ConstKind.None,
+        i64_val: 0,
+        u64_val: 0,
+        is_negative: false,
+        bool_val: false,
+        str_val: strpool.EMPTY,
+    }
+}
+
+pub struct GenericArgVal {
+    pub is_const: bool,
+    pub ty: TypeId,
+    pub const_val: ConstVal,
+}
+
+// --- Semantic types & nominal info ---
+
+@derive(Eq)
+pub enum LayoutState {
+    Uncomputed,
+    Computing,
+    Done,
+    Error,
+}
+
+pub struct StructFieldInfo {
+    pub name: strpool.StrId,
+    pub module_prefix: strpool.StrId,
+    pub span: source.Span,
+    pub ty: TypeId,
+    pub offset: u64,
+    pub default_value: ?ExprRef,
+    pub is_pub: bool,
+}
+
+pub struct MethodInfo {
+    pub name: strpool.StrId,
+    pub module_prefix: strpool.StrId,
+    pub span: source.Span,
+    pub item: ItemRef,
+    pub fn_type: TypeId,
+    pub self_kind: ast.SelfKind,
+    pub is_pub: bool,
+    pub is_generic: bool,
+}
+
+pub struct StructInfo {
+    pub name: strpool.StrId,
+    pub base_name: strpool.StrId,
+    pub mangled_name: strpool.StrId,
+    pub module_prefix: strpool.StrId,
+    pub span: source.Span,
+    pub item: ?ItemRef,
+    pub self_type: TypeId,
+    pub def_file: ?source.FileId,
+    pub def_module_scope: ?ScopeId,
+    pub type_scope: ?ScopeId,
+    pub generic_template: ?ItemRef,
+    pub generic_args: ast.List, // GenericArgVal in TypeTable.generic_args
+    pub is_extern: bool,
+    pub is_packed: bool,
+    pub is_union: bool,
+    pub is_tuple: bool,
+    pub explicit_align: u64,
+    pub fields: ast.List, // StructFieldInfo in TypeTable.fields
+    pub methods: ast.List, // MethodInfo in TypeTable.methods
+    pub members_ready: bool,
+    pub layout_state: LayoutState,
+    pub size: u64,
+    pub align: u64,
+}
+
+pub struct EnumVariantInfo {
+    pub name: strpool.StrId,
+    pub module_prefix: strpool.StrId,
+    pub span: source.Span,
+    pub payload_types: ast.List, // TypeId in TypeTable.type_lists
+    pub tag_value: u32,
+}
+
+pub struct EnumInfo {
+    pub name: strpool.StrId,
+    pub base_name: strpool.StrId,
+    pub mangled_name: strpool.StrId,
+    pub module_prefix: strpool.StrId,
+    pub span: source.Span,
+    pub item: ItemRef,
+    pub self_type: TypeId,
+    pub generic_template: ?ItemRef,
+    pub generic_args: ast.List, // GenericArgVal in TypeTable.generic_args
+    pub variants: ast.List, // EnumVariantInfo in TypeTable.variants
+    pub has_payloads: bool,
+    pub members_ready: bool,
+    pub backing_type: ?TypeId,
+    pub tag_size: u32,
+    pub layout_state: LayoutState,
+    pub size: u64,
+    pub align: u64,
+}
+
+pub struct ErrorVariantInfo {
+    pub name: strpool.StrId,
+    pub span: source.Span,
+}
+
+pub struct ErrorSetInfo {
+    pub name: strpool.StrId,
+    pub module_prefix: strpool.StrId,
+    pub span: source.Span,
+    pub item: ItemRef,
+    pub variants: ast.List, // ErrorVariantInfo in TypeTable.error_variants
+    pub first_code: u32,
+}
+
+pub struct InterfaceInfo {
+    pub name: strpool.StrId,
+    pub base_name: strpool.StrId,
+    pub mangled_name: strpool.StrId,
+    pub module_prefix: strpool.StrId,
+    pub span: source.Span,
+    pub item: ItemRef,
+    pub template_item: ItemRef,
+    pub self_type: TypeId,
+    pub def_file: ?source.FileId,
+    pub def_module_scope: ?ScopeId,
+    pub type_scope: ?ScopeId,
+    pub generic_args: ast.List, // GenericArgVal in TypeTable.generic_args
+    pub is_pub: bool,
+    pub dyn_methods: ast.List, // MethodInfo in TypeTable.methods
+    pub dyn_ready: bool,
+    pub dyn_checked: bool,
+    pub object_safe: bool,
+}
+
+pub struct PtrInfo {
+    pub elem: TypeId,
+    pub is_mut: bool,
+}
+
+pub struct ArrayInfo {
+    pub elem: TypeId,
+    pub len: u64,
+}
+
+pub struct ErrorUnionInfo {
+    pub ok_type: TypeId,
+    pub err_type: ?TypeId,
+}
+
+pub struct FnTypeInfo {
+    pub params: ast.List, // TypeId in TypeTable.type_lists
+    pub ret_type: TypeId,
+    pub is_c_abi: bool,
+    pub is_variadic: bool,
+}
+
+pub struct RangeInfo {
+    pub elem: TypeId,
+    pub inclusive: bool,
+}
+
+pub enum TypeKind {
+    Error,
+    Void,
+    Noreturn,
+    Bool,
+    Str,
+    I8,
+    I16,
+    I32,
+    I64,
+    Isize,
+    U8,
+    U16,
+    U32,
+    U64,
+    Usize,
+    F32,
+    F64,
+    UntypedInt,
+    UntypedFloat,
+    Null,
+    AnyError,
+    Ptr(PtrInfo),
+    ManyPtr(PtrInfo),
+    Slice(PtrInfo),
+    Array(ArrayInfo),
+    Optional(TypeId),
+    ErrorUnion(ErrorUnionInfo),
+    Fn(FnTypeInfo),
+    Range(RangeInfo),
+    Struct(StructId),
+    Enum(EnumId),
+    ErrorSet(ErrorSetId),
+    Module(strpool.StrId),
+    Interface(IfaceId),
+    DynPtr(PtrInfo),
+}
+
+// --- Integer semantics (shared by constant folding and comptime) ---
+
+@derive(Eq)
+pub enum IntOp {
+    Add,
+    Sub,
+    Mul,
+    WrapAdd,
+    WrapSub,
+    WrapMul,
+    Div,
+    Mod,
+    And,
+    Or,
+    Xor,
+    Shl,
+    Shr,
+}
+
+@derive(Eq)
+pub enum IntEvalStatus {
+    Ok,
+    Overflow,
+    DivZero,
+    ShiftRange,
+}
+
+pub struct IntBounds {
+    pub min_signed: i64,
+    pub max_unsigned: u64,
+    pub is_signed: bool,
+    pub bits: u32,
+}
+
+pub struct IntEvalResult {
+    pub status: IntEvalStatus,
+    pub value: u64,
+}
+
+pub struct Layout {
+    pub size: u64,
+    pub align: u64,
+}
+
+// --- Hashing helpers (splitmix64 / boost-style combine) ---
+
+fn hash_u64(x: u64) -> u64 {
+    var z = x +% 0x9E3779B97F4A7C15
+    z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) *% 0x94D049BB133111EB
+    return z ^ (z >> 31)
+}
+
+fn hash_combine(h: u64, v: u64) -> u64 {
+    return h ^ (v +% 0x9E3779B97F4A7C15 +% (h << 6) +% (h >> 2))
+}
+
+struct InternSlot {
+    ty: u32, // TypeId.v + 1 (0 = empty)
+    hash: u64,
+}
+
+const TARGET_PTR_SIZE: u64 = 8
+const TARGET_PTR_ALIGN: u64 = 8
+const INIT_INTERN_CAP: usize = 256
+
+pub struct TypeTable {
+    pub types: ids.Store[TypeId, TypeKind],
+    pub structs: ids.Store[StructId, StructInfo],
+    pub enums: ids.Store[EnumId, EnumInfo],
+    pub error_sets: ids.Store[ErrorSetId, ErrorSetInfo],
+    pub ifaces: ids.Store[IfaceId, InterfaceInfo],
+
+    pub type_lists: ast.Pool[TypeId],
+    pub fields: ast.Pool[StructFieldInfo],
+    pub methods: ast.Pool[MethodInfo],
+    pub variants: ast.Pool[EnumVariantInfo],
+    pub error_variants: ast.Pool[ErrorVariantInfo],
+    pub generic_args: ast.Pool[GenericArgVal],
+
+    slots: vec.Vec[InternSlot],
+    slot_count: usize,
+
+    pub fn new() -> TypeTable {
+        var tt = TypeTable {
+            types: ids.Store[TypeId, TypeKind].new(),
+            structs: ids.Store[StructId, StructInfo].new(),
+            enums: ids.Store[EnumId, EnumInfo].new(),
+            error_sets: ids.Store[ErrorSetId, ErrorSetInfo].new(),
+            ifaces: ids.Store[IfaceId, InterfaceInfo].new(),
+            type_lists: ast.Pool[TypeId].new(),
+            fields: ast.Pool[StructFieldInfo].new(),
+            methods: ast.Pool[MethodInfo].new(),
+            variants: ast.Pool[EnumVariantInfo].new(),
+            error_variants: ast.Pool[ErrorVariantInfo].new(),
+            generic_args: ast.Pool[GenericArgVal].new(),
+            slots: vec.Vec[InternSlot].new(),
+            slot_count: 0,
+        }
+        // Order must match TY_ERROR..TY_ANY_ERROR (0..20)
+        let _ = tt.types.add(TypeKind.Error)
+        let _ = tt.types.add(TypeKind.Void)
+        let _ = tt.types.add(TypeKind.Noreturn)
+        let _ = tt.types.add(TypeKind.Bool)
+        let _ = tt.types.add(TypeKind.Str)
+        let _ = tt.types.add(TypeKind.I8)
+        let _ = tt.types.add(TypeKind.I16)
+        let _ = tt.types.add(TypeKind.I32)
+        let _ = tt.types.add(TypeKind.I64)
+        let _ = tt.types.add(TypeKind.Isize)
+        let _ = tt.types.add(TypeKind.U8)
+        let _ = tt.types.add(TypeKind.U16)
+        let _ = tt.types.add(TypeKind.U32)
+        let _ = tt.types.add(TypeKind.U64)
+        let _ = tt.types.add(TypeKind.Usize)
+        let _ = tt.types.add(TypeKind.F32)
+        let _ = tt.types.add(TypeKind.F64)
+        let _ = tt.types.add(TypeKind.UntypedInt)
+        let _ = tt.types.add(TypeKind.UntypedFloat)
+        let _ = tt.types.add(TypeKind.Null)
+        let _ = tt.types.add(TypeKind.AnyError)
+        tt.alloc_slots(INIT_INTERN_CAP)
+        return tt
+    }
+
+    fn alloc_slots(mut self, cap: usize) {
+        var next = vec.Vec[InternSlot].new()
+        if not next.reserve(cap) {
+            @panic("out of memory")
+        }
+        for _ in 0..cap {
+            let _ = next.push(InternSlot { ty: 0, hash: 0 })
+        }
+        mem.replace(&mut self.slots, next).deinit()
+        self.slot_count = 0
+    }
+
+    fn grow_slots(mut self) {
+        let old_cap = self.slots.len()
+        let new_cap: usize = if old_cap == 0 { INIT_INTERN_CAP } else { old_cap * 2 }
+        var next = vec.Vec[InternSlot].new()
+        if not next.reserve(new_cap) {
+            @panic("out of memory")
+        }
+        for _ in 0..new_cap {
+            let _ = next.push(InternSlot { ty: 0, hash: 0 })
+        }
+        let mask = new_cap - 1
+        var count: usize = 0
+        for i in 0..old_cap {
+            let sl = self.slots.as_slice()[i]
+            if sl.ty == 0 {
+                continue
+            }
+            var idx = (sl.hash as usize) & mask
+            while next.as_slice()[idx].ty != 0 {
+                idx = (idx + 1) & mask
+            }
+            next.as_mut_slice()[idx] = sl
+            count += 1
+        }
+        mem.replace(&mut self.slots, next).deinit()
+        self.slot_count = count
+    }
+
+    fn kind_eq(self, a: *TypeKind, b: *TypeKind) -> bool {
+        match a.* {
+            TypeKind.Ptr(ap) => {
+                match b.* {
+                    TypeKind.Ptr(bp) => {
+                        return ap.is_mut == bp.is_mut and self.type_eq(ap.elem, bp.elem)
+                    }
+                    _ => { return false }
+                }
+            }
+            TypeKind.ManyPtr(ap) => {
+                match b.* {
+                    TypeKind.ManyPtr(bp) => {
+                        return ap.is_mut == bp.is_mut and self.type_eq(ap.elem, bp.elem)
+                    }
+                    _ => { return false }
+                }
+            }
+            TypeKind.Slice(ap) => {
+                match b.* {
+                    TypeKind.Slice(bp) => {
+                        return ap.is_mut == bp.is_mut and self.type_eq(ap.elem, bp.elem)
+                    }
+                    _ => { return false }
+                }
+            }
+            TypeKind.DynPtr(ap) => {
+                match b.* {
+                    TypeKind.DynPtr(bp) => {
+                        return ap.is_mut == bp.is_mut and self.type_eq(ap.elem, bp.elem)
+                    }
+                    _ => { return false }
+                }
+            }
+            TypeKind.Array(aa) => {
+                match b.* {
+                    TypeKind.Array(ba) => {
+                        return aa.len == ba.len and self.type_eq(aa.elem, ba.elem)
+                    }
+                    _ => { return false }
+                }
+            }
+            TypeKind.Optional(ai) => {
+                match b.* {
+                    TypeKind.Optional(bi) => { return self.type_eq(ai, bi) }
+                    _ => { return false }
+                }
+            }
+            TypeKind.ErrorUnion(ae) => {
+                match b.* {
+                    TypeKind.ErrorUnion(be) => {
+                        if not self.type_eq(ae.ok_type, be.ok_type) {
+                            return false
+                        }
+                        if let aerr = ae.err_type {
+                            if let berr = be.err_type {
+                                return self.type_eq(aerr, berr)
+                            }
+                            return false
+                        }
+                        return be.err_type == null
+                    }
+                    _ => { return false }
+                }
+            }
+            TypeKind.Range(ar) => {
+                match b.* {
+                    TypeKind.Range(br) => {
+                        return ar.inclusive == br.inclusive and self.type_eq(ar.elem, br.elem)
+                    }
+                    _ => { return false }
+                }
+            }
+            TypeKind.Struct(sa) => {
+                match b.* {
+                    TypeKind.Struct(sb) => { return sa.v == sb.v }
+                    _ => { return false }
+                }
+            }
+            TypeKind.Enum(ea) => {
+                match b.* {
+                    TypeKind.Enum(eb) => { return ea.v == eb.v }
+                    _ => { return false }
+                }
+            }
+            TypeKind.ErrorSet(esa) => {
+                match b.* {
+                    TypeKind.ErrorSet(esb) => { return esa.v == esb.v }
+                    _ => { return false }
+                }
+            }
+            TypeKind.Interface(ia) => {
+                match b.* {
+                    TypeKind.Interface(ib) => { return ia.v == ib.v }
+                    _ => { return false }
+                }
+            }
+            TypeKind.Module(ma) => {
+                match b.* {
+                    TypeKind.Module(mb) => { return ma.v == mb.v }
+                    _ => { return false }
+                }
+            }
+            TypeKind.Fn(af) => {
+                match b.* {
+                    TypeKind.Fn(bf) => {
+                        if af.is_c_abi != bf.is_c_abi or af.is_variadic != bf.is_variadic or
+                                af.params.len != bf.params.len {
+                            return false
+                        }
+                        if not self.type_eq(af.ret_type, bf.ret_type) {
+                            return false
+                        }
+                        let aps = self.type_lists.get(af.params)
+                        let bps = self.type_lists.get(bf.params)
+                        for i in 0..aps.len {
+                            if not self.type_eq(aps[i], bps[i]) {
+                                return false
+                            }
+                        }
+                        return true
+                    }
+                    _ => { return false }
+                }
+            }
+            _ => { return false }
+        }
+    }
+
+    pub fn type_eq(self, a: TypeId, b: TypeId) -> bool {
+        if a.v == b.v {
+            return true
+        }
+        return self.kind_eq(self.types.get(a), self.types.get(b))
+    }
+
+    fn intern_simple(mut self, h: u64, probe: TypeKind) -> TypeId {
+        if self.slots.len() == 0 or (self.slot_count + 1) * 10 >= self.slots.len() * 7 {
+            self.grow_slots()
+        }
+        let mask = self.slots.len() - 1
+        var idx = (h as usize) & mask
+        loop {
+            let sl = self.slots.as_slice()[idx]
+            if sl.ty == 0 {
+                let id = self.types.add(probe)
+                self.slots.as_mut_slice()[idx] = InternSlot { ty: id.v + 1, hash: h }
+                self.slot_count += 1
+                return id
+            }
+            if sl.hash == h {
+                let existing = TypeId { v: sl.ty - 1 }
+                if self.kind_eq(self.types.get(existing), &probe) {
+                    return existing
+                }
+            }
+            idx = (idx + 1) & mask
+        }
+    }
+
+    pub fn ptr(mut self, elem: TypeId, is_mut: bool) -> TypeId {
+        var h = hash_combine(hash_u64(21), hash_u64(elem.v as u64))
+        h = hash_combine(h, if is_mut { 1 } else { 0 })
+        return self.intern_simple(h, TypeKind.Ptr(PtrInfo { elem: elem, is_mut: is_mut }))
+    }
+
+    pub fn many_ptr(mut self, elem: TypeId, is_mut: bool) -> TypeId {
+        var h = hash_combine(hash_u64(22), hash_u64(elem.v as u64))
+        h = hash_combine(h, if is_mut { 1 } else { 0 })
+        return self.intern_simple(h, TypeKind.ManyPtr(PtrInfo { elem: elem, is_mut: is_mut }))
+    }
+
+    pub fn slice(mut self, elem: TypeId, is_mut: bool) -> TypeId {
+        var h = hash_combine(hash_u64(23), hash_u64(elem.v as u64))
+        h = hash_combine(h, if is_mut { 1 } else { 0 })
+        return self.intern_simple(h, TypeKind.Slice(PtrInfo { elem: elem, is_mut: is_mut }))
+    }
+
+    pub fn array(mut self, elem: TypeId, len: u64) -> TypeId {
+        var h = hash_combine(hash_u64(24), hash_u64(elem.v as u64))
+        h = hash_combine(h, hash_u64(len))
+        return self.intern_simple(h, TypeKind.Array(ArrayInfo { elem: elem, len: len }))
+    }
+
+    pub fn optional(mut self, inner: TypeId) -> TypeId {
+        let h = hash_combine(hash_u64(25), hash_u64(inner.v as u64))
+        return self.intern_simple(h, TypeKind.Optional(inner))
+    }
+
+    pub fn error_union(mut self, ok_type: TypeId, err_type: ?TypeId) -> TypeId {
+        let ev: u64 = if let e = err_type { (e.v as u64) + 1 } else { 0 }
+        var h = hash_combine(hash_u64(26), hash_u64(ok_type.v as u64))
+        h = hash_combine(h, hash_u64(ev))
+        return self.intern_simple(
+            h,
+            TypeKind.ErrorUnion(ErrorUnionInfo { ok_type: ok_type, err_type: err_type }),
+        )
+    }
+
+    pub fn fn_type(mut self, params: []TypeId, ret_type: TypeId) -> TypeId {
+        return self.fn_type_ex(params, ret_type, false, false)
+    }
+
+    pub fn fn_type_ex(
+        mut self,
+        params: []TypeId,
+        ret_type: TypeId,
+        is_c_abi: bool,
+        is_variadic: bool,
+    ) -> TypeId {
+        if self.slots.len() == 0 or (self.slot_count + 1) * 10 >= self.slots.len() * 7 {
+            self.grow_slots()
+        }
+        var h = hash_combine(hash_u64(27), hash_u64(ret_type.v as u64))
+        h = hash_combine(h, params.len as u64)
+        let flags: u64 = (if is_c_abi { 2 } else { 0 }) | (if is_variadic { 1 } else { 0 })
+        h = hash_combine(h, flags)
+        for p in params {
+            h = hash_combine(h, hash_u64(p.v as u64))
+        }
+
+        let mask = self.slots.len() - 1
+        var idx = (h as usize) & mask
+        loop {
+            let sl = self.slots.as_slice()[idx]
+            if sl.ty == 0 {
+                let list = self.type_lists.add_all(params)
+                let id = self.types.add(
+                    TypeKind.Fn(
+                        FnTypeInfo {
+                            params: list,
+                            ret_type: ret_type,
+                            is_c_abi: is_c_abi,
+                            is_variadic: is_variadic,
+                        },
+                    ),
+                )
+                self.slots.as_mut_slice()[idx] = InternSlot { ty: id.v + 1, hash: h }
+                self.slot_count += 1
+                return id
+            }
+            if sl.hash == h {
+                let existing = TypeId { v: sl.ty - 1 }
+                match self.types.get(existing).* {
+                    TypeKind.Fn(ef) => {
+                        if ef.is_c_abi == is_c_abi and ef.is_variadic == is_variadic and
+                                (ef.params.len as usize) == params.len and
+                                self.type_eq(ef.ret_type, ret_type) {
+                            let eps = self.type_lists.get(ef.params)
+                            var same = true
+                            for i in 0..params.len {
+                                if not self.type_eq(eps[i], params[i]) {
+                                    same = false
+                                    break
+                                }
+                            }
+                            if same {
+                                return existing
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            idx = (idx + 1) & mask
+        }
+    }
+
+    pub fn range(mut self, elem: TypeId, inclusive: bool) -> TypeId {
+        var h = hash_combine(hash_u64(28), hash_u64(elem.v as u64))
+        h = hash_combine(h, if inclusive { 1 } else { 0 })
+        return self.intern_simple(h, TypeKind.Range(RangeInfo { elem: elem, inclusive: inclusive }))
+    }
+
+    pub fn dyn_ptr(mut self, iface: TypeId, is_mut: bool) -> TypeId {
+        var h = hash_combine(hash_u64(29), hash_u64(iface.v as u64))
+        h = hash_combine(h, if is_mut { 1 } else { 0 })
+        return self.intern_simple(h, TypeKind.DynPtr(PtrInfo { elem: iface, is_mut: is_mut }))
+    }
+
+    pub fn new_struct(mut self, info: StructInfo) -> TypeId {
+        let sid = self.structs.add(info)
+        let tid = self.types.add(TypeKind.Struct(sid))
+        self.structs.get_mut(sid).self_type = tid
+        return tid
+    }
+
+    pub fn new_enum(mut self, info: EnumInfo) -> TypeId {
+        let eid = self.enums.add(info)
+        let tid = self.types.add(TypeKind.Enum(eid))
+        self.enums.get_mut(eid).self_type = tid
+        return tid
+    }
+
+    pub fn new_error_set(mut self, info: ErrorSetInfo) -> TypeId {
+        let esid = self.error_sets.add(info)
+        return self.types.add(TypeKind.ErrorSet(esid))
+    }
+
+    pub fn new_interface(mut self, info: InterfaceInfo) -> TypeId {
+        let iid = self.ifaces.add(info)
+        let tid = self.types.add(TypeKind.Interface(iid))
+        self.ifaces.get_mut(iid).self_type = tid
+        return tid
+    }
+
+    pub fn new_module(mut self, name: strpool.StrId) -> TypeId {
+        return self.types.add(TypeKind.Module(name))
+    }
+
+    pub fn get(self, id: TypeId) -> *TypeKind {
+        return self.types.get(id)
+    }
+
+    pub fn struct_info(self, id: StructId) -> *StructInfo {
+        return self.structs.get(id)
+    }
+
+    pub fn struct_info_mut(mut self, id: StructId) -> *mut StructInfo {
+        return self.structs.get_mut(id)
+    }
+
+    pub fn enum_info(self, id: EnumId) -> *EnumInfo {
+        return self.enums.get(id)
+    }
+
+    pub fn enum_info_mut(mut self, id: EnumId) -> *mut EnumInfo {
+        return self.enums.get_mut(id)
+    }
+
+    pub fn error_set_info(self, id: ErrorSetId) -> *ErrorSetInfo {
+        return self.error_sets.get(id)
+    }
+
+    pub fn iface_info(self, id: IfaceId) -> *InterfaceInfo {
+        return self.ifaces.get(id)
+    }
+
+    pub fn iface_info_mut(mut self, id: IfaceId) -> *mut InterfaceInfo {
+        return self.ifaces.get_mut(id)
+    }
+
+    // --- Type classification ---
+
+    pub fn is_pointer_like(self, t: TypeId) -> bool {
+        match self.types.get(t).* {
+            TypeKind.Ptr(_) => { return true }
+            TypeKind.ManyPtr(_) => { return true }
+            _ => { return false }
+        }
+    }
+
+    // --- Layout calculation ---
+
+    fn pending_member_layout_depth(self, t: TypeId, depth: u32) -> ?TypeId {
+        if depth > 64 {
+            return null
+        }
+        match self.types.get(t).* {
+            TypeKind.Struct(sid) => {
+                let si = self.structs.get(sid)
+                if not si.members_ready {
+                    return t
+                }
+                let fs = self.fields.get(si.fields)
+                for f in fs {
+                    if let p = self.pending_member_layout_depth(f.ty, depth + 1) {
+                        return p
+                    }
+                }
+                return null
+            }
+            TypeKind.Enum(eid) => {
+                let ei = self.enums.get(eid)
+                if not ei.members_ready {
+                    return t
+                }
+                let vs = self.variants.get(ei.variants)
+                for v in vs {
+                    let ps = self.type_lists.get(v.payload_types)
+                    for pt in ps {
+                        if let p = self.pending_member_layout_depth(pt, depth + 1) {
+                            return p
+                        }
+                    }
+                }
+                return null
+            }
+            TypeKind.Array(a) => { return self.pending_member_layout_depth(a.elem, depth + 1) }
+            TypeKind.Optional(inner) => {
+                return self.pending_member_layout_depth(inner, depth + 1)
+            }
+            TypeKind.ErrorUnion(eu) => {
+                return self.pending_member_layout_depth(eu.ok_type, depth + 1)
+            }
+            _ => { return null }
+        }
+    }
+
+    pub fn pending_member_layout(self, t: TypeId) -> ?TypeId {
+        return self.pending_member_layout_depth(t, 0)
+    }
+
+    pub fn layout(mut self, t: TypeId) -> ?Layout {
+        let kind = self.types.get(t).*
+        match kind {
+            TypeKind.Error => { return Layout { size: 0, align: 1 } }
+            TypeKind.UntypedInt => { return null }
+            TypeKind.UntypedFloat => { return null }
+            TypeKind.Null => { return null }
+            TypeKind.Module(_) => { return null }
+            TypeKind.Range(_) => { return null }
+            TypeKind.Interface(_) => { return null }
+
+            TypeKind.Void => { return Layout { size: 0, align: 1 } }
+            TypeKind.Noreturn => { return Layout { size: 0, align: 1 } }
+
+            TypeKind.Bool => { return Layout { size: 1, align: 1 } }
+            TypeKind.I8 => { return Layout { size: 1, align: 1 } }
+            TypeKind.U8 => { return Layout { size: 1, align: 1 } }
+
+            TypeKind.I16 => { return Layout { size: 2, align: 2 } }
+            TypeKind.U16 => { return Layout { size: 2, align: 2 } }
+
+            TypeKind.I32 => { return Layout { size: 4, align: 4 } }
+            TypeKind.U32 => { return Layout { size: 4, align: 4 } }
+            TypeKind.F32 => { return Layout { size: 4, align: 4 } }
+            TypeKind.ErrorSet(_) => { return Layout { size: 4, align: 4 } }
+            TypeKind.AnyError => { return Layout { size: 4, align: 4 } }
+
+            TypeKind.I64 => { return Layout { size: TARGET_PTR_SIZE, align: TARGET_PTR_ALIGN } }
+            TypeKind.U64 => { return Layout { size: TARGET_PTR_SIZE, align: TARGET_PTR_ALIGN } }
+            TypeKind.Isize => { return Layout { size: TARGET_PTR_SIZE, align: TARGET_PTR_ALIGN } }
+            TypeKind.Usize => { return Layout { size: TARGET_PTR_SIZE, align: TARGET_PTR_ALIGN } }
+            TypeKind.F64 => { return Layout { size: TARGET_PTR_SIZE, align: TARGET_PTR_ALIGN } }
+            TypeKind.Ptr(_) => { return Layout { size: TARGET_PTR_SIZE, align: TARGET_PTR_ALIGN } }
+            TypeKind.ManyPtr(_) => {
+                return Layout { size: TARGET_PTR_SIZE, align: TARGET_PTR_ALIGN }
+            }
+            TypeKind.Fn(_) => { return Layout { size: TARGET_PTR_SIZE, align: TARGET_PTR_ALIGN } }
+
+            TypeKind.Str => { return Layout { size: TARGET_PTR_SIZE * 2, align: TARGET_PTR_ALIGN } }
+            TypeKind.Slice(_) => {
+                return Layout { size: TARGET_PTR_SIZE * 2, align: TARGET_PTR_ALIGN }
+            }
+            TypeKind.DynPtr(_) => {
+                return Layout { size: TARGET_PTR_SIZE * 2, align: TARGET_PTR_ALIGN }
+            }
+
+            TypeKind.Array(a) => {
+                let el = self.layout(a.elem) orelse { return null }
+                return Layout { size: el.size *% a.len, align: el.align }
+            }
+
+            TypeKind.Optional(inner) => {
+                if self.is_pointer_like(inner) {
+                    return Layout { size: TARGET_PTR_SIZE, align: TARGET_PTR_ALIGN }
+                }
+                let il = self.layout(inner) orelse { return null }
+                let align: u64 = if il.align > 8 { il.align } else { 8 }
+                let size = align_up_u64(word_padded_u64(il.size) + 8, align)
+                return Layout { size: size, align: align }
+            }
+
+            TypeKind.ErrorUnion(eu) => {
+                let ol = self.layout(eu.ok_type) orelse { return null }
+                let align: u64 = if ol.align > 8 { ol.align } else { 8 }
+                let size = align_up_u64(word_padded_u64(ol.size) + 8, align)
+                return Layout { size: size, align: align }
+            }
+
+            TypeKind.Struct(sid) => {
+                let ready = self.structs.get(sid).members_ready
+                if not ready {
+                    return null
+                }
+                let state = self.structs.get(sid).layout_state
+                if state == LayoutState.Done {
+                    let si = self.structs.get(sid)
+                    return Layout { size: si.size, align: si.align }
+                }
+                if state == LayoutState.Computing or state == LayoutState.Error {
+                    self.structs.get_mut(sid).layout_state = LayoutState.Error
+                    return null
+                }
+                self.structs.get_mut(sid).layout_state = LayoutState.Computing
+                let flist = self.structs.get(sid).fields
+                let is_union = self.structs.get(sid).is_union
+                let is_packed = self.structs.get(sid).is_packed
+                let explicit_align = self.structs.get(sid).explicit_align
+
+                var offset: u64 = 0
+                var max_align: u64 = 1
+                let count = flist.len as usize
+                for i in 0..count {
+                    let fty = self.fields.get(flist)[i].ty
+                    let fl = self.layout(fty) orelse {
+                        self.structs.get_mut(sid).layout_state = LayoutState.Error
+                        return null
+                    }
+                    if is_union {
+                        self.fields.get_mut(flist)[i].offset = 0
+                        if fl.size > offset {
+                            offset = fl.size
+                        }
+                        if fl.align > max_align {
+                            max_align = fl.align
+                        }
+                    } else if is_packed {
+                        self.fields.get_mut(flist)[i].offset = offset
+                        offset += fl.size
+                    } else {
+                        offset = align_up_u64(offset, fl.align)
+                        self.fields.get_mut(flist)[i].offset = offset
+                        offset += fl.size
+                        if fl.align > max_align {
+                            max_align = fl.align
+                        }
+                    }
+                }
+                if is_packed {
+                    max_align = 1
+                }
+                if explicit_align > max_align {
+                    max_align = explicit_align
+                }
+                let final_size: u64 = if is_packed {
+                    offset
+                } else {
+                    align_up_u64(offset, max_align)
+                }
+                let si_mut = self.structs.get_mut(sid)
+                si_mut.align = max_align
+                si_mut.size = final_size
+                si_mut.layout_state = LayoutState.Done
+                return Layout { size: final_size, align: max_align }
+            }
+
+            TypeKind.Enum(eid) => {
+                let ready = self.enums.get(eid).members_ready
+                if not ready {
+                    return null
+                }
+                let state = self.enums.get(eid).layout_state
+                if state == LayoutState.Done {
+                    let ei = self.enums.get(eid)
+                    return Layout { size: ei.size, align: ei.align }
+                }
+                if state == LayoutState.Computing or state == LayoutState.Error {
+                    self.enums.get_mut(eid).layout_state = LayoutState.Error
+                    return null
+                }
+                self.enums.get_mut(eid).layout_state = LayoutState.Computing
+                let vlist = self.enums.get(eid).variants
+                let has_payloads = self.enums.get(eid).has_payloads
+                let raw_tag_size = self.enums.get(eid).tag_size
+
+                var max_payload_size: u64 = 8
+                var max_payload_align: u64 = 8
+                let vcount = vlist.len as usize
+                for i in 0..vcount {
+                    let plist = self.variants.get(vlist)[i].payload_types
+                    let pcount = plist.len as usize
+                    var v_off: u64 = 0
+                    for j in 0..pcount {
+                        let pty = self.type_lists.get(plist)[j]
+                        let pl = self.layout(pty) orelse {
+                            self.enums.get_mut(eid).layout_state = LayoutState.Error
+                            return null
+                        }
+                        v_off += word_padded_u64(pl.size)
+                        if pl.align > max_payload_align {
+                            max_payload_align = pl.align
+                        }
+                    }
+                    if v_off > max_payload_size {
+                        max_payload_size = v_off
+                    }
+                }
+                var final_size: u64 = 0
+                var final_align: u64 = 1
+                if not has_payloads {
+                    let tag_size: u64 = if raw_tag_size != 0 { raw_tag_size as u64 } else { 4 }
+                    final_size = tag_size
+                    final_align = tag_size
+                } else {
+                    final_align = max_payload_align
+                    final_size = align_up_u64(8 + max_payload_size, max_payload_align)
+                }
+                let ei_mut = self.enums.get_mut(eid)
+                ei_mut.size = final_size
+                ei_mut.align = final_align
+                ei_mut.layout_state = LayoutState.Done
+                return Layout { size: final_size, align: final_align }
+            }
+        }
+    }
+
+    // --- Reference / ownership queries ---
+
+    fn can_hold_ref_depth(self, t: TypeId, depth: u32) -> bool {
+        if depth > 32 {
+            return false
+        }
+        match self.types.get(t).* {
+            TypeKind.Ptr(_) => { return true }
+            TypeKind.ManyPtr(_) => { return true }
+            TypeKind.Slice(_) => { return true }
+            TypeKind.Str => { return true }
+            TypeKind.DynPtr(_) => { return true }
+            TypeKind.Array(a) => { return self.can_hold_ref_depth(a.elem, depth + 1) }
+            TypeKind.Optional(inner) => { return self.can_hold_ref_depth(inner, depth + 1) }
+            TypeKind.ErrorUnion(eu) => { return self.can_hold_ref_depth(eu.ok_type, depth + 1) }
+            TypeKind.Struct(sid) => {
+                let fs = self.fields.get(self.structs.get(sid).fields)
+                for f in fs {
+                    if self.can_hold_ref_depth(f.ty, depth + 1) {
+                        return true
+                    }
+                }
+                return false
+            }
+            TypeKind.Enum(eid) => {
+                let vs = self.variants.get(self.enums.get(eid).variants)
+                for v in vs {
+                    let ps = self.type_lists.get(v.payload_types)
+                    for pt in ps {
+                        if self.can_hold_ref_depth(pt, depth + 1) {
+                            return true
+                        }
+                    }
+                }
+                return false
+            }
+            _ => { return false }
+        }
+    }
+
+    pub fn can_hold_ref(self, t: TypeId) -> bool {
+        return self.can_hold_ref_depth(t, 0)
+    }
+
+    pub fn struct_has_deinit(self, sid: StructId, deinit_str: strpool.StrId) -> bool {
+        return self.struct_find_method_idx(sid, deinit_str) != null
+    }
+
+    fn is_owning_depth(self, t: TypeId, deinit_str: strpool.StrId, depth: u32) -> bool {
+        if depth > 32 {
+            return false
+        }
+        match self.types.get(t).* {
+            TypeKind.Array(a) => { return self.is_owning_depth(a.elem, deinit_str, depth + 1) }
+            TypeKind.Optional(inner) => {
+                return self.is_owning_depth(inner, deinit_str, depth + 1)
+            }
+            TypeKind.ErrorUnion(eu) => {
+                return self.is_owning_depth(eu.ok_type, deinit_str, depth + 1)
+            }
+            TypeKind.Struct(sid) => {
+                if self.struct_has_deinit(sid, deinit_str) {
+                    return true
+                }
+                let fs = self.fields.get(self.structs.get(sid).fields)
+                for f in fs {
+                    if self.is_owning_depth(f.ty, deinit_str, depth + 1) {
+                        return true
+                    }
+                }
+                return false
+            }
+            TypeKind.Enum(eid) => {
+                let vs = self.variants.get(self.enums.get(eid).variants)
+                for v in vs {
+                    let ps = self.type_lists.get(v.payload_types)
+                    for pt in ps {
+                        if self.is_owning_depth(pt, deinit_str, depth + 1) {
+                            return true
+                        }
+                    }
+                }
+                return false
+            }
+            _ => { return false }
+        }
+    }
+
+    pub fn is_owning(self, t: TypeId, deinit_str: strpool.StrId) -> bool {
+        return self.is_owning_depth(t, deinit_str, 0)
+    }
+
+    // --- Formatting ---
+
+    pub fn format(self, pool: *strpool.StrPool, t: TypeId, out: *mut vec.ByteBuf) {
+        match self.types.get(t).* {
+            TypeKind.Error => {
+                let _ = out.push_str("<error>")
+            }
+            TypeKind.Void => {
+                let _ = out.push_str("void")
+            }
+            TypeKind.Noreturn => {
+                let _ = out.push_str("noreturn")
+            }
+            TypeKind.Bool => {
+                let _ = out.push_str("bool")
+            }
+            TypeKind.Str => {
+                let _ = out.push_str("str")
+            }
+            TypeKind.I8 => {
+                let _ = out.push_str("i8")
+            }
+            TypeKind.I16 => {
+                let _ = out.push_str("i16")
+            }
+            TypeKind.I32 => {
+                let _ = out.push_str("i32")
+            }
+            TypeKind.I64 => {
+                let _ = out.push_str("i64")
+            }
+            TypeKind.Isize => {
+                let _ = out.push_str("isize")
+            }
+            TypeKind.U8 => {
+                let _ = out.push_str("u8")
+            }
+            TypeKind.U16 => {
+                let _ = out.push_str("u16")
+            }
+            TypeKind.U32 => {
+                let _ = out.push_str("u32")
+            }
+            TypeKind.U64 => {
+                let _ = out.push_str("u64")
+            }
+            TypeKind.Usize => {
+                let _ = out.push_str("usize")
+            }
+            TypeKind.F32 => {
+                let _ = out.push_str("f32")
+            }
+            TypeKind.F64 => {
+                let _ = out.push_str("f64")
+            }
+            TypeKind.UntypedInt => {
+                let _ = out.push_str("{integer}")
+            }
+            TypeKind.UntypedFloat => {
+                let _ = out.push_str("{float}")
+            }
+            TypeKind.Null => {
+                let _ = out.push_str("null")
+            }
+            TypeKind.AnyError => {
+                let _ = out.push_str("anyerror")
+            }
+            TypeKind.Ptr(p) => {
+                let _ = out.push_str(if p.is_mut { "*mut " } else { "*" })
+                self.format(pool, p.elem, out)
+            }
+            TypeKind.ManyPtr(p) => {
+                let _ = out.push_str(if p.is_mut { "[*]mut " } else { "[*]" })
+                self.format(pool, p.elem, out)
+            }
+            TypeKind.Slice(p) => {
+                let _ = out.push_str(if p.is_mut { "[]mut " } else { "[]" })
+                self.format(pool, p.elem, out)
+            }
+            TypeKind.Array(a) => {
+                let _ = out.push('[')
+                let _ = text.push_u64(out, a.len)
+                let _ = out.push(']')
+                self.format(pool, a.elem, out)
+            }
+            TypeKind.Optional(inner) => {
+                let _ = out.push('?')
+                self.format(pool, inner, out)
+            }
+            TypeKind.ErrorUnion(eu) => {
+                if let et = eu.err_type {
+                    self.format(pool, eu.ok_type, out)
+                    let _ = out.push_str(" ! ")
+                    self.format(pool, et, out)
+                } else {
+                    let _ = out.push('!')
+                    self.format(pool, eu.ok_type, out)
+                }
+            }
+            TypeKind.Fn(f) => {
+                let _ = out.push_str(if f.is_c_abi { "extern \"C\" fn(" } else { "fn(" })
+                let ps = self.type_lists.get(f.params)
+                for i in 0..ps.len {
+                    if i > 0 {
+                        let _ = out.push_str(", ")
+                    }
+                    self.format(pool, ps[i], out)
+                }
+                if f.is_variadic {
+                    let _ = out.push_str(if ps.len > 0 { ", ..." } else { "..." })
+                }
+                let _ = out.push(')')
+                if f.ret_type.v != TY_VOID.v {
+                    let _ = out.push_str(" -> ")
+                    self.format(pool, f.ret_type, out)
+                }
+            }
+            TypeKind.Range(r) => {
+                let _ = out.push_str("range<")
+                self.format(pool, r.elem, out)
+                let _ = out.push('>')
+            }
+            TypeKind.Struct(sid) => {
+                let _ = out.push_str(pool.get(self.structs.get(sid).name))
+            }
+            TypeKind.Enum(eid) => {
+                let _ = out.push_str(pool.get(self.enums.get(eid).name))
+            }
+            TypeKind.ErrorSet(esid) => {
+                let _ = out.push_str(pool.get(self.error_sets.get(esid).name))
+            }
+            TypeKind.Module(name) => {
+                let _ = out.push_str("module ")
+                let _ = out.push_str(pool.get(name))
+            }
+            TypeKind.Interface(iid) => {
+                let _ = out.push_str(pool.get(self.ifaces.get(iid).name))
+            }
+            TypeKind.DynPtr(p) => {
+                let _ = out.push_str(if p.is_mut { "*mut dyn " } else { "*dyn " })
+                self.format(pool, p.elem, out)
+            }
+        }
+    }
+
+    pub fn mangle(self, pool: *strpool.StrPool, t: TypeId, out: *mut vec.ByteBuf) {
+        match self.types.get(t).* {
+            TypeKind.Error => {
+                let _ = out.push_str("err")
+            }
+            TypeKind.Void => {
+                let _ = out.push_str("void")
+            }
+            TypeKind.Noreturn => {
+                let _ = out.push_str("noreturn")
+            }
+            TypeKind.Bool => {
+                let _ = out.push_str("bool")
+            }
+            TypeKind.Str => {
+                let _ = out.push_str("str")
+            }
+            TypeKind.I8 => {
+                let _ = out.push_str("i8")
+            }
+            TypeKind.I16 => {
+                let _ = out.push_str("i16")
+            }
+            TypeKind.I32 => {
+                let _ = out.push_str("i32")
+            }
+            TypeKind.I64 => {
+                let _ = out.push_str("i64")
+            }
+            TypeKind.Isize => {
+                let _ = out.push_str("isize")
+            }
+            TypeKind.U8 => {
+                let _ = out.push_str("u8")
+            }
+            TypeKind.U16 => {
+                let _ = out.push_str("u16")
+            }
+            TypeKind.U32 => {
+                let _ = out.push_str("u32")
+            }
+            TypeKind.U64 => {
+                let _ = out.push_str("u64")
+            }
+            TypeKind.Usize => {
+                let _ = out.push_str("usize")
+            }
+            TypeKind.F32 => {
+                let _ = out.push_str("f32")
+            }
+            TypeKind.F64 => {
+                let _ = out.push_str("f64")
+            }
+            TypeKind.Ptr(p) => {
+                let _ = out.push_str(if p.is_mut { "ptr_mut_" } else { "ptr_" })
+                self.mangle(pool, p.elem, out)
+            }
+            TypeKind.ManyPtr(p) => {
+                let _ = out.push_str(if p.is_mut { "mptr_mut_" } else { "mptr_" })
+                self.mangle(pool, p.elem, out)
+            }
+            TypeKind.Slice(p) => {
+                let _ = out.push_str(if p.is_mut { "slice_mut_" } else { "slice_" })
+                self.mangle(pool, p.elem, out)
+            }
+            TypeKind.Array(a) => {
+                let _ = out.push_str("arr") and text.push_u64(out, a.len) and out.push('_')
+                self.mangle(pool, a.elem, out)
+            }
+            TypeKind.Optional(inner) => {
+                let _ = out.push_str("opt_")
+                self.mangle(pool, inner, out)
+            }
+            TypeKind.ErrorUnion(eu) => {
+                if let et = eu.err_type {
+                    let _ = out.push_str("erru_")
+                    self.mangle(pool, eu.ok_type, out)
+                    let _ = out.push_str("_X_")
+                    self.mangle(pool, et, out)
+                    let _ = out.push_str("_E")
+                } else {
+                    let _ = out.push_str("err_")
+                    self.mangle(pool, eu.ok_type, out)
+                }
+            }
+            TypeKind.Fn(f) => {
+                let ps = self.type_lists.get(f.params)
+                let _ = out.push_str("fn") and text.push_u64(out, ps.len as u64) and out.push('_')
+                for i in 0..ps.len {
+                    if i > 0 {
+                        let _ = out.push('_')
+                    }
+                    self.mangle(pool, ps[i], out)
+                }
+                let _ = out.push_str("_R_")
+                self.mangle(pool, f.ret_type, out)
+                let _ = out.push_str("_E")
+            }
+            TypeKind.Struct(sid) => {
+                let si = self.structs.get(sid)
+                let nested = si.generic_args.len > 0
+                if nested {
+                    let _ = out.push_str("S_")
+                }
+                if si.module_prefix.v != strpool.EMPTY.v {
+                    let _ = out.push_str(pool.get(si.module_prefix))
+                }
+                let nm = if si.mangled_name.v != strpool.EMPTY.v {
+                    si.mangled_name
+                } else {
+                    si.name
+                }
+                let _ = out.push_str(pool.get(nm))
+                if nested {
+                    let _ = out.push_str("_E")
+                }
+            }
+            TypeKind.Enum(eid) => {
+                let ei = self.enums.get(eid)
+                let nested = ei.generic_args.len > 0
+                if nested {
+                    let _ = out.push_str("S_")
+                }
+                if ei.module_prefix.v != strpool.EMPTY.v {
+                    let _ = out.push_str(pool.get(ei.module_prefix))
+                }
+                let nm = if ei.mangled_name.v != strpool.EMPTY.v {
+                    ei.mangled_name
+                } else {
+                    ei.name
+                }
+                let _ = out.push_str(pool.get(nm))
+                if nested {
+                    let _ = out.push_str("_E")
+                }
+            }
+            TypeKind.ErrorSet(esid) => {
+                let ei = self.error_sets.get(esid)
+                if ei.module_prefix.v != strpool.EMPTY.v {
+                    let _ = out.push_str(pool.get(ei.module_prefix))
+                }
+                let _ = out.push_str(pool.get(ei.name))
+            }
+            _ => {
+                let _ = out.push_str("unk")
+            }
+        }
+    }
+
+    // --- Member lookups ---
+
+    pub fn struct_find_field_idx(self, sid: StructId, name: strpool.StrId) -> ?usize {
+        let fs = self.fields.get(self.structs.get(sid).fields)
+        for i in 0..fs.len {
+            if fs[i].name.v == name.v {
+                return i
+            }
+        }
+        return null
+    }
+
+    pub fn struct_find_field(self, sid: StructId, name: strpool.StrId) -> ?*StructFieldInfo {
+        let fs = self.fields.get(self.structs.get(sid).fields)
+        for i in 0..fs.len {
+            if fs[i].name.v == name.v {
+                return &fs[i]
+            }
+        }
+        return null
+    }
+
+    pub fn struct_find_method_idx(self, sid: StructId, name: strpool.StrId) -> ?usize {
+        let ms = self.methods.get(self.structs.get(sid).methods)
+        for i in 0..ms.len {
+            if ms[i].name.v == name.v {
+                return i
+            }
+        }
+        return null
+    }
+
+    pub fn struct_find_method(self, sid: StructId, name: strpool.StrId) -> ?*MethodInfo {
+        let ms = self.methods.get(self.structs.get(sid).methods)
+        for i in 0..ms.len {
+            if ms[i].name.v == name.v {
+                return &ms[i]
+            }
+        }
+        return null
+    }
+
+    pub fn enum_find_variant_idx(self, eid: EnumId, name: strpool.StrId) -> ?usize {
+        let vs = self.variants.get(self.enums.get(eid).variants)
+        for i in 0..vs.len {
+            if vs[i].name.v == name.v {
+                return i
+            }
+        }
+        return null
+    }
+
+    pub fn enum_find_variant(self, eid: EnumId, name: strpool.StrId) -> ?*EnumVariantInfo {
+        let vs = self.variants.get(self.enums.get(eid).variants)
+        for i in 0..vs.len {
+            if vs[i].name.v == name.v {
+                return &vs[i]
+            }
+        }
+        return null
+    }
+
+    pub fn error_code(self, esid: ErrorSetId, name: strpool.StrId) -> u32 {
+        let info = self.error_sets.get(esid)
+        let vs = self.error_variants.get(info.variants)
+        for i in 0..vs.len {
+            if vs[i].name.v == name.v {
+                return info.first_code + (i as u32)
+            }
+        }
+        return 0
+    }
+
+    pub fn error_set_has_variant(self, esid: ErrorSetId, name: strpool.StrId) -> bool {
+        let info = self.error_sets.get(esid)
+        let vs = self.error_variants.get(info.variants)
+        for v in vs {
+            if v.name.v == name.v {
+                return true
+            }
+        }
+        return false
+    }
+
+    pub fn deinit(take self) {
+        self.types.deinit()
+        self.structs.deinit()
+        self.enums.deinit()
+        self.error_sets.deinit()
+        self.ifaces.deinit()
+        self.type_lists.deinit()
+        self.fields.deinit()
+        self.methods.deinit()
+        self.variants.deinit()
+        self.error_variants.deinit()
+        self.generic_args.deinit()
+        self.slots.deinit()
+    }
+}
+
+// --- Pure `TypeId` predicates & integer evaluation (no table lookup needed) ---
+
+pub fn is_error(t: TypeId) -> bool {
+    return t.v == TY_ERROR.v
+}
+
+pub fn is_signed_int(t: TypeId) -> bool {
+    return t.v >= TY_I8.v and t.v <= TY_ISIZE.v
+}
+
+pub fn is_unsigned_int(t: TypeId) -> bool {
+    return t.v >= TY_U8.v and t.v <= TY_USIZE.v
+}
+
+pub fn is_concrete_int(t: TypeId) -> bool {
+    return is_signed_int(t) or is_unsigned_int(t)
+}
+
+pub fn is_int(t: TypeId) -> bool {
+    return is_concrete_int(t) or t.v == TY_UNTYPED_INT.v
+}
+
+pub fn is_float(t: TypeId) -> bool {
+    return t.v == TY_F32.v or t.v == TY_F64.v or t.v == TY_UNTYPED_FLOAT.v
+}
+
+pub fn is_numeric(t: TypeId) -> bool {
+    return is_int(t) or is_float(t)
+}
+
+const I64_MAX_VAL: i64 = 9223372036854775807
+const I64_MIN_VAL: i64 = -9223372036854775807 - 1
+const U64_MAX_VAL: u64 = 18446744073709551615
+
+pub fn int_type_bounds(t: TypeId) -> IntBounds {
+    if t.v == TY_I8.v {
+        return IntBounds { min_signed: -128, max_unsigned: 127, is_signed: true, bits: 8 }
+    }
+    if t.v == TY_I16.v {
+        return IntBounds { min_signed: -32768, max_unsigned: 32767, is_signed: true, bits: 16 }
+    }
+    if t.v == TY_I32.v {
+        return IntBounds {
+            min_signed: -2147483648,
+            max_unsigned: 2147483647,
+            is_signed: true,
+            bits: 32,
+        }
+    }
+    if t.v == TY_I64.v or t.v == TY_ISIZE.v {
+        return IntBounds {
+            min_signed: I64_MIN_VAL,
+            max_unsigned: I64_MAX_VAL as u64,
+            is_signed: true,
+            bits: 64,
+        }
+    }
+    if t.v == TY_U8.v {
+        return IntBounds { min_signed: 0, max_unsigned: 255, is_signed: false, bits: 8 }
+    }
+    if t.v == TY_U16.v {
+        return IntBounds { min_signed: 0, max_unsigned: 65535, is_signed: false, bits: 16 }
+    }
+    if t.v == TY_U32.v {
+        return IntBounds { min_signed: 0, max_unsigned: 4294967295, is_signed: false, bits: 32 }
+    }
+    if t.v == TY_U64.v or t.v == TY_USIZE.v {
+        return IntBounds { min_signed: 0, max_unsigned: U64_MAX_VAL, is_signed: false, bits: 64 }
+    }
+    return IntBounds { min_signed: 0, max_unsigned: 0, is_signed: false, bits: 0 }
+}
+
+fn int_eval_bounds(t: TypeId) -> IntBounds {
+    if not is_concrete_int(t) {
+        return IntBounds {
+            min_signed: I64_MIN_VAL,
+            max_unsigned: I64_MAX_VAL as u64,
+            is_signed: true,
+            bits: 64,
+        }
+    }
+    return int_type_bounds(t)
+}
+
+pub fn int_canonical(t: TypeId, raw: u64) -> u64 {
+    let b = int_eval_bounds(t)
+    if b.bits >= 64 {
+        return raw
+    }
+    let mask: u64 = (1 << (b.bits as u64)) - 1
+    var v = raw & mask
+    if b.is_signed and v > b.max_unsigned {
+        v = v | ~mask
+    }
+    return v
+}
+
+pub fn int_eval(t: TypeId, op: IntOp, a_in: u64, b_in: u64) -> IntEvalResult {
+    let bounds = int_eval_bounds(t)
+    let a = int_canonical(t, a_in)
+    let b: u64 = if op != IntOp.Shl and op != IntOp.Shr { int_canonical(t, b_in) } else { b_in }
+    let sa = a as i64
+    let sb = b as i64
+    let max_s = bounds.max_unsigned as i64
+    var r: u64 = 0
+
+    match op {
+        IntOp.Add => {
+            if bounds.is_signed {
+                if (sb > 0 and sa > I64_MAX_VAL - sb) or (sb < 0 and sa < I64_MIN_VAL - sb) {
+                    return IntEvalResult { status: IntEvalStatus.Overflow, value: 0 }
+                }
+                let v = sa +% sb
+                if v < bounds.min_signed or v > max_s {
+                    return IntEvalResult { status: IntEvalStatus.Overflow, value: 0 }
+                }
+                r = v as u64
+            } else {
+                r = a +% b
+                if r < a or r > bounds.max_unsigned {
+                    return IntEvalResult { status: IntEvalStatus.Overflow, value: 0 }
+                }
+            }
+        }
+        IntOp.Sub => {
+            if bounds.is_signed {
+                if (sb < 0 and sa > I64_MAX_VAL + sb) or (sb > 0 and sa < I64_MIN_VAL + sb) {
+                    return IntEvalResult { status: IntEvalStatus.Overflow, value: 0 }
+                }
+                let v = sa -% sb
+                if v < bounds.min_signed or v > max_s {
+                    return IntEvalResult { status: IntEvalStatus.Overflow, value: 0 }
+                }
+                r = v as u64
+            } else {
+                if a < b {
+                    return IntEvalResult { status: IntEvalStatus.Overflow, value: 0 }
+                }
+                r = a - b
+                if r > bounds.max_unsigned {
+                    return IntEvalResult { status: IntEvalStatus.Overflow, value: 0 }
+                }
+            }
+        }
+        IntOp.Mul => {
+            if bounds.is_signed {
+                if sa != 0 and sb != 0 {
+                    if (sa == -1 and sb == I64_MIN_VAL) or (sb == -1 and sa == I64_MIN_VAL) {
+                        return IntEvalResult { status: IntEvalStatus.Overflow, value: 0 }
+                    }
+                    var ovf = false
+                    if sa > 0 {
+                        if sb > 0 {
+                            ovf = sa > I64_MAX_VAL / sb
+                        } else {
+                            ovf = sb < I64_MIN_VAL / sa
+                        }
+                    } else {
+                        if sb > 0 {
+                            ovf = sa < I64_MIN_VAL / sb
+                        } else {
+                            ovf = sa < I64_MAX_VAL / sb
+                        }
+                    }
+                    if ovf {
+                        return IntEvalResult { status: IntEvalStatus.Overflow, value: 0 }
+                    }
+                }
+                let v = sa *% sb
+                if v < bounds.min_signed or v > max_s {
+                    return IntEvalResult { status: IntEvalStatus.Overflow, value: 0 }
+                }
+                r = v as u64
+            } else {
+                if a != 0 and b > U64_MAX_VAL / a {
+                    return IntEvalResult { status: IntEvalStatus.Overflow, value: 0 }
+                }
+                r = a *% b
+                if r > bounds.max_unsigned {
+                    return IntEvalResult { status: IntEvalStatus.Overflow, value: 0 }
+                }
+            }
+        }
+        IntOp.WrapAdd => { r = int_canonical(t, a +% b) }
+        IntOp.WrapSub => { r = int_canonical(t, a -% b) }
+        IntOp.WrapMul => { r = int_canonical(t, a *% b) }
+        IntOp.Div => {
+            if b == 0 {
+                return IntEvalResult { status: IntEvalStatus.DivZero, value: 0 }
+            }
+            if bounds.is_signed {
+                if sb == -1 {
+                    if sa == bounds.min_signed {
+                        return IntEvalResult { status: IntEvalStatus.Overflow, value: 0 }
+                    }
+                    r = (0 -% sa) as u64
+                } else {
+                    r = (sa / sb) as u64
+                }
+            } else {
+                r = a / b
+            }
+        }
+        IntOp.Mod => {
+            if b == 0 {
+                return IntEvalResult { status: IntEvalStatus.DivZero, value: 0 }
+            }
+            if bounds.is_signed {
+                if sb == -1 { r = 0 } else { r = (sa % sb) as u64 }
+            } else {
+                r = a % b
+            }
+        }
+        IntOp.And => { r = a & b }
+        IntOp.Or => { r = a | b }
+        IntOp.Xor => { r = a ^ b }
+        IntOp.Shl => {
+            if b >= (bounds.bits as u64) {
+                return IntEvalResult { status: IntEvalStatus.ShiftRange, value: 0 }
+            }
+            r = int_canonical(t, a << b)
+        }
+        IntOp.Shr => {
+            if b >= (bounds.bits as u64) {
+                return IntEvalResult { status: IntEvalStatus.ShiftRange, value: 0 }
+            }
+            if bounds.is_signed and sa < 0 { r = ~((~a) >> b) } else { r = a >> b }
+        }
+    }
+    return IntEvalResult { status: IntEvalStatus.Ok, value: int_canonical(t, r) }
+}
+
+pub fn int_type_fits_u64(t: TypeId, magnitude: u64, is_negative: bool) -> bool {
+    if t.v == TY_UNTYPED_INT.v {
+        return true
+    }
+    if not is_concrete_int(t) {
+        return false
+    }
+    let bounds = int_type_bounds(t)
+    if is_negative {
+        if not bounds.is_signed {
+            return magnitude == 0
+        }
+        let max_neg_mag = bounds.max_unsigned +% 1
+        return magnitude <= max_neg_mag
+    }
+    return magnitude <= bounds.max_unsigned
+}
+
+fn align_up_u64(val: u64, align: u64) -> u64 {
+    if align <= 1 {
+        return val
+    }
+    let rem = val % align
+    if rem == 0 {
+        return val
+    }
+    return val + (align - rem)
+}
+
+fn word_padded_u64(size: u64) -> u64 {
+    let w = align_up_u64(size, 8)
+    return if w < 8 { 8 } else { w }
+}

@@ -1,0 +1,57 @@
+import std.testing as t
+import compiler.common.source
+import compiler.common.strpool
+import compiler.sema.symtab
+import compiler.sema.types as ty
+
+fn test_scopes_and_shadowing() {
+    var pool = strpool.StrPool.new()
+    defer pool.deinit()
+    var st = symtab.SymTab.new()
+    defer st.deinit()
+
+    let root = st.new_scope(null, symtab.ScopeKind.Root)
+    let mod_sc = st.new_scope(root, symtab.ScopeKind.Module)
+    let fn_sc = st.new_scope(mod_sc, symtab.ScopeKind.Fn)
+    t.expect_eq(st.scope(root).depth, 0 as u32)
+    t.expect_eq(st.scope(mod_sc).depth, 1 as u32)
+    t.expect_eq(st.scope(fn_sc).depth, 2 as u32)
+
+    let name_x = pool.intern("x")
+    let name_y = pool.intern("y")
+    let s1 = st.alloc_symbol(symtab.SymbolKind.Var, name_x, source.span(0, 1))
+    let s2 = st.alloc_symbol(symtab.SymbolKind.Var, name_x, source.span(2, 3))
+    let s3 = st.alloc_symbol(symtab.SymbolKind.Var, name_y, source.span(4, 5))
+
+    t.expect_true(st.insert(mod_sc, s1))
+    t.expect_false(st.insert(mod_sc, s2)) // duplicate in same scope
+    t.expect_true(st.insert(fn_sc, s2)) // shadows in child scope
+    t.expect_true(st.insert(mod_sc, s3))
+
+    let fx = st.lookup(fn_sc, name_x) orelse { t.fail("expected x") }
+    t.expect_eq(fx.v, s2.v)
+    let fy = st.lookup(fn_sc, name_y) orelse { t.fail("expected y") }
+    t.expect_eq(fy.v, s3.v)
+    t.expect_true(st.lookup_local(fn_sc, name_y) == null)
+}
+
+fn test_edit_distance_and_typos() {
+    t.expect_eq(symtab.edit_distance("count", "cuont"), 1 as usize) // transposition
+    t.expect_eq(symtab.edit_distance("Count", "count"), 0 as usize) // case-insensitive
+    t.expect_eq(symtab.edit_distance("abc", "xyz"), 3 as usize)
+
+    var pool = strpool.StrPool.new()
+    defer pool.deinit()
+    var st = symtab.SymTab.new()
+    defer st.deinit()
+
+    let sc = st.new_scope(null, symtab.ScopeKind.Module)
+    let sv = st.alloc_symbol(symtab.SymbolKind.Var, pool.intern("counter"), source.span(0, 7))
+    let sty = st.alloc_symbol(symtab.SymbolKind.Type, pool.intern("Counter"), source.span(8, 15))
+    t.expect_true(st.insert(sc, sv))
+    t.expect_true(st.insert(sc, sty))
+
+    t.expect_str_eq(st.find_closest(&pool, sc, "cuonter", false), "counter")
+    t.expect_str_eq(st.find_closest(&pool, sc, "Cuonter", true), "Counter")
+    t.expect_str_eq(st.find_closest(&pool, sc, "zzzzzzzz", false), "")
+}

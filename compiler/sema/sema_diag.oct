@@ -1,0 +1,686 @@
+// Semantic diagnostics, unsafe audit tracking, type assignability, smart type-mismatch hints,
+// and typo-suggestion helpers.
+
+import std.vec
+import compiler.common.diag
+import compiler.common.source
+import compiler.common.strpool
+import compiler.common.text
+import compiler.sema.result as res
+import compiler.sema.symtab
+import compiler.sema.types as ty
+
+// --- Diagnostics & Instantiation Stack ---
+
+fn report_diag(ctx: *mut res.SemaCtx, sev: diag.Severity, span: source.Span, msg: str) {
+    if sev == diag.Severity.Error {
+        ctx.env.had_error = true
+    }
+    ctx.env.diag.report(sev, ctx.mod_ctx.file, span, msg)
+
+    if sev == diag.Severity.Error and ctx.env.inst_stack.frames.len() > 0 {
+        var i = ctx.env.inst_stack.frames.len()
+        while i > 0 {
+            i -= 1
+            let f = ctx.env.inst_stack.frames.as_slice()[i]
+            var note = vec.ByteBuf.new()
+            let _ = note.push_str("in instantiation of '")
+            let _ = note.push_str(ctx.env.res.strings.get(f.desc))
+            let _ = note.push_str("' requested here")
+            ctx.env.diag.report(diag.Severity.Note, f.file, f.span, note.as_str())
+            note.deinit()
+        }
+    }
+}
+
+pub fn err(ctx: *mut res.SemaCtx, span: source.Span, msg: str) {
+    report_diag(ctx, diag.Severity.Error, span, msg)
+}
+
+pub fn warning(ctx: *mut res.SemaCtx, span: source.Span, msg: str) {
+    report_diag(ctx, diag.Severity.Warning, span, msg)
+}
+
+pub fn note(ctx: *mut res.SemaCtx, span: source.Span, msg: str) {
+    report_diag(ctx, diag.Severity.Note, span, msg)
+}
+
+pub fn err_buf(ctx: *mut res.SemaCtx, span: source.Span, msg: vec.ByteBuf) {
+    err(ctx, span, msg.as_str())
+    msg.deinit()
+}
+
+pub fn warn_buf(ctx: *mut res.SemaCtx, span: source.Span, msg: vec.ByteBuf) {
+    warning(ctx, span, msg.as_str())
+    msg.deinit()
+}
+
+pub fn note_buf(ctx: *mut res.SemaCtx, span: source.Span, msg: vec.ByteBuf) {
+    note(ctx, span, msg.as_str())
+    msg.deinit()
+}
+
+// Formats a semantic type into a freshly owned `ByteBuf` (caller deinit's).
+pub fn type_to_buf(ctx: *res.SemaCtx, t: ty.TypeId) -> vec.ByteBuf {
+    var buf = vec.ByteBuf.new()
+    ctx.env.res.types.format(&ctx.env.res.strings, t, &mut buf)
+    return buf
+}
+
+// --- Unsafe Audit ---
+
+pub fn add_unsafe_entry(
+    ctx: *mut res.SemaCtx,
+    kind: res.UnsafeKind,
+    span: source.Span,
+    enclosing_fn: strpool.StrId,
+    detail: strpool.StrId,
+) -> usize {
+    let idx = ctx.env.res.unsafe_entries.len()
+    let entry = res.UnsafeEntry {
+        kind: kind,
+        file: ctx.mod_ctx.file,
+        span: span,
+        enclosing_fn: enclosing_fn,
+        detail: detail,
+        op_flags: res.UNSAFE_OP_NONE,
+    }
+    if not ctx.env.res.unsafe_entries.push(entry) {
+        @panic("out of memory")
+    }
+    return idx
+}
+
+pub fn record_unsafe_op(ctx: *mut res.SemaCtx, op_flag: u32, span: source.Span, desc: str) {
+    if ctx.fn_ctx.unsafe_depth == 0 {
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push_str(desc) and msg.push_str(" requires an 'unsafe' block")
+        err(ctx, span, msg.as_str())
+        msg.deinit()
+        return
+    }
+    if ctx.fn_ctx.has_active_unsafe_entry and
+            ctx.fn_ctx.active_unsafe_entry_idx < ctx.env.res.unsafe_entries.len() {
+        let idx = ctx.fn_ctx.active_unsafe_entry_idx
+        ctx.env.res.unsafe_entries.as_mut_slice()[idx].op_flags |= op_flag
+    }
+}
+
+fn format_unsafe_ops(flags: u32, out: *mut vec.ByteBuf) {
+    if flags == res.UNSAFE_OP_NONE {
+        let _ = out.push_str("none")
+        return
+    }
+    let bits: [6]u32 = [
+        res.UNSAFE_OP_EXTERN_CALL,
+        res.UNSAFE_OP_RAW_DEREF,
+        res.UNSAFE_OP_RAW_INDEX,
+        res.UNSAFE_OP_PTR_ARITH,
+        res.UNSAFE_OP_PTR_CAST,
+        res.UNSAFE_OP_UNION_READ,
+    ]
+    let labels: [6]str = [
+        "extern-call", "raw-ptr-deref", "raw-ptr-index", "ptr-arith", "unchecked-cast",
+        "union-read",
+    ]
+    var first = true
+    for i in 0..6 {
+        if (flags & bits[i]) != 0 {
+            if not first {
+                let _ = out.push_str(", ")
+            }
+            let _ = out.push_str(labels[i])
+            first = false
+        }
+    }
+}
+
+pub fn format_unsafe_audit(r: *res.SemaResult, sources: *source.SourceMap, out: *mut vec.ByteBuf) {
+    var block_count: usize = 0
+    var extern_count: usize = 0
+    for e in r.unsafe_entries.as_slice() {
+        if e.kind == res.UnsafeKind.Block {
+            block_count += 1
+        } else {
+            extern_count += 1
+        }
+    }
+
+    var root_path = "<module>"
+    if let rf = r.root_file {
+        if let f = sources.get(rf) {
+            root_path = f.path()
+        }
+    }
+    let _ = out.push_str("Unsafe Audit: ") and out.push_str(root_path) and out.push_str(" (")
+    let _ = text.push_u64(out, block_count as u64)
+    let _ = out.push_str(if block_count == 1 { " unsafe block, " } else { " unsafe blocks, " })
+    let _ = text.push_u64(out, extern_count as u64)
+    let _ = out.push_str(
+        if extern_count == 1 { " extern boundary)\n" } else { " extern boundaries)\n" },
+    )
+
+    for e in r.unsafe_entries.as_slice() {
+        let fid_opt: ?source.FileId = if e.file != null { e.file } else { r.root_file }
+        var path = "<module>"
+        var line: u32 = 0
+        var col: u32 = 0
+        if let fid = fid_opt {
+            if let f = sources.get(fid) {
+                path = f.path()
+                let lc = f.line_col(e.span.start)
+                line = lc.line
+                col = lc.col
+            }
+        }
+        let _ = out.push_str("  ") and out.push_str(path) and out.push(':')
+        let _ = text.push_u64(out, line as u64) and out.push(':')
+        let _ = text.push_u64(out, col as u64) and out.push(' ')
+        match e.kind {
+            res.UnsafeKind.Block => {
+                let _ = out.push_str("[unsafe block] in fn '")
+                let _ = out.push_str(r.strings.get(e.enclosing_fn))
+                let _ = out.push_str("' (ops: ")
+                format_unsafe_ops(e.op_flags, out)
+                let _ = out.push_str(")\n")
+            }
+            res.UnsafeKind.ExternFn => {
+                let _ = out.push_str("[extern fn] ")
+                let _ = out.push_str(r.strings.get(e.detail))
+                let _ = out.push('\n')
+            }
+            res.UnsafeKind.ExternStruct => {
+                let _ = out.push_str("[extern struct] ")
+                let _ = out.push_str(r.strings.get(e.detail))
+                let _ = out.push('\n')
+            }
+        }
+    }
+}
+
+// --- Type Compatibility ---
+
+pub fn is_assignable(tt: *ty.TypeTable, dst: ty.TypeId, src: ty.TypeId) -> bool {
+    if ty.is_error(dst) or ty.is_error(src) {
+        return true
+    }
+    if src.v == ty.TY_NORETURN.v {
+        return true
+    }
+    if tt.type_eq(dst, src) {
+        return true
+    }
+
+    // Untyped literals
+    if src.v == ty.TY_UNTYPED_INT.v and ty.is_int(dst) {
+        return true
+    }
+    if src.v == ty.TY_UNTYPED_FLOAT.v and ty.is_float(dst) {
+        return true
+    }
+
+    let dk = tt.get(dst).*
+    let sk = tt.get(src).*
+
+    match dk {
+        ty.TypeKind.Optional(inner) => {
+            if src.v == ty.TY_NULL.v {
+                return true
+            }
+            if is_assignable(tt, inner, src) {
+                return true
+            }
+        }
+        ty.TypeKind.Fn(df) => {
+            match sk {
+                ty.TypeKind.Fn(sf) => {
+                    if df.is_c_abi and not sf.is_c_abi and not sf.is_variadic and
+                            not df.is_variadic and df.params.len == sf.params.len and
+                            tt.type_eq(df.ret_type, sf.ret_type) {
+                        let dps = tt.type_lists.get(df.params)
+                        let sps = tt.type_lists.get(sf.params)
+                        var same = true
+                        for i in 0..dps.len {
+                            if not tt.type_eq(dps[i], sps[i]) {
+                                same = false
+                            }
+                        }
+                        if same {
+                            return true
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        ty.TypeKind.AnyError => {
+            match sk {
+                ty.TypeKind.ErrorSet(_) => { return true }
+                _ => {}
+            }
+        }
+        ty.TypeKind.ErrorUnion(deu) => {
+            if is_assignable(tt, deu.ok_type, src) {
+                return true
+            }
+            match sk {
+                ty.TypeKind.ErrorSet(_) => {
+                    if let det = deu.err_type {
+                        if tt.type_eq(det, src) {
+                            return true
+                        }
+                    } else {
+                        return true
+                    }
+                }
+                ty.TypeKind.AnyError => {
+                    if deu.err_type == null {
+                        return true
+                    }
+                }
+                ty.TypeKind.ErrorUnion(seu) => {
+                    if is_assignable(tt, deu.ok_type, seu.ok_type) {
+                        if let det = deu.err_type {
+                            if let set = seu.err_type {
+                                if tt.type_eq(det, set) {
+                                    return true
+                                }
+                            }
+                        } else {
+                            return true
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        ty.TypeKind.Ptr(dp) => {
+            match sk {
+                ty.TypeKind.Ptr(sp) => {
+                    if not dp.is_mut and sp.is_mut and tt.type_eq(dp.elem, sp.elem) {
+                        return true
+                    }
+                }
+                _ => {}
+            }
+        }
+        ty.TypeKind.ManyPtr(dp) => {
+            match sk {
+                ty.TypeKind.ManyPtr(sp) => {
+                    if not dp.is_mut and sp.is_mut and tt.type_eq(dp.elem, sp.elem) {
+                        return true
+                    }
+                }
+                _ => {}
+            }
+        }
+        ty.TypeKind.DynPtr(dp) => {
+            match sk {
+                ty.TypeKind.DynPtr(sp) => {
+                    if not dp.is_mut and sp.is_mut and tt.type_eq(dp.elem, sp.elem) {
+                        return true
+                    }
+                }
+                _ => {}
+            }
+        }
+        ty.TypeKind.Slice(dp) => {
+            match sk {
+                ty.TypeKind.Slice(sp) => {
+                    if not dp.is_mut and sp.is_mut and tt.type_eq(dp.elem, sp.elem) {
+                        return true
+                    }
+                }
+                ty.TypeKind.Ptr(sp) => {
+                    match tt.get(sp.elem).* {
+                        ty.TypeKind.Array(arr) => {
+                            if tt.type_eq(dp.elem, arr.elem) and (not dp.is_mut or sp.is_mut) {
+                                return true
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                ty.TypeKind.Array(arr) => {
+                    if tt.type_eq(dp.elem, arr.elem) {
+                        return true
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+
+    return false
+}
+
+// --- Smart Type-Mismatch & Operator Diagnostics ---
+
+pub fn report_type_mismatch(
+    ctx: *mut res.SemaCtx,
+    span: source.Span,
+    context: str,
+    expected: ty.TypeId,
+    actual: ty.TypeId,
+) {
+    if ty.is_error(expected) or ty.is_error(actual) {
+        return
+    }
+    var exp_buf = vec.ByteBuf.new()
+    defer exp_buf.deinit()
+    var act_buf = vec.ByteBuf.new()
+    defer act_buf.deinit()
+    ctx.env.res.types.format(&ctx.env.res.strings, expected, &mut exp_buf)
+    ctx.env.res.types.format(&ctx.env.res.strings, actual, &mut act_buf)
+    let exp_s = exp_buf.as_str()
+    let act_s = act_buf.as_str()
+
+    var msg = vec.ByteBuf.new()
+    defer msg.deinit()
+
+    let ak = ctx.env.res.types.get(actual).*
+    let ek = ctx.env.res.types.get(expected).*
+
+    // Unwrapping optional ?T -> T
+    match ak {
+        ty.TypeKind.Optional(inner) => {
+            if is_assignable(&ctx.env.res.types, expected, inner) {
+                let _ = msg.push_str("mismatched types in ") and msg.push_str(context)
+                let _ = msg.push_str(": cannot use optional '") and msg.push_str(act_s)
+                let _ = msg.push_str("' as '") and msg.push_str(exp_s)
+                let _ = msg.push_str("'; unwrap with 'if let', 'orelse', or a null check")
+                err(ctx, span, msg.as_str())
+                return
+            }
+        }
+        ty.TypeKind.ErrorUnion(eu) => {
+            if is_assignable(&ctx.env.res.types, expected, eu.ok_type) {
+                let _ = msg.push_str("mismatched types in ") and msg.push_str(context)
+                let _ = msg.push_str(": cannot use error union '") and msg.push_str(act_s)
+                let _ = msg.push_str("' as '") and msg.push_str(exp_s)
+                let _ = msg.push_str("'; handle with 'try' or 'catch'")
+                err(ctx, span, msg.as_str())
+                return
+            }
+        }
+        _ => {}
+    }
+
+    // Mutability upgrade: *T -> *mut T, []T -> []mut T, [*]T -> [*]mut T
+    var mut_upgrade = false
+    match ek {
+        ty.TypeKind.Ptr(ep) => {
+            match ak {
+                ty.TypeKind.Ptr(ap) => {
+                    mut_upgrade = ep.is_mut and not ap.is_mut and
+                        ctx.env.res.types.type_eq(ep.elem, ap.elem)
+                }
+                _ => {}
+            }
+        }
+        ty.TypeKind.Slice(ep) => {
+            match ak {
+                ty.TypeKind.Slice(ap) => {
+                    mut_upgrade = ep.is_mut and not ap.is_mut and
+                        ctx.env.res.types.type_eq(ep.elem, ap.elem)
+                }
+                _ => {}
+            }
+        }
+        ty.TypeKind.ManyPtr(ep) => {
+            match ak {
+                ty.TypeKind.ManyPtr(ap) => {
+                    mut_upgrade = ep.is_mut and not ap.is_mut and
+                        ctx.env.res.types.type_eq(ep.elem, ap.elem)
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    if mut_upgrade {
+        let _ = msg.push_str("mismatched mutability in ") and msg.push_str(context)
+        let _ = msg.push_str(": cannot pass immutable '") and msg.push_str(act_s)
+        let _ = msg.push_str("' where mutable '") and msg.push_str(exp_s)
+        let _ = msg.push_str("' is expected")
+        err(ctx, span, msg.as_str())
+        return
+    }
+
+    // Strict numeric mismatch
+    if ty.is_numeric(expected) and ty.is_numeric(actual) {
+        let _ = msg.push_str("mismatched types in ") and msg.push_str(context)
+        let _ = msg.push_str(": expected '") and msg.push_str(exp_s)
+        let _ = msg.push_str("', found '") and msg.push_str(act_s)
+        let _ = msg.push_str("'; consider explicit cast 'as ") and msg.push_str(exp_s) and
+            msg.push('\'')
+        err(ctx, span, msg.as_str())
+        return
+    }
+
+    // Non-null pointer given null
+    if actual.v == ty.TY_NULL.v {
+        match ek {
+            ty.TypeKind.Ptr(_) => {
+                let _ = msg.push_str("mismatched types in ") and msg.push_str(context)
+                let _ = msg.push_str(": pointer '") and msg.push_str(exp_s)
+                let _ = msg.push_str("' is non-null; use '?") and msg.push_str(exp_s)
+                let _ = msg.push_str("' for a nullable pointer")
+                err(ctx, span, msg.as_str())
+                return
+            }
+            _ => {}
+        }
+    }
+
+    let _ = msg.push_str("mismatched types in ") and msg.push_str(context)
+    let _ = msg.push_str(": expected '") and msg.push_str(exp_s)
+    let _ = msg.push_str("', found '") and msg.push_str(act_s) and msg.push('\'')
+    err(ctx, span, msg.as_str())
+}
+
+pub fn report_operator_not_defined(
+    ctx: *mut res.SemaCtx,
+    span: source.Span,
+    op: str,
+    t: ty.TypeId,
+) {
+    var ty_buf = vec.ByteBuf.new()
+    defer ty_buf.deinit()
+    ctx.env.res.types.format(&ctx.env.res.strings, t, &mut ty_buf)
+    let ty_s = ty_buf.as_str()
+    let is_eq = op.len > 0 and (op[0] == '=' or op[0] == '!')
+    let iface_name = if is_eq { "Eq" } else { "Ord" }
+    let derive_name = if is_eq { "Eq" } else { "Eq, Ord" }
+
+    var msg = vec.ByteBuf.new()
+    defer msg.deinit()
+    var nmsg = vec.ByteBuf.new()
+    defer nmsg.deinit()
+
+    match ctx.env.res.types.get(t).* {
+        ty.TypeKind.Struct(_) => {
+            let _ = msg.push_str("operator '") and msg.push_str(op)
+            let _ = msg.push_str("' is not defined for struct '") and msg.push_str(ty_s) and
+                msg.push('\'')
+            err(ctx, span, msg.as_str())
+            let _ = nmsg.push_str("implement '") and nmsg.push_str(iface_name)
+            let _ = nmsg.push_str("' for '") and nmsg.push_str(ty_s)
+            let _ = nmsg.push_str("' (for example with '@derive(") and nmsg.push_str(derive_name)
+            let _ = nmsg.push_str(")'), or compare the fields you care about individually")
+            note(ctx, span, nmsg.as_str())
+        }
+        ty.TypeKind.Enum(eid) => {
+            let has_payloads = ctx.env.res.types.enum_info(eid).has_payloads
+            let _ = msg.push_str("operator '") and msg.push_str(op)
+            let _ = msg.push_str("' is not defined for enum '") and msg.push_str(ty_s) and
+                msg.push('\'')
+            if has_payloads {
+                let _ = msg.push_str(", which has variants with payloads")
+            }
+            err(ctx, span, msg.as_str())
+            if has_payloads {
+                let _ = nmsg.push_str(
+                    "use 'match' to compare variants and their payloads, or implement '",
+                )
+                let _ = nmsg.push_str(iface_name) and nmsg.push_str("' for '")
+                let _ = nmsg.push_str(ty_s) and nmsg.push('\'')
+                note(ctx, span, nmsg.as_str())
+            }
+        }
+        ty.TypeKind.Array(_) => {
+            let _ = msg.push_str("operator '") and msg.push_str(op)
+            let _ = msg.push_str("' is not defined for '") and msg.push_str(ty_s) and msg.push('\'')
+            err(ctx, span, msg.as_str())
+            note(ctx, span, "compare the elements in a loop (for byte slices, 'mem.eq_bytes')")
+        }
+        ty.TypeKind.Slice(_) => {
+            let _ = msg.push_str("operator '") and msg.push_str(op)
+            let _ = msg.push_str("' is not defined for '") and msg.push_str(ty_s) and msg.push('\'')
+            err(ctx, span, msg.as_str())
+            note(ctx, span, "compare the elements in a loop (for byte slices, 'mem.eq_bytes')")
+        }
+        _ => {
+            let _ = msg.push_str("operator '") and msg.push_str(op)
+            let _ = msg.push_str("' is not defined for type '") and msg.push_str(ty_s) and
+                msg.push('\'')
+            err(ctx, span, msg.as_str())
+        }
+    }
+}
+
+// --- Typo Suggestion Helpers ---
+
+fn find_closest_in_str_ids(
+    pool: *strpool.StrPool,
+    query: str,
+    ids_slice: []strpool.StrId,
+) -> ?strpool.StrId {
+    if query.len <= 1 or ids_slice.len == 0 {
+        return null
+    }
+    let max_dist: usize = if query.len <= 3 { 1 } else if query.len <= 7 { 2 } else { 3 }
+    var best: ?strpool.StrId = null
+    var best_dist = max_dist + 1
+    for cid in ids_slice {
+        let cand = pool.get(cid)
+        if cand.len == 0 or cand == query {
+            continue
+        }
+        let len_diff: usize = if query.len > cand.len {
+            query.len - cand.len
+        } else {
+            cand.len - query.len
+        }
+        if len_diff > max_dist {
+            continue
+        }
+        let d = symtab.edit_distance(query, cand)
+        if d < best_dist {
+            best_dist = d
+            best = cid
+        }
+    }
+    return best
+}
+
+fn emit_unknown_member(
+    ctx: *mut res.SemaCtx,
+    span: source.Span,
+    kind_label: str,
+    owner_name: strpool.StrId,
+    member_label: str,
+    member_name: str,
+    candidates: []strpool.StrId,
+) {
+    let sug = find_closest_in_str_ids(&ctx.env.res.strings, member_name, candidates)
+    var msg = vec.ByteBuf.new()
+    defer msg.deinit()
+    let _ = msg.push_str(kind_label) and msg.push_str(" '")
+    let _ = msg.push_str(ctx.env.res.strings.get(owner_name))
+    let _ = msg.push_str("' has no ") and msg.push_str(member_label) and msg.push_str(" '")
+    let _ = msg.push_str(member_name) and msg.push('\'')
+    if let sid = sug {
+        let _ = msg.push_str("; did you mean '")
+        let _ = msg.push_str(ctx.env.res.strings.get(sid))
+        let _ = msg.push_str("'?")
+    }
+    err(ctx, span, msg.as_str())
+}
+
+pub fn report_unknown_struct_field(
+    ctx: *mut res.SemaCtx,
+    span: source.Span,
+    sid: ty.StructId,
+    field_name: str,
+) {
+    let owner_name = ctx.env.res.types.struct_info(sid).name
+    let flist = ctx.env.res.types.struct_info(sid).fields
+    var cands = vec.Vec[strpool.StrId].new()
+    defer cands.deinit()
+    {
+        let fs = ctx.env.res.types.fields.get(flist)
+        for f in fs {
+            let _ = cands.push(f.name)
+        }
+    }
+    emit_unknown_member(ctx, span, "struct", owner_name, "field", field_name, cands.as_slice())
+}
+
+pub fn report_unknown_struct_method(
+    ctx: *mut res.SemaCtx,
+    span: source.Span,
+    sid: ty.StructId,
+    method_name: str,
+) {
+    let owner_name = ctx.env.res.types.struct_info(sid).name
+    let mlist = ctx.env.res.types.struct_info(sid).methods
+    var cands = vec.Vec[strpool.StrId].new()
+    defer cands.deinit()
+    {
+        let ms = ctx.env.res.types.methods.get(mlist)
+        for m in ms {
+            let _ = cands.push(m.name)
+        }
+    }
+    emit_unknown_member(ctx, span, "type", owner_name, "method", method_name, cands.as_slice())
+}
+
+pub fn report_unknown_enum_variant(
+    ctx: *mut res.SemaCtx,
+    span: source.Span,
+    eid: ty.EnumId,
+    vname: str,
+) {
+    let owner_name = ctx.env.res.types.enum_info(eid).name
+    let vlist = ctx.env.res.types.enum_info(eid).variants
+    var cands = vec.Vec[strpool.StrId].new()
+    defer cands.deinit()
+    {
+        let vs = ctx.env.res.types.variants.get(vlist)
+        for v in vs {
+            let _ = cands.push(v.name)
+        }
+    }
+    emit_unknown_member(ctx, span, "enum", owner_name, "variant", vname, cands.as_slice())
+}
+
+pub fn report_unknown_error_variant(
+    ctx: *mut res.SemaCtx,
+    span: source.Span,
+    esid: ty.ErrorSetId,
+    vname: str,
+) {
+    let owner_name = ctx.env.res.types.error_set_info(esid).name
+    let vlist = ctx.env.res.types.error_set_info(esid).variants
+    var cands = vec.Vec[strpool.StrId].new()
+    defer cands.deinit()
+    {
+        let vs = ctx.env.res.types.error_variants.get(vlist)
+        for v in vs {
+            let _ = cands.push(v.name)
+        }
+    }
+    emit_unknown_member(ctx, span, "error set", owner_name, "variant", vname, cands.as_slice())
+}

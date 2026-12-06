@@ -1,0 +1,1182 @@
+// Function, method, interface-method, dynamic-dispatch, module-qualified, and enum-variant
+// constructor call checking.
+
+import std.vec
+import compiler.common.source
+import compiler.common.strpool
+import compiler.common.text
+import compiler.frontend.ast
+import compiler.sema.result as res
+import compiler.sema.sema_diag as sdiag
+import compiler.sema.symtab
+import compiler.sema.types as ty
+
+pub fn struct_member_visible(ctx: *res.SemaCtx, sid: ty.StructId, is_pub: bool) -> bool {
+    if is_pub {
+        return true
+    }
+    return ctx.env.res.types.struct_info(sid).module_prefix.v == ctx.mod_ctx.prefix.v
+}
+
+fn is_untyped_literal_type(t: ty.TypeId) -> bool {
+    return t.v == ty.TY_UNTYPED_INT.v or t.v == ty.TY_UNTYPED_FLOAT.v or t.v == ty.TY_NULL.v
+}
+
+fn record_call_meta(
+    ctx: *mut res.SemaCtx,
+    call_expr: ast.ExprId,
+    receiver: ?ast.ExprId,
+    fn_type: ?ty.TypeId,
+    self_kind: ast.SelfKind,
+    eval_callee: bool,
+) {
+    let recv_ref: ?ty.ExprRef = if let r = receiver { ctx.expr_ref(r) } else { null }
+    let er = ctx.env.res.expr_res_mut(ctx.expr_ref(call_expr))
+    er.call_receiver = recv_ref
+    er.call_fn_type = fn_type
+    er.call_self_kind = self_kind
+    er.call_eval_callee = eval_callee
+}
+
+fn check_variadic_arg(ctx: *mut res.SemaCtx, arg: ast.ExprId, ai: *mut res.ExprInfo) {
+    let t = ai.ty
+    if ty.is_error(t) {
+        return
+    }
+    if t.v == ty.TY_UNTYPED_INT.v {
+        let _ = ctx.check_coerce(arg, ai, ty.TY_I32, "variadic argument")
+        return
+    }
+    if t.v == ty.TY_UNTYPED_FLOAT.v {
+        let _ = ctx.check_coerce(arg, ai, ty.TY_F64, "variadic argument")
+        return
+    }
+    var ok = ty.is_int(t) or ty.is_float(t) or t.v == ty.TY_BOOL.v or
+        ctx.env.res.types.is_pointer_like(t)
+    var is_slice_or_str = t.v == ty.TY_STR.v
+    match ctx.env.res.types.get(t).* {
+        ty.TypeKind.Fn(_) => { ok = true }
+        ty.TypeKind.Optional(inner) => {
+            if ctx.env.res.types.is_pointer_like(inner) {
+                ok = true
+            } else {
+                match ctx.env.res.types.get(inner).* {
+                    ty.TypeKind.Fn(_) => { ok = true }
+                    _ => {}
+                }
+            }
+        }
+        ty.TypeKind.Slice(_) => { is_slice_or_str = true }
+        _ => {}
+    }
+    if not ok {
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push_str("cannot pass a value of type '")
+        ctx.env.res.types.format(&ctx.env.res.strings, t, &mut msg)
+        let _ = msg.push_str("' as a C variadic argument")
+        if is_slice_or_str {
+            let _ = msg.push_str(
+                "; pass a pointer such as its '.ptr' (C strings must end in a NUL byte)",
+            )
+        }
+        sdiag.err_buf(ctx, ctx.ast_mod().expr(arg).span, msg)
+    }
+}
+
+fn check_inferred_call_args(
+    ctx: *mut res.SemaCtx,
+    args_list: ast.List,
+    fty: ty.TypeId,
+    arg_ctx: str,
+    inferred: []res.InferredArg,
+) {
+    let fn_info = match ctx.env.res.types.get(fty).* {
+        ty.TypeKind.Fn(f) => f
+        _ => { return }
+    }
+    let argc = args_list.len as usize
+    let pc = fn_info.params.len as usize
+    for i in 0..argc {
+        let arg_id = ctx.ast_mod().expr_lists.get(args_list)[i]
+        let pt_opt: ?ty.TypeId = if i < pc {
+            ctx.env.res.types.type_lists.get(fn_info.params)[i]
+        } else {
+            null
+        }
+        var ai = res.make_expr_info(ty.TY_ERROR)
+        let already = i < inferred.len and inferred[i].checked and
+            not (pt_opt != null and is_untyped_literal_type(inferred[i].info.ty))
+        if already {
+            ai = inferred[i].info
+        } else {
+            ai = ctx.check_expr_rvalue(arg_id, pt_opt)
+        }
+        if let pt = pt_opt {
+            let _ = ctx.check_coerce(arg_id, &mut ai, pt, arg_ctx)
+        } else if fn_info.is_variadic {
+            check_variadic_arg(ctx, arg_id, &mut ai)
+        }
+    }
+}
+
+fn call_arity_ok(tt: *ty.TypeTable, fty: ty.TypeId, argc: usize) -> bool {
+    match tt.get(fty).* {
+        ty.TypeKind.Fn(f) => {
+            let pc = f.params.len as usize
+            return if f.is_variadic { argc >= pc } else { argc == pc }
+        }
+        _ => { return false }
+    }
+}
+
+fn fn_param_count(tt: *ty.TypeTable, fty: ty.TypeId) -> usize {
+    match tt.get(fty).* {
+        ty.TypeKind.Fn(f) => { return f.params.len as usize }
+        _ => { return 0 }
+    }
+}
+
+fn fn_ret_type(tt: *ty.TypeTable, fty: ty.TypeId) -> ty.TypeId {
+    match tt.get(fty).* {
+        ty.TypeKind.Fn(f) => { return f.ret_type }
+        _ => { return ty.TY_ERROR }
+    }
+}
+
+fn fn_is_variadic(tt: *ty.TypeTable, fty: ty.TypeId) -> bool {
+    match tt.get(fty).* {
+        ty.TypeKind.Fn(f) => { return f.is_variadic }
+        _ => { return false }
+    }
+}
+
+fn fn_is_c_abi(tt: *ty.TypeTable, fty: ty.TypeId) -> bool {
+    match tt.get(fty).* {
+        ty.TypeKind.Fn(f) => { return f.is_c_abi }
+        _ => { return false }
+    }
+}
+
+fn is_fn_type(tt: *ty.TypeTable, t: ty.TypeId) -> bool {
+    match tt.get(t).* {
+        ty.TypeKind.Fn(_) => { return true }
+        _ => { return false }
+    }
+}
+
+fn try_check_struct_method_call(
+    ctx: *mut res.SemaCtx,
+    expr_id: ast.ExprId,
+    args_list: ast.List,
+    callee_id: ast.ExprId,
+    target_id: ast.ExprId,
+    member: ast.Ident,
+    explicit_gargs: []ast.GenericArg,
+    out_res: *mut res.ExprInfo,
+) -> bool {
+    let argc = args_list.len as usize
+    let has_explicit_gargs = explicit_gargs.len > 0
+    let espan = ctx.ast_mod().expr(expr_id).span
+    let cspan = ctx.ast_mod().expr(callee_id).span
+
+    let tinfo = ctx.check_expr_impl(target_id, null, true)
+    if ty.is_error(tinfo.ty) {
+        if not has_explicit_gargs {
+            out_res.* = res.make_expr_info(ty.TY_ERROR)
+            return true
+        }
+        return false
+    }
+
+    let mname = ctx.intern_name(member.name)
+
+    // Static method on a struct type: `S.make[T](...)` or `S.new(...)`
+    var is_type_sym = false
+    if let tsid = tinfo.sym {
+        is_type_sym = ctx.env.res.symtab.sym(tsid).kind == symtab.SymbolKind.Type
+    }
+    if is_type_sym {
+        match ctx.env.res.types.get(tinfo.ty).* {
+            ty.TypeKind.Struct(sid) => {
+                let midx_opt = ctx.env.res.types.struct_find_method_idx(sid, mname)
+                let midx = midx_opt orelse {
+                    if has_explicit_gargs {
+                        return false
+                    }
+                    var mstr = vec.ByteBuf.new()
+                    let _ = mstr.push_str(ctx.env.res.strings.get(mname))
+                    sdiag.report_unknown_struct_method(ctx, member.span, sid, mstr.as_str())
+                    mstr.deinit()
+                    out_res.* = res.make_expr_info(ty.TY_ERROR)
+                    return true
+                }
+                let m = ctx.env.res.types.methods.get(ctx.env.res.types.struct_info(sid).methods)[midx]
+                let sname = ctx.env.res.types.struct_info(sid).name
+                if not struct_member_visible(ctx, sid, m.is_pub) {
+                    var msg = vec.ByteBuf.new()
+                    let _ = msg.push_str("method '") and
+                        msg.push_str(ctx.env.res.strings.get(mname))
+                    let _ = msg.push_str("' of struct '") and
+                        msg.push_str(ctx.env.res.strings.get(sname))
+                    let _ = msg.push_str("' is private to its module")
+                    sdiag.err_buf(ctx, member.span, msg)
+                }
+                if m.self_kind != ast.SelfKind.NotSelf {
+                    var msg = vec.ByteBuf.new()
+                    let _ = msg.push_str("method '") and
+                        msg.push_str(ctx.env.res.strings.get(sname))
+                    let _ = msg.push('.') and msg.push_str(ctx.env.res.strings.get(m.name))
+                    let _ = msg.push_str("' requires a receiver instance")
+                    sdiag.err_buf(ctx, espan, msg)
+                    out_res.* = res.make_expr_info(ty.TY_ERROR)
+                    return true
+                }
+
+                var fty = ty.TY_ERROR
+                var inferred = vec.Vec[res.InferredArg].new()
+                if m.is_generic {
+                    var inst_sym_opt: ?symtab.SymId = null
+                    if has_explicit_gargs {
+                        let f = ctx.env.hooks.instantiate_method_explicit
+                        inst_sym_opt = f(ctx, sid, midx, explicit_gargs, cspan)
+                    } else {
+                        for _ in 0..argc {
+                            let _ = inferred.push(
+                                res.InferredArg {
+                                    info: res.make_expr_info(ty.TY_ERROR),
+                                    checked: false,
+                                },
+                            )
+                        }
+                        let f = ctx.env.hooks.instantiate_method_inferred
+                        inst_sym_opt = f(ctx, sid, midx, expr_id, &mut inferred)
+                    }
+                    let inst_sym = inst_sym_opt orelse {
+                        inferred.deinit()
+                        out_res.* = res.make_expr_info(ty.TY_ERROR)
+                        return true
+                    }
+                    let it = ctx.env.res.symtab.sym(inst_sym).ty orelse ty.TY_ERROR
+                    if not is_fn_type(&ctx.env.res.types, it) {
+                        inferred.deinit()
+                        out_res.* = res.make_expr_info(ty.TY_ERROR)
+                        return true
+                    }
+                    {
+                        let cr = ctx.env.res.expr_res_mut(ctx.expr_ref(callee_id))
+                        cr.sym = inst_sym
+                        cr.ty = it
+                    }
+                    fty = it
+                } else {
+                    if has_explicit_gargs {
+                        inferred.deinit()
+                        var msg = vec.ByteBuf.new()
+                        let _ = msg.push_str("method '") and
+                            msg.push_str(ctx.env.res.strings.get(sname))
+                        let _ = msg.push('.') and msg.push_str(ctx.env.res.strings.get(m.name))
+                        let _ = msg.push_str("' is not generic and does not accept type arguments")
+                        sdiag.err_buf(ctx, cspan, msg)
+                        out_res.* = res.make_expr_info(ty.TY_ERROR)
+                        return true
+                    }
+                    let f_ens = ctx.env.hooks.ensure_inst_method_checked
+                    f_ens(ctx, sid, midx, espan)
+                    fty = m.fn_type
+                }
+
+                let pc = fn_param_count(&ctx.env.res.types, fty)
+                if argc != pc {
+                    var msg = vec.ByteBuf.new()
+                    let _ = msg.push_str("function '") and
+                        msg.push_str(ctx.env.res.strings.get(sname))
+                    let _ = msg.push('.') and msg.push_str(ctx.env.res.strings.get(m.name))
+                    let _ = msg.push_str("' expects ") and text.push_u64(&mut msg, pc as u64)
+                    let _ = msg.push_str(
+                        if pc == 1 { " argument, got " } else { " arguments, got " },
+                    )
+                    let _ = text.push_u64(&mut msg, argc as u64)
+                    sdiag.err_buf(ctx, espan, msg)
+                }
+                check_inferred_call_args(
+                    ctx,
+                    args_list,
+                    fty,
+                    "function argument",
+                    inferred.as_slice(),
+                )
+                inferred.deinit()
+
+                record_call_meta(ctx, expr_id, null, fty, ast.SelfKind.NotSelf, false)
+                let ret = fn_ret_type(&ctx.env.res.types, fty)
+                if ret.v == ty.TY_NORETURN.v {
+                    ctx.fn_ctx.narrow.terminated = true
+                }
+                out_res.* = res.make_expr_info(ret)
+                return true
+            }
+            _ => {}
+        }
+    }
+
+    // Instance method call on Struct, *Struct, *mut Struct, *dyn I, or impl type
+    var recv_ty = tinfo.ty
+    var recv_mut = tinfo.is_lvalue and tinfo.is_mut_lvalue
+    var auto_deref = false
+    var is_dyn = false
+    match ctx.env.res.types.get(recv_ty).* {
+        ty.TypeKind.Ptr(p) => {
+            auto_deref = true
+            recv_mut = p.is_mut
+            recv_ty = p.elem
+        }
+        ty.TypeKind.DynPtr(p) => {
+            is_dyn = true
+            auto_deref = true
+            recv_mut = p.is_mut
+            recv_ty = p.elem
+        }
+        _ => {}
+    }
+
+    var sid_opt: ?ty.StructId = null
+    var inherent_midx_opt: ?usize = null
+    match ctx.env.res.types.get(recv_ty).* {
+        ty.TypeKind.Struct(sid) => {
+            sid_opt = sid
+            inherent_midx_opt = ctx.env.res.types.struct_find_method_idx(sid, mname)
+        }
+        _ => {}
+    }
+
+    var found_m_valid = false
+    var found_m = ty.MethodInfo {
+        name: strpool.EMPTY,
+        module_prefix: strpool.EMPTY,
+        span: source.span(0, 0),
+        item: ty.ItemRef { mod_id: ty.AstModId { v: 0 }, item: ast.ItemId { v: 0 } },
+        fn_type: ty.TY_ERROR,
+        self_kind: ast.SelfKind.NotSelf,
+        is_pub: false,
+        is_generic: false,
+    }
+    var found_midx: usize = 0
+    var impl_opt: ?res.ImplId = null
+    var vt_index: u32 = 0
+
+    if let midx = inherent_midx_opt {
+        if let sid = sid_opt {
+            found_m = ctx.env.res.types.methods.get(ctx.env.res.types.struct_info(sid).methods)[midx]
+            found_midx = midx
+            found_m_valid = true
+        }
+    } else if is_dyn {
+        match ctx.env.res.types.get(recv_ty).* {
+            ty.TypeKind.Interface(iid) => {
+                let dms = ctx.env.res.types.iface_info(iid).dyn_methods
+                let dslice = ctx.env.res.types.methods.get(dms)
+                for i in 0..dslice.len {
+                    if dslice[i].name.v == mname.v {
+                        found_m = dslice[i]
+                        found_midx = i
+                        vt_index = i as u32
+                        found_m_valid = true
+                    }
+                }
+                if not found_m_valid {
+                    var msg = vec.ByteBuf.new()
+                    let _ = msg.push_str("interface '")
+                    let _ = msg.push_str(
+                        ctx.env.res.strings.get(ctx.env.res.types.iface_info(iid).name),
+                    )
+                    let _ = msg.push_str("' has no method '")
+                    let _ = msg.push_str(ctx.env.res.strings.get(mname)) and msg.push('\'')
+                    sdiag.err_buf(ctx, member.span, msg)
+                    out_res.* = res.make_expr_info(ty.TY_ERROR)
+                    return true
+                }
+            }
+            _ => { return false }
+        }
+    } else {
+        if has_explicit_gargs {
+            return false
+        }
+        var imp_out: ?res.ImplId = null
+        var mi_out: usize = 0
+        let f_find = ctx.env.hooks.find_impl_method
+        if not f_find(ctx, recv_ty, mname, member.span, &mut imp_out, &mut mi_out) {
+            return false
+        }
+        if let imp_id = imp_out {
+            impl_opt = imp_id
+            found_midx = mi_out
+            let mlist = ctx.env.res.impls.get(imp_id).methods
+            found_m = ctx.env.res.types.methods.get(mlist)[mi_out]
+            found_m_valid = true
+        } else {
+            return false
+        }
+    }
+
+    if not found_m_valid {
+        return false
+    }
+
+    let via_iface = is_dyn or impl_opt != null
+    var owner_buf = vec.ByteBuf.new()
+    defer owner_buf.deinit()
+    if let sid = sid_opt {
+        let _ = owner_buf.push_str(ctx.env.res.strings.get(ctx.env.res.types.struct_info(sid).name))
+    } else {
+        ctx.env.res.types.format(&ctx.env.res.strings, recv_ty, &mut owner_buf)
+    }
+
+    if has_explicit_gargs and not found_m.is_generic {
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push_str("method '") and msg.push_str(owner_buf.as_str())
+        let _ = msg.push('.') and msg.push_str(ctx.env.res.strings.get(found_m.name))
+        let _ = msg.push_str("' is not generic and does not accept type arguments")
+        sdiag.err_buf(ctx, cspan, msg)
+        out_res.* = res.make_expr_info(ty.TY_ERROR)
+        return true
+    }
+
+    if not via_iface {
+        if let sid = sid_opt {
+            if not struct_member_visible(ctx, sid, found_m.is_pub) {
+                var msg = vec.ByteBuf.new()
+                let _ = msg.push_str("method '") and msg.push_str(ctx.env.res.strings.get(mname))
+                let _ = msg.push_str("' of struct '")
+                let _ = msg.push_str(
+                    ctx.env.res.strings.get(ctx.env.res.types.struct_info(sid).name),
+                )
+                let _ = msg.push_str("' is private to its module")
+                sdiag.err_buf(ctx, member.span, msg)
+            }
+        }
+    }
+
+    if found_m.self_kind == ast.SelfKind.NotSelf {
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push('\'') and msg.push_str(owner_buf.as_str())
+        let _ = msg.push('.') and msg.push_str(ctx.env.res.strings.get(found_m.name))
+        let _ = msg.push_str("' is a static function; call it as '") and
+            msg.push_str(owner_buf.as_str())
+        let _ = msg.push('.') and msg.push_str(ctx.env.res.strings.get(found_m.name))
+        let _ = msg.push_str("(...)'")
+        sdiag.err_buf(ctx, espan, msg)
+    } else if found_m.self_kind == ast.SelfKind.Take and auto_deref {
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push_str("cannot call consuming method '")
+        let _ = msg.push_str(ctx.env.res.strings.get(found_m.name))
+        let _ = msg.push_str("' through pointer '")
+        ctx.env.res.types.format(&ctx.env.res.strings, tinfo.ty, &mut msg)
+        let _ = msg.push('\'')
+        sdiag.err_buf(ctx, espan, msg)
+    } else if found_m.self_kind == ast.SelfKind.MutRef and not recv_mut {
+        if auto_deref {
+            let pfx = if is_dyn { "dyn " } else { "" }
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("cannot call mutable method '")
+            let _ = msg.push_str(ctx.env.res.strings.get(found_m.name))
+            let _ = msg.push_str("' through immutable pointer '*") and msg.push_str(pfx)
+            ctx.env.res.types.format(&ctx.env.res.strings, recv_ty, &mut msg)
+            let _ = msg.push_str("'; use '*mut ") and msg.push_str(pfx)
+            ctx.env.res.types.format(&ctx.env.res.strings, recv_ty, &mut msg)
+            let _ = msg.push('\'')
+            sdiag.err_buf(ctx, espan, msg)
+        } else if let lroot_id = tinfo.lvalue_root {
+            let lroot = ctx.env.res.symtab.sym(lroot_id).*
+            if lroot.is_self {
+                var msg = vec.ByteBuf.new()
+                let _ = msg.push_str("cannot call mutable method '")
+                let _ = msg.push_str(ctx.env.res.strings.get(found_m.name))
+                let _ = msg.push_str("' on immutable 'self'; use 'mut self' in method signature")
+                sdiag.err_buf(ctx, espan, msg)
+            } else {
+                var msg = vec.ByteBuf.new()
+                let _ = msg.push_str("cannot call mutable method '")
+                let _ = msg.push_str(ctx.env.res.strings.get(found_m.name))
+                let _ = msg.push_str("' on immutable variable '")
+                let _ = msg.push_str(ctx.env.res.strings.get(lroot.name)) and msg.push('\'')
+                sdiag.err_buf(ctx, espan, msg)
+                if not lroot.is_param {
+                    var nmsg = vec.ByteBuf.new()
+                    {
+                        let rname = ctx.env.res.strings.get(lroot.name)
+                        let _ = nmsg.push_str("help: declare '") and nmsg.push_str(rname)
+                        let _ = nmsg.push_str("' as mutable with 'var ") and nmsg.push_str(rname)
+                        let _ = nmsg.push_str(" ...'")
+                    }
+                    sdiag.note_buf(ctx, lroot.span, nmsg)
+                }
+            }
+        } else {
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("cannot call mutable method '")
+            let _ = msg.push_str(ctx.env.res.strings.get(found_m.name))
+            let _ = msg.push_str("' on an immutable value")
+            sdiag.err_buf(ctx, espan, msg)
+        }
+    }
+
+    var fty = ty.TY_ERROR
+    var inferred = vec.Vec[res.InferredArg].new()
+    if found_m.is_generic {
+        let sid = sid_opt orelse {
+            inferred.deinit()
+            out_res.* = res.make_expr_info(ty.TY_ERROR)
+            return true
+        }
+        var inst_sym_opt: ?symtab.SymId = null
+        if has_explicit_gargs {
+            let f = ctx.env.hooks.instantiate_method_explicit
+            inst_sym_opt = f(ctx, sid, found_midx, explicit_gargs, cspan)
+        } else {
+            for _ in 0..argc {
+                let _ = inferred.push(
+                    res.InferredArg { info: res.make_expr_info(ty.TY_ERROR), checked: false },
+                )
+            }
+            let f = ctx.env.hooks.instantiate_method_inferred
+            inst_sym_opt = f(ctx, sid, found_midx, expr_id, &mut inferred)
+        }
+        let inst_sym = inst_sym_opt orelse {
+            inferred.deinit()
+            out_res.* = res.make_expr_info(ty.TY_ERROR)
+            return true
+        }
+        let it = ctx.env.res.symtab.sym(inst_sym).ty orelse ty.TY_ERROR
+        if not is_fn_type(&ctx.env.res.types, it) {
+            inferred.deinit()
+            out_res.* = res.make_expr_info(ty.TY_ERROR)
+            return true
+        }
+        {
+            let cr = ctx.env.res.expr_res_mut(ctx.expr_ref(callee_id))
+            cr.sym = inst_sym
+            cr.ty = it
+        }
+        fty = it
+    } else if via_iface {
+        fty = found_m.fn_type
+        var mc = res.MethodCall {
+            kind: res.MethodCallKind.Dyn,
+            symbol: strpool.EMPTY,
+            self_kind: found_m.self_kind,
+            fn_type: found_m.fn_type,
+            self_type: recv_ty,
+            vtable_index: vt_index,
+        }
+        if let imp_id = impl_opt {
+            let f_use = ctx.env.hooks.use_impl_method
+            f_use(ctx, imp_id, found_midx, espan)
+            let f_fill = ctx.env.hooks.fill_method_call
+            f_fill(ctx, &mut mc, imp_id, found_midx)
+        }
+        let mc_id = ctx.env.res.method_calls.add(mc)
+        ctx.env.res.expr_res_mut(ctx.expr_ref(expr_id)).method_call = mc_id
+        if not is_fn_type(&ctx.env.res.types, fty) {
+            inferred.deinit()
+            out_res.* = res.make_expr_info(ty.TY_ERROR)
+            return true
+        }
+    } else {
+        if let sid = sid_opt {
+            let f_ens = ctx.env.hooks.ensure_inst_method_checked
+            f_ens(ctx, sid, found_midx, espan)
+        }
+        fty = found_m.fn_type
+    }
+
+    let pc = fn_param_count(&ctx.env.res.types, fty)
+    if argc != pc {
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push_str("method '") and msg.push_str(ctx.env.res.strings.get(found_m.name))
+        let _ = msg.push_str("' expects ") and text.push_u64(&mut msg, pc as u64)
+        let _ = msg.push_str(if pc == 1 { " argument, got " } else { " arguments, got " })
+        let _ = text.push_u64(&mut msg, argc as u64)
+        sdiag.err_buf(ctx, espan, msg)
+    }
+    check_inferred_call_args(ctx, args_list, fty, "method argument", inferred.as_slice())
+    inferred.deinit()
+
+    record_call_meta(ctx, expr_id, target_id, fty, found_m.self_kind, false)
+    let ret = fn_ret_type(&ctx.env.res.types, fty)
+    if ret.v == ty.TY_NORETURN.v {
+        ctx.fn_ctx.narrow.terminated = true
+    }
+    out_res.* = res.make_expr_info(ret)
+    return true
+}
+
+fn try_check_impl_static_call(
+    ctx: *mut res.SemaCtx,
+    expr_id: ast.ExprId,
+    args_list: ast.List,
+    t: ty.TypeId,
+    member: ast.Ident,
+    out_res: *mut res.ExprInfo,
+) -> bool {
+    let mname = ctx.intern_name(member.name)
+    var imp_out: ?res.ImplId = null
+    var mi_out: usize = 0
+    let f_find = ctx.env.hooks.find_impl_method
+    if not f_find(ctx, t, mname, member.span, &mut imp_out, &mut mi_out) {
+        return false
+    }
+    let imp_id = imp_out orelse { return false }
+    let m = ctx.env.res.types.methods.get(ctx.env.res.impls.get(imp_id).methods)[mi_out]
+    let espan = ctx.ast_mod().expr(expr_id).span
+    if m.self_kind != ast.SelfKind.NotSelf {
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push_str("method '")
+        ctx.env.res.types.format(&ctx.env.res.strings, t, &mut msg)
+        let _ = msg.push('.') and msg.push_str(ctx.env.res.strings.get(m.name))
+        let _ = msg.push_str("' requires a receiver instance")
+        sdiag.err_buf(ctx, espan, msg)
+        out_res.* = res.make_expr_info(ty.TY_ERROR)
+        return true
+    }
+    if not is_fn_type(&ctx.env.res.types, m.fn_type) {
+        out_res.* = res.make_expr_info(ty.TY_ERROR)
+        return true
+    }
+    let f_use = ctx.env.hooks.use_impl_method
+    f_use(ctx, imp_id, mi_out, espan)
+    var mc = res.MethodCall {
+        kind: res.MethodCallKind.Static,
+        symbol: strpool.EMPTY,
+        self_kind: m.self_kind,
+        fn_type: m.fn_type,
+        self_type: t,
+        vtable_index: 0,
+    }
+    let f_fill = ctx.env.hooks.fill_method_call
+    f_fill(ctx, &mut mc, imp_id, mi_out)
+    let mc_id = ctx.env.res.method_calls.add(mc)
+    ctx.env.res.expr_res_mut(ctx.expr_ref(expr_id)).method_call = mc_id
+
+    let fty = m.fn_type
+    let argc = args_list.len as usize
+    let pc = fn_param_count(&ctx.env.res.types, fty)
+    if argc != pc {
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push_str("function '")
+        ctx.env.res.types.format(&ctx.env.res.strings, t, &mut msg)
+        let _ = msg.push('.') and msg.push_str(ctx.env.res.strings.get(m.name))
+        let _ = msg.push_str("' expects ") and text.push_u64(&mut msg, pc as u64)
+        let _ = msg.push_str(if pc == 1 { " argument, got " } else { " arguments, got " })
+        let _ = text.push_u64(&mut msg, argc as u64)
+        sdiag.err_buf(ctx, espan, msg)
+    }
+    var empty_inf: [1]res.InferredArg = [
+        res.InferredArg { info: res.make_expr_info(ty.TY_ERROR), checked: false },
+    ]
+    check_inferred_call_args(ctx, args_list, fty, "function argument", empty_inf[0..0])
+    record_call_meta(ctx, expr_id, null, fty, ast.SelfKind.NotSelf, false)
+    let ret = fn_ret_type(&ctx.env.res.types, fty)
+    if ret.v == ty.TY_NORETURN.v {
+        ctx.fn_ctx.narrow.terminated = true
+    }
+    out_res.* = res.make_expr_info(ret)
+    return true
+}
+
+pub fn check_call_expr(
+    ctx: *mut res.SemaCtx,
+    expr_id: ast.ExprId,
+    expected: ?ty.TypeId,
+) -> res.ExprInfo {
+    let saved = ctx.call_expected
+    ctx.call_expected = expected
+    let info = check_call_expr_impl(ctx, expr_id)
+    ctx.call_expected = saved
+    if not ty.is_error(info.ty) {
+        let f_fmt = ctx.env.hooks.check_format_call
+        f_fmt(ctx, expr_id)
+    }
+    return info
+}
+
+fn check_call_expr_impl(ctx: *mut res.SemaCtx, expr_id: ast.ExprId) -> res.ExprInfo {
+    let call_parts = match ctx.ast_mod().expr(expr_id).kind {
+        ast.ExprKind.Call(c, a) => (c, a)
+        _ => { return res.make_expr_info(ty.TY_ERROR) }
+    }
+    let callee_id = call_parts.0
+    let args_list = call_parts.1
+    let argc = args_list.len as usize
+    let espan = ctx.ast_mod().expr(expr_id).span
+    let cnode = ctx.ast_mod().expr(callee_id).*
+    let cspan = cnode.span
+
+    // Explicit generic method call: `recv.method[T](args...)` or `S.make[T](args...)`
+    var ginst_target_opt: ?ast.ExprId = null
+    var ginst_is_index = false
+    var ginst_idx_expr: ?ast.ExprId = null
+    var ginst_arg_list = ast.empty_list()
+    match cnode.kind {
+        ast.ExprKind.Index(t, i) => {
+            ginst_target_opt = t
+            ginst_is_index = true
+            ginst_idx_expr = i
+        }
+        ast.ExprKind.GenericInst(t, al) => {
+            ginst_target_opt = t
+            ginst_arg_list = al
+        }
+        _ => {}
+    }
+    if let itarget = ginst_target_opt {
+        var field_parts_opt: ?(ast.ExprId, ast.Ident) = null
+        match ctx.ast_mod().expr(itarget).kind {
+            ast.ExprKind.Field(ft, fm) => { field_parts_opt = (ft, fm) }
+            _ => {}
+        }
+        if let fp = field_parts_opt {
+            var gargs = vec.Vec[ast.GenericArg].new()
+            if ginst_is_index {
+                let gspan: source.Span = if let ie = ginst_idx_expr {
+                    ctx.ast_mod().expr(ie).span
+                } else {
+                    cspan
+                }
+                let _ = gargs.push(
+                    ast.GenericArg {
+                        is_type: false,
+                        type_node: null,
+                        expr_node: ginst_idx_expr,
+                        span: gspan,
+                    },
+                )
+            } else {
+                for g in ctx.ast_mod().generic_args.get(ginst_arg_list) {
+                    let _ = gargs.push(g)
+                }
+            }
+            var mres = res.make_expr_info(ty.TY_ERROR)
+            let matched = try_check_struct_method_call(
+                ctx,
+                expr_id,
+                args_list,
+                callee_id,
+                fp.0,
+                fp.1,
+                gargs.as_slice(),
+                &mut mres,
+            )
+            gargs.deinit()
+            if matched {
+                return mres
+            }
+        }
+    }
+
+    // Special handling for `target.member(args...)`
+    var callee_field_opt: ?(ast.ExprId, ast.Ident) = null
+    match cnode.kind {
+        ast.ExprKind.Field(t, m) => { callee_field_opt = (t, m) }
+        _ => {}
+    }
+    if let cf = callee_field_opt {
+        let target_id = cf.0
+        let member = cf.1
+        let tinfo = ctx.check_expr_impl(target_id, null, true)
+        if ty.is_error(tinfo.ty) {
+            return res.make_expr_info(ty.TY_ERROR)
+        }
+        let mname = ctx.intern_name(member.name)
+
+        // Imported module function call: `mod.fn(args...)`
+        if let tsid = tinfo.sym {
+            let tsym = ctx.env.res.symtab.sym(tsid).*
+            if tsym.kind == symtab.SymbolKind.Import {
+                if let mscope = tsym.module_scope {
+                    let msym_id = ctx.env.res.symtab.lookup_local(mscope, mname) orelse {
+                        var msg = vec.ByteBuf.new()
+                        {
+                            let ms = ctx.env.res.strings.get(mname)
+                            let mod_s = ctx.env.res.strings.get(tsym.name)
+                            let sug = ctx.env.res.symtab.find_closest(
+                                &ctx.env.res.strings,
+                                mscope,
+                                ms,
+                                false,
+                            )
+                            let _ = msg.push_str("module '") and msg.push_str(mod_s)
+                            let _ = msg.push_str("' has no member '") and msg.push_str(ms) and
+                                msg.push('\'')
+                            if sug.len > 0 {
+                                let _ = msg.push_str("; did you mean '") and msg.push_str(sug) and
+                                    msg.push_str("'?")
+                            }
+                        }
+                        sdiag.err_buf(ctx, member.span, msg)
+                        return res.make_expr_info(ty.TY_ERROR)
+                    }
+                    var resolved_sym_id = msym_id
+                    if not ctx.env.res.symtab.sym(msym_id).is_pub {
+                        var msg = vec.ByteBuf.new()
+                        let _ = msg.push_str("symbol '") and
+                            msg.push_str(ctx.env.res.strings.get(mname))
+                        let _ = msg.push_str("' in module '") and
+                            msg.push_str(ctx.env.res.strings.get(tsym.name))
+                        let _ = msg.push_str("' is private; mark it 'pub' to export")
+                        sdiag.err_buf(ctx, member.span, msg)
+                    }
+                    var inferred = vec.Vec[res.InferredArg].new()
+                    let msym0 = ctx.env.res.symtab.sym(msym_id).*
+                    if msym0.kind == symtab.SymbolKind.Fn and msym0.is_generic {
+                        for _ in 0..argc {
+                            let _ = inferred.push(
+                                res.InferredArg {
+                                    info: res.make_expr_info(ty.TY_ERROR),
+                                    checked: false,
+                                },
+                            )
+                        }
+                        let f_inf = ctx.env.hooks.instantiate_fn_inferred
+                        let inst_opt = f_inf(ctx, msym_id, expr_id, &mut inferred)
+                        let inst_id = inst_opt orelse {
+                            inferred.deinit()
+                            return res.make_expr_info(ty.TY_ERROR)
+                        }
+                        resolved_sym_id = inst_id
+                    }
+                    let msym = ctx.env.res.symtab.sym(resolved_sym_id).*
+                    {
+                        let cr = ctx.env.res.expr_res_mut(ctx.expr_ref(callee_id))
+                        cr.sym = resolved_sym_id
+                        cr.ty = msym.ty
+                    }
+                    if msym.is_extern {
+                        var desc = vec.ByteBuf.new()
+                        let _ = desc.push_str("calling extern function '")
+                        let _ = desc.push_str(ctx.env.res.strings.get(msym.name)) and
+                            desc.push('\'')
+                        sdiag.record_unsafe_op(ctx, res.UNSAFE_OP_EXTERN_CALL, espan, desc.as_str())
+                        desc.deinit()
+                    }
+                    let mty = msym.ty orelse ty.TY_ERROR
+                    if not is_fn_type(&ctx.env.res.types, mty) {
+                        inferred.deinit()
+                        var msg = vec.ByteBuf.new()
+                        let _ = msg.push_str("cannot call non-function '")
+                        let _ = msg.push_str(ctx.env.res.strings.get(tsym.name)) and msg.push('.')
+                        let _ = msg.push_str(ctx.env.res.strings.get(mname)) and msg.push('\'')
+                        sdiag.err_buf(ctx, cspan, msg)
+                        return res.make_expr_info(ty.TY_ERROR)
+                    }
+                    let pc = fn_param_count(&ctx.env.res.types, mty)
+                    if not call_arity_ok(&ctx.env.res.types, mty, argc) {
+                        var msg = vec.ByteBuf.new()
+                        let _ = msg.push_str("function '") and
+                            msg.push_str(ctx.env.res.strings.get(tsym.name))
+                        let _ = msg.push('.') and msg.push_str(ctx.env.res.strings.get(mname))
+                        let _ = msg.push_str("' expects ")
+                        if fn_is_variadic(&ctx.env.res.types, mty) {
+                            let _ = msg.push_str("at least ")
+                        }
+                        let _ = text.push_u64(&mut msg, pc as u64)
+                        let _ = msg.push_str(
+                            if pc == 1 { " argument, got " } else { " arguments, got " },
+                        )
+                        let _ = text.push_u64(&mut msg, argc as u64)
+                        sdiag.err_buf(ctx, espan, msg)
+                    }
+                    check_inferred_call_args(
+                        ctx,
+                        args_list,
+                        mty,
+                        "function argument",
+                        inferred.as_slice(),
+                    )
+                    inferred.deinit()
+                    record_call_meta(ctx, expr_id, null, mty, ast.SelfKind.NotSelf, false)
+                    let ret = fn_ret_type(&ctx.env.res.types, mty)
+                    if ret.v == ty.TY_NORETURN.v {
+                        ctx.fn_ctx.narrow.terminated = true
+                    }
+                    return res.make_expr_info(ret)
+                }
+            }
+
+            // Type-qualified call: Enum.Variant(payload...) or Struct.static_method(...)
+            if tsym.kind == symtab.SymbolKind.Type {
+                if tsym.is_generic {
+                    var msg = vec.ByteBuf.new()
+                    let _ = msg.push_str("generic type '") and
+                        msg.push_str(ctx.env.res.strings.get(tsym.name))
+                    let _ = msg.push_str("' requires explicit type arguments before '.")
+                    let _ = msg.push_str(ctx.env.res.strings.get(mname)) and msg.push('\'')
+                    sdiag.err_buf(ctx, ctx.ast_mod().expr(target_id).span, msg)
+                    return res.make_expr_info(ty.TY_ERROR)
+                }
+                var is_variant = false
+                var is_inherent = false
+                var eid_opt: ?ty.EnumId = null
+                var is_struct = false
+                match ctx.env.res.types.get(tinfo.ty).* {
+                    ty.TypeKind.Enum(eid) => {
+                        eid_opt = eid
+                        is_variant = ctx.env.res.types.enum_find_variant_idx(eid, mname) != null
+                    }
+                    ty.TypeKind.Struct(sid) => {
+                        is_struct = true
+                        is_inherent = ctx.env.res.types.struct_find_method_idx(sid, mname) != null
+                    }
+                    _ => {}
+                }
+                if not is_variant and not is_inherent {
+                    var sres = res.make_expr_info(ty.TY_ERROR)
+                    if try_check_impl_static_call(
+                        ctx,
+                        expr_id,
+                        args_list,
+                        tinfo.ty,
+                        member,
+                        &mut sres,
+                    ) {
+                        return sres
+                    }
+                }
+                if let eid = eid_opt {
+                    let vidx_opt = ctx.env.res.types.enum_find_variant_idx(eid, mname)
+                    let vidx = vidx_opt orelse {
+                        var mstr = vec.ByteBuf.new()
+                        let _ = mstr.push_str(ctx.env.res.strings.get(mname))
+                        sdiag.report_unknown_enum_variant(ctx, member.span, eid, mstr.as_str())
+                        mstr.deinit()
+                        return res.make_expr_info(ty.TY_ERROR)
+                    }
+                    let v = ctx.env.res.types.variants.get(
+                        ctx.env.res.types.enum_info(eid).variants,
+                    )[vidx]
+                    let pcount = v.payload_types.len as usize
+                    if argc != pcount {
+                        var msg = vec.ByteBuf.new()
+                        let _ = msg.push_str("enum variant '")
+                        let _ = msg.push_str(
+                            ctx.env.res.strings.get(ctx.env.res.types.enum_info(eid).name),
+                        )
+                        let _ = msg.push('.') and msg.push_str(ctx.env.res.strings.get(v.name))
+                        let _ = msg.push_str("' expects ") and
+                            text.push_u64(&mut msg, pcount as u64)
+                        let _ = msg.push_str(
+                            if pcount == 1 {
+                                " payload argument, got "
+                            } else {
+                                " payload arguments, got "
+                            },
+                        )
+                        let _ = text.push_u64(&mut msg, argc as u64)
+                        sdiag.err_buf(ctx, espan, msg)
+                    }
+                    let n: usize = if argc < pcount { argc } else { pcount }
+                    for i in 0..argc {
+                        let arg_id = ctx.ast_mod().expr_lists.get(args_list)[i]
+                        let pt_opt: ?ty.TypeId = if i < n {
+                            ctx.env.res.types.type_lists.get(v.payload_types)[i]
+                        } else {
+                            null
+                        }
+                        var ai = ctx.check_expr_rvalue(arg_id, pt_opt)
+                        if let pt = pt_opt {
+                            let _ = ctx.check_coerce(arg_id, &mut ai, pt, "enum variant payload")
+                        }
+                    }
+                    record_call_meta(ctx, expr_id, null, null, ast.SelfKind.NotSelf, false)
+                    return res.make_expr_info(tinfo.ty)
+                }
+                if is_struct {
+                    var empty_gargs: [1]ast.GenericArg = [
+                        ast.GenericArg {
+                            is_type: false,
+                            type_node: null,
+                            expr_node: null,
+                            span: source.span(0, 0),
+                        },
+                    ]
+                    var mres = res.make_expr_info(ty.TY_ERROR)
+                    if try_check_struct_method_call(
+                        ctx,
+                        expr_id,
+                        args_list,
+                        callee_id,
+                        target_id,
+                        member,
+                        empty_gargs[0..0],
+                        &mut mres,
+                    ) {
+                        return mres
+                    }
+                }
+                var msg = vec.ByteBuf.new()
+                let _ = msg.push_str("cannot call member '") and
+                    msg.push_str(ctx.env.res.strings.get(mname))
+                let _ = msg.push_str("' on type")
+                sdiag.err_buf(ctx, cspan, msg)
+                return res.make_expr_info(ty.TY_ERROR)
+            }
+        }
+
+        // Instance method call
+        match ctx.env.res.types.get(tinfo.ty).* {
+            ty.TypeKind.Optional(_) => {
+                var msg = vec.ByteBuf.new()
+                let _ = msg.push_str("cannot call method '") and
+                    msg.push_str(ctx.env.res.strings.get(mname))
+                let _ = msg.push_str("' on optional type '")
+                ctx.env.res.types.format(&ctx.env.res.strings, tinfo.ty, &mut msg)
+                let _ = msg.push_str("'; unwrap with 'if let', 'orelse', or a null check first")
+                sdiag.err_buf(ctx, cspan, msg)
+                return res.make_expr_info(ty.TY_ERROR)
+            }
+            _ => {}
+        }
+        {
+            var empty_gargs: [1]ast.GenericArg = [
+                ast.GenericArg {
+                    is_type: false,
+                    type_node: null,
+                    expr_node: null,
+                    span: source.span(0, 0),
+                },
+            ]
+            var mres = res.make_expr_info(ty.TY_ERROR)
+            if try_check_struct_method_call(
+                ctx,
+                expr_id,
+                args_list,
+                callee_id,
+                target_id,
+                member,
+                empty_gargs[0..0],
+                &mut mres,
+            ) {
+                return mres
+            }
+        }
+        let recv_ty: ty.TypeId = match ctx.env.res.types.get(tinfo.ty).* {
+            ty.TypeKind.Ptr(p) => p.elem
+            _ => tinfo.ty
+        }
+        match ctx.env.res.types.get(recv_ty).* {
+            ty.TypeKind.Struct(sid) => {
+                if ctx.env.res.types.struct_find_field_idx(sid, mname) == null {
+                    var mstr = vec.ByteBuf.new()
+                    let _ = mstr.push_str(ctx.env.res.strings.get(mname))
+                    sdiag.report_unknown_struct_method(ctx, member.span, sid, mstr.as_str())
+                    mstr.deinit()
+                    return res.make_expr_info(ty.TY_ERROR)
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Regular function, generic function (inferred), or function-pointer call
+    var cinfo = ctx.check_expr_impl(callee_id, null, true)
+    if ty.is_error(cinfo.ty) {
+        for i in 0..argc {
+            let a = ctx.ast_mod().expr_lists.get(args_list)[i]
+            let _ = ctx.check_expr_rvalue(a, null)
+        }
+        return res.make_expr_info(ty.TY_ERROR)
+    }
+
+    var inferred = vec.Vec[res.InferredArg].new()
+    if let csid = cinfo.sym {
+        let csym = ctx.env.res.symtab.sym(csid).*
+        if csym.kind == symtab.SymbolKind.Fn and csym.is_generic {
+            for _ in 0..argc {
+                let _ = inferred.push(
+                    res.InferredArg { info: res.make_expr_info(ty.TY_ERROR), checked: false },
+                )
+            }
+            let f_inf = ctx.env.hooks.instantiate_fn_inferred
+            let inst_opt = f_inf(ctx, csid, expr_id, &mut inferred)
+            let inst_id = inst_opt orelse {
+                inferred.deinit()
+                return res.make_expr_info(ty.TY_ERROR)
+            }
+            let inst_ty = ctx.env.res.symtab.sym(inst_id).ty orelse {
+                inferred.deinit()
+                return res.make_expr_info(ty.TY_ERROR)
+            }
+            cinfo.sym = inst_id
+            cinfo.ty = inst_ty
+            let cr = ctx.env.res.expr_res_mut(ctx.expr_ref(callee_id))
+            cr.sym = inst_id
+            cr.ty = inst_ty
+        }
+    }
+
+    if let csid = cinfo.sym {
+        let csym = ctx.env.res.symtab.sym(csid).*
+        if csym.is_extern {
+            var desc = vec.ByteBuf.new()
+            let _ = desc.push_str("calling extern function '")
+            let _ = desc.push_str(ctx.env.res.strings.get(csym.name)) and desc.push('\'')
+            sdiag.record_unsafe_op(ctx, res.UNSAFE_OP_EXTERN_CALL, espan, desc.as_str())
+            desc.deinit()
+        }
+    }
+
+    if not is_fn_type(&ctx.env.res.types, cinfo.ty) {
+        inferred.deinit()
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push_str("cannot call non-function type '")
+        ctx.env.res.types.format(&ctx.env.res.strings, cinfo.ty, &mut msg)
+        let _ = msg.push('\'')
+        sdiag.err_buf(ctx, cspan, msg)
+        return res.make_expr_info(ty.TY_ERROR)
+    }
+
+    var is_direct_fn = false
+    if let csid = cinfo.sym {
+        is_direct_fn = ctx.env.res.symtab.sym(csid).kind == symtab.SymbolKind.Fn
+    }
+    if fn_is_c_abi(&ctx.env.res.types, cinfo.ty) and not is_direct_fn {
+        sdiag.record_unsafe_op(
+            ctx,
+            res.UNSAFE_OP_EXTERN_CALL,
+            espan,
+            "calling through an 'extern \"C\"' function pointer",
+        )
+    }
+
+    let pc = fn_param_count(&ctx.env.res.types, cinfo.ty)
+    if not call_arity_ok(&ctx.env.res.types, cinfo.ty, argc) {
+        var msg = vec.ByteBuf.new()
+        if let csid = cinfo.sym {
+            let cname = ctx.env.res.symtab.sym(csid).name
+            let _ = msg.push_str("function '") and msg.push_str(ctx.env.res.strings.get(cname))
+            let _ = msg.push_str("' expects ")
+            if fn_is_variadic(&ctx.env.res.types, cinfo.ty) {
+                let _ = msg.push_str("at least ")
+            }
+            let _ = text.push_u64(&mut msg, pc as u64)
+            let _ = msg.push_str(if pc == 1 { " argument, got " } else { " arguments, got " })
+            let _ = text.push_u64(&mut msg, argc as u64)
+        } else {
+            let _ = msg.push_str("expected ") and text.push_u64(&mut msg, pc as u64)
+            let _ = msg.push_str(if pc == 1 { " argument, got " } else { " arguments, got " })
+            let _ = text.push_u64(&mut msg, argc as u64)
+        }
+        sdiag.err_buf(ctx, espan, msg)
+    }
+
+    check_inferred_call_args(ctx, args_list, cinfo.ty, "function argument", inferred.as_slice())
+    inferred.deinit()
+
+    let eval_callee = not is_direct_fn
+    record_call_meta(ctx, expr_id, null, cinfo.ty, ast.SelfKind.NotSelf, eval_callee)
+    let ret = fn_ret_type(&ctx.env.res.types, cinfo.ty)
+    if ret.v == ty.TY_NORETURN.v {
+        ctx.fn_ctx.narrow.terminated = true
+    }
+    return res.make_expr_info(ret)
+}

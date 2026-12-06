@@ -51,3 +51,8 @@ x.oct --dump-ast y.oct
 --dump-modules -I . compiler/main.oct
 --dump-modules nope.oct
 --dump-modules compiler/README.md
+
+# --dump-types and --audit-unsafe
+--dump-types -I . examples/hello.oct
+--dump-types nope.oct
+--audit-unsafe -I . examples/hello.oct

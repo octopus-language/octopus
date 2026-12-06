@@ -1,0 +1,42 @@
+import std.testing as t
+import compiler.common.strpool
+
+fn test_intern_and_lookup() {
+    var pool = strpool.StrPool.new()
+    defer pool.deinit()
+
+    t.expect_eq(pool.intern("").v, strpool.EMPTY.v)
+    t.expect_str_eq(pool.get(strpool.EMPTY), "")
+    t.expect_true(pool.lookup("missing") == null)
+
+    let a1 = pool.intern("alpha")
+    let b1 = pool.intern("beta")
+    let a2 = pool.intern("alpha")
+    t.expect_eq(a1.v, a2.v)
+    t.expect_true(a1.v != b1.v)
+    t.expect_str_eq(pool.get(a1), "alpha")
+    t.expect_str_eq(pool.get(b1), "beta")
+
+    let found = pool.lookup("beta") orelse { t.fail("expected beta") }
+    t.expect_eq(found.v, b1.v)
+}
+
+fn test_grow_rehash() {
+    var pool = strpool.StrPool.new()
+    defer pool.deinit()
+
+    var i: u64 = 0
+    while i < 300 {
+        var name: [8]u8 = ['s', '_', 0, 0, 0, 0, 0, 0]
+        name[2] = (48 + (i / 100) % 10) as u8
+        name[3] = (48 + (i / 10) % 10) as u8
+        name[4] = (48 + i % 10) as u8
+        let s = unsafe { name[0..5] as str }
+        let id1 = pool.intern(s)
+        let id2 = pool.intern(s)
+        t.expect_eq(id1.v, id2.v)
+        t.expect_str_eq(pool.get(id1), s)
+        i += 1
+    }
+    t.expect_eq(pool.len(), 301 as usize)
+}

@@ -243,6 +243,12 @@ if(BUILD_TESTING)
                 --mode modules "${CMAKE_CURRENT_SOURCE_DIR}/std" "${CMAKE_CURRENT_SOURCE_DIR}/examples"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bench" "${CMAKE_CURRENT_SOURCE_DIR}/compiler")
         set_tests_properties(selfhost.modules PROPERTIES FIXTURES_REQUIRED oc_self_built)
+        add_test(NAME selfhost.types
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/selfhost/compare.py"
+                --ref "$<TARGET_FILE:oc>" --new "${CMAKE_CURRENT_BINARY_DIR}/oc-self${CMAKE_EXECUTABLE_SUFFIX}"
+                --mode types "${CMAKE_CURRENT_SOURCE_DIR}/std" "${CMAKE_CURRENT_SOURCE_DIR}/examples"
+                "${CMAKE_CURRENT_SOURCE_DIR}/bench" "${CMAKE_CURRENT_SOURCE_DIR}/compiler")
+        set_tests_properties(selfhost.types PROPERTIES FIXTURES_REQUIRED oc_self_built)
     endif()
 endif()
 

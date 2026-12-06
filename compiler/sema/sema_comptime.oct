@@ -1,0 +1,1670 @@
+// Compile-time evaluator (`comptime { ... }`, `comptime if`, `comptime assert`) and
+// compile-time introspection builtins (`@target_os`, `@type_name`, `@field_count`, ...).
+
+import std.vec
+import compiler.common.source
+import compiler.common.strpool
+import compiler.common.text
+import compiler.frontend.ast
+import compiler.frontend.loader
+import compiler.sema.result as res
+import compiler.sema.sema_const as sconst
+import compiler.sema.sema_diag as sdiag
+import compiler.sema.symtab
+import compiler.sema.types as ty
+
+const CT_MAX_STEPS: u32 = 100000
+const CT_MAX_DEPTH: u32 = 64
+
+@derive(Eq)
+enum CtFlow {
+    Ok,
+    Return,
+    Break,
+    Continue,
+    Error,
+}
+
+struct CtBinding {
+    name: strpool.StrId,
+    val: ty.ConstVal,
+    scope_depth: u32,
+}
+
+struct CtErrorTrace {
+    last_note_file: ?source.FileId,
+    last_note_span: source.Span,
+    has_note: bool,
+}
+
+struct CtEnv {
+    sema: *mut res.SemaCtx,
+    trace: *mut CtErrorTrace,
+    vars: vec.Vec[CtBinding],
+    scope_depth: u32,
+    call_depth: u32,
+    steps: u32,
+    ret_val: ty.ConstVal,
+    has_ret: bool,
+    pending: CtFlow,
+    jump_label: strpool.StrId,
+    break_val: ty.ConstVal,
+    has_break_val: bool,
+
+    fn deinit(take self) {
+        self.vars.deinit()
+    }
+}
+
+fn ct_fail(env: *mut CtEnv) -> CtFlow {
+    let f = env.pending
+    env.pending = CtFlow.Ok
+    return if f != CtFlow.Ok { f } else { CtFlow.Error }
+}
+
+fn ct_loop_owns(env: *mut CtEnv, loop_stmt: ast.StmtId) -> bool {
+    if env.jump_label == strpool.EMPTY {
+        return true
+    }
+    let lbl = env.sema.ast_mod().stmt(loop_stmt).label
+    let lbl_id = if lbl.name.is_empty() { strpool.EMPTY } else { env.sema.intern_name(lbl.name) }
+    if env.jump_label == lbl_id {
+        env.jump_label = strpool.EMPTY
+        return true
+    }
+    return false
+}
+
+fn ct_step(env: *mut CtEnv, span: source.Span) -> bool {
+    env.steps += 1
+    if env.steps > CT_MAX_STEPS {
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push_str("comptime evaluation exceeded step limit (") and
+            text.push_u64(&mut msg, CT_MAX_STEPS as u64) and msg.push_str(" steps)")
+        sdiag.err_buf(env.sema, span, msg)
+        return false
+    }
+    return true
+}
+
+fn ct_push_var(env: *mut CtEnv, name: strpool.StrId, val: ty.ConstVal) {
+    if not env.vars.push(CtBinding { name: name, val: val, scope_depth: env.scope_depth }) {
+        @panic("out of memory")
+    }
+}
+
+fn ct_lookup_var(env: *CtEnv, name: strpool.StrId) -> ?usize {
+    var i = env.vars.len()
+    while i > 0 {
+        i -= 1
+        if env.vars.as_slice()[i].name == name {
+            return i
+        }
+    }
+    return null
+}
+
+fn ct_pop_scope(env: *mut CtEnv, base_var_count: usize) {
+    while env.vars.len() > base_var_count {
+        let _ = env.vars.pop()
+    }
+}
+
+fn ct_make_i64(v: i64) -> ty.ConstVal {
+    if v < 0 {
+        let mag: u64 = 0 -% (v as u64)
+        return ty.ConstVal {
+            kind: ty.ConstKind.Int,
+            u64_val: mag,
+            i64_val: v,
+            is_negative: true,
+            bool_val: false,
+            str_val: strpool.EMPTY,
+        }
+    }
+    return ty.ConstVal {
+        kind: ty.ConstKind.Int,
+        u64_val: v as u64,
+        i64_val: v,
+        is_negative: false,
+        bool_val: false,
+        str_val: strpool.EMPTY,
+    }
+}
+
+fn ct_make_u64(v: u64) -> ty.ConstVal {
+    return ty.ConstVal {
+        kind: ty.ConstKind.Int,
+        u64_val: v,
+        i64_val: v as i64,
+        is_negative: false,
+        bool_val: false,
+        str_val: strpool.EMPTY,
+    }
+}
+
+fn ct_make_bool(b: bool) -> ty.ConstVal {
+    return ty.ConstVal {
+        kind: ty.ConstKind.Bool,
+        u64_val: 0,
+        i64_val: 0,
+        is_negative: false,
+        bool_val: b,
+        str_val: strpool.EMPTY,
+    }
+}
+
+fn ct_make_str(s: strpool.StrId) -> ty.ConstVal {
+    return ty.ConstVal {
+        kind: ty.ConstKind.Str,
+        u64_val: 0,
+        i64_val: 0,
+        is_negative: false,
+        bool_val: false,
+        str_val: s,
+    }
+}
+
+fn ct_as_i64(v: ty.ConstVal) -> i64 {
+    if v.kind == ty.ConstKind.Bool {
+        return if v.bool_val { 1 } else { 0 }
+    }
+    return if v.is_negative { v.i64_val } else { v.u64_val as i64 }
+}
+
+fn ct_expr_type(env: *CtEnv, eid: ast.ExprId) -> ?ty.TypeId {
+    return env.sema.env.res.expr_type(env.sema.expr_ref(eid))
+}
+
+fn ct_bits(v: ty.ConstVal) -> u64 {
+    if v.kind == ty.ConstKind.Bool {
+        return if v.bool_val { 1 } else { 0 }
+    }
+    return if v.is_negative { v.i64_val as u64 } else { v.u64_val }
+}
+
+fn ct_type_is_unsigned(t_opt: ?ty.TypeId) -> bool {
+    let t = t_opt orelse { return false }
+    return ty.is_concrete_int(t) and not ty.is_signed_int(t)
+}
+
+fn ct_from_bits(t_opt: ?ty.TypeId, bits: u64) -> ty.ConstVal {
+    if ct_type_is_unsigned(t_opt) {
+        return ct_make_u64(bits)
+    }
+    return ct_make_i64(bits as i64)
+}
+
+fn ct_int_op(
+    env: *mut CtEnv,
+    span: source.Span,
+    t_opt: ?ty.TypeId,
+    op: ty.IntOp,
+    a: ty.ConstVal,
+    b: ty.ConstVal,
+    out: *mut ty.ConstVal,
+) -> bool {
+    let t = t_opt orelse ty.TY_I64
+    let r = ty.int_eval(t, op, ct_bits(a), ct_bits(b))
+    match r.status {
+        ty.IntEvalStatus.Ok => {
+            out.* = ct_from_bits(t_opt, r.value)
+            return true
+        }
+        ty.IntEvalStatus.Overflow => {
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("integer overflow in comptime evaluation (type '")
+            env.sema.env.res.types.format(&env.sema.env.res.strings, t, &mut msg)
+            let _ = msg.push_str("')")
+            sdiag.err_buf(env.sema, span, msg)
+            return false
+        }
+        ty.IntEvalStatus.DivZero => {
+            sdiag.err(env.sema, span, "division by zero in comptime expression")
+            return false
+        }
+        ty.IntEvalStatus.ShiftRange => {
+            sdiag.err(env.sema, span, "shift amount out of range in comptime expression")
+            return false
+        }
+    }
+}
+
+fn ct_binop_to_intop(op: ast.BinaryOp) -> ?ty.IntOp {
+    match op {
+        ast.BinaryOp.Add => { return ty.IntOp.Add }
+        ast.BinaryOp.Sub => { return ty.IntOp.Sub }
+        ast.BinaryOp.Mul => { return ty.IntOp.Mul }
+        ast.BinaryOp.WrapAdd => { return ty.IntOp.WrapAdd }
+        ast.BinaryOp.WrapSub => { return ty.IntOp.WrapSub }
+        ast.BinaryOp.WrapMul => { return ty.IntOp.WrapMul }
+        ast.BinaryOp.Div => { return ty.IntOp.Div }
+        ast.BinaryOp.Mod => { return ty.IntOp.Mod }
+        ast.BinaryOp.BitAnd => { return ty.IntOp.And }
+        ast.BinaryOp.BitOr => { return ty.IntOp.Or }
+        ast.BinaryOp.BitXor => { return ty.IntOp.Xor }
+        ast.BinaryOp.Shl => { return ty.IntOp.Shl }
+        ast.BinaryOp.Shr => { return ty.IntOp.Shr }
+        _ => { return null }
+    }
+}
+
+fn ct_assignop_to_intop(op: ast.AssignOp) -> ?ty.IntOp {
+    match op {
+        ast.AssignOp.Add => { return ty.IntOp.Add }
+        ast.AssignOp.Sub => { return ty.IntOp.Sub }
+        ast.AssignOp.Mul => { return ty.IntOp.Mul }
+        ast.AssignOp.Div => { return ty.IntOp.Div }
+        ast.AssignOp.Mod => { return ty.IntOp.Mod }
+        ast.AssignOp.BitAnd => { return ty.IntOp.And }
+        ast.AssignOp.BitOr => { return ty.IntOp.Or }
+        ast.AssignOp.BitXor => { return ty.IntOp.Xor }
+        ast.AssignOp.Shl => { return ty.IntOp.Shl }
+        ast.AssignOp.Shr => { return ty.IntOp.Shr }
+        _ => { return null }
+    }
+}
+
+fn ct_eval_block(env: *mut CtEnv, blk_id: ast.StmtId) -> CtFlow {
+    let stmts = match env.sema.ast_mod().stmt(blk_id).kind {
+        ast.StmtKind.Block(ls) => ls
+        _ => { return CtFlow.Ok }
+    }
+    let mark = env.vars.len()
+    env.scope_depth += 1
+    var flow = CtFlow.Ok
+    let count = stmts.len as usize
+    for i in 0..count {
+        let sid = env.sema.ast_mod().stmt_lists.get(stmts)[i]
+        flow = ct_eval_stmt(env, sid)
+        if flow != CtFlow.Ok {
+            break
+        }
+    }
+    env.scope_depth -= 1
+    ct_pop_scope(env, mark)
+    return flow
+}
+
+fn ct_eval_call(env: *mut CtEnv, expr_id: ast.ExprId, out: *mut ty.ConstVal) -> bool {
+    let span = env.sema.ast_mod().expr(expr_id).span
+    if env.call_depth >= CT_MAX_DEPTH {
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push_str("comptime recursion depth limit (") and
+            text.push_u64(&mut msg, CT_MAX_DEPTH as u64) and msg.push_str(") exceeded")
+        sdiag.err_buf(env.sema, span, msg)
+        env.trace.has_note = true
+        env.trace.last_note_file = env.sema.mod_ctx.file
+        env.trace.last_note_span = span
+        return false
+    }
+
+    let (callee_id, args_list) = match env.sema.ast_mod().expr(expr_id).kind {
+        ast.ExprKind.Call(c, a) => (c, a)
+        _ => { return false }
+    }
+
+    var fn_sym_opt = env.sema.env.res.expr_symbol(env.sema.expr_ref(callee_id))
+    if fn_sym_opt == null {
+        match env.sema.ast_mod().expr(callee_id).kind {
+            ast.ExprKind.Ident(id) => {
+                let n = env.sema.intern_name(id.name)
+                fn_sym_opt = env.sema.env.res.symtab.lookup(env.sema.mod_ctx.scope, n)
+            }
+            ast.ExprKind.Field(tgt, fld) => {
+                match env.sema.ast_mod().expr(tgt).kind {
+                    ast.ExprKind.Ident(tid) => {
+                        let tn = env.sema.intern_name(tid.name)
+                        if let msym_id = env.sema.env.res.symtab.lookup(
+                            env.sema.mod_ctx.scope,
+                            tn,
+                        ) {
+                            let msym = env.sema.env.res.symtab.sym(msym_id).*
+                            if msym.kind == symtab.SymbolKind.Import {
+                                if let msc = msym.module_scope {
+                                    let fn_n = env.sema.intern_name(fld.name)
+                                    fn_sym_opt = env.sema.env.res.symtab.lookup_local(msc, fn_n)
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let fn_sym_id = fn_sym_opt orelse {
+        sdiag.err(
+            env.sema,
+            span,
+            "cannot evaluate call at comptime (target must be a pure Octopus function)",
+        )
+        return false
+    }
+    let fn_sym = env.sema.env.res.symtab.sym(fn_sym_id).*
+    var valid_fn = false
+    var fn_iref = ty.ItemRef { mod_id: ty.AstModId { v: 0 }, item: ast.ItemId { v: 0 } }
+    var fn_decl_opt: ?ast.FnDecl = null
+    if fn_sym.kind == symtab.SymbolKind.Fn and not fn_sym.is_extern {
+        if let iref = fn_sym.item_decl {
+            let m = env.sema.env.res.ast_mod(env.sema.env.prog, iref.mod_id)
+            match m.item(iref.item).kind {
+                ast.ItemKind.Fn(fd) => {
+                    if fd.body != null {
+                        valid_fn = true
+                        fn_iref = iref
+                        fn_decl_opt = fd
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if not valid_fn {
+        sdiag.err(
+            env.sema,
+            span,
+            "cannot evaluate call at comptime (target must be a pure Octopus function)",
+        )
+        return false
+    }
+    let fd = fn_decl_opt orelse { return false }
+    let body_id = fd.body orelse { return false }
+
+    // Ensure callee body is checked if it lives in the current module
+    let fn_name_id = fn_sym.name
+    var in_cur_mod = false
+    if let lsym = env.sema.env.res.symtab.lookup_local(env.sema.mod_ctx.scope, fn_name_id) {
+        in_cur_mod = lsym == fn_sym_id
+    }
+    if in_cur_mod {
+        if let fty = fn_sym.ty {
+            if not env.sema.ensure_fn_body_checked(fn_iref, fty, null) {
+                var msg = vec.ByteBuf.new()
+                let _ = msg.push_str("cannot evaluate '") and
+                    msg.push_str(env.sema.env.res.strings.get(fn_name_id)) and
+                    msg.push_str("' at comptime while its own body is being checked")
+                sdiag.err_buf(env.sema, span, msg)
+                return false
+            }
+        }
+    }
+
+    let arg_count = args_list.len as usize
+    if arg_count != (fd.params.len as usize) {
+        sdiag.err(env.sema, span, "wrong argument count in comptime call")
+        return false
+    }
+
+    var arg_vals = vec.Vec[ty.ConstVal].new()
+    for i in 0..arg_count {
+        let aid = env.sema.ast_mod().expr_lists.get(args_list)[i]
+        var v = ty.const_none()
+        if not ct_eval_expr(env, aid, &mut v) {
+            arg_vals.deinit()
+            return false
+        }
+        if not arg_vals.push(v) {
+            @panic("out of memory")
+        }
+    }
+
+    // Switch module context to callee's module before reading callee's parameter names & evaluating body
+    let saved_mod = env.sema.mod_ctx
+    let saved_scope = env.sema.scope
+    env.sema.mod_ctx.mod_id = fn_iref.mod_id
+    if fn_sym.def_file != null and fn_sym.def_module_scope != null {
+        env.sema.mod_ctx.file = fn_sym.def_file
+        if let dsc = fn_sym.def_module_scope {
+            env.sema.mod_ctx.scope = dsc
+            env.sema.scope = dsc
+        }
+    } else if fn_iref.mod_id.v < env.sema.env.res.prog_mod_count {
+        let m_idx = fn_iref.mod_id.v as usize
+        let lm = env.sema.env.prog.module(loader.ModuleId { v: fn_iref.mod_id.v })
+        env.sema.mod_ctx.file = lm.file
+        if m_idx < env.sema.env.res.module_scopes.len() {
+            let msc = env.sema.env.res.module_scopes.as_slice()[m_idx]
+            env.sema.mod_ctx.scope = msc
+            env.sema.scope = msc
+        }
+    }
+
+    var sub = CtEnv {
+        sema: env.sema,
+        trace: env.trace,
+        vars: vec.Vec[CtBinding].new(),
+        scope_depth: 0,
+        call_depth: env.call_depth + 1,
+        steps: env.steps,
+        ret_val: ct_make_i64(0),
+        has_ret: false,
+        pending: CtFlow.Ok,
+        jump_label: strpool.EMPTY,
+        break_val: ty.const_none(),
+        has_break_val: false,
+    }
+
+    for i in 0..arg_count {
+        let p = sub.sema.ast_mod().params.get(fd.params)[i]
+        let pname = sub.sema.intern_name(p.name.name)
+        ct_push_var(&mut sub, pname, arg_vals.as_slice()[i])
+    }
+    arg_vals.deinit()
+
+    let flow = ct_eval_block(&mut sub, body_id)
+    let sub_steps = sub.steps
+    let sub_has_ret = sub.has_ret
+    let sub_ret_val = sub.ret_val
+    sub.deinit()
+
+    env.sema.mod_ctx = saved_mod
+    env.sema.scope = saved_scope
+    env.steps = sub_steps
+
+    if flow == CtFlow.Error {
+        let same_file = if let lf = env.trace.last_note_file {
+            if let cf = env.sema.mod_ctx.file { lf == cf } else { false }
+        } else {
+            env.sema.mod_ctx.file == null
+        }
+        let same_note = env.trace.has_note and same_file and
+            env.trace.last_note_span.start == span.start and
+            env.trace.last_note_span.end == span.end
+        if not same_note {
+            var nmsg = vec.ByteBuf.new()
+            let _ = nmsg.push_str("in comptime call to '") and
+                nmsg.push_str(env.sema.env.res.strings.get(fn_name_id)) and nmsg.push_str("'")
+            sdiag.note_buf(env.sema, span, nmsg)
+            env.trace.has_note = true
+            env.trace.last_note_file = env.sema.mod_ctx.file
+            env.trace.last_note_span = span
+        }
+        return false
+    }
+    if sub_has_ret {
+        out.* = sub_ret_val
+    } else {
+        out.* = ct_make_i64(0)
+    }
+    return true
+}
+
+fn ct_eval_expr(env: *mut CtEnv, expr_id: ast.ExprId, out: *mut ty.ConstVal) -> bool {
+    let e = env.sema.ast_mod().expr(expr_id).*
+    if not ct_step(env, e.span) {
+        return false
+    }
+
+    match e.kind {
+        ast.ExprKind.Group(inner_opt) => {
+            let inner = inner_opt orelse { return false }
+            return ct_eval_expr(env, inner, out)
+        }
+
+        ast.ExprKind.Stmt(st_id) => {
+            let f = ct_eval_value_stmt(env, st_id, out)
+            if f == CtFlow.Ok {
+                return true
+            }
+            if f != CtFlow.Error {
+                env.pending = f
+            }
+            return false
+        }
+
+        ast.ExprKind.Unreachable => {
+            sdiag.err(env.sema, e.span, "comptime evaluation reached 'unreachable'")
+            return false
+        }
+
+        ast.ExprKind.Comptime(inner_opt) => {
+            let inner = inner_opt orelse { return false }
+            return ct_eval_expr(env, inner, out)
+        }
+
+        ast.ExprKind.IntLit => {
+            var v_opt: ?u64 = null
+            {
+                let s = env.sema.src_text()
+                v_opt = sconst.parse_int_literal(s[(e.span.start as usize)..(e.span.end as usize)])
+            }
+            let v = v_opt orelse {
+                sdiag.err(env.sema, e.span, "integer literal out of range in comptime expression")
+                return false
+            }
+            out.* = ct_make_u64(v)
+            return true
+        }
+
+        ast.ExprKind.BoolLit(b) => {
+            out.* = ct_make_bool(b)
+            return true
+        }
+
+        ast.ExprKind.StringLit => {
+            var lex = vec.ByteBuf.new()
+            {
+                let s = env.sema.src_text()
+                let _ = lex.push_str(s[(e.span.start as usize)..(e.span.end as usize)])
+            }
+            let sid = sconst.decode_str_lit(&mut env.sema.env.res.strings, lex.as_str())
+            lex.deinit()
+            out.* = ct_make_str(sid)
+            return true
+        }
+
+        ast.ExprKind.Builtin(bname, _, args_list) => {
+            let bname_id = env.sema.intern_name(bname.name)
+            var is_panic = false
+            {
+                is_panic = env.sema.env.res.strings.get(bname_id) == "panic"
+            }
+            if is_panic {
+                var pmsg_opt: ?strpool.StrId = null
+                if args_list.len == 1 {
+                    let a0 = env.sema.ast_mod().expr_lists.get(args_list)[0]
+                    if let er = env.sema.env.res.expr_res_get(env.sema.expr_ref(a0)) {
+                        if er.has_const_str {
+                            pmsg_opt = er.const_str
+                        }
+                    }
+                }
+                if let pmsg = pmsg_opt {
+                    var msg = vec.ByteBuf.new()
+                    let _ = msg.push_str("comptime evaluation panicked: ") and
+                        msg.push_str(env.sema.env.res.strings.get(pmsg))
+                    sdiag.err_buf(env.sema, e.span, msg)
+                } else {
+                    sdiag.err(env.sema, e.span, "comptime evaluation panicked")
+                }
+                return false
+            }
+            if let er = env.sema.env.res.expr_res_get(env.sema.expr_ref(expr_id)) {
+                if er.has_const_str {
+                    out.* = ct_make_str(er.const_str)
+                    return true
+                }
+                if er.has_const_u64 {
+                    var is_bool = false
+                    if let bt = er.ty {
+                        match env.sema.env.res.types.get(bt).* {
+                            ty.TypeKind.Bool => { is_bool = true }
+                            _ => {}
+                        }
+                    }
+                    if is_bool {
+                        out.* = ct_make_bool(er.const_u64 != 0)
+                    } else {
+                        out.* = ct_make_u64(er.const_u64)
+                    }
+                    return true
+                }
+            }
+            var bty = ty.TY_ERROR
+            return eval_comptime_builtin(env.sema, expr_id, &mut bty, out)
+        }
+
+        ast.ExprKind.CharLit => {
+            var cp: u32 = 0
+            {
+                let s = env.sema.src_text()
+                let lex = s[(e.span.start as usize)..(e.span.end as usize)]
+                if lex.len >= 3 {
+                    cp = lex[1] as u32
+                    if cp == ('\\' as u32) and lex.len >= 4 {
+                        let esc = lex[2]
+                        if esc == 'n' {
+                            cp = '\n' as u32
+                        } else if esc == 'r' {
+                            cp = '\r' as u32
+                        } else if esc == 't' {
+                            cp = '\t' as u32
+                        } else if esc == '0' {
+                            cp = 0
+                        } else {
+                            cp = esc as u32
+                        }
+                    }
+                }
+            }
+            out.* = ct_make_i64(cp as i64)
+            return true
+        }
+
+        ast.ExprKind.SizeOf(ta_opt) => {
+            return ct_eval_type_query(env, expr_id, e.span, ta_opt, true, out)
+        }
+
+        ast.ExprKind.AlignOf(ta_opt) => {
+            return ct_eval_type_query(env, expr_id, e.span, ta_opt, false, out)
+        }
+
+        ast.ExprKind.Ident(id) => {
+            let name_id = env.sema.intern_name(id.name)
+            if let idx = ct_lookup_var(env, name_id) {
+                out.* = env.vars.as_slice()[idx].val
+                return true
+            }
+            if let rsym_id = env.sema.env.res.expr_symbol(env.sema.expr_ref(expr_id)) {
+                let rsym = env.sema.env.res.symtab.sym(rsym_id).*
+                if rsym.kind == symtab.SymbolKind.Const and
+                        rsym.const_val.kind != ty.ConstKind.None {
+                    out.* = rsym.const_val
+                    return true
+                }
+            }
+            var sym_opt = env.sema.env.res.symtab.lookup(env.sema.scope, name_id)
+            if sym_opt == null {
+                sym_opt = env.sema.env.res.symtab.lookup(env.sema.mod_ctx.scope, name_id)
+            }
+            if let sym_id = sym_opt {
+                let sym = env.sema.env.res.symtab.sym(sym_id).*
+                if sym.kind == symtab.SymbolKind.Const and sym.const_val.kind != ty.ConstKind.None {
+                    out.* = sym.const_val
+                    return true
+                }
+            }
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("identifier '") and
+                msg.push_str(env.sema.env.res.strings.get(name_id)) and
+                msg.push_str("' is not a comptime-known value")
+            sdiag.err_buf(env.sema, e.span, msg)
+            return false
+        }
+
+        ast.ExprKind.Field(tgt, fld) => {
+            let fname_id = env.sema.intern_name(fld.name)
+            match env.sema.ast_mod().expr(tgt).kind {
+                ast.ExprKind.Ident(tid) => {
+                    let tn = env.sema.intern_name(tid.name)
+                    if let msym_id = env.sema.env.res.symtab.lookup(env.sema.mod_ctx.scope, tn) {
+                        let msym = env.sema.env.res.symtab.sym(msym_id).*
+                        if msym.kind == symtab.SymbolKind.Import {
+                            if let msc = msym.module_scope {
+                                if let csid = env.sema.env.res.symtab.lookup_local(msc, fname_id) {
+                                    let cs = env.sema.env.res.symtab.sym(csid).*
+                                    if cs.kind == symtab.SymbolKind.Const and
+                                            cs.const_val.kind != ty.ConstKind.None {
+                                        out.* = cs.const_val
+                                        return true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            var tv = ty.const_none()
+            if ct_eval_expr(env, tgt, &mut tv) and tv.kind == ty.ConstKind.Str {
+                var is_len = false
+                var slen: usize = 0
+                {
+                    if env.sema.env.res.strings.get(fname_id) == "len" {
+                        is_len = true
+                        slen = env.sema.env.res.strings.get(tv.str_val).len
+                    }
+                }
+                if is_len {
+                    out.* = ct_make_i64(slen as i64)
+                    return true
+                }
+            }
+            sdiag.err(env.sema, e.span, "field access is not supported in comptime expression")
+            return false
+        }
+
+        ast.ExprKind.Index(tgt, idx_opt) => {
+            let idx_id = idx_opt orelse { return false }
+            var tv = ty.const_none()
+            var iv = ty.const_none()
+            if not ct_eval_expr(env, tgt, &mut tv) {
+                return false
+            }
+            if not ct_eval_expr(env, idx_id, &mut iv) {
+                return false
+            }
+            if tv.kind == ty.ConstKind.Str {
+                let idx = ct_as_i64(iv)
+                var oob = false
+                var ch: u8 = 0
+                {
+                    let sv = env.sema.env.res.strings.get(tv.str_val)
+                    if idx < 0 or (idx as usize) >= sv.len {
+                        oob = true
+                    } else {
+                        ch = sv[idx as usize]
+                    }
+                }
+                if oob {
+                    sdiag.err(env.sema, e.span, "comptime string index out of bounds")
+                    return false
+                }
+                out.* = ct_make_i64(ch as i64)
+                return true
+            }
+            sdiag.err(
+                env.sema,
+                e.span,
+                "indexing is only supported on strings in comptime expressions",
+            )
+            return false
+        }
+
+        ast.ExprKind.Unary(op, op_opt) => {
+            let operand = op_opt orelse { return false }
+            var ov = ty.const_none()
+            if not ct_eval_expr(env, operand, &mut ov) {
+                return false
+            }
+            match op {
+                ast.UnaryOp.Neg => {
+                    let zero = ct_make_i64(0)
+                    return ct_int_op(
+                        env,
+                        e.span,
+                        ct_expr_type(env, expr_id),
+                        ty.IntOp.Sub,
+                        zero,
+                        ov,
+                        out,
+                    )
+                }
+                ast.UnaryOp.Pos => {
+                    out.* = ov
+                    return true
+                }
+                ast.UnaryOp.BitNot => {
+                    let t_opt = ct_expr_type(env, expr_id)
+                    let t = t_opt orelse ty.TY_I64
+                    out.* = ct_from_bits(t_opt, ty.int_canonical(t, ~ct_bits(ov)))
+                    return true
+                }
+                ast.UnaryOp.LogNot => {
+                    let b = if ov.kind == ty.ConstKind.Bool {
+                        not ov.bool_val
+                    } else {
+                        ct_as_i64(ov) == 0
+                    }
+                    out.* = ct_make_bool(b)
+                    return true
+                }
+                _ => {
+                    sdiag.err(env.sema, e.span, "unsupported unary operator in comptime expression")
+                    return false
+                }
+            }
+        }
+
+        ast.ExprKind.Binary(op, lhs, rhs_opt) => {
+            let rhs = rhs_opt orelse { return false }
+            var lv = ty.const_none()
+            if not ct_eval_expr(env, lhs, &mut lv) {
+                return false
+            }
+
+            if op == ast.BinaryOp.LogAnd {
+                if lv.kind == ty.ConstKind.Bool and not lv.bool_val {
+                    out.* = ct_make_bool(false)
+                    return true
+                }
+                var rv = ty.const_none()
+                if not ct_eval_expr(env, rhs, &mut rv) {
+                    return false
+                }
+                let b = if rv.kind == ty.ConstKind.Bool { rv.bool_val } else { ct_as_i64(rv) != 0 }
+                out.* = ct_make_bool(b)
+                return true
+            }
+            if op == ast.BinaryOp.LogOr {
+                if lv.kind == ty.ConstKind.Bool and lv.bool_val {
+                    out.* = ct_make_bool(true)
+                    return true
+                }
+                var rv = ty.const_none()
+                if not ct_eval_expr(env, rhs, &mut rv) {
+                    return false
+                }
+                let b = if rv.kind == ty.ConstKind.Bool { rv.bool_val } else { ct_as_i64(rv) != 0 }
+                out.* = ct_make_bool(b)
+                return true
+            }
+
+            var rv = ty.const_none()
+            if not ct_eval_expr(env, rhs, &mut rv) {
+                return false
+            }
+            if lv.kind == ty.ConstKind.Str and rv.kind == ty.ConstKind.Str {
+                if op == ast.BinaryOp.Eq {
+                    out.* = ct_make_bool(lv.str_val == rv.str_val)
+                    return true
+                }
+                if op == ast.BinaryOp.Neq {
+                    out.* = ct_make_bool(lv.str_val != rv.str_val)
+                    return true
+                }
+                sdiag.err(env.sema, e.span, "unsupported string operator in comptime expression")
+                return false
+            }
+            if let iop = ct_binop_to_intop(op) {
+                return ct_int_op(env, e.span, ct_expr_type(env, expr_id), iop, lv, rv, out)
+            }
+
+            let ua = ct_bits(lv)
+            let ub = ct_bits(rv)
+            let a = ua as i64
+            let b = ub as i64
+            let uns = ct_type_is_unsigned(ct_expr_type(env, lhs))
+            match op {
+                ast.BinaryOp.Eq => {
+                    out.* = ct_make_bool(ua == ub)
+                    return true
+                }
+                ast.BinaryOp.Neq => {
+                    out.* = ct_make_bool(ua != ub)
+                    return true
+                }
+                ast.BinaryOp.Lt => {
+                    out.* = ct_make_bool(if uns { ua < ub } else { a < b })
+                    return true
+                }
+                ast.BinaryOp.Le => {
+                    out.* = ct_make_bool(if uns { ua <= ub } else { a <= b })
+                    return true
+                }
+                ast.BinaryOp.Gt => {
+                    out.* = ct_make_bool(if uns { ua > ub } else { a > b })
+                    return true
+                }
+                ast.BinaryOp.Ge => {
+                    out.* = ct_make_bool(if uns { ua >= ub } else { a >= b })
+                    return true
+                }
+                _ => { return false }
+            }
+        }
+
+        ast.ExprKind.Cast(inner, t_opt) => {
+            var sv = ty.const_none()
+            if not ct_eval_expr(env, inner, &mut sv) {
+                return false
+            }
+            var dst_opt = ct_expr_type(env, expr_id)
+            if dst_opt == null {
+                if let tn = t_opt {
+                    dst_opt = env.sema.resolve_type(tn)
+                }
+            }
+            if let dst = dst_opt {
+                match env.sema.env.res.types.get(dst).* {
+                    ty.TypeKind.Bool => {
+                        out.* = ct_make_bool(ct_as_i64(sv) != 0)
+                        return true
+                    }
+                    _ => {}
+                }
+                out.* = ct_from_bits(dst, ty.int_canonical(dst, ct_bits(sv)))
+            } else {
+                out.* = ct_from_bits(null, ty.int_canonical(ty.TY_I64, ct_bits(sv)))
+            }
+            return true
+        }
+
+        ast.ExprKind.Call(_, _) => { return ct_eval_call(env, expr_id, out) }
+
+        _ => {
+            sdiag.err(env.sema, e.span, "expression cannot be evaluated at comptime")
+            return false
+        }
+    }
+}
+
+fn ct_eval_type_query(
+    env: *mut CtEnv,
+    expr_id: ast.ExprId,
+    span: source.Span,
+    ta_opt: ?ast.TypeId,
+    is_sizeof: bool,
+    out: *mut ty.ConstVal,
+) -> bool {
+    if let er = env.sema.env.res.expr_res_get(env.sema.expr_ref(expr_id)) {
+        if er.has_const_u64 {
+            out.* = ct_make_u64(er.const_u64)
+            return true
+        }
+    }
+    let ta = ta_opt orelse { return false }
+    let t = env.sema.resolve_type(ta)
+    if ty.is_error(t) {
+        sdiag.err(env.sema, span, "cannot compute layout at comptime")
+        return false
+    }
+    let lay = env.sema.env.res.types.layout(t) orelse {
+        sdiag.err(env.sema, span, "cannot compute layout at comptime")
+        return false
+    }
+    out.* = ct_make_u64(if is_sizeof { lay.size } else { lay.align })
+    return true
+}
+
+fn ct_eval_binding(env: *mut CtEnv, b: ast.Binding) -> CtFlow {
+    var v = ct_make_i64(0)
+    if let init = b.init {
+        if not ct_eval_expr(env, init, &mut v) {
+            return ct_fail(env)
+        }
+    }
+    let bname = env.sema.intern_name(b.name.name)
+    var is_wild = false
+    {
+        is_wild = env.sema.env.res.strings.get(bname) == "_"
+    }
+    if not is_wild {
+        ct_push_var(env, bname, v)
+    }
+    return CtFlow.Ok
+}
+
+fn ct_eval_stmt(env: *mut CtEnv, stmt_id: ast.StmtId) -> CtFlow {
+    let s = env.sema.ast_mod().stmt(stmt_id).*
+    if not ct_step(env, s.span) {
+        return CtFlow.Error
+    }
+
+    match s.kind {
+        ast.StmtKind.Block(_) => { return ct_eval_block(env, stmt_id) }
+        ast.StmtKind.Let(b) => { return ct_eval_binding(env, b) }
+        ast.StmtKind.Var(b) => { return ct_eval_binding(env, b) }
+        ast.StmtKind.Const(b) => { return ct_eval_binding(env, b) }
+
+        ast.StmtKind.Assign(op, lhs, rhs_opt) => {
+            let rhs = rhs_opt orelse { return CtFlow.Error }
+            let lhs_e = env.sema.ast_mod().expr(lhs).*
+            let lhs_ident = match lhs_e.kind {
+                ast.ExprKind.Ident(id) => id
+                _ => {
+                    sdiag.err(
+                        env.sema,
+                        s.span,
+                        "unsupported assignment target in comptime evaluation",
+                    )
+                    return CtFlow.Error
+                }
+            }
+            let lname = env.sema.intern_name(lhs_ident.name)
+            let bidx = ct_lookup_var(env, lname) orelse {
+                sdiag.err(env.sema, lhs_e.span, "undeclared variable in comptime assignment")
+                return CtFlow.Error
+            }
+            var rv = ty.const_none()
+            if not ct_eval_expr(env, rhs, &mut rv) {
+                return ct_fail(env)
+            }
+            if op == ast.AssignOp.Assign {
+                env.vars.as_mut_slice()[bidx].val = rv
+                return CtFlow.Ok
+            }
+            let iop = ct_assignop_to_intop(op) orelse {
+                sdiag.err(
+                    env.sema,
+                    s.span,
+                    "unsupported assignment operator in comptime evaluation",
+                )
+                return CtFlow.Error
+            }
+            let cur_val = env.vars.as_slice()[bidx].val
+            var res_val = ty.const_none()
+            if not ct_int_op(env, s.span, ct_expr_type(env, lhs), iop, cur_val, rv, &mut res_val) {
+                return CtFlow.Error
+            }
+            env.vars.as_mut_slice()[bidx].val = res_val
+            return CtFlow.Ok
+        }
+
+        ast.StmtKind.If(ifs) => {
+            let cond_id = ifs.cond orelse { return CtFlow.Error }
+            var cv = ty.const_none()
+            if not ct_eval_expr(env, cond_id, &mut cv) {
+                return ct_fail(env)
+            }
+            let cond = if cv.kind == ty.ConstKind.Bool { cv.bool_val } else { ct_as_i64(cv) != 0 }
+            if cond {
+                if let tb = ifs.then_block {
+                    return ct_eval_block(env, tb)
+                }
+            } else if let eb = ifs.else_branch {
+                return ct_eval_stmt(env, eb)
+            }
+            return CtFlow.Ok
+        }
+
+        ast.StmtKind.While(ws) => {
+            if ws.is_let {
+                sdiag.err(env.sema, s.span, "'while let' is not supported in comptime evaluation")
+                return CtFlow.Error
+            }
+            let cond_id = ws.cond orelse { return CtFlow.Error }
+            let body_id = ws.body orelse { return CtFlow.Ok }
+            loop {
+                var cv = ty.const_none()
+                if not ct_eval_expr(env, cond_id, &mut cv) {
+                    return ct_fail(env)
+                }
+                let cond = if cv.kind == ty.ConstKind.Bool {
+                    cv.bool_val
+                } else {
+                    ct_as_i64(cv) != 0
+                }
+                if not cond {
+                    break
+                }
+                let f = ct_eval_block(env, body_id)
+                if f == CtFlow.Break or f == CtFlow.Continue {
+                    if not ct_loop_owns(env, stmt_id) {
+                        return f
+                    }
+                    if f == CtFlow.Break {
+                        break
+                    }
+                    continue
+                }
+                if f != CtFlow.Ok {
+                    return f
+                }
+            }
+            return CtFlow.Ok
+        }
+
+        ast.StmtKind.For(fs) => {
+            let it_id = fs.iterable orelse {
+                sdiag.err(env.sema, s.span, "comptime 'for' requires a range expression")
+                return CtFlow.Error
+            }
+            let (rs_opt, re_opt, inclusive) = match env.sema.ast_mod().expr(it_id).kind {
+                ast.ExprKind.Range(rs, re, inc) => (rs, re, inc)
+                _ => {
+                    sdiag.err(env.sema, s.span, "comptime 'for' requires a range expression")
+                    return CtFlow.Error
+                }
+            }
+            let rs_id = rs_opt orelse { return CtFlow.Error }
+            let re_id = re_opt orelse { return CtFlow.Error }
+            var sv = ty.const_none()
+            var ev = ty.const_none()
+            if not ct_eval_expr(env, rs_id, &mut sv) {
+                return ct_fail(env)
+            }
+            if not ct_eval_expr(env, re_id, &mut ev) {
+                return ct_fail(env)
+            }
+            let body_id = fs.body orelse { return CtFlow.Ok }
+            let start = ct_as_i64(sv)
+            let end = ct_as_i64(ev)
+            let idx_name = if fs.has_index {
+                env.sema.intern_name(fs.index_var.name)
+            } else {
+                strpool.EMPTY
+            }
+            let iter_name = env.sema.intern_name(fs.iter_var.name)
+            var idx_is_wild = true
+            var iter_is_wild = true
+            {
+                if fs.has_index {
+                    idx_is_wild = env.sema.env.res.strings.get(idx_name) == "_"
+                }
+                iter_is_wild = env.sema.env.res.strings.get(iter_name) == "_"
+            }
+            var i = start
+            var count: i64 = 0
+            while if inclusive { i <= end } else { i < end } {
+                let mark = env.vars.len()
+                env.scope_depth += 1
+                if fs.has_index and not idx_is_wild {
+                    ct_push_var(env, idx_name, ct_make_i64(count))
+                }
+                if not iter_is_wild {
+                    ct_push_var(env, iter_name, ct_make_i64(i))
+                }
+                let f = ct_eval_block(env, body_id)
+                env.scope_depth -= 1
+                ct_pop_scope(env, mark)
+                if f == CtFlow.Break or f == CtFlow.Continue {
+                    if not ct_loop_owns(env, stmt_id) {
+                        return f
+                    }
+                    if f == CtFlow.Break {
+                        break
+                    }
+                } else if f != CtFlow.Ok {
+                    return f
+                }
+                if inclusive and i == end {
+                    break
+                }
+                i += 1
+                count += 1
+            }
+            return CtFlow.Ok
+        }
+
+        ast.StmtKind.Loop(body_opt) => {
+            let body_id = body_opt orelse { return CtFlow.Ok }
+            loop {
+                let f = ct_eval_block(env, body_id)
+                if f == CtFlow.Break or f == CtFlow.Continue {
+                    if not ct_loop_owns(env, stmt_id) {
+                        return f
+                    }
+                    if f == CtFlow.Break {
+                        env.has_break_val = false
+                        break
+                    }
+                    continue
+                }
+                if f != CtFlow.Ok {
+                    return f
+                }
+            }
+            return CtFlow.Ok
+        }
+
+        ast.StmtKind.Return(val_opt) => {
+            if let val = val_opt {
+                if not ct_eval_expr(env, val, &mut env.ret_val) {
+                    return ct_fail(env)
+                }
+            } else {
+                env.ret_val = ct_make_i64(0)
+            }
+            env.has_ret = true
+            return CtFlow.Return
+        }
+
+        ast.StmtKind.Break(lbl, val_opt) => {
+            if let val = val_opt {
+                if not ct_eval_expr(env, val, &mut env.break_val) {
+                    return ct_fail(env)
+                }
+                env.has_break_val = true
+            }
+            env.jump_label = if lbl.name.is_empty() {
+                strpool.EMPTY
+            } else {
+                env.sema.intern_name(lbl.name)
+            }
+            return CtFlow.Break
+        }
+
+        ast.StmtKind.Continue(lbl) => {
+            env.jump_label = if lbl.name.is_empty() {
+                strpool.EMPTY
+            } else {
+                env.sema.intern_name(lbl.name)
+            }
+            return CtFlow.Continue
+        }
+
+        ast.StmtKind.Assert(cond_opt, msg_opt) => {
+            let cond_id = cond_opt orelse { return CtFlow.Error }
+            var cv = ty.const_none()
+            if not ct_eval_expr(env, cond_id, &mut cv) {
+                return ct_fail(env)
+            }
+            let ok = if cv.kind == ty.ConstKind.Bool { cv.bool_val } else { ct_as_i64(cv) != 0 }
+            if not ok {
+                var amsg_opt: ?strpool.StrId = null
+                if let me = msg_opt {
+                    if let er = env.sema.env.res.expr_res_get(env.sema.expr_ref(me)) {
+                        if er.has_const_str {
+                            amsg_opt = er.const_str
+                        }
+                    }
+                }
+                if let amsg = amsg_opt {
+                    var msg = vec.ByteBuf.new()
+                    let _ = msg.push_str("assertion failed during comptime evaluation: ") and
+                        msg.push_str(env.sema.env.res.strings.get(amsg))
+                    sdiag.err_buf(env.sema, s.span, msg)
+                } else {
+                    sdiag.err(env.sema, s.span, "assertion failed during comptime evaluation")
+                }
+                return CtFlow.Error
+            }
+            return CtFlow.Ok
+        }
+
+        ast.StmtKind.Unsafe(body_opt) => {
+            if let body = body_opt {
+                return ct_eval_block(env, body)
+            }
+            return CtFlow.Ok
+        }
+
+        ast.StmtKind.Expr(ex) => {
+            var ignored = ty.const_none()
+            if not ct_eval_expr(env, ex, &mut ignored) {
+                return ct_fail(env)
+            }
+            return CtFlow.Ok
+        }
+
+        _ => {
+            sdiag.err(env.sema, s.span, "statement is not allowed in comptime evaluation")
+            return CtFlow.Error
+        }
+    }
+}
+
+fn ct_eval_value_block(env: *mut CtEnv, blk_id: ast.StmtId, out: *mut ty.ConstVal) -> CtFlow {
+    let stmts = match env.sema.ast_mod().stmt(blk_id).kind {
+        ast.StmtKind.Block(ls) => ls
+        _ => { return CtFlow.Error }
+    }
+    let mark = env.vars.len()
+    env.scope_depth += 1
+    var flow = CtFlow.Ok
+    let n = stmts.len as usize
+    for i in 0..n {
+        let sid = env.sema.ast_mod().stmt_lists.get(stmts)[i]
+        flow = if i + 1 == n { ct_eval_value_stmt(env, sid, out) } else { ct_eval_stmt(env, sid) }
+        if flow != CtFlow.Ok {
+            break
+        }
+    }
+    if n == 0 {
+        flow = CtFlow.Error
+    }
+    env.scope_depth -= 1
+    ct_pop_scope(env, mark)
+    return flow
+}
+
+fn ct_eval_value_stmt(env: *mut CtEnv, stmt_id: ast.StmtId, out: *mut ty.ConstVal) -> CtFlow {
+    let s = env.sema.ast_mod().stmt(stmt_id).*
+    if not ct_step(env, s.span) {
+        return CtFlow.Error
+    }
+    match s.kind {
+        ast.StmtKind.Expr(ex) => {
+            if not ct_eval_expr(env, ex, out) {
+                return ct_fail(env)
+            }
+            return CtFlow.Ok
+        }
+        ast.StmtKind.Block(_) => { return ct_eval_value_block(env, stmt_id, out) }
+        ast.StmtKind.Unsafe(body_opt) => {
+            let body = body_opt orelse { return CtFlow.Error }
+            return ct_eval_value_block(env, body, out)
+        }
+        ast.StmtKind.If(ifs) => {
+            if not ifs.is_let {
+                let cond_id = ifs.cond orelse { return CtFlow.Error }
+                var cv = ty.const_none()
+                if not ct_eval_expr(env, cond_id, &mut cv) {
+                    return ct_fail(env)
+                }
+                let cond = if cv.kind == ty.ConstKind.Bool {
+                    cv.bool_val
+                } else {
+                    ct_as_i64(cv) != 0
+                }
+                if cond {
+                    let tb = ifs.then_block orelse { return CtFlow.Error }
+                    return ct_eval_value_block(env, tb, out)
+                }
+                let eb = ifs.else_branch orelse { return CtFlow.Error }
+                return ct_eval_value_stmt(env, eb, out)
+            }
+        }
+        ast.StmtKind.Loop(body_opt) => {
+            let body = body_opt orelse { return CtFlow.Error }
+            loop {
+                let f = ct_eval_block(env, body)
+                if f == CtFlow.Break or f == CtFlow.Continue {
+                    if not ct_loop_owns(env, stmt_id) {
+                        return f
+                    }
+                    if f == CtFlow.Continue {
+                        continue
+                    }
+                    if not env.has_break_val {
+                        return CtFlow.Error
+                    }
+                    out.* = env.break_val
+                    env.has_break_val = false
+                    return CtFlow.Ok
+                }
+                if f != CtFlow.Ok {
+                    return f
+                }
+            }
+        }
+        _ => {
+            let f = ct_eval_stmt(env, stmt_id)
+            if f != CtFlow.Ok {
+                return f
+            }
+        }
+    }
+    sdiag.err(env.sema, s.span, "this construct is not supported as a value in comptime evaluation")
+    return CtFlow.Error
+}
+
+pub fn eval_comptime_expr(
+    ctx: *mut res.SemaCtx,
+    expr_id: ast.ExprId,
+    out_val: *mut ty.ConstVal,
+) -> bool {
+    var trace = CtErrorTrace {
+        last_note_file: null,
+        last_note_span: source.span(0, 0),
+        has_note: false,
+    }
+    var env = CtEnv {
+        sema: ctx,
+        trace: &mut trace,
+        vars: vec.Vec[CtBinding].new(),
+        scope_depth: 0,
+        call_depth: 0,
+        steps: 0,
+        ret_val: ty.const_none(),
+        has_ret: false,
+        pending: CtFlow.Ok,
+        jump_label: strpool.EMPTY,
+        break_val: ty.const_none(),
+        has_break_val: false,
+    }
+    let ok = ct_eval_expr(&mut env, expr_id, out_val)
+    env.deinit()
+    return ok
+}
+
+pub fn eval_comptime_builtin(
+    ctx: *mut res.SemaCtx,
+    expr_id: ast.ExprId,
+    out_type: *mut ty.TypeId,
+    out_val: *mut ty.ConstVal,
+) -> bool {
+    let e = ctx.ast_mod().expr(expr_id).*
+    let (bident, targ_opt, args_list) = match e.kind {
+        ast.ExprKind.Builtin(bn, ta, al) => (bn, ta, al)
+        _ => {
+            out_type.* = ty.TY_ERROR
+            return false
+        }
+    }
+    let bname_id = ctx.intern_name(bident.name)
+
+    // Classify builtin name in a scoped borrow
+    var kind: u8 = 0
+    {
+        let bn = ctx.env.res.strings.get(bname_id)
+        if bn == "target_os" {
+            kind = 1
+        } else if bn == "compile_error" {
+            kind = 2
+        } else if bn == "type_name" {
+            kind = 3
+        } else if bn == "field_count" {
+            kind = 4
+        } else if bn == "is_int" {
+            kind = 5
+        } else if bn == "is_float" {
+            kind = 6
+        } else if bn == "is_struct" {
+            kind = 7
+        } else if bn == "is_enum" {
+            kind = 8
+        } else if bn == "is_ptr" {
+            kind = 9
+        } else if bn == "is_slice" {
+            kind = 10
+        } else if bn == "needs_deinit" {
+            kind = 11
+        } else if bn == "has_field" {
+            kind = 12
+        } else if bn == "has_method" {
+            kind = 13
+        } else if bn == "field_offset" {
+            kind = 14
+        } else if bn == "field_size" {
+            kind = 15
+        }
+    }
+
+    if kind == 1 {
+        if targ_opt != null or args_list.len != 0 {
+            sdiag.err(ctx, e.span, "'@target_os' takes no arguments")
+            out_type.* = ty.TY_ERROR
+            return false
+        }
+        var os_name = "linux"
+        comptime if @target_os() == "windows" {
+            os_name = "windows"
+        }
+        comptime if @target_os() == "macos" {
+            os_name = "macos"
+        }
+        let sid = ctx.env.res.strings.intern(os_name)
+        out_type.* = ty.TY_STR
+        out_val.* = ct_make_str(sid)
+        return true
+    }
+
+    if kind == 2 {
+        if args_list.len != 1 {
+            sdiag.err(ctx, e.span, "'@compile_error' requires 1 string message argument")
+            out_type.* = ty.TY_ERROR
+            return false
+        }
+        let a0 = ctx.ast_mod().expr_lists.get(args_list)[0]
+        var mv = ty.const_none()
+        if eval_comptime_expr(ctx, a0, &mut mv) and mv.kind == ty.ConstKind.Str {
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("compile error: ") and
+                msg.push_str(ctx.env.res.strings.get(mv.str_val))
+            sdiag.err_buf(ctx, e.span, msg)
+        } else {
+            sdiag.err(ctx, e.span, "compile error triggered")
+        }
+        out_type.* = ty.TY_NORETURN
+        return false
+    }
+
+    let targ = targ_opt orelse {
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push_str("unknown or malformed builtin '@") and
+            msg.push_str(ctx.env.res.strings.get(bname_id)) and msg.push_str("'")
+        sdiag.err_buf(ctx, e.span, msg)
+        out_type.* = ty.TY_ERROR
+        return false
+    }
+
+    let resolved_ty = ctx.resolve_type(targ)
+    if ty.is_error(resolved_ty) {
+        out_type.* = ty.TY_ERROR
+        return false
+    }
+
+    if kind == 3 {
+        if args_list.len != 0 {
+            sdiag.err(ctx, e.span, "'@type_name' takes 1 type argument")
+            out_type.* = ty.TY_ERROR
+            return false
+        }
+        var buf = vec.ByteBuf.new()
+        ctx.env.res.types.format(&ctx.env.res.strings, resolved_ty, &mut buf)
+        let sid = ctx.env.res.strings.intern(buf.as_str())
+        buf.deinit()
+        out_type.* = ty.TY_STR
+        out_val.* = ct_make_str(sid)
+        return true
+    }
+
+    if kind == 4 {
+        if args_list.len != 0 {
+            sdiag.err(ctx, e.span, "'@field_count' takes 1 type argument")
+            out_type.* = ty.TY_ERROR
+            return false
+        }
+        var cnt: u64 = 0
+        match ctx.env.res.types.get(resolved_ty).* {
+            ty.TypeKind.Struct(sid) => {
+                cnt = ctx.env.res.types.struct_info(sid).fields.len as u64
+            }
+            ty.TypeKind.Enum(eid) => { cnt = ctx.env.res.types.enum_info(eid).variants.len as u64 }
+            ty.TypeKind.ErrorSet(esid) => {
+                cnt = ctx.env.res.types.error_set_info(esid).variants.len as u64
+            }
+            _ => {}
+        }
+        out_type.* = ty.TY_USIZE
+        out_val.* = ct_make_i64(cnt as i64)
+        return true
+    }
+
+    if kind >= 5 and kind <= 11 {
+        if args_list.len != 0 {
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("'@") and msg.push_str(ctx.env.res.strings.get(bname_id)) and
+                msg.push_str("' takes 1 type argument")
+            sdiag.err_buf(ctx, e.span, msg)
+            out_type.* = ty.TY_ERROR
+            return false
+        }
+        var ans = false
+        if kind == 5 {
+            ans = ty.is_int(resolved_ty)
+        } else if kind == 6 {
+            ans = ty.is_float(resolved_ty)
+        } else if kind == 7 {
+            match ctx.env.res.types.get(resolved_ty).* {
+                ty.TypeKind.Struct(_) => { ans = true }
+                _ => {}
+            }
+        } else if kind == 8 {
+            match ctx.env.res.types.get(resolved_ty).* {
+                ty.TypeKind.Enum(_) => { ans = true }
+                _ => {}
+            }
+        } else if kind == 9 {
+            ans = ctx.env.res.types.is_pointer_like(resolved_ty)
+        } else if kind == 10 {
+            match ctx.env.res.types.get(resolved_ty).* {
+                ty.TypeKind.Slice(_) => { ans = true }
+                _ => {}
+            }
+        } else if kind == 11 {
+            ans = ctx.env.res.is_owning(resolved_ty)
+        }
+        out_type.* = ty.TY_BOOL
+        out_val.* = ct_make_bool(ans)
+        return true
+    }
+
+    if kind >= 12 and kind <= 15 {
+        if args_list.len != 1 {
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("'@") and msg.push_str(ctx.env.res.strings.get(bname_id)) and
+                msg.push_str("' requires (Type, \"name\")")
+            sdiag.err_buf(ctx, e.span, msg)
+            out_type.* = ty.TY_ERROR
+            return false
+        }
+        let a0 = ctx.ast_mod().expr_lists.get(args_list)[0]
+        let a0_span = ctx.ast_mod().expr(a0).span
+        var nv = ty.const_none()
+        if not eval_comptime_expr(ctx, a0, &mut nv) or nv.kind != ty.ConstKind.Str {
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("second argument to '@") and
+                msg.push_str(ctx.env.res.strings.get(bname_id)) and
+                msg.push_str("' must be a comptime string")
+            sdiag.err_buf(ctx, a0_span, msg)
+            out_type.* = ty.TY_ERROR
+            return false
+        }
+        let member = nv.str_val
+
+        if kind == 12 {
+            var found = false
+            match ctx.env.res.types.get(resolved_ty).* {
+                ty.TypeKind.Struct(sid) => {
+                    found = ctx.env.res.types.struct_find_field(sid, member) != null
+                }
+                ty.TypeKind.Enum(eid) => {
+                    found = ctx.env.res.types.enum_find_variant(eid, member) != null
+                }
+                _ => {}
+            }
+            out_type.* = ty.TY_BOOL
+            out_val.* = ct_make_bool(found)
+            return true
+        }
+
+        if kind == 13 {
+            var found = false
+            match ctx.env.res.types.get(resolved_ty).* {
+                ty.TypeKind.Struct(sid) => {
+                    found = ctx.env.res.types.struct_find_method(sid, member) != null
+                }
+                _ => {}
+            }
+            out_type.* = ty.TY_BOOL
+            out_val.* = ct_make_bool(found)
+            return true
+        }
+
+        // field_offset / field_size
+        let sid = match ctx.env.res.types.get(resolved_ty).* {
+            ty.TypeKind.Struct(s) => s
+            _ => {
+                var msg = vec.ByteBuf.new()
+                let _ = msg.push_str("'@") and msg.push_str(ctx.env.res.strings.get(bname_id)) and
+                    msg.push_str("' requires a struct type")
+                sdiag.err_buf(ctx, e.span, msg)
+                out_type.* = ty.TY_ERROR
+                return false
+            }
+        }
+        if ctx.env.res.types.layout(resolved_ty) == null {
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("cannot compute layout for struct in '@") and
+                msg.push_str(ctx.env.res.strings.get(bname_id)) and msg.push_str("'")
+            sdiag.err_buf(ctx, e.span, msg)
+            out_type.* = ty.TY_ERROR
+            return false
+        }
+        let fi_ptr = ctx.env.res.types.struct_find_field(sid, member) orelse {
+            let sname = ctx.env.res.types.struct_info(sid).name
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("struct '") and msg.push_str(ctx.env.res.strings.get(sname)) and
+                msg.push_str("' has no field '") and
+                msg.push_str(ctx.env.res.strings.get(member)) and msg.push_str("'")
+            sdiag.err_buf(ctx, e.span, msg)
+            out_type.* = ty.TY_ERROR
+            return false
+        }
+        let fi = fi_ptr.*
+        var ans: u64 = 0
+        if kind == 14 {
+            ans = fi.offset
+        } else {
+            if let flay = ctx.env.res.types.layout(fi.ty) {
+                ans = flay.size
+            }
+        }
+        out_type.* = ty.TY_USIZE
+        out_val.* = ct_make_i64(ans as i64)
+        return true
+    }
+
+    var msg = vec.ByteBuf.new()
+    let _ = msg.push_str("unknown comptime builtin '@") and
+        msg.push_str(ctx.env.res.strings.get(bname_id)) and msg.push_str("'")
+    sdiag.err_buf(ctx, e.span, msg)
+    out_type.* = ty.TY_ERROR
+    return false
+}

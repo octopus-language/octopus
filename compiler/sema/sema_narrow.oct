@@ -1,0 +1,411 @@
+// Flow-sensitive smart narrowing for optional null checks (`if p != null`, `p != null and ...`,
+// `not (p == null)`), shared between Pass A (type narrowing) and Pass B (known-null facts).
+
+import std.vec
+import compiler.frontend.ast
+import compiler.sema.result as res
+import compiler.sema.sema_diag as sdiag
+import compiler.sema.symtab
+import compiler.sema.types as ty
+
+// --- NarrowState operations ---
+
+pub fn narrow_state_ensure(s: *mut res.NarrowState, count: usize) {
+    while s.narrowed.len() < count {
+        if not s.narrowed.push(null) {
+            @panic("out of memory")
+        }
+    }
+}
+
+pub fn narrow_state_copy(dst: *mut res.NarrowState, src: *res.NarrowState) {
+    dst.narrowed.clear()
+    let n = src.narrowed.len()
+    if not dst.narrowed.reserve(n) {
+        @panic("out of memory")
+    }
+    for t in src.narrowed.as_slice() {
+        let _ = dst.narrowed.push(t)
+    }
+    dst.terminated = src.terminated
+    dst.warned_unreachable = src.warned_unreachable
+}
+
+pub fn narrow_state_merge(
+    tt: *ty.TypeTable,
+    dst: *mut res.NarrowState,
+    a: *res.NarrowState,
+    b: *res.NarrowState,
+) {
+    if a.terminated and b.terminated {
+        narrow_state_copy(dst, a)
+        dst.terminated = true
+        return
+    }
+    if a.terminated {
+        narrow_state_copy(dst, b)
+        return
+    }
+    if b.terminated {
+        narrow_state_copy(dst, a)
+        return
+    }
+    let na = a.narrowed.len()
+    let nb = b.narrowed.len()
+    let n: usize = if na > nb { na } else { nb }
+    dst.narrowed.clear()
+    if not dst.narrowed.reserve(n) {
+        @panic("out of memory")
+    }
+    dst.terminated = false
+    dst.warned_unreachable = a.warned_unreachable and b.warned_unreachable
+    let aslice = a.narrowed.as_slice()
+    let bslice = b.narrowed.as_slice()
+    for i in 0..n {
+        let ta: ?ty.TypeId = if i < na { aslice[i] } else { null }
+        let tb: ?ty.TypeId = if i < nb { bslice[i] } else { null }
+        var merged: ?ty.TypeId = null
+        if let a_ty = ta {
+            if let b_ty = tb {
+                if tt.type_eq(a_ty, b_ty) {
+                    merged = a_ty
+                }
+            }
+        }
+        let _ = dst.narrowed.push(merged)
+    }
+}
+
+pub fn narrow_state_merge_into(
+    tt: *ty.TypeTable,
+    dst: *mut res.NarrowState,
+    other: *res.NarrowState,
+) {
+    var tmp = res.NarrowState.new()
+    narrow_state_merge(tt, &mut tmp, dst, other)
+    narrow_state_copy(dst, &tmp)
+    tmp.deinit()
+}
+
+// --- NarrowList helpers ---
+
+fn narrow_list_push(
+    list: *mut res.NarrowList,
+    local_id: u32,
+    narrowed_ty: ?ty.TypeId,
+    known_null: bool,
+) {
+    if local_id == symtab.NO_LOCAL or (narrowed_ty == null and not known_null) {
+        return
+    }
+    list.push(
+        res.NarrowFact { local_id: local_id, narrowed_type: narrowed_ty, known_null: known_null },
+    )
+}
+
+fn narrow_list_append(dst: *mut res.NarrowList, src: *res.NarrowList) {
+    for f in src.items.as_slice() {
+        narrow_list_push(dst, f.local_id, f.narrowed_type, f.known_null)
+    }
+}
+
+pub fn apply_narrowing(ctx: *mut res.SemaCtx, facts: *res.NarrowList) {
+    let n = ctx.fn_ctx.narrow.narrowed.len()
+    for f in facts.items.as_slice() {
+        let id = f.local_id as usize
+        if id < n {
+            if f.known_null {
+                ctx.fn_ctx.narrow.narrowed.as_mut_slice()[id] = null
+            } else if let nt = f.narrowed_type {
+                ctx.fn_ctx.narrow.narrowed.as_mut_slice()[id] = nt
+            }
+        }
+    }
+}
+
+pub fn apply_safety_null_facts(ctx: *mut res.SemaCtx, facts: *res.NarrowList) {
+    let n = ctx.fn_ctx.flow.vars.len()
+    for f in facts.items.as_slice() {
+        let id = f.local_id as usize
+        if id < n {
+            let v = &mut ctx.fn_ctx.flow.vars.as_mut_slice()[id]
+            if f.known_null {
+                v.known_null = true
+                v.may_hold_resource = false
+                v.holds_borrow = false
+                v.origin = res.origin_none()
+            } else if f.narrowed_type != null {
+                v.known_null = false
+            }
+        }
+    }
+}
+
+// Extracts null/non-null facts from an already type-checked condition (used by Pass B).
+pub fn extract_null_facts(
+    ctx: *res.SemaCtx,
+    cond: ast.ExprId,
+    out_true: *mut res.NarrowList,
+    out_false: *mut res.NarrowList,
+) {
+    let inner = ctx.unwrap_group(cond)
+    let m = ctx.ast_mod()
+    match m.expr(inner).kind {
+        ast.ExprKind.Unary(op, opnd_opt) => {
+            if op == ast.UnaryOp.LogNot {
+                if let opnd = opnd_opt {
+                    var sub_t = res.NarrowList.new()
+                    var sub_f = res.NarrowList.new()
+                    extract_null_facts(ctx, opnd, &mut sub_t, &mut sub_f)
+                    narrow_list_append(out_true, &sub_f)
+                    narrow_list_append(out_false, &sub_t)
+                    sub_t.deinit()
+                    sub_f.deinit()
+                }
+            }
+        }
+        ast.ExprKind.Binary(op, lhs_raw, rhs_opt) => {
+            let rhs_raw = rhs_opt orelse { return }
+            if op == ast.BinaryOp.LogAnd or op == ast.BinaryOp.LogOr {
+                let is_and = op == ast.BinaryOp.LogAnd
+                var lt = res.NarrowList.new()
+                var lf = res.NarrowList.new()
+                var rt = res.NarrowList.new()
+                var rf = res.NarrowList.new()
+                extract_null_facts(ctx, lhs_raw, &mut lt, &mut lf)
+                extract_null_facts(ctx, rhs_raw, &mut rt, &mut rf)
+                if is_and {
+                    narrow_list_append(out_true, &lt)
+                    narrow_list_append(out_true, &rt)
+                } else {
+                    narrow_list_append(out_false, &lf)
+                    narrow_list_append(out_false, &rf)
+                }
+                lt.deinit()
+                lf.deinit()
+                rt.deinit()
+                rf.deinit()
+                return
+            }
+            if op == ast.BinaryOp.Eq or op == ast.BinaryOp.Neq {
+                let lhs = ctx.unwrap_group(lhs_raw)
+                let rhs = ctx.unwrap_group(rhs_raw)
+                var var_expr: ?ast.ExprId = null
+                let lk = m.expr(lhs).kind
+                let rk = m.expr(rhs).kind
+                match lk {
+                    ast.ExprKind.Ident(_) => {
+                        match rk {
+                            ast.ExprKind.NullLit => { var_expr = lhs }
+                            _ => {}
+                        }
+                    }
+                    ast.ExprKind.NullLit => {
+                        match rk {
+                            ast.ExprKind.Ident(_) => { var_expr = rhs }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+                if let ve = var_expr {
+                    if let sid = ctx.env.res.expr_symbol(ctx.expr_ref(ve)) {
+                        let sym = ctx.env.res.symtab.sym(sid).*
+                        if sym.kind == symtab.SymbolKind.Var and sym.local_id != symtab.NO_LOCAL {
+                            if let sty = sym.ty {
+                                match ctx.env.res.types.get(sty).* {
+                                    ty.TypeKind.Optional(inner_ty) => {
+                                        if op == ast.BinaryOp.Eq {
+                                            narrow_list_push(out_true, sym.local_id, null, true)
+                                            narrow_list_push(
+                                                out_false,
+                                                sym.local_id,
+                                                inner_ty,
+                                                false,
+                                            )
+                                        } else {
+                                            narrow_list_push(
+                                                out_true,
+                                                sym.local_id,
+                                                inner_ty,
+                                                false,
+                                            )
+                                            narrow_list_push(out_false, sym.local_id, null, true)
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn check_cond_with_narrowing(
+    ctx: *mut res.SemaCtx,
+    cond: ast.ExprId,
+    out_true: *mut res.NarrowList,
+    out_false: *mut res.NarrowList,
+) -> res.ExprInfo {
+    let inner = ctx.unwrap_group(cond)
+    let ikind = ctx.ast_mod().expr(inner).kind
+
+    // Logical NOT: swap true/false narrowing facts
+    match ikind {
+        ast.ExprKind.Unary(op, opnd_opt) => {
+            if op == ast.UnaryOp.LogNot {
+                if let opnd = opnd_opt {
+                    var sub_t = res.NarrowList.new()
+                    var sub_f = res.NarrowList.new()
+                    let oi = check_cond_with_narrowing(ctx, opnd, &mut sub_t, &mut sub_f)
+                    if not ty.is_error(oi.ty) and oi.ty.v != ty.TY_BOOL.v {
+                        sdiag.report_type_mismatch(
+                            ctx,
+                            ctx.ast_mod().expr(opnd).span,
+                            "logical 'not'",
+                            ty.TY_BOOL,
+                            oi.ty,
+                        )
+                    }
+                    narrow_list_append(out_true, &sub_f)
+                    narrow_list_append(out_false, &sub_t)
+                    sub_t.deinit()
+                    sub_f.deinit()
+                    ctx.env.res.expr_res_mut(ctx.expr_ref(inner)).ty = ty.TY_BOOL
+                    return res.make_expr_info(ty.TY_BOOL)
+                }
+            }
+        }
+        ast.ExprKind.Binary(op, lhs_raw, rhs_opt) => {
+            if let rhs_raw = rhs_opt {
+                // Short-circuit AND / OR
+                if op == ast.BinaryOp.LogAnd or op == ast.BinaryOp.LogOr {
+                    let is_and = op == ast.BinaryOp.LogAnd
+                    var lt = res.NarrowList.new()
+                    var lf = res.NarrowList.new()
+                    var rt = res.NarrowList.new()
+                    var rf = res.NarrowList.new()
+
+                    let li = check_cond_with_narrowing(ctx, lhs_raw, &mut lt, &mut lf)
+                    if not ty.is_error(li.ty) and li.ty.v != ty.TY_BOOL.v {
+                        sdiag.report_type_mismatch(
+                            ctx,
+                            ctx.ast_mod().expr(lhs_raw).span,
+                            "logical operator",
+                            ty.TY_BOOL,
+                            li.ty,
+                        )
+                    }
+
+                    var saved = res.NarrowState.new()
+                    narrow_state_copy(&mut saved, &ctx.fn_ctx.narrow)
+                    if is_and {
+                        apply_narrowing(ctx, &lt)
+                    } else {
+                        apply_narrowing(ctx, &lf)
+                    }
+
+                    let ri = check_cond_with_narrowing(ctx, rhs_raw, &mut rt, &mut rf)
+                    if not ty.is_error(ri.ty) and ri.ty.v != ty.TY_BOOL.v {
+                        sdiag.report_type_mismatch(
+                            ctx,
+                            ctx.ast_mod().expr(rhs_raw).span,
+                            "logical operator",
+                            ty.TY_BOOL,
+                            ri.ty,
+                        )
+                    }
+
+                    narrow_state_copy(&mut ctx.fn_ctx.narrow, &saved)
+                    saved.deinit()
+
+                    if is_and {
+                        narrow_list_append(out_true, &lt)
+                        narrow_list_append(out_true, &rt)
+                    } else {
+                        narrow_list_append(out_false, &lf)
+                        narrow_list_append(out_false, &rf)
+                    }
+                    lt.deinit()
+                    lf.deinit()
+                    rt.deinit()
+                    rf.deinit()
+
+                    ctx.env.res.expr_res_mut(ctx.expr_ref(inner)).ty = ty.TY_BOOL
+                    return res.make_expr_info(ty.TY_BOOL)
+                }
+
+                // Null comparisons: `p == null`, `p != null`, `null == p`, `null != p`
+                if op == ast.BinaryOp.Eq or op == ast.BinaryOp.Neq {
+                    let r = ctx.check_expr_rvalue(cond, ty.TY_BOOL)
+                    let lhs = ctx.unwrap_group(lhs_raw)
+                    let rhs = ctx.unwrap_group(rhs_raw)
+                    var var_ident_opt: ?ast.Ident = null
+                    let lk = ctx.ast_mod().expr(lhs).kind
+                    let rk = ctx.ast_mod().expr(rhs).kind
+                    match lk {
+                        ast.ExprKind.Ident(id) => {
+                            match rk {
+                                ast.ExprKind.NullLit => { var_ident_opt = id }
+                                _ => {}
+                            }
+                        }
+                        ast.ExprKind.NullLit => {
+                            match rk {
+                                ast.ExprKind.Ident(id) => { var_ident_opt = id }
+                                _ => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                    if let vid = var_ident_opt {
+                        let vname = ctx.intern_name(vid.name)
+                        if let sid = ctx.env.res.symtab.lookup(ctx.scope, vname) {
+                            let sym = ctx.env.res.symtab.sym(sid).*
+                            if sym.kind == symtab.SymbolKind.Var and
+                                    sym.local_id != symtab.NO_LOCAL {
+                                if let sty = sym.ty {
+                                    match ctx.env.res.types.get(sty).* {
+                                        ty.TypeKind.Optional(inner_ty) => {
+                                            if op == ast.BinaryOp.Eq {
+                                                narrow_list_push(out_true, sym.local_id, null, true)
+                                                narrow_list_push(
+                                                    out_false,
+                                                    sym.local_id,
+                                                    inner_ty,
+                                                    false,
+                                                )
+                                            } else {
+                                                narrow_list_push(
+                                                    out_true,
+                                                    sym.local_id,
+                                                    inner_ty,
+                                                    false,
+                                                )
+                                                narrow_list_push(
+                                                    out_false,
+                                                    sym.local_id,
+                                                    null,
+                                                    true,
+                                                )
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return r
+                }
+            }
+        }
+        _ => {}
+    }
+
+    return ctx.check_expr_rvalue(cond, ty.TY_BOOL)
+}

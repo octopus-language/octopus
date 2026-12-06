@@ -1,0 +1,182 @@
+// Interned string table backed by one `ByteBuf`. Every unique byte sequence gets a 32-bit
+// `StrId` (with `EMPTY` = 0 for `""`), so semantic tables store copyable POD ids instead of
+// borrowed `str` slices and compare names with a single integer compare.
+
+import std.mem
+import std.str as sstr
+import std.vec
+import compiler.common.ids
+
+@derive(Eq, Hash)
+pub struct StrId {
+    pub v: u32,
+}
+
+impl ids.Id for StrId {
+    fn from_index(i: u32) -> StrId {
+        return StrId { v: i }
+    }
+
+    fn index(self) -> u32 {
+        return self.v
+    }
+}
+
+pub const EMPTY: StrId = StrId { v: 0 }
+
+struct StrEntry {
+    start: u32,
+    len: u32,
+    hash: u64,
+}
+
+fn fnv1a_bytes(s: str) -> u64 {
+    var h: u64 = 14695981039346656037
+    for i in 0..s.len {
+        h = (h ^ (s[i] as u64)) *% 1099511628211
+    }
+    return h
+}
+
+pub struct StrPool {
+    buf: vec.ByteBuf,
+    entries: vec.Vec[StrEntry],
+    // Open-addressed hash table storing `index + 1` (0 = empty)
+    slots: vec.Vec[u32],
+    mask: usize,
+
+    pub fn new() -> StrPool {
+        var p = StrPool {
+            buf: vec.ByteBuf.new(),
+            entries: vec.Vec[StrEntry].new(),
+            slots: vec.Vec[u32].new(),
+            mask: 0,
+        }
+        // Reserve id 0 for the empty string
+        let _ = p.entries.push(StrEntry { start: 0, len: 0, hash: fnv1a_bytes("") })
+        return p
+    }
+
+    fn grow(mut self) {
+        let new_cap: usize = if self.slots.len() == 0 { 256 } else { self.slots.len() * 2 }
+        var next = vec.Vec[u32].new()
+        if not next.reserve(new_cap) {
+            @panic("out of memory")
+        }
+        for _ in 0..new_cap {
+            let _ = next.push(0)
+        }
+        let mask = new_cap - 1
+        let n = self.entries.len()
+        // Entry 0 is `EMPTY` and handled directly in `intern`
+        for i in 1..n {
+            let h = self.entries.as_slice()[i].hash
+            var pos = (h as usize) & mask
+            while next.as_slice()[pos] != 0 {
+                pos = (pos + 1) & mask
+            }
+            next.as_mut_slice()[pos] = (i + 1) as u32
+        }
+        mem.replace(&mut self.slots, next).deinit()
+        self.mask = mask
+    }
+
+    // Interns `s` and returns its `StrId`. Equal strings always return the same id.
+    pub fn intern(mut self, s: str) -> StrId {
+        if s.len == 0 {
+            return EMPTY
+        }
+        if self.slots.len() == 0 or (self.entries.len() + 1) * 10 >= self.slots.len() * 7 {
+            self.grow()
+        }
+        let h = fnv1a_bytes(s)
+        let mask = self.mask
+        var pos = (h as usize) & mask
+        loop {
+            let slot = self.slots.as_slice()[pos]
+            if slot == 0 {
+                break
+            }
+            let idx = (slot - 1) as usize
+            let e = self.entries.as_slice()[idx]
+            if e.hash == h and (e.len as usize) == s.len {
+                let start = e.start as usize
+                let existing = self.buf.as_str()[start..start + s.len]
+                if sstr.eq(existing, s) {
+                    return StrId { v: idx as u32 }
+                }
+            }
+            pos = (pos + 1) & mask
+        }
+
+        let start = self.buf.len()
+        if start + s.len > 0xFFFF_FFFF or self.entries.len() >= 0xFFFF_FFFF {
+            @panic("string pool overflow")
+        }
+        if not self.buf.push_str(s) {
+            @panic("out of memory")
+        }
+        let id = self.entries.len() as u32
+        if not self.entries.push(StrEntry { start: start as u32, len: s.len as u32, hash: h }) {
+            @panic("out of memory")
+        }
+        self.slots.as_mut_slice()[pos] = id + 1
+        return StrId { v: id }
+    }
+
+    // Looks up `s` without inserting it.
+    pub fn lookup(self, s: str) -> ?StrId {
+        if s.len == 0 {
+            return EMPTY
+        }
+        if self.slots.len() == 0 {
+            return null
+        }
+        let h = fnv1a_bytes(s)
+        let mask = self.mask
+        var pos = (h as usize) & mask
+        loop {
+            let slot = self.slots.as_slice()[pos]
+            if slot == 0 {
+                return null
+            }
+            let idx = (slot - 1) as usize
+            let e = self.entries.as_slice()[idx]
+            if e.hash == h and (e.len as usize) == s.len {
+                let start = e.start as usize
+                let existing = self.buf.as_str()[start..start + s.len]
+                if sstr.eq(existing, s) {
+                    return StrId { v: idx as u32 }
+                }
+            }
+            pos = (pos + 1) & mask
+        }
+    }
+
+    pub fn get(self, id: StrId) -> str {
+        let idx = id.v as usize
+        if idx >= self.entries.len() {
+            @panic("invalid StrId")
+        }
+        let e = self.entries.as_slice()[idx]
+        if e.len == 0 {
+            return ""
+        }
+        let start = e.start as usize
+        return self.buf.as_str()[start..start + e.len as usize]
+    }
+
+    pub fn is_empty_id(id: StrId) -> bool {
+        return id.v == 0
+    }
+
+    pub fn len(self) -> usize {
+        return self.entries.len()
+    }
+
+    pub fn deinit(take self) {
+        self.buf.deinit()
+        self.entries.deinit()
+        self.slots.deinit()
+    }
+}

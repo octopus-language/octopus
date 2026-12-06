@@ -1,0 +1,653 @@
+// Deep AST item cloner for generic instantiation. Clones an `Item` (and every reachable
+// `TypeNode`, `Expr`, `Stmt`, and child `Item`) either from another `ast.Module` into `dst`
+// (`src_opt != null`), or in-place inside `dst` (`src_opt == null`, e.g., when instantiating a
+// generic method on an already-instantiated generic struct).
+
+import std.vec
+import compiler.frontend.ast
+
+fn clone_name(dst: *mut ast.Module, src_opt: ?*ast.Module, n: ast.Name) -> ast.Name {
+    if let src = src_opt {
+        return dst.copy_name_from(src, n)
+    }
+    return n
+}
+
+fn clone_ident(dst: *mut ast.Module, src_opt: ?*ast.Module, id: ast.Ident) -> ast.Ident {
+    return ast.Ident { name: clone_name(dst, src_opt, id.name), span: id.span }
+}
+
+fn clone_ident_list(dst: *mut ast.Module, src_opt: ?*ast.Module, list: ast.List) -> ast.List {
+    let n = list.len as usize
+    if n == 0 {
+        return ast.empty_list()
+    }
+    var out = vec.Vec[ast.Ident].with_capacity(n)
+    defer out.deinit()
+    for i in 0..n {
+        let orig = if let src = src_opt { src.idents.get(list)[i] } else { dst.idents.get(list)[i] }
+        let _ = out.push(clone_ident(dst, src_opt, orig))
+    }
+    return dst.idents.add_all(out.as_slice())
+}
+
+fn clone_name_list(dst: *mut ast.Module, src_opt: ?*ast.Module, list: ast.List) -> ast.List {
+    let n = list.len as usize
+    if n == 0 {
+        return ast.empty_list()
+    }
+    var out = vec.Vec[ast.Name].with_capacity(n)
+    defer out.deinit()
+    for i in 0..n {
+        let orig = if let src = src_opt { src.names.get(list)[i] } else { dst.names.get(list)[i] }
+        let _ = out.push(clone_name(dst, src_opt, orig))
+    }
+    return dst.names.add_all(out.as_slice())
+}
+
+fn clone_type_list(dst: *mut ast.Module, src_opt: ?*ast.Module, list: ast.List) -> ast.List {
+    let n = list.len as usize
+    if n == 0 {
+        return ast.empty_list()
+    }
+    var out = vec.Vec[ast.TypeId].with_capacity(n)
+    defer out.deinit()
+    for i in 0..n {
+        let orig = if let src = src_opt {
+            src.type_lists.get(list)[i]
+        } else {
+            dst.type_lists.get(list)[i]
+        }
+        let _ = out.push(clone_type(dst, src_opt, orig))
+    }
+    return dst.type_lists.add_all(out.as_slice())
+}
+
+fn clone_expr_list(dst: *mut ast.Module, src_opt: ?*ast.Module, list: ast.List) -> ast.List {
+    let n = list.len as usize
+    if n == 0 {
+        return ast.empty_list()
+    }
+    var out = vec.Vec[ast.ExprId].with_capacity(n)
+    defer out.deinit()
+    for i in 0..n {
+        let orig = if let src = src_opt {
+            src.expr_lists.get(list)[i]
+        } else {
+            dst.expr_lists.get(list)[i]
+        }
+        let _ = out.push(clone_expr(dst, src_opt, orig))
+    }
+    return dst.expr_lists.add_all(out.as_slice())
+}
+
+fn clone_stmt_list(dst: *mut ast.Module, src_opt: ?*ast.Module, list: ast.List) -> ast.List {
+    let n = list.len as usize
+    if n == 0 {
+        return ast.empty_list()
+    }
+    var out = vec.Vec[ast.StmtId].with_capacity(n)
+    defer out.deinit()
+    for i in 0..n {
+        let orig = if let src = src_opt {
+            src.stmt_lists.get(list)[i]
+        } else {
+            dst.stmt_lists.get(list)[i]
+        }
+        let _ = out.push(clone_stmt(dst, src_opt, orig))
+    }
+    return dst.stmt_lists.add_all(out.as_slice())
+}
+
+fn clone_item_list(dst: *mut ast.Module, src_opt: ?*ast.Module, list: ast.List) -> ast.List {
+    let n = list.len as usize
+    if n == 0 {
+        return ast.empty_list()
+    }
+    var out = vec.Vec[ast.ItemId].with_capacity(n)
+    defer out.deinit()
+    for i in 0..n {
+        let orig = if let src = src_opt {
+            src.item_lists.get(list)[i]
+        } else {
+            dst.item_lists.get(list)[i]
+        }
+        let _ = out.push(clone_item(dst, src_opt, orig))
+    }
+    return dst.item_lists.add_all(out.as_slice())
+}
+
+fn clone_generic_args(dst: *mut ast.Module, src_opt: ?*ast.Module, list: ast.List) -> ast.List {
+    let n = list.len as usize
+    if n == 0 {
+        return ast.empty_list()
+    }
+    var out = vec.Vec[ast.GenericArg].with_capacity(n)
+    defer out.deinit()
+    for i in 0..n {
+        let orig = if let src = src_opt {
+            src.generic_args.get(list)[i]
+        } else {
+            dst.generic_args.get(list)[i]
+        }
+        let tn: ?ast.TypeId = if let t = orig.type_node {
+            clone_type(dst, src_opt, t)
+        } else {
+            null
+        }
+        let en: ?ast.ExprId = if let e = orig.expr_node {
+            clone_expr(dst, src_opt, e)
+        } else {
+            null
+        }
+        let _ = out.push(
+            ast.GenericArg { is_type: orig.is_type, type_node: tn, expr_node: en, span: orig.span },
+        )
+    }
+    return dst.generic_args.add_all(out.as_slice())
+}
+
+fn clone_generic_params(dst: *mut ast.Module, src_opt: ?*ast.Module, list: ast.List) -> ast.List {
+    let n = list.len as usize
+    if n == 0 {
+        return ast.empty_list()
+    }
+    var out = vec.Vec[ast.GenericParam].with_capacity(n)
+    defer out.deinit()
+    for i in 0..n {
+        let orig = if let src = src_opt {
+            src.generic_params.get(list)[i]
+        } else {
+            dst.generic_params.get(list)[i]
+        }
+        let vt: ?ast.TypeId = if let t = orig.value_type {
+            clone_type(dst, src_opt, t)
+        } else {
+            null
+        }
+        let bounds = clone_type_list(dst, src_opt, orig.bounds)
+        let _ = out.push(
+            ast.GenericParam {
+                kind: orig.kind,
+                name: clone_ident(dst, src_opt, orig.name),
+                value_type: vt,
+                bounds: bounds,
+                span: orig.span,
+            },
+        )
+    }
+    return dst.generic_params.add_all(out.as_slice())
+}
+
+fn clone_attrs(dst: *mut ast.Module, src_opt: ?*ast.Module, list: ast.List) -> ast.List {
+    let n = list.len as usize
+    if n == 0 {
+        return ast.empty_list()
+    }
+    var out = vec.Vec[ast.Attr].with_capacity(n)
+    defer out.deinit()
+    for i in 0..n {
+        let orig = if let src = src_opt { src.attrs.get(list)[i] } else { dst.attrs.get(list)[i] }
+        let _ = out.push(
+            ast.Attr {
+                name: clone_ident(dst, src_opt, orig.name),
+                args: clone_expr_list(dst, src_opt, orig.args),
+                span: orig.span,
+            },
+        )
+    }
+    return dst.attrs.add_all(out.as_slice())
+}
+
+fn clone_opt_type(dst: *mut ast.Module, src_opt: ?*ast.Module, opt: ?ast.TypeId) -> ?ast.TypeId {
+    if let t = opt {
+        return clone_type(dst, src_opt, t)
+    }
+    return null
+}
+
+fn clone_opt_expr(dst: *mut ast.Module, src_opt: ?*ast.Module, opt: ?ast.ExprId) -> ?ast.ExprId {
+    if let e = opt {
+        return clone_expr(dst, src_opt, e)
+    }
+    return null
+}
+
+fn clone_opt_stmt(dst: *mut ast.Module, src_opt: ?*ast.Module, opt: ?ast.StmtId) -> ?ast.StmtId {
+    if let s = opt {
+        return clone_stmt(dst, src_opt, s)
+    }
+    return null
+}
+
+fn clone_type(dst: *mut ast.Module, src_opt: ?*ast.Module, tid: ast.TypeId) -> ast.TypeId {
+    let orig = if let src = src_opt { src.type_node(tid).* } else { dst.type_node(tid).* }
+    let kind = match orig.kind {
+        ast.TypeKind.Named(segs) => ast.TypeKind.Named(clone_ident_list(dst, src_opt, segs))
+        ast.TypeKind.Instance(segs, args) => ast.TypeKind.Instance(
+            clone_ident_list(dst, src_opt, segs),
+            clone_generic_args(dst, src_opt, args),
+        )
+        ast.TypeKind.Ptr(elem, is_mut) => ast.TypeKind.Ptr(clone_type(dst, src_opt, elem), is_mut)
+        ast.TypeKind.ManyPtr(elem, is_mut) => ast.TypeKind.ManyPtr(
+            clone_type(dst, src_opt, elem),
+            is_mut,
+        )
+        ast.TypeKind.Slice(elem, is_mut) => ast.TypeKind.Slice(
+            clone_type(dst, src_opt, elem),
+            is_mut,
+        )
+        ast.TypeKind.Array(elem, len_opt) => ast.TypeKind.Array(
+            clone_type(dst, src_opt, elem),
+            clone_opt_expr(dst, src_opt, len_opt),
+        )
+        ast.TypeKind.Optional(inner) => ast.TypeKind.Optional(clone_type(dst, src_opt, inner))
+        ast.TypeKind.ErrorUnion(ok_t, err_opt) => ast.TypeKind.ErrorUnion(
+            clone_type(dst, src_opt, ok_t),
+            clone_opt_type(dst, src_opt, err_opt),
+        )
+        ast.TypeKind.Fn(params, ret_opt, is_c) => ast.TypeKind.Fn(
+            clone_type_list(dst, src_opt, params),
+            clone_opt_type(dst, src_opt, ret_opt),
+            is_c,
+        )
+        ast.TypeKind.Dyn(iface) => ast.TypeKind.Dyn(clone_type(dst, src_opt, iface))
+        ast.TypeKind.Tuple(elems) => ast.TypeKind.Tuple(clone_type_list(dst, src_opt, elems))
+    }
+    return dst.types.add(ast.TypeNode { kind: kind, span: orig.span })
+}
+
+fn clone_expr(dst: *mut ast.Module, src_opt: ?*ast.Module, eid: ast.ExprId) -> ast.ExprId {
+    let orig = if let src = src_opt { src.expr(eid).* } else { dst.expr(eid).* }
+    let kind = match orig.kind {
+        ast.ExprKind.IntLit => ast.ExprKind.IntLit
+        ast.ExprKind.FloatLit => ast.ExprKind.FloatLit
+        ast.ExprKind.CharLit => ast.ExprKind.CharLit
+        ast.ExprKind.StringLit => ast.ExprKind.StringLit
+        ast.ExprKind.BoolLit(b) => ast.ExprKind.BoolLit(b)
+        ast.ExprKind.NullLit => ast.ExprKind.NullLit
+        ast.ExprKind.SelfValue => ast.ExprKind.SelfValue
+        ast.ExprKind.Ident(id) => ast.ExprKind.Ident(clone_ident(dst, src_opt, id))
+        ast.ExprKind.Unary(op, inner) => ast.ExprKind.Unary(op, clone_opt_expr(dst, src_opt, inner))
+        ast.ExprKind.Binary(op, l, r) => ast.ExprKind.Binary(
+            op,
+            clone_expr(dst, src_opt, l),
+            clone_opt_expr(dst, src_opt, r),
+        )
+        ast.ExprKind.Cast(ex, t_opt) => ast.ExprKind.Cast(
+            clone_expr(dst, src_opt, ex),
+            clone_opt_type(dst, src_opt, t_opt),
+        )
+        ast.ExprKind.Call(callee, args) => ast.ExprKind.Call(
+            clone_expr(dst, src_opt, callee),
+            clone_expr_list(dst, src_opt, args),
+        )
+        ast.ExprKind.Index(tgt, idx) => ast.ExprKind.Index(
+            clone_expr(dst, src_opt, tgt),
+            clone_opt_expr(dst, src_opt, idx),
+        )
+        ast.ExprKind.GenericInst(tgt, args) => ast.ExprKind.GenericInst(
+            clone_expr(dst, src_opt, tgt),
+            clone_generic_args(dst, src_opt, args),
+        )
+        ast.ExprKind.Field(tgt, fld) => ast.ExprKind.Field(
+            clone_expr(dst, src_opt, tgt),
+            clone_ident(dst, src_opt, fld),
+        )
+        ast.ExprKind.Deref(tgt) => ast.ExprKind.Deref(clone_expr(dst, src_opt, tgt))
+        ast.ExprKind.Range(s, e, inc) => ast.ExprKind.Range(
+            clone_opt_expr(dst, src_opt, s),
+            clone_opt_expr(dst, src_opt, e),
+            inc,
+        )
+        ast.ExprKind.ArrayLit(elems) => ast.ExprKind.ArrayLit(clone_expr_list(dst, src_opt, elems))
+        ast.ExprKind.StructLit(tp, fields) => {
+            let new_tp = clone_type(dst, src_opt, tp)
+            let fc = fields.len as usize
+            var new_fields = ast.empty_list()
+            if fc > 0 {
+                var out = vec.Vec[ast.FieldInit].with_capacity(fc)
+                for i in 0..fc {
+                    let fi = if let src = src_opt {
+                        src.field_inits.get(fields)[i]
+                    } else {
+                        dst.field_inits.get(fields)[i]
+                    }
+                    let _ = out.push(
+                        ast.FieldInit {
+                            name: clone_ident(dst, src_opt, fi.name),
+                            value: clone_opt_expr(dst, src_opt, fi.value),
+                            span: fi.span,
+                        },
+                    )
+                }
+                new_fields = dst.field_inits.add_all(out.as_slice())
+                out.deinit()
+            }
+            ast.ExprKind.StructLit(new_tp, new_fields)
+        }
+        ast.ExprKind.OrElse(lhs, fb) => ast.ExprKind.OrElse(
+            clone_expr(dst, src_opt, lhs),
+            clone_opt_expr(dst, src_opt, fb),
+        )
+        ast.ExprKind.Catch(ce) => {
+            let bind: ?ast.Ident = if let b = ce.binding {
+                clone_ident(dst, src_opt, b)
+            } else {
+                null
+            }
+            ast.ExprKind.Catch(
+                ast.Catch {
+                    lhs: clone_expr(dst, src_opt, ce.lhs),
+                    binding: bind,
+                    handler_block: clone_opt_stmt(dst, src_opt, ce.handler_block),
+                    handler_expr: clone_opt_expr(dst, src_opt, ce.handler_expr),
+                },
+            )
+        }
+        ast.ExprKind.SizeOf(t_opt) => ast.ExprKind.SizeOf(clone_opt_type(dst, src_opt, t_opt))
+        ast.ExprKind.AlignOf(t_opt) => ast.ExprKind.AlignOf(clone_opt_type(dst, src_opt, t_opt))
+        ast.ExprKind.Comptime(inner) => ast.ExprKind.Comptime(clone_opt_expr(dst, src_opt, inner))
+        ast.ExprKind.Builtin(bn, ta, args) => ast.ExprKind.Builtin(
+            clone_ident(dst, src_opt, bn),
+            clone_opt_type(dst, src_opt, ta),
+            clone_expr_list(dst, src_opt, args),
+        )
+        ast.ExprKind.Group(inner) => ast.ExprKind.Group(clone_opt_expr(dst, src_opt, inner))
+        ast.ExprKind.Stmt(st) => ast.ExprKind.Stmt(clone_stmt(dst, src_opt, st))
+        ast.ExprKind.Unreachable => ast.ExprKind.Unreachable
+        ast.ExprKind.ArrayRepeat(val, cnt) => ast.ExprKind.ArrayRepeat(
+            clone_expr(dst, src_opt, val),
+            clone_opt_expr(dst, src_opt, cnt),
+        )
+        ast.ExprKind.Tuple(elems) => ast.ExprKind.Tuple(clone_expr_list(dst, src_opt, elems))
+    }
+    return dst.exprs.add(ast.Expr { kind: kind, span: orig.span })
+}
+
+fn clone_binding(dst: *mut ast.Module, src_opt: ?*ast.Module, b: ast.Binding) -> ast.Binding {
+    return ast.Binding {
+        name: clone_ident(dst, src_opt, b.name),
+        type_ann: clone_opt_type(dst, src_opt, b.type_ann),
+        init: clone_opt_expr(dst, src_opt, b.init),
+        tuple_arity: b.tuple_arity,
+    }
+}
+
+fn clone_stmt(dst: *mut ast.Module, src_opt: ?*ast.Module, sid: ast.StmtId) -> ast.StmtId {
+    let orig = if let src = src_opt { src.stmt(sid).* } else { dst.stmt(sid).* }
+    let kind = match orig.kind {
+        ast.StmtKind.Block(ss) => ast.StmtKind.Block(clone_stmt_list(dst, src_opt, ss))
+        ast.StmtKind.Let(b) => ast.StmtKind.Let(clone_binding(dst, src_opt, b))
+        ast.StmtKind.Var(b) => ast.StmtKind.Var(clone_binding(dst, src_opt, b))
+        ast.StmtKind.Const(b) => ast.StmtKind.Const(clone_binding(dst, src_opt, b))
+        ast.StmtKind.Return(val) => ast.StmtKind.Return(clone_opt_expr(dst, src_opt, val))
+        ast.StmtKind.Defer(body) => ast.StmtKind.Defer(clone_opt_stmt(dst, src_opt, body))
+        ast.StmtKind.ErrDefer(body) => ast.StmtKind.ErrDefer(clone_opt_stmt(dst, src_opt, body))
+        ast.StmtKind.Break(lbl, val) => ast.StmtKind.Break(
+            clone_ident(dst, src_opt, lbl),
+            clone_opt_expr(dst, src_opt, val),
+        )
+        ast.StmtKind.Continue(lbl) => ast.StmtKind.Continue(clone_ident(dst, src_opt, lbl))
+        ast.StmtKind.If(ifs) => ast.StmtKind.If(
+            ast.If {
+                is_let: ifs.is_let,
+                binding: clone_ident(dst, src_opt, ifs.binding),
+                cond: clone_opt_expr(dst, src_opt, ifs.cond),
+                then_block: clone_opt_stmt(dst, src_opt, ifs.then_block),
+                else_branch: clone_opt_stmt(dst, src_opt, ifs.else_branch),
+            },
+        )
+        ast.StmtKind.While(ws) => ast.StmtKind.While(
+            ast.While {
+                is_let: ws.is_let,
+                binding: clone_ident(dst, src_opt, ws.binding),
+                cond: clone_opt_expr(dst, src_opt, ws.cond),
+                body: clone_opt_stmt(dst, src_opt, ws.body),
+            },
+        )
+        ast.StmtKind.For(fs) => ast.StmtKind.For(
+            ast.For {
+                has_index: fs.has_index,
+                index_var: clone_ident(dst, src_opt, fs.index_var),
+                iter_var: clone_ident(dst, src_opt, fs.iter_var),
+                iterable: clone_opt_expr(dst, src_opt, fs.iterable),
+                body: clone_opt_stmt(dst, src_opt, fs.body),
+            },
+        )
+        ast.StmtKind.Loop(body) => ast.StmtKind.Loop(clone_opt_stmt(dst, src_opt, body))
+        ast.StmtKind.Match(subj, arms) => {
+            let new_subj = clone_opt_expr(dst, src_opt, subj)
+            let ac = arms.len as usize
+            var new_arms = ast.empty_list()
+            if ac > 0 {
+                var out = vec.Vec[ast.MatchArm].with_capacity(ac)
+                for i in 0..ac {
+                    let arm = if let src = src_opt {
+                        src.arms.get(arms)[i]
+                    } else {
+                        dst.arms.get(arms)[i]
+                    }
+                    let pk = match arm.pattern.kind {
+                        ast.PatternKind.Wildcard => ast.PatternKind.Wildcard
+                        ast.PatternKind.Lit(le) => ast.PatternKind.Lit(
+                            clone_opt_expr(dst, src_opt, le),
+                        )
+                        ast.PatternKind.Path(segs, gargs, binds) => ast.PatternKind.Path(
+                            clone_ident_list(dst, src_opt, segs),
+                            clone_generic_args(dst, src_opt, gargs),
+                            clone_ident_list(dst, src_opt, binds),
+                        )
+                    }
+                    let _ = out.push(
+                        ast.MatchArm {
+                            pattern: ast.Pattern { kind: pk, span: arm.pattern.span },
+                            body_block: clone_opt_stmt(dst, src_opt, arm.body_block),
+                            body_stmt: clone_opt_stmt(dst, src_opt, arm.body_stmt),
+                            body_expr: clone_opt_expr(dst, src_opt, arm.body_expr),
+                            span: arm.span,
+                        },
+                    )
+                }
+                new_arms = dst.arms.add_all(out.as_slice())
+                out.deinit()
+            }
+            ast.StmtKind.Match(new_subj, new_arms)
+        }
+        ast.StmtKind.Unsafe(body) => ast.StmtKind.Unsafe(clone_opt_stmt(dst, src_opt, body))
+        ast.StmtKind.With(name, init, body) => ast.StmtKind.With(
+            clone_ident(dst, src_opt, name),
+            clone_opt_expr(dst, src_opt, init),
+            clone_opt_stmt(dst, src_opt, body),
+        )
+        ast.StmtKind.ComptimeIf(c, t, e) => ast.StmtKind.ComptimeIf(
+            clone_opt_expr(dst, src_opt, c),
+            clone_opt_stmt(dst, src_opt, t),
+            clone_opt_stmt(dst, src_opt, e),
+        )
+        ast.StmtKind.ComptimeAssert(c, msg_opt) => {
+            let nm: ?ast.Name = if let m = msg_opt { clone_name(dst, src_opt, m) } else { null }
+            ast.StmtKind.ComptimeAssert(clone_opt_expr(dst, src_opt, c), nm)
+        }
+        ast.StmtKind.Assign(op, lhs, rhs) => ast.StmtKind.Assign(
+            op,
+            clone_expr(dst, src_opt, lhs),
+            clone_opt_expr(dst, src_opt, rhs),
+        )
+        ast.StmtKind.Expr(ex) => ast.StmtKind.Expr(clone_expr(dst, src_opt, ex))
+        ast.StmtKind.Assert(c, m) => ast.StmtKind.Assert(
+            clone_opt_expr(dst, src_opt, c),
+            clone_opt_expr(dst, src_opt, m),
+        )
+    }
+    return dst.stmts.add(
+        ast.Stmt { kind: kind, span: orig.span, label: clone_ident(dst, src_opt, orig.label) },
+    )
+}
+
+fn clone_fn_decl(dst: *mut ast.Module, src_opt: ?*ast.Module, fd: ast.FnDecl) -> ast.FnDecl {
+    let pc = fd.params.len as usize
+    var new_params = ast.empty_list()
+    if pc > 0 {
+        var out = vec.Vec[ast.Param].with_capacity(pc)
+        for i in 0..pc {
+            let p = if let src = src_opt {
+                src.params.get(fd.params)[i]
+            } else {
+                dst.params.get(fd.params)[i]
+            }
+            let _ = out.push(
+                ast.Param {
+                    self_kind: p.self_kind,
+                    is_mut: p.is_mut,
+                    name: clone_ident(dst, src_opt, p.name),
+                    type_ann: clone_opt_type(dst, src_opt, p.type_ann),
+                    span: p.span,
+                },
+            )
+        }
+        new_params = dst.params.add_all(out.as_slice())
+        out.deinit()
+    }
+    return ast.FnDecl {
+        name: clone_ident(dst, src_opt, fd.name),
+        generic_params: clone_generic_params(dst, src_opt, fd.generic_params),
+        params: new_params,
+        ret_type: clone_opt_type(dst, src_opt, fd.ret_type),
+        body: clone_opt_stmt(dst, src_opt, fd.body),
+        abi: clone_name(dst, src_opt, fd.abi),
+        is_variadic: fd.is_variadic,
+        is_export: fd.is_export,
+    }
+}
+
+pub fn clone_item(dst: *mut ast.Module, src_opt: ?*ast.Module, iid: ast.ItemId) -> ast.ItemId {
+    let orig = if let src = src_opt { src.item(iid).* } else { dst.item(iid).* }
+    let kind = match orig.kind {
+        ast.ItemKind.Import(imp) => {
+            let al: ?ast.Ident = if let a = imp.alias { clone_ident(dst, src_opt, a) } else { null }
+            ast.ItemKind.Import(
+                ast.ImportDecl { path: clone_ident_list(dst, src_opt, imp.path), alias: al },
+            )
+        }
+        ast.ItemKind.Fn(fd) => ast.ItemKind.Fn(clone_fn_decl(dst, src_opt, fd))
+        ast.ItemKind.ExternFn(fd) => ast.ItemKind.ExternFn(clone_fn_decl(dst, src_opt, fd))
+        ast.ItemKind.Struct(sd) => {
+            let fc = sd.fields.len as usize
+            var new_fields = ast.empty_list()
+            if fc > 0 {
+                var out = vec.Vec[ast.StructField].with_capacity(fc)
+                for i in 0..fc {
+                    let f = if let src = src_opt {
+                        src.fields.get(sd.fields)[i]
+                    } else {
+                        dst.fields.get(sd.fields)[i]
+                    }
+                    let _ = out.push(
+                        ast.StructField {
+                            name: clone_ident(dst, src_opt, f.name),
+                            type_ann: clone_opt_type(dst, src_opt, f.type_ann),
+                            default_value: clone_opt_expr(dst, src_opt, f.default_value),
+                            span: f.span,
+                            is_pub: f.is_pub,
+                        },
+                    )
+                }
+                new_fields = dst.fields.add_all(out.as_slice())
+                out.deinit()
+            }
+            ast.ItemKind.Struct(
+                ast.StructDecl {
+                    is_extern: sd.is_extern,
+                    is_union: sd.is_union,
+                    name: clone_ident(dst, src_opt, sd.name),
+                    generic_params: clone_generic_params(dst, src_opt, sd.generic_params),
+                    fields: new_fields,
+                    methods: clone_item_list(dst, src_opt, sd.methods),
+                },
+            )
+        }
+        ast.ItemKind.Enum(ed) => {
+            let vc = ed.variants.len as usize
+            var new_vars = ast.empty_list()
+            if vc > 0 {
+                var out = vec.Vec[ast.EnumVariant].with_capacity(vc)
+                for i in 0..vc {
+                    let v = if let src = src_opt {
+                        src.variants.get(ed.variants)[i]
+                    } else {
+                        dst.variants.get(ed.variants)[i]
+                    }
+                    let _ = out.push(
+                        ast.EnumVariant {
+                            name: clone_ident(dst, src_opt, v.name),
+                            payloads: clone_type_list(dst, src_opt, v.payloads),
+                            value: clone_opt_expr(dst, src_opt, v.value),
+                            span: v.span,
+                        },
+                    )
+                }
+                new_vars = dst.variants.add_all(out.as_slice())
+                out.deinit()
+            }
+            ast.ItemKind.Enum(
+                ast.EnumDecl {
+                    name: clone_ident(dst, src_opt, ed.name),
+                    generic_params: clone_generic_params(dst, src_opt, ed.generic_params),
+                    variants: new_vars,
+                    backing_type: clone_opt_type(dst, src_opt, ed.backing_type),
+                },
+            )
+        }
+        ast.ItemKind.Error(ed) => ast.ItemKind.Error(
+            ast.ErrorDecl {
+                name: clone_ident(dst, src_opt, ed.name),
+                variants: clone_ident_list(dst, src_opt, ed.variants),
+            },
+        )
+        ast.ItemKind.Const(cd) => ast.ItemKind.Const(
+            ast.ConstDecl {
+                name: clone_ident(dst, src_opt, cd.name),
+                type_ann: clone_opt_type(dst, src_opt, cd.type_ann),
+                value: clone_opt_expr(dst, src_opt, cd.value),
+            },
+        )
+        ast.ItemKind.Var(cd) => ast.ItemKind.Var(
+            ast.ConstDecl {
+                name: clone_ident(dst, src_opt, cd.name),
+                type_ann: clone_opt_type(dst, src_opt, cd.type_ann),
+                value: clone_opt_expr(dst, src_opt, cd.value),
+            },
+        )
+        ast.ItemKind.TypeAlias(ta) => ast.ItemKind.TypeAlias(
+            ast.TypeAlias {
+                name: clone_ident(dst, src_opt, ta.name),
+                target: clone_opt_type(dst, src_opt, ta.target),
+            },
+        )
+        ast.ItemKind.Interface(id) => ast.ItemKind.Interface(
+            ast.InterfaceDecl {
+                name: clone_ident(dst, src_opt, id.name),
+                generic_params: clone_generic_params(dst, src_opt, id.generic_params),
+                methods: clone_item_list(dst, src_opt, id.methods),
+            },
+        )
+        ast.ItemKind.Impl(imp) => ast.ItemKind.Impl(
+            ast.ImplDecl {
+                generic_params: clone_generic_params(dst, src_opt, imp.generic_params),
+                iface: clone_opt_type(dst, src_opt, imp.iface),
+                target: clone_opt_type(dst, src_opt, imp.target),
+                methods: clone_item_list(dst, src_opt, imp.methods),
+            },
+        )
+    }
+    return dst.item_store.add(
+        ast.Item {
+            kind: kind,
+            is_pub: orig.is_pub,
+            span: orig.span,
+            docs: clone_name_list(dst, src_opt, orig.docs),
+            attrs: clone_attrs(dst, src_opt, orig.attrs),
+        },
+    )
+}

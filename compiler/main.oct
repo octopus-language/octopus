@@ -12,6 +12,10 @@ import compiler.frontend.lexer
 import compiler.frontend.loader
 import compiler.frontend.parser
 import compiler.frontend.token
+import compiler.sema.result as sema_res
+import compiler.sema.sema
+import compiler.sema.sema_diag
+import compiler.sema.sema_dump
 import compiler.version
 
 // Writes every diagnostic to standard error
@@ -151,6 +155,33 @@ fn main(args: []str) -> i32 {
         print_diags(&d, &map)
         io.print(out.as_str())
         io.flush()
+        return if d.has_errors() { 1 } else { 0 }
+    }
+
+    if opts.dump_types or opts.audit_unsafe {
+        var prog = loader.Program.new()
+        defer prog.deinit()
+        let load_opts = loader.LoadOptions { search_paths: opts.search_paths.as_slice() }
+        let loaded = loader.load(input, load_opts, &mut map, &mut d, &mut prog)
+        var sres = sema_res.SemaResult.new(prog.len() as u32)
+        defer sres.deinit()
+        var ran_sema = false
+        if loaded and not d.has_errors() {
+            let _ = sema.analyze_program(&prog, &mut map, &mut d, &mut sres)
+            ran_sema = true
+        }
+        print_diags(&d, &map)
+        if ran_sema {
+            var out = vec.ByteBuf.new()
+            if opts.dump_types {
+                sema_dump.dump_types(&prog, &map, &sres, &mut out)
+            } else {
+                sema_diag.format_unsafe_audit(&sres, &map, &mut out)
+            }
+            io.print(out.as_str())
+            io.flush()
+            out.deinit()
+        }
         return if d.has_errors() { 1 } else { 0 }
     }
 

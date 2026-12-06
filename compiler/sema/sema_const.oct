@@ -1,0 +1,680 @@
+// Literal parsing, untyped literal adaptation & range checking, type coercions, constant
+// expression evaluation, and compile-time constant initializer validation.
+
+import std.vec
+import compiler.common.source
+import compiler.common.strpool
+import compiler.common.text
+import compiler.frontend.ast
+import compiler.sema.result as res
+import compiler.sema.sema_diag as sdiag
+import compiler.sema.symtab
+import compiler.sema.types as ty
+
+// --- Literal Parsing ---
+
+fn hex_digit(c: u8) -> i32 {
+    if c >= '0' and c <= '9' {
+        return (c - '0') as i32
+    }
+    if c >= 'a' and c <= 'f' {
+        return 10 + ((c - 'a') as i32)
+    }
+    if c >= 'A' and c <= 'F' {
+        return 10 + ((c - 'A') as i32)
+    }
+    return -1
+}
+
+const U64_MAX: u64 = 18446744073709551615
+
+pub fn parse_int_literal(lex: str) -> ?u64 {
+    if lex.len == 0 {
+        return null
+    }
+    var base: u64 = 10
+    var i: usize = 0
+    if lex.len >= 2 and lex[0] == '0' {
+        let p = lex[1]
+        if p == 'x' or p == 'X' {
+            base = 16
+            i = 2
+        } else if p == 'b' or p == 'B' {
+            base = 2
+            i = 2
+        } else if p == 'o' or p == 'O' {
+            base = 8
+            i = 2
+        }
+    }
+
+    var acc: u64 = 0
+    var saw_digit = false
+    while i < lex.len {
+        let c = lex[i]
+        i += 1
+        if c == '_' {
+            continue
+        }
+        let d = hex_digit(c)
+        if d < 0 or (d as u64) >= base {
+            return null
+        }
+        saw_digit = true
+        let du = d as u64
+        if acc > (U64_MAX - du) / base {
+            return null
+        }
+        acc = acc * base + du
+    }
+    if not saw_digit {
+        return null
+    }
+    return acc
+}
+
+pub fn parse_char_literal(lex: str) -> ?u32 {
+    if lex.len < 3 or lex[0] != '\'' or lex[lex.len - 1] != '\'' {
+        return null
+    }
+    let s = lex[1..lex.len - 1]
+    let n = s.len
+    if n == 0 {
+        return null
+    }
+    if s[0] == '\\' {
+        if n < 2 {
+            return null
+        }
+        let esc = s[1]
+        if esc == 'n' {
+            return '\n' as u32
+        }
+        if esc == 'r' {
+            return '\r' as u32
+        }
+        if esc == 't' {
+            return '\t' as u32
+        }
+        if esc == '\\' {
+            return '\\' as u32
+        }
+        if esc == '\'' {
+            return '\'' as u32
+        }
+        if esc == '"' {
+            return '"' as u32
+        }
+        if esc == '0' {
+            return 0
+        }
+        if esc == 'x' {
+            if n < 4 {
+                return null
+            }
+            let h1 = hex_digit(s[2])
+            let h2 = hex_digit(s[3])
+            if h1 < 0 or h2 < 0 {
+                return null
+            }
+            return ((h1 << 4) | h2) as u32
+        }
+        if esc == 'u' {
+            if n < 4 or s[2] != '{' or s[n - 1] != '}' {
+                return null
+            }
+            var acc: u32 = 0
+            for i in 3..n - 1 {
+                let h = hex_digit(s[i])
+                if h < 0 {
+                    return null
+                }
+                acc = (acc << 4) | (h as u32)
+            }
+            return acc
+        }
+        return null
+    }
+
+    let b0 = s[0]
+    if b0 < 0x80 {
+        return b0 as u32
+    }
+    if (b0 & 0xE0) == 0xC0 and n >= 2 {
+        return (((b0 & 0x1F) as u32) << 6) | ((s[1] & 0x3F) as u32)
+    }
+    if (b0 & 0xF0) == 0xE0 and n >= 3 {
+        return (((b0 & 0x0F) as u32) << 12) | (((s[1] & 0x3F) as u32) << 6) | ((s[2] & 0x3F) as u32)
+    }
+    if (b0 & 0xF8) == 0xF0 and n >= 4 {
+        return (((b0 & 0x07) as u32) << 18) | (((s[1] & 0x3F) as u32) << 12) |
+            (((s[2] & 0x3F) as u32) << 6) | ((s[3] & 0x3F) as u32)
+    }
+    return null
+}
+
+// Decodes an Octopus string literal (stripping quotes and unescaping `\n`, `\r`, `\t`, `\\`, `\"`, `\'`, `\0`).
+pub fn decode_str_lit(pool: *mut strpool.StrPool, lex: str) -> strpool.StrId {
+    var inner = lex
+    if lex.len >= 2 and lex[0] == '"' and lex[lex.len - 1] == '"' {
+        inner = lex[1..lex.len - 1]
+    }
+    var buf = vec.ByteBuf.new()
+    defer buf.deinit()
+    if not buf.reserve(inner.len) {
+        @panic("out of memory")
+    }
+    var i: usize = 0
+    while i < inner.len {
+        let ch = inner[i]
+        if ch == '\\' and i + 1 < inner.len {
+            i += 1
+            let esc = inner[i]
+            var out_b: u8 = esc
+            if esc == 'n' {
+                out_b = '\n'
+            } else if esc == 'r' {
+                out_b = '\r'
+            } else if esc == 't' {
+                out_b = '\t'
+            } else if esc == '\\' {
+                out_b = '\\'
+            } else if esc == '"' {
+                out_b = '"'
+            } else if esc == '\'' {
+                out_b = '\''
+            } else if esc == '0' {
+                out_b = 0
+            }
+            let _ = buf.push(out_b)
+        } else {
+            let _ = buf.push(ch)
+        }
+        i += 1
+    }
+    return pool.intern(buf.as_str())
+}
+
+// --- Literal Adaptation & Coercion ---
+
+pub fn default_type(t: ty.TypeId) -> ty.TypeId {
+    if t.v == ty.TY_UNTYPED_INT.v {
+        return ty.TY_I32
+    }
+    if t.v == ty.TY_UNTYPED_FLOAT.v {
+        return ty.TY_F64
+    }
+    return t
+}
+
+pub fn unwrap_expected_for_literal(tt: *ty.TypeTable, expected: ?ty.TypeId) -> ?ty.TypeId {
+    let e = expected orelse { return null }
+    match tt.get(e).* {
+        ty.TypeKind.Optional(inner) => { return unwrap_expected_for_literal(tt, inner) }
+        ty.TypeKind.ErrorUnion(eu) => { return unwrap_expected_for_literal(tt, eu.ok_type) }
+        _ => { return e }
+    }
+}
+
+pub fn check_int_const_range(
+    ctx: *mut res.SemaCtx,
+    span: source.Span,
+    cv: *ty.ConstVal,
+    target: ty.TypeId,
+) -> bool {
+    if cv.kind != ty.ConstKind.Int or not ty.is_concrete_int(target) {
+        return true
+    }
+    if ty.int_type_fits_u64(target, cv.u64_val, cv.is_negative) {
+        return true
+    }
+    var ts = vec.ByteBuf.new()
+    defer ts.deinit()
+    ctx.env.res.types.format(&ctx.env.res.strings, target, &mut ts)
+    var msg = vec.ByteBuf.new()
+    defer msg.deinit()
+    if cv.is_negative {
+        let _ = msg.push_str("integer literal '-") and text.push_u64(&mut msg, cv.u64_val)
+        let _ = msg.push_str("' out of range for type '") and msg.push_str(ts.as_str()) and
+            msg.push('\'')
+    } else {
+        let _ = msg.push_str("integer literal '") and text.push_u64(&mut msg, cv.u64_val)
+        let _ = msg.push_str("' overflows type '") and msg.push_str(ts.as_str()) and msg.push('\'')
+    }
+    sdiag.err(ctx, span, msg.as_str())
+    return false
+}
+
+pub fn check_coerce(
+    ctx: *mut res.SemaCtx,
+    expr: ast.ExprId,
+    info: *mut res.ExprInfo,
+    expected: ty.TypeId,
+    context: str,
+) -> bool {
+    if ty.is_error(expected) or ty.is_error(info.ty) {
+        return true
+    }
+    let span = ctx.ast_mod().expr(expr).span
+
+    // `*T` / `*mut T` -> `*dyn I` (or `?*dyn I`)
+    var dyn_dst = expected
+    match ctx.env.res.types.get(expected).* {
+        ty.TypeKind.Optional(inner) => { dyn_dst = inner }
+        _ => {}
+    }
+    var is_dyn_coerce = false
+    match ctx.env.res.types.get(dyn_dst).* {
+        ty.TypeKind.DynPtr(_) => {
+            match ctx.env.res.types.get(info.ty).* {
+                ty.TypeKind.Ptr(_) => { is_dyn_coerce = true }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    if is_dyn_coerce {
+        let f = ctx.env.hooks.check_dyn_coerce
+        return f(ctx, expr, info, expected, context)
+    }
+
+    if not sdiag.is_assignable(&ctx.env.res.types, expected, info.ty) {
+        sdiag.report_type_mismatch(ctx, span, context, expected, info.ty)
+        return false
+    }
+
+    // Untyped literal adaptation
+    let lit_target_opt = unwrap_expected_for_literal(&ctx.env.res.types, expected)
+    if info.ty.v == ty.TY_UNTYPED_INT.v and info.is_const {
+        if let lt = lit_target_opt {
+            if ty.is_concrete_int(lt) {
+                if not check_int_const_range(ctx, span, &info.const_val, lt) {
+                    return false
+                }
+                info.ty = lt
+                ctx.record_expr_result(expr, info)
+            }
+        }
+    } else if info.ty.v == ty.TY_UNTYPED_FLOAT.v {
+        if let lt = lit_target_opt {
+            if ty.is_float(lt) {
+                info.ty = lt
+                ctx.record_expr_result(expr, info)
+            }
+        }
+    } else if info.ty.v == ty.TY_NULL.v {
+        match ctx.env.res.types.get(expected).* {
+            ty.TypeKind.Optional(_) => {
+                info.ty = expected
+                ctx.record_expr_result(expr, info)
+            }
+            _ => {}
+        }
+    }
+
+    // Array [N]T -> slice []T / []mut T mutability & coercion flag
+    match ctx.env.res.types.get(expected).* {
+        ty.TypeKind.Slice(sp) => {
+            match ctx.env.res.types.get(info.ty).* {
+                ty.TypeKind.Array(_) => {
+                    if sp.is_mut {
+                        if not info.is_lvalue or not info.is_mut_lvalue {
+                            var msg = vec.ByteBuf.new()
+                            let _ = msg.push_str("cannot pass immutable array as mutable slice '")
+                            ctx.env.res.types.format(&ctx.env.res.strings, expected, &mut msg)
+                            let _ = msg.push('\'')
+                            sdiag.err_buf(ctx, span, msg)
+                            if let root_id = info.lvalue_root {
+                                let root = ctx.env.res.symtab.sym(root_id).*
+                                if not root.is_mut and not root.is_param {
+                                    var nmsg = vec.ByteBuf.new()
+                                    {
+                                        let rname = ctx.env.res.strings.get(root.name)
+                                        let _ = nmsg.push_str("help: declare '") and
+                                            nmsg.push_str(rname)
+                                        let _ = nmsg.push_str("' as mutable with 'var ") and
+                                            nmsg.push_str(rname)
+                                        let _ = nmsg.push_str(" ...'")
+                                    }
+                                    sdiag.note_buf(ctx, root.span, nmsg)
+                                }
+                            }
+                            return false
+                        }
+                    }
+                    let er = ctx.env.res.expr_res_mut(ctx.expr_ref(expr))
+                    er.coerce_array_slice = true
+                    er.coerce_mut_slice = sp.is_mut
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+
+    return true
+}
+
+pub fn eval_const_expr(
+    ctx: *mut res.SemaCtx,
+    expr: ast.ExprId,
+    expected: ?ty.TypeId,
+    out_val: *mut ty.ConstVal,
+    out_type: *mut ty.TypeId,
+) -> bool {
+    let info = ctx.check_expr_rvalue(expr, expected)
+    out_type.* = info.ty
+    if not info.is_const or info.const_val.kind == ty.ConstKind.None {
+        return false
+    }
+    out_val.* = info.const_val
+    return true
+}
+
+// --- Constant Initializer Validation ---
+
+fn expr_is_type_member(ctx: *res.SemaCtx, expr: ast.ExprId) -> bool {
+    match ctx.ast_mod().expr(expr).kind {
+        ast.ExprKind.Field(target, _) => {
+            let sid = ctx.env.res.expr_symbol(ctx.expr_ref(target)) orelse { return false }
+            return ctx.env.res.symtab.sym(sid).kind == symtab.SymbolKind.Type
+        }
+        _ => { return false }
+    }
+}
+
+fn find_non_constant(ctx: *res.SemaCtx, expr: ast.ExprId) -> ?ast.ExprId {
+    let er_ref = ctx.expr_ref(expr)
+    if let er = ctx.env.res.expr_res_get(er_ref) {
+        if er.is_folded {
+            return null
+        }
+    }
+    let ety = ctx.env.res.expr_type(er_ref) orelse { return null }
+    if ty.is_error(ety) {
+        return null
+    }
+
+    let m = ctx.ast_mod()
+    match m.expr(expr).kind {
+        ast.ExprKind.IntLit => { return null }
+        ast.ExprKind.FloatLit => { return null }
+        ast.ExprKind.CharLit => { return null }
+        ast.ExprKind.StringLit => { return null }
+        ast.ExprKind.BoolLit(_) => { return null }
+        ast.ExprKind.NullLit => { return null }
+        ast.ExprKind.SizeOf(_) => { return null }
+        ast.ExprKind.AlignOf(_) => { return null }
+        ast.ExprKind.Comptime(_) => { return null }
+
+        ast.ExprKind.Builtin(bname, _, _) => {
+            if ctx.name_text(bname.name) == "panic" {
+                return expr
+            }
+            return null
+        }
+
+        ast.ExprKind.ArrayRepeat(val, _) => { return find_non_constant(ctx, val) }
+
+        ast.ExprKind.Group(inner_opt) => {
+            let inner = inner_opt orelse { return null }
+            return find_non_constant(ctx, inner)
+        }
+
+        ast.ExprKind.Ident(_) => {
+            if let sid = ctx.env.res.expr_symbol(er_ref) {
+                let k = ctx.env.res.symtab.sym(sid).kind
+                if k == symtab.SymbolKind.Const or k == symtab.SymbolKind.Fn {
+                    return null
+                }
+            }
+            return expr
+        }
+
+        ast.ExprKind.Field(target, _) => {
+            if let sid = ctx.env.res.expr_symbol(er_ref) {
+                let k = ctx.env.res.symtab.sym(sid).kind
+                if k == symtab.SymbolKind.Const or k == symtab.SymbolKind.Fn {
+                    return null
+                }
+            }
+            if expr_is_type_member(ctx, expr) {
+                return null
+            }
+            if let tty = ctx.env.res.expr_type(ctx.expr_ref(target)) {
+                match ctx.env.res.types.get(tty).* {
+                    ty.TypeKind.Struct(_) => { return find_non_constant(ctx, target) }
+                    ty.TypeKind.Slice(_) => { return find_non_constant(ctx, target) }
+                    ty.TypeKind.Array(_) => { return find_non_constant(ctx, target) }
+                    ty.TypeKind.Str => { return find_non_constant(ctx, target) }
+                    _ => {}
+                }
+            }
+            return expr
+        }
+
+        ast.ExprKind.Index(target, idx_opt) => {
+            if let idx = idx_opt {
+                if let tty = ctx.env.res.expr_type(ctx.expr_ref(target)) {
+                    match ctx.env.res.types.get(tty).* {
+                        ty.TypeKind.Array(_) => {
+                            if let ir = ctx.env.res.expr_res_get(ctx.expr_ref(idx)) {
+                                if ir.is_folded {
+                                    return find_non_constant(ctx, target)
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            return expr
+        }
+
+        ast.ExprKind.Tuple(elems) => {
+            for el in m.expr_lists.get(elems) {
+                if let bad = find_non_constant(ctx, el) {
+                    return bad
+                }
+            }
+            return null
+        }
+
+        ast.ExprKind.ArrayLit(elems) => {
+            for el in m.expr_lists.get(elems) {
+                if let bad = find_non_constant(ctx, el) {
+                    return bad
+                }
+            }
+            return null
+        }
+
+        ast.ExprKind.StructLit(_, fields) => {
+            for fi in m.field_inits.get(fields) {
+                if let v = fi.value {
+                    if let bad = find_non_constant(ctx, v) {
+                        return bad
+                    }
+                }
+            }
+            return null
+        }
+
+        ast.ExprKind.Call(callee, args) => {
+            if not expr_is_type_member(ctx, callee) {
+                return expr
+            }
+            for a in m.expr_lists.get(args) {
+                if let bad = find_non_constant(ctx, a) {
+                    return bad
+                }
+            }
+            return null
+        }
+
+        ast.ExprKind.Cast(inner, _) => { return find_non_constant(ctx, inner) }
+
+        ast.ExprKind.OrElse(lhs, fb_opt) => {
+            if let bad = find_non_constant(ctx, lhs) {
+                return bad
+            }
+            if let fb = fb_opt {
+                return find_non_constant(ctx, fb)
+            }
+            return null
+        }
+
+        ast.ExprKind.Unary(op, operand_opt) => {
+            let never_panics = op == ast.UnaryOp.Pos or op == ast.UnaryOp.BitNot or
+                op == ast.UnaryOp.LogNot or (op == ast.UnaryOp.Neg and ty.is_float(ety))
+            if not never_panics {
+                return expr
+            }
+            if let opnd = operand_opt {
+                return find_non_constant(ctx, opnd)
+            }
+            return null
+        }
+
+        ast.ExprKind.Binary(op, lhs, rhs_opt) => {
+            if let er = ctx.env.res.expr_res_get(er_ref) {
+                if er.op_call != null {
+                    return expr
+                }
+            }
+            let lt_opt = ctx.env.res.expr_type(ctx.expr_ref(lhs))
+            let op_u = op as u8
+            let is_cmp = op_u >= (ast.BinaryOp.Eq as u8) and op_u <= (ast.BinaryOp.Ge as u8)
+            if is_cmp {
+                if let lt = lt_opt {
+                    var ok_cmp = ty.is_int(lt) or ty.is_float(lt) or lt.v == ty.TY_BOOL.v
+                    match ctx.env.res.types.get(lt).* {
+                        ty.TypeKind.ErrorSet(_) => { ok_cmp = true }
+                        ty.TypeKind.Enum(eid) => {
+                            if not ctx.env.res.types.enum_info(eid).has_payloads {
+                                ok_cmp = true
+                            }
+                        }
+                        _ => {}
+                    }
+                    if not ok_cmp {
+                        return expr
+                    }
+                }
+            }
+            var float_arith = false
+            if let lt = lt_opt {
+                if ty.is_float(lt) and
+                        (op == ast.BinaryOp.Add or op == ast.BinaryOp.Sub or
+                            op == ast.BinaryOp.Mul or op == ast.BinaryOp.Div) {
+                    float_arith = true
+                }
+            }
+            let never_panics = float_arith or op == ast.BinaryOp.WrapAdd or
+                op == ast.BinaryOp.WrapSub or op == ast.BinaryOp.WrapMul or
+                op == ast.BinaryOp.BitAnd or op == ast.BinaryOp.BitXor or
+                op == ast.BinaryOp.BitOr or is_cmp or op == ast.BinaryOp.LogAnd or
+                op == ast.BinaryOp.LogOr
+            if not never_panics {
+                return expr
+            }
+            if let bad = find_non_constant(ctx, lhs) {
+                return bad
+            }
+            if let rhs = rhs_opt {
+                return find_non_constant(ctx, rhs)
+            }
+            return null
+        }
+
+        _ => { return expr }
+    }
+}
+
+pub fn check_field_default_const(
+    ctx: *mut res.SemaCtx,
+    init: ast.ExprId,
+    name: strpool.StrId,
+) -> bool {
+    let bad = find_non_constant(ctx, init) orelse { return true }
+    let span = ctx.ast_mod().expr(bad).span
+    var msg = vec.ByteBuf.new()
+    defer msg.deinit()
+    let _ = msg.push_str("the default of field '") and msg.push_str(ctx.env.res.strings.get(name))
+    let _ = msg.push_str("' is not a compile-time constant")
+    sdiag.err(ctx, span, msg.as_str())
+    sdiag.note(
+        ctx,
+        span,
+        "field defaults are constants: literals, constants, and array / struct literals built from them",
+    )
+    return false
+}
+
+pub fn const_val_fits(t: ty.TypeId, val: ty.ConstVal) -> bool {
+    match val.kind {
+        ty.ConstKind.Int => { return ty.is_int(t) }
+        ty.ConstKind.Bool => { return t.v == ty.TY_BOOL.v }
+        ty.ConstKind.Str => { return t.v == ty.TY_STR.v }
+        ty.ConstKind.None => { return false }
+    }
+}
+
+pub fn check_static_initializer(
+    ctx: *mut res.SemaCtx,
+    init: ast.ExprId,
+    name: strpool.StrId,
+    is_global_var: bool,
+) -> bool {
+    let bad = find_non_constant(ctx, init) orelse { return true }
+    let bad_node = ctx.ast_mod().expr(bad).*
+    let span = bad_node.span
+    var msg = vec.ByteBuf.new()
+    defer msg.deinit()
+    let _ = msg.push_str("initializer of ")
+    let _ = msg.push_str(if is_global_var { "global variable" } else { "constant" })
+    let _ = msg.push_str(" '") and msg.push_str(ctx.env.res.strings.get(name))
+    let _ = msg.push_str("' is not a compile-time constant")
+    sdiag.err(ctx, span, msg.as_str())
+    if is_global_var {
+        sdiag.note(
+            ctx,
+            span,
+            "globals are laid out before the program starts; initialize it with a constant and assign the computed value at run time (for example at the start of 'main')",
+        )
+        return false
+    }
+    match bad_node.kind {
+        ast.ExprKind.Call(_, _) => {
+            sdiag.note(
+                ctx,
+                span,
+                "function calls run at run time; write 'comptime' before the call to evaluate it at compile time, or use 'let' for a value computed at run time",
+            )
+        }
+        ast.ExprKind.Binary(_, _, _) => {
+            sdiag.note(
+                ctx,
+                span,
+                "checked integer arithmetic in a constant must have constant operands, so that it can be evaluated (and overflow reported) at compile time",
+            )
+        }
+        ast.ExprKind.Unary(_, _) => {
+            sdiag.note(
+                ctx,
+                span,
+                "checked integer arithmetic in a constant must have constant operands, so that it can be evaluated (and overflow reported) at compile time",
+            )
+        }
+        _ => { sdiag.note(ctx, span, "use 'let' for a value computed at run time") }
+    }
+    return false
+}
+
+pub fn check_const_initializer(
+    ctx: *mut res.SemaCtx,
+    init: ast.ExprId,
+    name: strpool.StrId,
+) -> bool {
+    return check_static_initializer(ctx, init, name, false)
+}
