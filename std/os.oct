@@ -1,17 +1,49 @@
 // Operating-system interface: program arguments, environment variables and process exit.
+// On Windows, uses only `kernel32.dll` (zero UCRT and zero shell32.dll).
 
+import std.mem as mem
 import std.sys
 
-// The C runtime's `argc` / `argv`. The program entry stores them before `main` runs.
+// Windows kernel32.dll
+extern "C" fn ExitProcess(code: u32)
+extern "C" fn GetCommandLineW() -> [*]u16
+extern "C" fn GetEnvironmentVariableW(name: [*]u16, buf: ?[*]mut u16, size: u32) -> u32
+extern "C" fn GetStdHandle(std_handle: i32) -> isize
+extern "C" fn WriteFile(
+    handle: isize,
+    buf: [*]u8,
+    n: u32,
+    written: *mut u32,
+    overlapped: ?[*]mut u8,
+) -> i32
+extern "C" fn MultiByteToWideChar(
+    code_page: u32,
+    flags: u32,
+    src: [*]u8,
+    src_len: i32,
+    dst: ?[*]mut u16,
+    dst_len: i32,
+) -> i32
+extern "C" fn WideCharToMultiByte(
+    code_page: u32,
+    flags: u32,
+    wide: [*]u16,
+    wide_len: i32,
+    out: ?[*]mut u8,
+    out_len: i32,
+    default_char: ?[*]u8,
+    used_default: ?*mut i32,
+) -> i32
+
+// The entry point's `argc` / `argv`. Stored before `main` runs on POSIX.
 pub var entry_argc: i32 = 0
 pub var entry_argv: ?[*][*]u8 = null
 
 var args_data: ?[*]mut str = null
 var args_count: usize = 0
-var wide_argc: i32 = 0
 
-// The command-line arguments, program name first, as UTF-8 (converted from UTF-16 on
-// Windows). Built on first use; the strings live until the program exits.
+// The command-line arguments, program name first, as UTF-8 (parsed from UTF-16
+// `GetCommandLineW` on Windows). Built on first use; the strings live until process exit.
 pub fn args() -> []str {
     if args_data == null {
         comptime if @target_os() == "windows" {
@@ -32,7 +64,7 @@ fn alloc_strs(n: usize) -> ?[*]mut str {
     if n == 0 {
         return null
     }
-    let raw = unsafe { sys.malloc(n * sizeof(str)) }
+    let raw = mem.heap_alloc(n * sizeof(str))
     if let p = raw {
         unsafe {
             return p as [*]mut str
@@ -48,7 +80,7 @@ fn load_args_posix() {
             for i in 0..n {
                 unsafe {
                     let s: [*]u8 = argv[i]
-                    out[i] = s[0..sys.strlen(s)] as str
+                    out[i] = s[0..mem.cstr_len(s)] as str
                 }
             }
             args_data = out
@@ -57,44 +89,183 @@ fn load_args_posix() {
     }
 }
 
-fn load_args_windows() {
-    let wide = unsafe { sys.CommandLineToArgvW(sys.GetCommandLineW(), &mut wide_argc) }
-    if let wargv = wide {
-        let n: usize = if wide_argc > 0 { wide_argc as usize } else { 0 }
-        if let out = alloc_strs(n) {
-            for i in 0..n {
+// Converts a slice of `wlen` UTF-16 code units into a heap-allocated UTF-8 `str`.
+fn utf16_slice_to_utf8(w: [*]u16, wlen: i32) -> str {
+    comptime if @target_os() == "windows" {
+        if wlen <= 0 {
+            return ""
+        }
+        let need: i32 = unsafe { WideCharToMultiByte(65001, 0, w, wlen, null, 0, null, null) }
+        if need <= 0 {
+            return ""
+        }
+        let raw = mem.heap_alloc(need as usize)
+        if let buf = raw {
+            let got: i32 = unsafe { WideCharToMultiByte(65001, 0, w, wlen, buf, need, null, null) }
+            if got > 0 {
                 unsafe {
-                    out[i] = utf16_to_utf8(wargv[i])
+                    return buf[0..got as usize] as str
                 }
             }
-            args_data = out
-            args_count = n
-        }
-    }
-}
-
-// Converts a NUL-terminated UTF-16 string (code page 65001 is UTF-8)
-fn utf16_to_utf8(w: [*]u16) -> str {
-    let need: i32 = unsafe { sys.WideCharToMultiByte(65001, 0, w, -1, null, 0, null, null) }
-    if need <= 1 {
-        return ""
-    }
-    let raw = unsafe { sys.malloc(need as usize) }
-    if let buf = raw {
-        let got: i32 = unsafe { sys.WideCharToMultiByte(65001, 0, w, -1, buf, need, null, null) }
-        if got > 1 {
-            unsafe {
-                return buf[0..(got - 1) as usize] as str
-            }
+            mem.heap_free(buf)
         }
     }
     return ""
 }
 
+// Pure-Octopus Windows command-line parser matching Microsoft's `CommandLineToArgvW` /
+// MSVCRT quoting rules, avoiding `shell32.dll` entirely.
+fn load_args_windows() {
+    comptime if @target_os() == "windows" {
+        let cmd = unsafe { GetCommandLineW() }
+        var wlen: usize = 0
+        unsafe {
+            while cmd[wlen] != 0 {
+                wlen += 1
+            }
+        }
+        if wlen == 0 {
+            return
+        }
+
+        // Scratch UTF-16 buffer for building one unescaped argument at a time
+        let scratch_raw = mem.heap_alloc((wlen + 1) * 2)
+        let scratch_mem = scratch_raw orelse { return }
+        let scratch: [*]mut u16 = unsafe { scratch_mem as [*]mut u16 }
+
+        var cap: usize = 16
+        var count: usize = 0
+        var out_arr = alloc_strs(cap) orelse {
+            mem.heap_free(scratch_mem)
+            return
+        }
+
+        var pos: usize = 0
+        // Skip leading whitespace before argv[0]
+        unsafe {
+            while pos < wlen and (cmd[pos] == 32 or cmd[pos] == 9) {
+                pos += 1
+            }
+        }
+
+        // Parse argv[0]: quotes toggle literal mode, backslashes are literal
+        var arg_len: usize = 0
+        var in_q = false
+        unsafe {
+            while pos < wlen {
+                let c = cmd[pos]
+                if c == 34 {
+                    in_q = not in_q
+                    pos += 1
+                } else if not in_q and (c == 32 or c == 9) {
+                    break
+                } else {
+                    scratch[arg_len] = c
+                    arg_len += 1
+                    pos += 1
+                }
+            }
+        }
+        unsafe {
+            out_arr[count] = utf16_slice_to_utf8(scratch as [*]u16, arg_len as i32)
+        }
+        count += 1
+
+        // Parse argv[1..] with standard Windows backslash+quote rules
+        loop {
+            unsafe {
+                while pos < wlen and (cmd[pos] == 32 or cmd[pos] == 9) {
+                    pos += 1
+                }
+            }
+            if pos >= wlen {
+                break
+            }
+            arg_len = 0
+            in_q = false
+            unsafe {
+                while pos < wlen {
+                    let c = cmd[pos]
+                    if not in_q and (c == 32 or c == 9) {
+                        break
+                    }
+                    if c == 92 {
+                        var slashes: usize = 0
+                        while pos < wlen and cmd[pos] == 92 {
+                            slashes += 1
+                            pos += 1
+                        }
+                        if pos < wlen and cmd[pos] == 34 {
+                            let emit_bs = slashes / 2
+                            for _ in 0..emit_bs {
+                                scratch[arg_len] = 92
+                                arg_len += 1
+                            }
+                            if (slashes & 1) == 1 {
+                                scratch[arg_len] = 34
+                                arg_len += 1
+                                pos += 1
+                            } else {
+                                if in_q and pos + 1 < wlen and cmd[pos + 1] == 34 {
+                                    scratch[arg_len] = 34
+                                    arg_len += 1
+                                    pos += 2
+                                } else {
+                                    in_q = not in_q
+                                    pos += 1
+                                }
+                            }
+                        } else {
+                            for _ in 0..slashes {
+                                scratch[arg_len] = 92
+                                arg_len += 1
+                            }
+                        }
+                    } else if c == 34 {
+                        if in_q and pos + 1 < wlen and cmd[pos + 1] == 34 {
+                            scratch[arg_len] = 34
+                            arg_len += 1
+                            pos += 2
+                        } else {
+                            in_q = not in_q
+                            pos += 1
+                        }
+                    } else {
+                        scratch[arg_len] = c
+                        arg_len += 1
+                        pos += 1
+                    }
+                }
+            }
+
+            if count >= cap {
+                let new_cap = cap * 2
+                let grown = mem.heap_realloc(unsafe { out_arr as [*]mut u8 }, new_cap * sizeof(str))
+                if let g = grown {
+                    unsafe {
+                        out_arr = g as [*]mut str
+                    }
+                    cap = new_cap
+                } else {
+                    break
+                }
+            }
+            unsafe {
+                out_arr[count] = utf16_slice_to_utf8(scratch as [*]u16, arg_len as i32)
+            }
+            count += 1
+        }
+
+        mem.heap_free(scratch_mem)
+        args_data = out_arr
+        args_count = count
+    }
+}
+
 // The value of environment variable `name`, or null when it is unset. Names longer than 255
 // bytes or containing a NUL byte are never set.
 pub fn env(name: str) -> ?str {
-    if name.len >= 256 {
+    if name.len == 0 or name.len >= 256 {
         return null
     }
     var buf: [256]u8 = [0; 256]
@@ -104,21 +275,54 @@ pub fn env(name: str) -> ?str {
         }
         buf[i] = name[i]
     }
-    let cname: []u8 = &buf
-    let found = unsafe { sys.getenv(cname.ptr) }
-    if let v = found {
-        unsafe {
-            return v[0..sys.strlen(v)] as str
+    comptime if @target_os() == "windows" {
+        var wname: [256]u16 = [0; 256]
+        let bs: []u8 = &buf
+        let wms: []mut u16 = &mut wname
+        let wn = unsafe {
+            MultiByteToWideChar(65001, 0, bs.ptr, (name.len + 1) as i32, wms.ptr, 256)
         }
+        if wn <= 0 {
+            return null
+        }
+        let ws: [*]u16 = wms.ptr as [*]u16
+        let need = unsafe { GetEnvironmentVariableW(ws, null, 0) }
+        if need == 0 {
+            return null
+        }
+        let wraw = mem.heap_alloc((need as usize + 1) * 2)
+        let wmem = wraw orelse { return null }
+        let wval: [*]mut u16 = unsafe { wmem as [*]mut u16 }
+        let got = unsafe { GetEnvironmentVariableW(ws, wval, need + 1) }
+        if got == 0 {
+            mem.heap_free(wmem)
+            return ""
+        }
+        let res = utf16_slice_to_utf8(wval as [*]u16, got as i32)
+        mem.heap_free(wmem)
+        return res
+    } else {
+        let cname: []u8 = &buf
+        let found = unsafe { sys.getenv(cname.ptr) }
+        if let v = found {
+            unsafe {
+                return v[0..mem.cstr_len(v)] as str
+            }
+        }
+        return null
     }
-    return null
 }
 
-// Ends the process with exit status `code`, after flushing C stdio buffers.
+// Ends the process with exit status `code`.
 pub fn exit(code: i32) -> noreturn {
-    unsafe {
-        let _ = sys.fflush(null)
-        sys.exit(code)
+    comptime if @target_os() == "windows" {
+        unsafe {
+            ExitProcess(code as u32)
+        }
+    } else {
+        unsafe {
+            sys.exit(code)
+        }
     }
     unreachable
 }
@@ -129,11 +333,16 @@ pub fn write_stderr(text: str) {
     if bytes.len == 0 {
         return
     }
-    unsafe {
-        let _ = sys.fflush(null)
-        comptime if @target_os() == "windows" {
-            let _ = sys._write(2, bytes.ptr, bytes.len as u32)
-        } else {
+    comptime if @target_os() == "windows" {
+        let h = unsafe { GetStdHandle(-12) }
+        if h != 0 and h != -1 {
+            var written: u32 = 0
+            unsafe {
+                let _ = WriteFile(h, bytes.ptr, bytes.len as u32, &mut written, null)
+            }
+        }
+    } else {
+        unsafe {
             let _ = sys.write(2, bytes.ptr, bytes.len)
         }
     }

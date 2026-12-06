@@ -1,11 +1,9 @@
+import std.float as flt
 import std.vec
 import compiler.common.source
 import compiler.common.strpool
 import compiler.common.text
 import compiler.sema.types as ty
-
-extern "C" fn snprintf(buf: [*]mut u8, n: usize, fmt: [*]u8, ...) -> i32
-extern "C" fn strtod(s: [*]u8, end: ?[*]mut u8) -> f64
 
 pub const VAL_INVALID: u32 = 0xFFFFFFFF
 pub const BLOCK_INVALID: u32 = 0xFFFFFFFF
@@ -769,27 +767,14 @@ pub fn op_name(op: IrOp) -> str {
 // --- Float parsing and C `%g` formatting helpers ---
 
 pub fn parse_f64_lit(lex: str) -> f64 {
-    var buf: [128]u8 = [0; 128]
-    var n: usize = 0
-    for i in 0..lex.len {
-        let ch = lex[i]
-        if ch != '_' and n + 1 < 128 {
-            buf[n] = ch
-            n += 1
-        }
-    }
-    buf[n] = 0
-    let sl: []mut u8 = &mut buf
-    return unsafe { strtod(sl.ptr, null) }
+    return flt.parse_f64_lit(lex)
 }
 
 pub fn push_f64_g(out: *mut vec.ByteBuf, val: f64) {
     var buf: [64]u8 = [0; 64]
-    let sl: []mut u8 = &mut buf
-    let n = unsafe { snprintf(sl.ptr, 64, "%g\0".ptr, val) }
+    let n = flt.format_f64_g(val, &mut buf)
     if n > 0 {
-        let k = if (n as usize) < 64 { n as usize } else { 63 }
-        let _ = out.push_bytes(sl[0..k])
+        let _ = out.push_bytes(buf[0..n])
     }
 }
 

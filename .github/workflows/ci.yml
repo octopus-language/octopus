@@ -106,3 +106,70 @@ jobs:
         shell: pwsh
         run: |
           python tests/fuzz/drive.py build/oc.exe . 1 ${{ matrix.fuzz_seeds }} --levels=-O0,-O1 --cc gcc --fmt
+
+  selfhost:
+    name: Self-host fixed point (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            exe: ""
+            py: "python3"
+          - os: windows-latest
+            exe: ".exe"
+            py: "python"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+
+      - name: Setup MSVC (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Ensure gcc linker is on PATH (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) {
+            if (Test-Path "C:\msys64\mingw64\bin\gcc.exe") {
+              "C:\msys64\mingw64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            }
+          }
+
+      - name: Configure (Release)
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=cl -DCMAKE_BUILD_TYPE=Release -DOC_WARNINGS_AS_ERRORS=ON
+          else
+            cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=gcc -DCMAKE_BUILD_TYPE=Release -DOC_WARNINGS_AS_ERRORS=ON
+          fi
+
+      - name: Build bootstrap, self-built, and rebuilt compilers
+        shell: bash
+        run: |
+          cmake --build build
+          cmake --build build --target oc_self oc_rebuilt
+
+      - name: Check formatting
+        shell: bash
+        run: ./build/oc${{ matrix.exe }} fmt --check compiler
+
+      - name: Build corpus and verify fixed-point object parity
+        shell: bash
+        run: |
+          ${{ matrix.py }} tests/selfhost/make_corpus.py build/oc_tests${{ matrix.exe }} . build/corpus
+          ${{ matrix.py }} tests/selfhost/compare.py --ref build/oc${{ matrix.exe }} --new build/oc-self${{ matrix.exe }} --mode obj -O0 --allow tests/selfhost/allow.txt build/corpus
+          ${{ matrix.py }} tests/selfhost/compare.py --ref build/oc${{ matrix.exe }} --new build/oc-self${{ matrix.exe }} --mode obj -O1 --allow tests/selfhost/allow.txt build/corpus
+          ${{ matrix.py }} tests/selfhost/compare.py --ref build/oc-self${{ matrix.exe }} --new build/oc-rebuilt${{ matrix.exe }} --mode obj -O0 --allow tests/selfhost/allow.txt build/corpus
+          ${{ matrix.py }} tests/selfhost/compare.py --ref build/oc-self${{ matrix.exe }} --new build/oc-rebuilt${{ matrix.exe }} --mode obj -O1 --allow tests/selfhost/allow.txt build/corpus
+
+      - name: Three-way differential fuzzing (gcc, bootstrap, self-built)
+        shell: bash
+        run: |
+          ${{ matrix.py }} tests/fuzz/drive.py build/oc${{ matrix.exe }} . 1 150 --oc2 build/oc-self${{ matrix.exe }} --levels=-O0,-O1 --cc gcc --fmt

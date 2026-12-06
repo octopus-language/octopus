@@ -1,4 +1,5 @@
 import std.fs
+import std.process
 import std.testing as t
 import std.vec
 import compiler.backend.driver
@@ -6,8 +7,10 @@ import compiler.backend.peephole
 import compiler.backend.regalloc
 import compiler.backend.target
 import compiler.backend.x64_codegen as x64_cg
+import compiler.backend.x64_elf as x64_elf
 import compiler.backend.x64_mach as mach
 import compiler.backend.x64_obj as x64_obj
+import compiler.backend.x64_pe as x64_pe
 import compiler.common.diag
 import compiler.common.source
 import compiler.frontend.loader
@@ -255,4 +258,176 @@ fn test_driver_helpers() {
     defer sout.deinit()
     driver.default_output_path("foo/bar.oct", target.Target.Sysv, &mut sout)
     t.expect_eq(sout.as_str(), "foo/bar")
+}
+
+fn test_pe_exe_emitter() {
+    let src_path = "oc_backend_pe_tmp.oct"
+    let exe_path = "oc_backend_pe_tmp.exe"
+    write_oct(
+        src_path,
+        "fn main() -> i32 {\n    let a: [3]i32 = [10, 20, 12]\n    return a[0] + a[1] + a[2]\n}\n",
+    )
+    defer rm_file(src_path)
+    defer rm_file(exe_path)
+
+    var sources = source.SourceMap.new()
+    defer sources.deinit()
+    var diags = diag.DiagEngine.new()
+    defer diags.deinit()
+    var prog = loader.Program.new()
+    defer prog.deinit()
+
+    let empty_paths: []str = []
+    let loaded = loader.load(
+        src_path,
+        loader.LoadOptions { search_paths: empty_paths },
+        &mut sources,
+        &mut diags,
+        &mut prog,
+    )
+    t.expect_true(loaded)
+    t.expect_true(not diags.has_errors())
+
+    var sem = sres.SemaResult.new(prog.len() as u32)
+    defer sem.deinit()
+    let _ = sema.analyze_program(&prog, &mut sources, &mut diags, &mut sem)
+    t.expect_true(not diags.has_errors())
+
+    var ir_mod = ir.IrModule.new(null)
+    defer ir_mod.deinit()
+    t.expect_true(ir_lower.lower_program(&prog, &sources, &mut sem, &mut diags, &mut ir_mod))
+    t.expect_true(
+        ir_opt.optimize_module(&mut ir_mod, &sem.types, ir_opt.OptLevel.O1, null, &mut diags),
+    )
+
+    var m = mach.MachModule.new(target.Target.Win64)
+    defer m.deinit()
+    var stats = x64_cg.codegen_stats_zero()
+    x64_cg.codegen_module(
+        &ir_mod,
+        &mut sem.types,
+        &sources,
+        target.Target.Win64,
+        x64_cg.codegen_options_default(),
+        &mut m,
+        &mut stats,
+    )
+
+    var hard_err = false
+    t.expect_true(x64_pe.try_emit_pe_exe(&m, exe_path, &mut diags, &mut hard_err))
+    t.expect_true(not hard_err)
+
+    let bytes = fs.read_file(exe_path) catch |_| { t.fail("read pe exe") }
+    defer bytes.deinit()
+    let b = bytes.as_slice()
+    t.expect_true(b.len >= 512)
+    // DOS header: 'M','Z' and e_lfanew = 0x40
+    t.expect_eq(b[0], 'M' as u8)
+    t.expect_eq(b[1], 'Z' as u8)
+    t.expect_eq(b[0x3C], 0x40 as u8)
+    // PE\0\0 signature at 0x40
+    t.expect_eq(b[0x40], 'P' as u8)
+    t.expect_eq(b[0x41], 'E' as u8)
+    t.expect_eq(b[0x42], 0 as u8)
+    t.expect_eq(b[0x43], 0 as u8)
+    // COFF AMD64 machine 0x8664 at 0x44
+    t.expect_eq(b[0x44], 0x64 as u8)
+    t.expect_eq(b[0x45], 0x86 as u8)
+    // PE32+ Optional Header magic 0x020B at 0x58
+    t.expect_eq(b[0x58], 0x0B as u8)
+    t.expect_eq(b[0x59], 0x02 as u8)
+    // DllCharacteristics 0x8160 at 0x58 + 70 = 0x9E (High-Entropy ASLR + DEP/NX)
+    t.expect_eq(b[0x9E], 0x60 as u8)
+    t.expect_eq(b[0x9F], 0x81 as u8)
+    // Zero UCRT import for minimal program (kernel32.dll only)
+    let as_text = unsafe { b as str }
+    t.expect_true(contains(as_text, "kernel32.dll"))
+    t.expect_true(not contains(as_text, "ucrtbase.dll"))
+
+    comptime if @target_os() == "windows" {
+        let argv: [1]str = [".\\oc_backend_pe_tmp.exe"]
+        let code = process.run(&argv) catch |_| { t.fail("run pe exe") }
+        t.expect_eq(code, 42 as i32)
+    }
+}
+
+fn test_elf_exe_emitter() {
+    let src_path = "oc_backend_elf_tmp.oct"
+    let exe_path = "oc_backend_elf_tmp.elf"
+    write_oct(
+        src_path,
+        "fn main() -> i32 {\n    let a: [3]i32 = [10, 20, 12]\n    return a[0] + a[1] + a[2]\n}\n",
+    )
+    defer rm_file(src_path)
+    defer rm_file(exe_path)
+
+    var sources = source.SourceMap.new()
+    defer sources.deinit()
+    var diags = diag.DiagEngine.new()
+    defer diags.deinit()
+    var prog = loader.Program.new()
+    defer prog.deinit()
+
+    let empty_paths: []str = []
+    let loaded = loader.load(
+        src_path,
+        loader.LoadOptions { search_paths: empty_paths },
+        &mut sources,
+        &mut diags,
+        &mut prog,
+    )
+    t.expect_true(loaded)
+    t.expect_true(not diags.has_errors())
+
+    var sem = sres.SemaResult.new(prog.len() as u32)
+    defer sem.deinit()
+    let _ = sema.analyze_program(&prog, &mut sources, &mut diags, &mut sem)
+    t.expect_true(not diags.has_errors())
+
+    var ir_mod = ir.IrModule.new(null)
+    defer ir_mod.deinit()
+    t.expect_true(ir_lower.lower_program(&prog, &sources, &mut sem, &mut diags, &mut ir_mod))
+    t.expect_true(
+        ir_opt.optimize_module(&mut ir_mod, &sem.types, ir_opt.OptLevel.O1, null, &mut diags),
+    )
+
+    var m = mach.MachModule.new(target.Target.Sysv)
+    defer m.deinit()
+    var stats = x64_cg.codegen_stats_zero()
+    x64_cg.codegen_module(
+        &ir_mod,
+        &mut sem.types,
+        &sources,
+        target.Target.Sysv,
+        x64_cg.codegen_options_default(),
+        &mut m,
+        &mut stats,
+    )
+
+    var hard_err = false
+    t.expect_true(x64_elf.try_emit_elf_exe(&m, exe_path, &mut diags, &mut hard_err))
+    t.expect_true(not hard_err)
+
+    let bytes = fs.read_file(exe_path) catch |_| { t.fail("read elf exe") }
+    defer bytes.deinit()
+    let b = bytes.as_slice()
+    t.expect_true(b.len >= 4096)
+    // ELF64 magic 0x7F 'E' 'L' 'F', class 2 (64-bit), little-endian (1)
+    t.expect_eq(b[0], 0x7F as u8)
+    t.expect_eq(b[1], 'E' as u8)
+    t.expect_eq(b[2], 'L' as u8)
+    t.expect_eq(b[3], 'F' as u8)
+    t.expect_eq(b[4], 2 as u8)
+    t.expect_eq(b[5], 1 as u8)
+    // e_type == ET_EXEC (2) at offset 16; e_machine == EM_X86_64 (62) at offset 18
+    t.expect_eq(b[16], 2 as u8)
+    t.expect_eq(b[17], 0 as u8)
+    t.expect_eq(b[18], 62 as u8)
+    t.expect_eq(b[19], 0 as u8)
+
+    comptime if @target_os() == "linux" {
+        let argv: [1]str = ["./oc_backend_elf_tmp.elf"]
+        let code = process.run(&argv) catch |_| { t.fail("run elf exe") }
+        t.expect_eq(code, 42 as i32)
+    }
 }

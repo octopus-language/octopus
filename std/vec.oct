@@ -4,11 +4,6 @@
 import std.io as io
 import std.mem as mem
 
-extern "C" fn malloc(size: usize) -> ?[*]mut u8
-extern "C" fn realloc(ptr: ?[*]mut u8, size: usize) -> ?[*]mut u8
-extern "C" fn free(ptr: ?[*]mut u8)
-extern "C" fn memcpy(dst: [*]mut u8, src: [*]u8, n: usize) -> [*]mut u8
-
 const MAX_USIZE: usize = 0xFFFFFFFFFFFFFFFF
 
 pub struct Vec[T] {
@@ -34,7 +29,7 @@ pub struct Vec[T] {
             }
             return null
         }
-        return unsafe { malloc(bytes) }
+        return mem.heap_alloc(bytes)
     }
 
     fn raw_resize(self, old: [*]mut u8, old_bytes: usize, new_bytes: usize) -> ?[*]mut u8 {
@@ -45,7 +40,7 @@ pub struct Vec[T] {
             }
             return null
         }
-        return unsafe { realloc(old, new_bytes) }
+        return mem.heap_realloc(old, new_bytes)
     }
 
     fn raw_free(self, old: [*]mut u8, bytes: usize) {
@@ -53,9 +48,7 @@ pub struct Vec[T] {
             a.free(unsafe { old[0..bytes] })
             return
         }
-        unsafe {
-            free(old)
-        }
+        mem.heap_free(old)
     }
 
     // The most elements whose total byte size fits in usize
@@ -71,7 +64,7 @@ pub struct Vec[T] {
         if cap == 0 or cap > Vec[T].max_elems() {
             return Vec[T].new()
         }
-        let raw = unsafe { malloc(cap * sizeof(T)) }
+        let raw = mem.heap_alloc(cap * sizeof(T))
         if let p = raw {
             unsafe {
                 let typed: [*]mut T = p as [*]mut T
@@ -147,6 +140,65 @@ pub struct Vec[T] {
             value.deinit()
         }
         return false
+    }
+
+    // Bulk-appends a slice of trivially-copyable elements using word-wide copy.
+    pub fn extend_slice(mut self, src: []T) -> bool {
+        comptime if @needs_deinit(T) {
+            return false
+        } else {
+            if src.len == 0 {
+                return true
+            }
+            let max_elems: usize = Vec[T].max_elems()
+            if src.len > max_elems - self.len {
+                return false
+            }
+            if not self.reserve(self.len + src.len) {
+                return false
+            }
+            if let ptr = self.data {
+                comptime if sizeof(T) > 0 {
+                    unsafe {
+                        let dst_b: [*]mut u8 = (ptr + self.len) as [*]mut u8
+                        let src_b: [*]u8 = src.ptr as [*]u8
+                        mem.copy_raw(dst_b, src_b, src.len * sizeof(T))
+                    }
+                }
+                self.len += src.len
+                return true
+            }
+            return false
+        }
+    }
+
+    // Bulk-appends `n` zero-initialized elements.
+    pub fn extend_zeros(mut self, n: usize) -> bool {
+        comptime if @needs_deinit(T) {
+            return false
+        } else {
+            if n == 0 {
+                return true
+            }
+            let max_elems: usize = Vec[T].max_elems()
+            if n > max_elems - self.len {
+                return false
+            }
+            if not self.reserve(self.len + n) {
+                return false
+            }
+            if let ptr = self.data {
+                comptime if sizeof(T) > 0 {
+                    unsafe {
+                        let dst_b: [*]mut u8 = (ptr + self.len) as [*]mut u8
+                        mem.zero_raw(dst_b, n * sizeof(T))
+                    }
+                }
+                self.len += n
+                return true
+            }
+            return false
+        }
     }
 
     pub fn pop(mut self) -> ?T {
@@ -348,23 +400,11 @@ pub struct ByteBuf {
     }
 
     pub fn push_bytes(mut self, bytes: []u8) -> bool {
-        if bytes.len == 0 {
-            return true
-        }
-        if bytes.len > MAX_USIZE - self.buf.len {
-            return false
-        }
-        if not self.buf.reserve(self.buf.len + bytes.len) {
-            return false
-        }
-        if let ptr = self.buf.data {
-            unsafe {
-                let _ = memcpy(ptr + self.buf.len, bytes.ptr, bytes.len)
-            }
-            self.buf.len += bytes.len
-            return true
-        }
-        return false
+        return self.buf.extend_slice(bytes)
+    }
+
+    pub fn push_zeros(mut self, n: usize) -> bool {
+        return self.buf.extend_zeros(n)
     }
 
     pub fn len(self) -> usize {
@@ -373,6 +413,10 @@ pub struct ByteBuf {
 
     pub fn as_slice(self) -> []u8 {
         return self.buf.as_slice()
+    }
+
+    pub fn as_mut_slice(mut self) -> []mut u8 {
+        return self.buf.as_mut_slice()
     }
 
     pub fn as_str(self) -> str {

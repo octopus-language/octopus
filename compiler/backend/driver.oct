@@ -4,8 +4,10 @@ import std.fs
 import std.process
 import std.vec
 import compiler.backend.target
+import compiler.backend.x64_elf as x64_elf
 import compiler.backend.x64_mach as mach
 import compiler.backend.x64_obj as x64_obj
+import compiler.backend.x64_pe as x64_pe
 import compiler.common.diag
 import compiler.common.source
 
@@ -100,6 +102,24 @@ pub fn emit_and_link(
             msg.deinit()
         }
         return false
+    }
+
+    // Fast path: emit a native PE32+ (Win64) or static ELF64 (Linux) executable
+    // directly in memory with zero external linker or temp `.obj`/`.o` file
+    if libs.len == 0 and not keep_temps {
+        var hard_err = false
+        if t == target.Target.Win64 {
+            if x64_pe.try_emit_pe_exe(m, output_path, diags, &mut hard_err) {
+                return true
+            }
+        } else {
+            if x64_elf.try_emit_elf_exe(m, output_path, diags, &mut hard_err) {
+                return true
+            }
+        }
+        if hard_err {
+            return false
+        }
     }
 
     var obj_path = vec.ByteBuf.new()

@@ -1,0 +1,1150 @@
+// Native Windows x86-64 PE32+ executable linker/emitter (zero external linker or CRT objects).
+// Directly encodes `MachModule` in memory, resolves internal and DLL import relocations,
+// emits UCRT variadic thunks when needed, builds `.idata` + High-Entropy ASLR `.reloc`,
+// and writes the final `.exe` in a single `fs.write_file` call.
+
+import std.fs
+import std.vec
+import compiler.backend.x64_mach as mach
+import compiler.backend.x64_obj as x64_obj
+import compiler.common.diag
+import compiler.common.source
+
+const IMAGE_BASE: u64 = 0x0000000140000000
+const SEC_ALIGN: u32 = 0x1000
+const FILE_ALIGN: u32 = 0x200
+
+const DLL_NONE: u8 = 0
+const DLL_UCRT: u8 = 1
+const DLL_KERNEL32: u8 = 2
+const DLL_SHELL32: u8 = 3
+const DLL_WS2_32: u8 = 4
+const DLL_COUNT: usize = 5
+
+const THUNK_NONE: u8 = 0
+const THUNK_SNPRINTF: u8 = 1
+const THUNK_PRINTF: u8 = 2
+const THUNK_FPRINTF: u8 = 3
+const THUNK_SPRINTF: u8 = 4
+const THUNK_VSNPRINTF: u8 = 5
+const THUNK_NOOP_ZERO: u8 = 6
+const THUNK_WIN32_WRITE: u8 = 7
+
+fn align_up_u32(v: u32, align: u32) -> u32 {
+    let rem = v % align
+    if rem == 0 {
+        return v
+    }
+    return v + (align - rem)
+}
+
+fn dll_name(id: u8) -> str {
+    if id == DLL_UCRT {
+        return "ucrtbase.dll"
+    }
+    if id == DLL_KERNEL32 {
+        return "kernel32.dll"
+    }
+    if id == DLL_SHELL32 {
+        return "shell32.dll"
+    }
+    if id == DLL_WS2_32 {
+        return "ws2_32.dll"
+    }
+    return ""
+}
+
+fn ucrt_thunk_kind(name: str) -> u8 {
+    if name == "snprintf" {
+        return THUNK_SNPRINTF
+    }
+    if name == "printf" {
+        return THUNK_PRINTF
+    }
+    if name == "fprintf" {
+        return THUNK_FPRINTF
+    }
+    if name == "sprintf" {
+        return THUNK_SPRINTF
+    }
+    if name == "vsnprintf" {
+        return THUNK_VSNPRINTF
+    }
+    return THUNK_NONE
+}
+
+fn lookup_win_dll(name: str) -> u8 {
+    // kernel32.dll
+    if name == "ExitProcess" or name == "GetCommandLineW" or name == "GetCommandLineA" or
+            name == "GetFileAttributesA" or name == "GetFileAttributesW" or
+            name == "FindFirstFileA" or name == "FindFirstFileW" or name == "FindNextFileA" or
+            name == "FindNextFileW" or name == "FindClose" or name == "MultiByteToWideChar" or
+            name == "WideCharToMultiByte" or name == "CreateFileA" or name == "CreateFileW" or
+            name == "ReadFile" or name == "WriteFile" or name == "CloseHandle" or
+            name == "DeleteFileA" or name == "DeleteFileW" or name == "GetFinalPathNameByHandleW" or
+            name == "GetStdHandle" or name == "GetProcessHeap" or name == "HeapAlloc" or
+            name == "HeapReAlloc" or name == "HeapFree" or name == "VirtualAlloc" or
+            name == "VirtualFree" or name == "CreateProcessA" or name == "CreateProcessW" or
+            name == "WaitForSingleObject" or name == "GetExitCodeProcess" or
+            name == "CreateThread" or name == "GetExitCodeThread" or name == "Sleep" or
+            name == "GetTickCount64" or name == "QueryPerformanceCounter" or
+            name == "QueryPerformanceFrequency" or name == "GetLastError" or
+            name == "SetLastError" or name == "GetCurrentDirectoryA" or
+            name == "GetCurrentDirectoryW" or name == "CreateDirectoryA" or
+            name == "CreateDirectoryW" or name == "RemoveDirectoryA" or
+            name == "RemoveDirectoryW" or name == "InitializeCriticalSection" or
+            name == "EnterCriticalSection" or name == "LeaveCriticalSection" or
+            name == "DeleteCriticalSection" or name == "InitializeSRWLock" or
+            name == "AcquireSRWLockExclusive" or name == "ReleaseSRWLockExclusive" or
+            name == "AcquireSRWLockShared" or name == "ReleaseSRWLockShared" or
+            name == "LoadLibraryA" or name == "GetProcAddress" or name == "FreeLibrary" or
+            name == "GetModuleHandleA" or name == "GetEnvironmentVariableA" or
+            name == "GetEnvironmentVariableW" or name == "GetFileSizeEx" or
+            name == "GetFullPathNameW" or name == "GetFullPathNameA" or
+            name == "SetFilePointerEx" or name == "FlushFileBuffers" or
+            name == "GetFileAttributesExA" or name == "GetFileAttributesExW" {
+        return DLL_KERNEL32
+    }
+
+    // shell32.dll
+    if name == "CommandLineToArgvW" or name == "ShellExecuteA" or name == "ShellExecuteW" {
+        return DLL_SHELL32
+    }
+
+    // ws2_32.dll
+    if name == "WSAStartup" or name == "WSACleanup" or name == "socket" or name == "closesocket" or
+            name == "bind" or name == "listen" or name == "accept" or name == "connect" or
+            name == "send" or name == "recv" or name == "sendto" or name == "recvfrom" or
+            name == "setsockopt" or name == "getsockopt" or name == "htons" or name == "htonl" or
+            name == "ntohs" or name == "ntohl" or name == "getaddrinfo" or name == "freeaddrinfo" or
+            name == "WSAGetLastError" or name == "select" or name == "shutdown" {
+        return DLL_WS2_32
+    }
+
+    // ucrtbase.dll (Windows 10/11 built-in Universal C Runtime)
+    if name == "malloc" or name == "calloc" or name == "realloc" or name == "free" or
+            name == "memcpy" or name == "memmove" or name == "memset" or name == "memcmp" or
+            name == "memchr" or name == "strlen" or name == "strnlen" or name == "strcmp" or
+            name == "strncmp" or name == "strcpy" or name == "strncpy" or name == "strcat" or
+            name == "strchr" or name == "strrchr" or name == "strstr" or name == "strdup" or
+            name == "_strdup" or name == "exit" or name == "_exit" or name == "abort" or
+            name == "atexit" or name == "getenv" or name == "system" or name == "_spawnvp" or
+            name == "fopen" or name == "fclose" or name == "fread" or name == "fwrite" or
+            name == "fseek" or name == "ftell" or name == "fflush" or name == "ferror" or
+            name == "feof" or name == "clearerr" or name == "fgetc" or name == "fputc" or
+            name == "fgets" or name == "fputs" or name == "getc" or name == "putc" or
+            name == "getchar" or name == "putchar" or name == "puts" or name == "remove" or
+            name == "rename" or name == "tmpfile" or name == "setvbuf" or name == "_errno" or
+            name == "_write" or name == "_read" or name == "_open" or name == "_close" or
+            name == "_lseek" or name == "_lseeki64" or name == "_fullpath" or name == "_isatty" or
+            name == "_fileno" or name == "_setmode" or name == "_mkdir" or name == "_rmdir" or
+            name == "_getcwd" or name == "_chdir" or name == "_unlink" or name == "_stat64" or
+            name == "strtod" or name == "strtof" or name == "strtol" or name == "strtoll" or
+            name == "strtoul" or name == "strtoull" or name == "atoi" or name == "atol" or
+            name == "atoll" or name == "atof" or name == "qsort" or name == "bsearch" or
+            name == "rand" or name == "srand" or name == "abs" or name == "labs" or
+            name == "llabs" or name == "div" or name == "ldiv" or name == "clock" or
+            name == "time" or name == "difftime" or name == "mktime" or name == "localtime" or
+            name == "gmtime" or name == "strftime" or name == "sin" or name == "cos" or
+            name == "tan" or name == "asin" or name == "acos" or name == "atan" or
+            name == "atan2" or name == "sinh" or name == "cosh" or name == "tanh" or
+            name == "exp" or name == "log" or name == "log10" or name == "log2" or name == "pow" or
+            name == "sqrt" or name == "cbrt" or name == "ceil" or name == "floor" or
+            name == "trunc" or name == "round" or name == "fabs" or name == "fmod" or
+            name == "hypot" or name == "sinf" or name == "cosf" or name == "tanf" or
+            name == "sqrtf" or name == "floorf" or name == "ceilf" or name == "fabsf" or
+            name == "powf" or name == "logf" or name == "expf" or name == "fmodf" or
+            name == "isnan" or name == "isinf" or name == "__stdio_common_vsprintf" or
+            name == "__stdio_common_vfprintf" or name == "__acrt_iob_func" {
+        return DLL_UCRT
+    }
+
+    return DLL_NONE
+}
+
+struct ImportEntry {
+    dll: u8,
+    name_start: usize,
+    name_len: usize,
+    iat_rva: u32,
+    thunk_off: u32, // offset in .text of `jmp [rip + iat_slot]`
+    thunk_disp_off: u32, // offset in .text of the 4-byte disp inside `jmp [rip + disp32]`
+}
+
+struct IatPatch {
+    text_disp_off: u32, // offset in .text of 4-byte RIP-relative disp
+    imp_idx: usize, // index into imports Vec
+}
+
+struct PeSecHdr {
+    name: str,
+    vsize: u32,
+    vrva: u32,
+    raw_size: u32,
+    raw_off: u32,
+    chars: u32,
+}
+
+fn find_or_add_import(
+    imports: *mut vec.Vec[ImportEntry],
+    imp_names: *mut vec.ByteBuf,
+    dll: u8,
+    name: str,
+) -> usize {
+    {
+        let items = imports.as_slice()
+        let nbuf = imp_names.as_str()
+        for i in 0..items.len {
+            let e = items[i]
+            if e.dll == dll and e.name_len == name.len and
+                    nbuf[e.name_start..(e.name_start + e.name_len)] == name {
+                return i
+            }
+        }
+    }
+    let idx = imports.len()
+    let start = imp_names.len()
+    let _ = imp_names.push_str(name)
+    let _ = imports.push(
+        ImportEntry {
+            dll: dll,
+            name_start: start,
+            name_len: name.len,
+            iat_rva: 0,
+            thunk_off: 0,
+            thunk_disp_off: 0,
+        },
+    )
+    return idx
+}
+
+fn emit_home_4_regs(b: *mut vec.Vec[u8]) {
+    // mov [rsp+8], rcx; mov [rsp+16], rdx; mov [rsp+24], r8; mov [rsp+32], r9
+    let code: [20]u8 = [
+        0x48, 0x89, 0x4C, 0x24, 0x08, 0x48, 0x89, 0x54, 0x24, 0x10, 0x4C, 0x89, 0x44, 0x24, 0x18,
+        0x4C, 0x89, 0x4C, 0x24, 0x20,
+    ]
+    x64_obj.bb_bytes(b, &code)
+}
+
+fn emit_call_iat(b: *mut vec.Vec[u8], patches: *mut vec.Vec[IatPatch], imp_idx: usize) {
+    // FF 15 <disp32> : call qword ptr [rip + disp32]
+    x64_obj.bb_u8(b, 0xFF)
+    x64_obj.bb_u8(b, 0x15)
+    let disp_off = b.len() as u32
+    x64_obj.bb_u32(b, 0)
+    let _ = patches.push(IatPatch { text_disp_off: disp_off, imp_idx: imp_idx })
+}
+
+fn emit_ucrt_thunk(
+    b: *mut vec.Vec[u8],
+    kind: u8,
+    patches: *mut vec.Vec[IatPatch],
+    imp_vsprintf: usize,
+    imp_vfprintf: usize,
+    imp_iob_func: usize,
+    imp_get_std_handle: usize,
+    imp_write_file: usize,
+) -> u32 {
+    while b.len() % 16 != 0 {
+        x64_obj.bb_u8(b, 0x90)
+    }
+    let start_off = b.len() as u32
+
+    if kind == THUNK_SNPRINTF {
+        emit_home_4_regs(b)
+        // sub rsp, 56
+        // mov ecx, 2 (_CRT_INTERNAL_PRINTF_STANDARD_SNPRINTF_BEHAVIOR)
+        // mov rdx, [rsp+64]; mov r8, [rsp+72]; mov r9, [rsp+80]
+        // mov qword ptr [rsp+32], 0
+        // lea rax, [rsp+88]; mov [rsp+40], rax
+        let pre: [43]u8 = [
+            0x48, 0x83, 0xEC, 0x38, 0xB9, 0x02, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x54, 0x24, 0x40,
+            0x4C, 0x8B, 0x44, 0x24, 0x48, 0x4C, 0x8B, 0x4C, 0x24, 0x50, 0x48, 0xC7, 0x44, 0x24,
+            0x20, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8D, 0x44, 0x24, 0x58, 0x48, 0x89, 0x44, 0x24,
+            0x28,
+        ]
+        x64_obj.bb_bytes(b, &pre)
+        emit_call_iat(b, patches, imp_vsprintf)
+        let epi: [5]u8 = [0x48, 0x83, 0xC4, 0x38, 0xC3]
+        x64_obj.bb_bytes(b, &epi)
+    } else if kind == THUNK_PRINTF {
+        emit_home_4_regs(b)
+        // sub rsp, 56; mov ecx, 1
+        let pre1: [9]u8 = [0x48, 0x83, 0xEC, 0x38, 0xB9, 0x01, 0x00, 0x00, 0x00]
+        x64_obj.bb_bytes(b, &pre1)
+        emit_call_iat(b, patches, imp_iob_func)
+        // xor ecx, ecx; mov rdx, rax; mov r8, [rsp+64]; xor r9d, r9d
+        // lea rax, [rsp+72]; mov [rsp+32], rax
+        let pre2: [23]u8 = [
+            0x31, 0xC9, 0x48, 0x89, 0xC2, 0x4C, 0x8B, 0x44, 0x24, 0x40, 0x45, 0x31, 0xC9, 0x48,
+            0x8D, 0x44, 0x24, 0x48, 0x48, 0x89, 0x44, 0x24, 0x20,
+        ]
+        x64_obj.bb_bytes(b, &pre2)
+        emit_call_iat(b, patches, imp_vfprintf)
+        let epi: [5]u8 = [0x48, 0x83, 0xC4, 0x38, 0xC3]
+        x64_obj.bb_bytes(b, &epi)
+    } else if kind == THUNK_FPRINTF {
+        emit_home_4_regs(b)
+        // sub rsp, 56; xor ecx, ecx; mov rdx, [rsp+64]; mov r8, [rsp+72]; xor r9d, r9d
+        // lea rax, [rsp+80]; mov [rsp+32], rax
+        let pre: [29]u8 = [
+            0x48, 0x83, 0xEC, 0x38, 0x31, 0xC9, 0x48, 0x8B, 0x54, 0x24, 0x40, 0x4C, 0x8B, 0x44,
+            0x24, 0x48, 0x45, 0x31, 0xC9, 0x48, 0x8D, 0x44, 0x24, 0x50, 0x48, 0x89, 0x44, 0x24,
+            0x20,
+        ]
+        x64_obj.bb_bytes(b, &pre)
+        emit_call_iat(b, patches, imp_vfprintf)
+        let epi: [5]u8 = [0x48, 0x83, 0xC4, 0x38, 0xC3]
+        x64_obj.bb_bytes(b, &epi)
+    } else if kind == THUNK_SPRINTF {
+        emit_home_4_regs(b)
+        // sub rsp, 56; mov ecx, 1; mov rdx, [rsp+64]; mov r8, -1; mov r9, [rsp+72]
+        // mov qword ptr [rsp+32], 0; lea rax, [rsp+80]; mov [rsp+40], rax
+        let pre: [45]u8 = [
+            0x48, 0x83, 0xEC, 0x38, 0xB9, 0x01, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x54, 0x24, 0x40,
+            0x49, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF, 0x4C, 0x8B, 0x4C, 0x24, 0x48, 0x48, 0xC7,
+            0x44, 0x24, 0x20, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8D, 0x44, 0x24, 0x50, 0x48, 0x89,
+            0x44, 0x24, 0x28,
+        ]
+        x64_obj.bb_bytes(b, &pre)
+        emit_call_iat(b, patches, imp_vsprintf)
+        let epi: [5]u8 = [0x48, 0x83, 0xC4, 0x38, 0xC3]
+        x64_obj.bb_bytes(b, &epi)
+    } else if kind == THUNK_VSNPRINTF {
+        // sub rsp, 56; mov [rsp+40], r9; mov r9, r8; mov r8, rdx; mov rdx, rcx
+        // mov ecx, 2; mov qword ptr [rsp+32], 0
+        let pre: [32]u8 = [
+            0x48, 0x83, 0xEC, 0x38, 0x4C, 0x89, 0x4C, 0x24, 0x28, 0x4D, 0x89, 0xC1, 0x49, 0x89,
+            0xD0, 0x48, 0x89, 0xCA, 0xB9, 0x02, 0x00, 0x00, 0x00, 0x48, 0xC7, 0x44, 0x24, 0x20,
+            0x00, 0x00, 0x00, 0x00,
+        ]
+        x64_obj.bb_bytes(b, &pre)
+        emit_call_iat(b, patches, imp_vsprintf)
+        let epi: [5]u8 = [0x48, 0x83, 0xC4, 0x38, 0xC3]
+        x64_obj.bb_bytes(b, &epi)
+    } else if kind == THUNK_NOOP_ZERO {
+        // xor eax, eax; ret
+        let code: [3]u8 = [0x31, 0xC0, 0xC3]
+        x64_obj.bb_bytes(b, &code)
+    } else if kind == THUNK_WIN32_WRITE {
+        // int _write(int fd /*ecx*/, const void *buf /*rdx*/, unsigned int count /*r8d*/)
+        // Uses kernel32!GetStdHandle + kernel32!WriteFile (zero UCRT dependency)
+        let pre1: [28]u8 = [
+            0x56, 0x57, 0x48, 0x83, 0xEC, 0x38, 0x48, 0x89, 0xD6, 0x44, 0x89, 0xC7, 0x83, 0xF9,
+            0x01, 0xB9, 0xF4, 0xFF, 0xFF, 0xFF, 0xB8, 0xF5, 0xFF, 0xFF, 0xFF, 0x0F, 0x44, 0xC8,
+        ]
+        x64_obj.bb_bytes(b, &pre1)
+        emit_call_iat(b, patches, imp_get_std_handle)
+        let pre2: [31]u8 = [
+            0x48, 0x89, 0xC1, 0x48, 0x89, 0xF2, 0x41, 0x89, 0xF8, 0x4C, 0x8D, 0x4C, 0x24, 0x28,
+            0x48, 0xC7, 0x44, 0x24, 0x20, 0x00, 0x00, 0x00, 0x00, 0xC7, 0x44, 0x24, 0x28, 0x00,
+            0x00, 0x00, 0x00,
+        ]
+        x64_obj.bb_bytes(b, &pre2)
+        emit_call_iat(b, patches, imp_write_file)
+        let epi: [22]u8 = [
+            0x85, 0xC0, 0x74, 0x06, 0x8B, 0x44, 0x24, 0x28, 0xEB, 0x05, 0xB8, 0xFF, 0xFF, 0xFF,
+            0xFF, 0x48, 0x83, 0xC4, 0x38, 0x5F, 0x5E, 0xC3,
+        ]
+        x64_obj.bb_bytes(b, &epi)
+    }
+
+    return start_off
+}
+
+fn heapsort_u32(s: []mut u32) {
+    let n = s.len
+    if n < 2 {
+        return
+    }
+    // Build max-heap
+    var start = n / 2
+    while start > 0 {
+        start -= 1
+        var root = start
+        while root * 2 + 1 < n {
+            var child = root * 2 + 1
+            if child + 1 < n and s[child] < s[child + 1] {
+                child += 1
+            }
+            if s[root] < s[child] {
+                let tmp = s[root]
+                s[root] = s[child]
+                s[child] = tmp
+                root = child
+            } else {
+                break
+            }
+        }
+    }
+    // Extract max elements
+    var end = n - 1
+    while end > 0 {
+        let tmp = s[end]
+        s[end] = s[0]
+        s[0] = tmp
+        var root: usize = 0
+        while root * 2 + 1 < end {
+            var child = root * 2 + 1
+            if child + 1 < end and s[child] < s[child + 1] {
+                child += 1
+            }
+            if s[root] < s[child] {
+                let t2 = s[root]
+                s[root] = s[child]
+                s[child] = t2
+                root = child
+            } else {
+                break
+            }
+        }
+        end -= 1
+    }
+}
+
+fn build_reloc_section(rvas: []mut u32, out: *mut vec.Vec[u8]) {
+    if rvas.len == 0 {
+        return
+    }
+    heapsort_u32(rvas)
+    var i: usize = 0
+    while i < rvas.len {
+        let page = rvas[i] & (~(0xFFF as u32))
+        var j = i
+        while j < rvas.len and (rvas[j] & (~(0xFFF as u32))) == page {
+            j += 1
+        }
+        let count = j - i
+        let padded = if count % 2 == 1 { count + 1 } else { count }
+        let block_size = (8 + padded * 2) as u32
+        x64_obj.bb_u32(out, page)
+        x64_obj.bb_u32(out, block_size)
+        for k in i..j {
+            // IMAGE_REL_BASED_DIR64 = 10 (0xA000)
+            let entry = (0xA000 as u16) | ((rvas[k] & 0xFFF) as u16)
+            x64_obj.bb_u16(out, entry)
+        }
+        if count % 2 == 1 {
+            x64_obj.bb_u16(out, 0)
+        }
+        i = j
+    }
+}
+
+// Attempts to directly link `m` into a native Windows x86-64 PE32+ executable at `output_path`.
+// Returns `true` if the executable was written cleanly, or `false` if an unknown external symbol
+// requires falling back to an external C linker (in which case no diagnostic is reported).
+// Sets `out_hard_error.* = true` if encoding or writing failed with a diagnostic already reported.
+pub fn try_emit_pe_exe(
+    m: *mach.MachModule,
+    output_path: str,
+    diags: ?*mut diag.DiagEngine,
+    out_hard_error: *mut bool,
+) -> bool {
+    out_hard_error.* = false
+
+    var st = x64_obj.ObjState.new(m.syms.len())
+    if not x64_obj.encode_module(m, diags, &mut st) {
+        st.deinit()
+        out_hard_error.* = true
+        return false
+    }
+
+    var rl = vec.Vec[x64_obj.ObjReloc].new()
+    x64_obj.resolve_fixups(&mut st, &mut rl)
+
+    // Find `main` symbol
+    var main_sym_idx: ?usize = null
+    for i in 0..st.syms.len() {
+        let s = st.syms.as_slice()[i]
+        if s.defined and s.section == x64_obj.SEC_TEXT and m.sym_name(s.sym_id) == "main" {
+            main_sym_idx = i
+            break
+        }
+    }
+    let main_idx = main_sym_idx orelse {
+        rl.deinit()
+        st.deinit()
+        return false
+    }
+
+    // Classify every undefined symbol referenced by relocations
+    var imports = vec.Vec[ImportEntry].new()
+    var imp_names = vec.ByteBuf.new()
+    // Map MachModule sym_idx -> import index (or 0xFFFFFFFF if defined / thunked)
+    var sym_to_imp = vec.Vec[usize].with_capacity(st.syms.len())
+    var sym_thunk_kind = vec.Vec[u8].with_capacity(st.syms.len())
+    var sym_thunk_off = vec.Vec[u32].with_capacity(st.syms.len())
+    for _ in 0..st.syms.len() {
+        let _ = sym_to_imp.push(0xFFFFFFFFFFFFFFFF)
+        let _ = sym_thunk_kind.push(THUNK_NONE)
+        let _ = sym_thunk_off.push(0)
+    }
+
+    // Detect whether the module actually needs ucrtbase.dll beyond the `__oc_panic`
+    // runtime trio (`fflush`, `_write`, `exit`). If not, we emit a pure `kernel32.dll`
+    // binary with zero UCRT dependency!
+    var uses_ucrt = false
+    for i in 0..st.syms.len() {
+        let s = st.syms.as_slice()[i]
+        if s.defined or not s.used_in_reloc {
+            continue
+        }
+        let name = m.sym_name(s.sym_id)
+        if ucrt_thunk_kind(name) != THUNK_NONE {
+            uses_ucrt = true
+            break
+        }
+        if lookup_win_dll(name) == DLL_UCRT and name != "fflush" and name != "_write" and
+                name != "exit" {
+            uses_ucrt = true
+            break
+        }
+    }
+
+    let imp_exit = if uses_ucrt {
+        find_or_add_import(&mut imports, &mut imp_names, DLL_UCRT, "exit")
+    } else {
+        find_or_add_import(&mut imports, &mut imp_names, DLL_KERNEL32, "ExitProcess")
+    }
+    var imp_vsprintf: usize = 0xFFFFFFFFFFFFFFFF
+    var imp_vfprintf: usize = 0xFFFFFFFFFFFFFFFF
+    var imp_iob_func: usize = 0xFFFFFFFFFFFFFFFF
+    var imp_get_std_handle: usize = 0xFFFFFFFFFFFFFFFF
+    var imp_write_file: usize = 0xFFFFFFFFFFFFFFFF
+
+    var all_known = true
+    for i in 0..st.syms.len() {
+        let s = st.syms.as_slice()[i]
+        if s.defined or not s.used_in_reloc {
+            continue
+        }
+        let name = m.sym_name(s.sym_id)
+        if not uses_ucrt {
+            if name == "exit" {
+                sym_to_imp.as_mut_slice()[i] = imp_exit
+                continue
+            }
+            if name == "fflush" {
+                sym_thunk_kind.as_mut_slice()[i] = THUNK_NOOP_ZERO
+                continue
+            }
+            if name == "_write" {
+                sym_thunk_kind.as_mut_slice()[i] = THUNK_WIN32_WRITE
+                if imp_get_std_handle == 0xFFFFFFFFFFFFFFFF {
+                    imp_get_std_handle = find_or_add_import(
+                        &mut imports,
+                        &mut imp_names,
+                        DLL_KERNEL32,
+                        "GetStdHandle",
+                    )
+                }
+                if imp_write_file == 0xFFFFFFFFFFFFFFFF {
+                    imp_write_file = find_or_add_import(
+                        &mut imports,
+                        &mut imp_names,
+                        DLL_KERNEL32,
+                        "WriteFile",
+                    )
+                }
+                continue
+            }
+        }
+        let tk = ucrt_thunk_kind(name)
+        if tk != THUNK_NONE {
+            sym_thunk_kind.as_mut_slice()[i] = tk
+            if tk == THUNK_SNPRINTF or tk == THUNK_SPRINTF or tk == THUNK_VSNPRINTF {
+                if imp_vsprintf == 0xFFFFFFFFFFFFFFFF {
+                    imp_vsprintf = find_or_add_import(
+                        &mut imports,
+                        &mut imp_names,
+                        DLL_UCRT,
+                        "__stdio_common_vsprintf",
+                    )
+                }
+            } else {
+                if imp_vfprintf == 0xFFFFFFFFFFFFFFFF {
+                    imp_vfprintf = find_or_add_import(
+                        &mut imports,
+                        &mut imp_names,
+                        DLL_UCRT,
+                        "__stdio_common_vfprintf",
+                    )
+                }
+                if tk == THUNK_PRINTF and imp_iob_func == 0xFFFFFFFFFFFFFFFF {
+                    imp_iob_func = find_or_add_import(
+                        &mut imports,
+                        &mut imp_names,
+                        DLL_UCRT,
+                        "__acrt_iob_func",
+                    )
+                }
+            }
+            continue
+        }
+        let dll = lookup_win_dll(name)
+        if dll == DLL_NONE {
+            all_known = false
+            break
+        }
+        let idx = find_or_add_import(&mut imports, &mut imp_names, dll, name)
+        sym_to_imp.as_mut_slice()[i] = idx
+    }
+
+    if not all_known {
+        sym_thunk_off.deinit()
+        sym_thunk_kind.deinit()
+        sym_to_imp.deinit()
+        imp_names.deinit()
+        imports.deinit()
+        rl.deinit()
+        st.deinit()
+        return false
+    }
+
+    // Append `_start`, UCRT variadic thunks, and 6-byte `jmp [rip+iat]` thunks to `.text`
+    var iat_patches = vec.Vec[IatPatch].new()
+    var entry_text_off: u32 = 0
+    var entry_call_main_disp: u32 = 0
+    {
+        let tb = &mut st.secs.as_mut_slice()[x64_obj.SEC_TEXT]
+        while tb.len() % 16 != 0 {
+            x64_obj.bb_u8(tb, 0x90)
+        }
+        entry_text_off = tb.len() as u32
+        // sub rsp, 40; xor ecx, ecx; xor edx, edx; call main
+        let start_pre: [9]u8 = [0x48, 0x83, 0xEC, 0x28, 0x31, 0xC9, 0x31, 0xD2, 0xE8]
+        x64_obj.bb_bytes(tb, &start_pre)
+        entry_call_main_disp = tb.len() as u32
+        x64_obj.bb_u32(tb, 0)
+        // mov ecx, eax
+        x64_obj.bb_u8(tb, 0x89)
+        x64_obj.bb_u8(tb, 0xC1)
+        emit_call_iat(tb, &mut iat_patches, imp_exit)
+        // ud2
+        x64_obj.bb_u8(tb, 0x0F)
+        x64_obj.bb_u8(tb, 0x0B)
+
+        // Emit UCRT variadic thunks for any referenced variadic symbol
+        for i in 0..st.syms.len() {
+            let tk = sym_thunk_kind.as_slice()[i]
+            if tk != THUNK_NONE {
+                sym_thunk_off.as_mut_slice()[i] = emit_ucrt_thunk(
+                    tb,
+                    tk,
+                    &mut iat_patches,
+                    imp_vsprintf,
+                    imp_vfprintf,
+                    imp_iob_func,
+                    imp_get_std_handle,
+                    imp_write_file,
+                )
+            }
+        }
+
+        // Emit 6-byte import jump thunks (`FF 25 <disp32>`) for every imported function
+        for i in 0..imports.len() {
+            let toff = tb.len() as u32
+            x64_obj.bb_u8(tb, 0xFF)
+            x64_obj.bb_u8(tb, 0x25)
+            let doff = tb.len() as u32
+            x64_obj.bb_u32(tb, 0)
+            imports.as_mut_slice()[i].thunk_off = toff
+            imports.as_mut_slice()[i].thunk_disp_off = doff
+        }
+    }
+
+    // Merge SEC_RODATA + aligned SEC_RELRO into `.rdata`
+    var rdata_buf = vec.Vec[u8].new()
+    var relro_off_in_rdata: u32 = 0
+    {
+        let ro = st.secs.as_slice()[x64_obj.SEC_RODATA].as_slice()
+        let rr = st.secs.as_slice()[x64_obj.SEC_RELRO].as_slice()
+        if ro.len > 0 or rr.len > 0 {
+            let _ = rdata_buf.reserve(ro.len + rr.len + 16)
+            x64_obj.bb_bytes(&mut rdata_buf, ro)
+            if rr.len > 0 {
+                while rdata_buf.len() % 16 != 0 {
+                    x64_obj.bb_u8(&mut rdata_buf, 0)
+                }
+                relro_off_in_rdata = rdata_buf.len() as u32
+                x64_obj.bb_bytes(&mut rdata_buf, rr)
+            }
+        }
+    }
+
+    // Merge SEC_DATA + aligned SEC_BSS virtual tail into `.data`
+    let data_len = st.secs.as_slice()[x64_obj.SEC_DATA].len() as u32
+    let bss_off_in_data: u32 = align_up_u32(data_len, 16)
+    let data_vsize: u32 = if data_len > 0 or st.bss_len > 0 {
+        bss_off_in_data + (st.bss_len as u32)
+    } else {
+        0
+    }
+
+    // Assign section RVAs: .text, [optional .rdata], [optional .data], .idata, [optional .reloc]
+    let text_len = st.secs.as_slice()[x64_obj.SEC_TEXT].len() as u32
+    let rdata_len = rdata_buf.len() as u32
+    let has_rdata = rdata_len > 0
+    let has_data = data_vsize > 0
+
+    var next_rva: u32 = SEC_ALIGN
+    let text_rva = next_rva
+    next_rva += align_up_u32(if text_len > 0 { text_len } else { 1 }, SEC_ALIGN)
+
+    var rdata_rva: u32 = 0
+    if has_rdata {
+        rdata_rva = next_rva
+        next_rva += align_up_u32(rdata_len, SEC_ALIGN)
+    }
+
+    var data_rva: u32 = 0
+    if has_data {
+        data_rva = next_rva
+        next_rva += align_up_u32(data_vsize, SEC_ALIGN)
+    }
+
+    let idata_rva = next_rva
+
+    // Build `.idata`: group imports by DLL
+    var dll_counts: [5]usize = [0, 0, 0, 0, 0]
+    for i in 0..imports.len() {
+        dll_counts[imports.as_slice()[i].dll as usize] += 1
+    }
+    var active_dlls = vec.Vec[u8].new()
+    for d in 1..DLL_COUNT {
+        if dll_counts[d] > 0 {
+            let _ = active_dlls.push(d as u8)
+        }
+    }
+    let num_dlls = active_dlls.len()
+
+    // Compute exact layout of `.idata`
+    let idt_size = ((num_dlls + 1) * 20) as u32
+    let iat_start = align_up_u32(idt_size, 8)
+    var iat_total_entries: usize = 0
+    for di in 0..num_dlls {
+        iat_total_entries += dll_counts[active_dlls.as_slice()[di] as usize] + 1
+    }
+    let iat_size = (iat_total_entries * 8) as u32
+    let ilt_start = iat_start + iat_size
+    let hn_start = ilt_start + iat_size
+
+    // Build Hint/Name table + record each import's hint/name RVA and IAT RVA
+    var hn_buf = vec.Vec[u8].new()
+    var dll_iat_off: [5]u32 = [0, 0, 0, 0, 0]
+    var dll_ilt_off: [5]u32 = [0, 0, 0, 0, 0]
+    var dll_name_rva: [5]u32 = [0, 0, 0, 0, 0]
+    var iat_buf = vec.Vec[u8].with_capacity(iat_size as usize)
+
+    var cur_iat_off = iat_start
+    for di in 0..num_dlls {
+        let d = active_dlls.as_slice()[di]
+        dll_iat_off[d as usize] = cur_iat_off
+        dll_ilt_off[d as usize] = ilt_start + (cur_iat_off - iat_start)
+        for i in 0..imports.len() {
+            if imports.as_slice()[i].dll != d {
+                continue
+            }
+            imports.as_mut_slice()[i].iat_rva = idata_rva + cur_iat_off
+            let hn_rva = idata_rva + hn_start + (hn_buf.len() as u32)
+            x64_obj.bb_u64(&mut iat_buf, hn_rva as u64)
+            // Hint/Name entry: u16(0) + ASCII name + NUL + pad to 2-byte boundary
+            x64_obj.bb_u16(&mut hn_buf, 0)
+            let e = imports.as_slice()[i]
+            let nm = imp_names.as_str()[e.name_start..(e.name_start + e.name_len)]
+            x64_obj.bb_str(&mut hn_buf, nm)
+            x64_obj.bb_u8(&mut hn_buf, 0)
+            if hn_buf.len() % 2 != 0 {
+                x64_obj.bb_u8(&mut hn_buf, 0)
+            }
+            cur_iat_off += 8
+        }
+        // Null terminator for this DLL's IAT/ILT
+        x64_obj.bb_u64(&mut iat_buf, 0)
+        cur_iat_off += 8
+    }
+
+    // Append DLL names after Hint/Name table
+    var dll_names_buf = vec.Vec[u8].new()
+    let dll_names_start = hn_start + (hn_buf.len() as u32)
+    for di in 0..num_dlls {
+        let d = active_dlls.as_slice()[di]
+        dll_name_rva[d as usize] = idata_rva + dll_names_start + (dll_names_buf.len() as u32)
+        x64_obj.bb_str(&mut dll_names_buf, dll_name(d))
+        x64_obj.bb_u8(&mut dll_names_buf, 0)
+    }
+
+    // Assemble `.idata` buffer
+    var idata_buf = vec.Vec[u8].new()
+    for di in 0..num_dlls {
+        let d = active_dlls.as_slice()[di]
+        x64_obj.bb_u32(&mut idata_buf, idata_rva + dll_ilt_off[d as usize]) // OriginalFirstThunk
+        x64_obj.bb_u32(&mut idata_buf, 0) // TimeDateStamp
+        x64_obj.bb_u32(&mut idata_buf, 0) // ForwarderChain
+        x64_obj.bb_u32(&mut idata_buf, dll_name_rva[d as usize]) // Name
+        x64_obj.bb_u32(&mut idata_buf, idata_rva + dll_iat_off[d as usize]) // FirstThunk
+    }
+    x64_obj.bb_zeros(&mut idata_buf, 20)
+    while (idata_buf.len() as u32) < iat_start {
+        x64_obj.bb_u8(&mut idata_buf, 0)
+    }
+    x64_obj.bb_bytes(&mut idata_buf, iat_buf.as_slice())
+    x64_obj.bb_bytes(&mut idata_buf, iat_buf.as_slice()) // ILT is identical to IAT
+    x64_obj.bb_bytes(&mut idata_buf, hn_buf.as_slice())
+    x64_obj.bb_bytes(&mut idata_buf, dll_names_buf.as_slice())
+
+    iat_buf.deinit()
+    hn_buf.deinit()
+    dll_names_buf.deinit()
+    active_dlls.deinit()
+
+    let idata_len = idata_buf.len() as u32
+    next_rva += align_up_u32(if idata_len > 0 { idata_len } else { 1 }, SEC_ALIGN)
+
+    // Compute final RVA of every symbol in ObjState
+    var sym_rva = vec.Vec[u32].with_capacity(st.syms.len())
+    for i in 0..st.syms.len() {
+        let s = st.syms.as_slice()[i]
+        var rva: u32 = 0
+        if s.defined {
+            if s.section == x64_obj.SEC_TEXT {
+                rva = text_rva + s.offset
+            } else if s.section == x64_obj.SEC_RODATA {
+                rva = rdata_rva + s.offset
+            } else if s.section == x64_obj.SEC_RELRO {
+                rva = rdata_rva + relro_off_in_rdata + s.offset
+            } else if s.section == x64_obj.SEC_DATA {
+                rva = data_rva + s.offset
+            } else if s.section == x64_obj.SEC_BSS {
+                rva = data_rva + bss_off_in_data + s.offset
+            }
+        } else if sym_thunk_kind.as_slice()[i] != THUNK_NONE {
+            rva = text_rva + sym_thunk_off.as_slice()[i]
+        } else if sym_to_imp.as_slice()[i] != 0xFFFFFFFFFFFFFFFF {
+            rva = text_rva + imports.as_slice()[sym_to_imp.as_slice()[i]].thunk_off
+        }
+        let _ = sym_rva.push(rva)
+    }
+
+    // Patch `_start`'s `call main`, IAT call instructions, and import jump thunks
+    {
+        let tb = &mut st.secs.as_mut_slice()[x64_obj.SEC_TEXT]
+        let main_rva = sym_rva.as_slice()[main_idx]
+        let call_main_rva = text_rva + entry_call_main_disp
+        let rel_main = ((main_rva as i64) - ((call_main_rva + 4) as i64)) as i32
+        x64_obj.bb_patch_i32(tb, entry_call_main_disp as usize, rel_main)
+
+        for i in 0..iat_patches.len() {
+            let p = iat_patches.as_slice()[i]
+            let target_rva = imports.as_slice()[p.imp_idx].iat_rva
+            let patch_rva = text_rva + p.text_disp_off
+            let rel = ((target_rva as i64) - ((patch_rva + 4) as i64)) as i32
+            x64_obj.bb_patch_i32(tb, p.text_disp_off as usize, rel)
+        }
+
+        for i in 0..imports.len() {
+            let e = imports.as_slice()[i]
+            let patch_rva = text_rva + e.thunk_disp_off
+            let rel = ((e.iat_rva as i64) - ((patch_rva + 4) as i64)) as i32
+            x64_obj.bb_patch_i32(tb, e.thunk_disp_off as usize, rel)
+        }
+    }
+
+    // Apply all unresolved relocations from `rl` and record Abs64 base relocations for ASLR
+    var base_relocs = vec.Vec[u32].new()
+    for i in 0..rl.len() {
+        let r = rl.as_slice()[i]
+        let target_rva = sym_rva.as_slice()[r.sym]
+        if r.kind == x64_obj.RelKind.Abs64 {
+            let target_va = IMAGE_BASE +% (target_rva as u64) +% ((r.addend as i64) as u64)
+            if r.sec == x64_obj.SEC_RODATA {
+                let off = r.off as usize
+                let s = rdata_buf.as_mut_slice()
+                for k in 0..8 {
+                    s[off + (k as usize)] = ((target_va >> ((8 * k) as u64)) & 0xFF) as u8
+                }
+                let _ = base_relocs.push(rdata_rva + r.off)
+            } else if r.sec == x64_obj.SEC_RELRO {
+                let off = (relro_off_in_rdata + r.off) as usize
+                let s = rdata_buf.as_mut_slice()
+                for k in 0..8 {
+                    s[off + (k as usize)] = ((target_va >> ((8 * k) as u64)) & 0xFF) as u8
+                }
+                let _ = base_relocs.push(rdata_rva + relro_off_in_rdata + r.off)
+            } else if r.sec == x64_obj.SEC_DATA {
+                let off = r.off as usize
+                let s = st.secs.as_mut_slice()[x64_obj.SEC_DATA].as_mut_slice()
+                for k in 0..8 {
+                    s[off + (k as usize)] = ((target_va >> ((8 * k) as u64)) & 0xFF) as u8
+                }
+                let _ = base_relocs.push(data_rva + r.off)
+            }
+        } else {
+            // Pc32 or Plt32 in .text
+            let patch_rva = text_rva + r.off
+            let rel = ((target_rva as i64) - ((patch_rva + 4) as i64) + (r.addend as i64)) as i32
+            x64_obj.bb_patch_i32(&mut st.secs.as_mut_slice()[x64_obj.SEC_TEXT], r.off as usize, rel)
+        }
+    }
+
+    // Build `.reloc` section for High-Entropy ASLR
+    var reloc_buf = vec.Vec[u8].new()
+    if base_relocs.len() > 0 {
+        build_reloc_section(base_relocs.as_mut_slice(), &mut reloc_buf)
+    }
+    let reloc_len = reloc_buf.len() as u32
+    let has_reloc = reloc_len > 0
+    var reloc_rva: u32 = 0
+    if has_reloc {
+        reloc_rva = next_rva
+        next_rva += align_up_u32(reloc_len, SEC_ALIGN)
+    }
+    let size_of_image = next_rva
+
+    // Build section table + file offsets
+    var sec_hdrs = vec.Vec[PeSecHdr].new()
+    var nsecs: u32 = 2 // .text + .idata
+    if has_rdata {
+        nsecs += 1
+    }
+    if has_data {
+        nsecs += 1
+    }
+    if has_reloc {
+        nsecs += 1
+    }
+    let size_of_headers = align_up_u32(64 + 4 + 20 + 240 + nsecs * 40, FILE_ALIGN)
+    var file_cursor = size_of_headers
+
+    let text_raw = align_up_u32(text_len, FILE_ALIGN)
+    let _ = sec_hdrs.push(
+        PeSecHdr {
+            name: ".text",
+            vsize: text_len,
+            vrva: text_rva,
+            raw_size: text_raw,
+            raw_off: file_cursor,
+            chars: 0x60000020, // CODE | EXECUTE | READ
+        },
+    )
+    file_cursor += text_raw
+
+    var rdata_raw: u32 = 0
+    if has_rdata {
+        rdata_raw = align_up_u32(rdata_len, FILE_ALIGN)
+        let _ = sec_hdrs.push(
+            PeSecHdr {
+                name: ".rdata",
+                vsize: rdata_len,
+                vrva: rdata_rva,
+                raw_size: rdata_raw,
+                raw_off: file_cursor,
+                chars: 0x40000040, // INITIALIZED_DATA | READ
+            },
+        )
+        file_cursor += rdata_raw
+    }
+
+    var data_raw: u32 = 0
+    if has_data {
+        data_raw = if data_len > 0 { align_up_u32(data_len, FILE_ALIGN) } else { 0 }
+        let _ = sec_hdrs.push(
+            PeSecHdr {
+                name: ".data",
+                vsize: data_vsize,
+                vrva: data_rva,
+                raw_size: data_raw,
+                raw_off: if data_raw > 0 { file_cursor } else { 0 },
+                chars: 0xC0000040, // INITIALIZED_DATA | READ | WRITE
+            },
+        )
+        file_cursor += data_raw
+    }
+
+    let idata_raw = align_up_u32(idata_len, FILE_ALIGN)
+    let _ = sec_hdrs.push(
+        PeSecHdr {
+            name: ".idata",
+            vsize: idata_len,
+            vrva: idata_rva,
+            raw_size: idata_raw,
+            raw_off: file_cursor,
+            chars: 0xC0000040, // INITIALIZED_DATA | READ | WRITE
+        },
+    )
+    file_cursor += idata_raw
+
+    var reloc_raw: u32 = 0
+    if has_reloc {
+        reloc_raw = align_up_u32(reloc_len, FILE_ALIGN)
+        let _ = sec_hdrs.push(
+            PeSecHdr {
+                name: ".reloc",
+                vsize: reloc_len,
+                vrva: reloc_rva,
+                raw_size: reloc_raw,
+                raw_off: file_cursor,
+                chars: 0x42000040, // INITIALIZED_DATA | DISCARDABLE | READ
+            },
+        )
+        file_cursor += reloc_raw
+    }
+
+    // Assemble final PE32+ executable in one pre-allocated buffer
+    var out = vec.Vec[u8].with_capacity(file_cursor as usize)
+
+    // 1. DOS Header (64 bytes, e_lfanew = 0x40)
+    x64_obj.bb_u8(&mut out, 'M')
+    x64_obj.bb_u8(&mut out, 'Z')
+    x64_obj.bb_zeros(&mut out, 58)
+    x64_obj.bb_u32(&mut out, 0x40)
+
+    // 2. PE Signature (4 bytes)
+    x64_obj.bb_u8(&mut out, 'P')
+    x64_obj.bb_u8(&mut out, 'E')
+    x64_obj.bb_u8(&mut out, 0)
+    x64_obj.bb_u8(&mut out, 0)
+
+    // 3. COFF File Header (20 bytes)
+    x64_obj.bb_u16(&mut out, 0x8664) // Machine: AMD64
+    x64_obj.bb_u16(&mut out, nsecs as u16)
+    x64_obj.bb_u32(&mut out, 0) // TimeDateStamp (deterministic)
+    x64_obj.bb_u32(&mut out, 0) // PointerToSymbolTable
+    x64_obj.bb_u32(&mut out, 0) // NumberOfSymbols
+    x64_obj.bb_u16(&mut out, 240) // SizeOfOptionalHeader (PE32+)
+    x64_obj.bb_u16(&mut out, 0x0022) // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+
+    // 4. PE32+ Optional Header (240 bytes)
+    x64_obj.bb_u16(&mut out, 0x020B) // Magic: PE32+
+    x64_obj.bb_u8(&mut out, 14) // MajorLinkerVersion
+    x64_obj.bb_u8(&mut out, 0) // MinorLinkerVersion
+    x64_obj.bb_u32(&mut out, text_raw) // SizeOfCode
+    x64_obj.bb_u32(&mut out, rdata_raw + data_raw + idata_raw + reloc_raw) // SizeOfInitializedData
+    x64_obj.bb_u32(&mut out, st.bss_len as u32) // SizeOfUninitializedData
+    x64_obj.bb_u32(&mut out, text_rva + entry_text_off) // AddressOfEntryPoint
+    x64_obj.bb_u32(&mut out, text_rva) // BaseOfCode
+    x64_obj.bb_u64(&mut out, IMAGE_BASE) // ImageBase
+    x64_obj.bb_u32(&mut out, SEC_ALIGN) // SectionAlignment
+    x64_obj.bb_u32(&mut out, FILE_ALIGN) // FileAlignment
+    x64_obj.bb_u16(&mut out, 6) // MajorOperatingSystemVersion
+    x64_obj.bb_u16(&mut out, 0) // MinorOperatingSystemVersion
+    x64_obj.bb_u16(&mut out, 0) // MajorImageVersion
+    x64_obj.bb_u16(&mut out, 0) // MinorImageVersion
+    x64_obj.bb_u16(&mut out, 6) // MajorSubsystemVersion
+    x64_obj.bb_u16(&mut out, 0) // MinorSubsystemVersion
+    x64_obj.bb_u32(&mut out, 0) // Win32VersionValue
+    x64_obj.bb_u32(&mut out, size_of_image) // SizeOfImage
+    x64_obj.bb_u32(&mut out, size_of_headers) // SizeOfHeaders
+    x64_obj.bb_u32(&mut out, 0) // CheckSum
+    x64_obj.bb_u16(&mut out, 3) // Subsystem: WINDOWS_CUI
+    // HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT | TERMINAL_SERVER_AWARE
+    x64_obj.bb_u16(&mut out, 0x8160)
+    x64_obj.bb_u64(&mut out, 0x800000) // SizeOfStackReserve (8 MB)
+    x64_obj.bb_u64(&mut out, 0x10000) // SizeOfStackCommit (64 KB)
+    x64_obj.bb_u64(&mut out, 0x100000) // SizeOfHeapReserve (1 MB)
+    x64_obj.bb_u64(&mut out, 0x1000) // SizeOfHeapCommit (4 KB)
+    x64_obj.bb_u32(&mut out, 0) // LoaderFlags
+    x64_obj.bb_u32(&mut out, 16) // NumberOfRvaAndSizes
+
+    // Data Directories (16 entries * 8 bytes = 128 bytes)
+    // [0] Export
+    x64_obj.bb_u32(&mut out, 0)
+    x64_obj.bb_u32(&mut out, 0)
+    // [1] Import Table
+    x64_obj.bb_u32(&mut out, idata_rva)
+    x64_obj.bb_u32(&mut out, idt_size)
+    // [2..4] Resource, Exception, Security
+    x64_obj.bb_zeros(&mut out, 24)
+    // [5] Base Relocation Table
+    x64_obj.bb_u32(&mut out, reloc_rva)
+    x64_obj.bb_u32(&mut out, reloc_len)
+    // [6..11] Debug, Arch, GlobalPtr, TLS, LoadConfig, BoundImport
+    x64_obj.bb_zeros(&mut out, 48)
+    // [12] IAT
+    x64_obj.bb_u32(&mut out, idata_rva + iat_start)
+    x64_obj.bb_u32(&mut out, iat_size)
+    // [13..15] DelayImport, CLR, Reserved
+    x64_obj.bb_zeros(&mut out, 24)
+
+    // 5. Section Headers (40 bytes each)
+    for i in 0..sec_hdrs.len() {
+        let sh = sec_hdrs.as_slice()[i]
+        x64_obj.bb_str(&mut out, sh.name)
+        x64_obj.bb_zeros(&mut out, 8 - sh.name.len)
+        x64_obj.bb_u32(&mut out, sh.vsize)
+        x64_obj.bb_u32(&mut out, sh.vrva)
+        x64_obj.bb_u32(&mut out, sh.raw_size)
+        x64_obj.bb_u32(&mut out, sh.raw_off)
+        x64_obj.bb_u32(&mut out, 0)
+        x64_obj.bb_u32(&mut out, 0)
+        x64_obj.bb_u16(&mut out, 0)
+        x64_obj.bb_u16(&mut out, 0)
+        x64_obj.bb_u32(&mut out, sh.chars)
+    }
+
+    // Pad headers to SizeOfHeaders
+    if (out.len() as u32) < size_of_headers {
+        x64_obj.bb_zeros(&mut out, (size_of_headers as usize) - out.len())
+    }
+
+    // 6. Section Raw Data
+    x64_obj.bb_bytes(&mut out, st.secs.as_slice()[x64_obj.SEC_TEXT].as_slice())
+    if text_len < text_raw {
+        x64_obj.bb_zeros(&mut out, (text_raw - text_len) as usize)
+    }
+    if has_rdata {
+        x64_obj.bb_bytes(&mut out, rdata_buf.as_slice())
+        if rdata_len < rdata_raw {
+            x64_obj.bb_zeros(&mut out, (rdata_raw - rdata_len) as usize)
+        }
+    }
+    if has_data and data_raw > 0 {
+        x64_obj.bb_bytes(&mut out, st.secs.as_slice()[x64_obj.SEC_DATA].as_slice())
+        if data_len < data_raw {
+            x64_obj.bb_zeros(&mut out, (data_raw - data_len) as usize)
+        }
+    }
+    x64_obj.bb_bytes(&mut out, idata_buf.as_slice())
+    if idata_len < idata_raw {
+        x64_obj.bb_zeros(&mut out, (idata_raw - idata_len) as usize)
+    }
+    if has_reloc {
+        x64_obj.bb_bytes(&mut out, reloc_buf.as_slice())
+        if reloc_len < reloc_raw {
+            x64_obj.bb_zeros(&mut out, (reloc_raw - reloc_len) as usize)
+        }
+    }
+
+    var ok = true
+    fs.write_file(output_path, out.as_slice()) catch |_| { ok = false }
+    if not ok {
+        out_hard_error.* = true
+        if let d = diags {
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("failed writing PE executable '")
+            let _ = msg.push_str(output_path)
+            let _ = msg.push('\'')
+            d.report(diag.Severity.Error, null, source.span(0, 0), msg.as_str())
+            msg.deinit()
+        }
+    }
+
+    out.deinit()
+    sec_hdrs.deinit()
+    reloc_buf.deinit()
+    base_relocs.deinit()
+    sym_rva.deinit()
+    idata_buf.deinit()
+    rdata_buf.deinit()
+    iat_patches.deinit()
+    sym_thunk_off.deinit()
+    sym_thunk_kind.deinit()
+    sym_to_imp.deinit()
+    imp_names.deinit()
+    imports.deinit()
+    rl.deinit()
+    st.deinit()
+    return ok
+}

@@ -1,5 +1,7 @@
 // Files: open, create, read, write and close, and whole-file helpers. Every operation that
 // can fail returns an error union with `FsError`.
+// On Windows, uses direct Win32 `kernel32.dll` UTF-16 APIs (zero UCRT dependency, full UTF-8
+// path support, and pre-sized bulk reads via `GetFileSizeEx`).
 //
 //     let text = try fs.read_file("config.txt")   // a `vec.ByteBuf` holding the whole file
 //     with f = try fs.File.create("out.txt") {
@@ -7,8 +9,10 @@
 //     }
 
 import std.io as io
+import std.mem as mem
 import std.vec as vec
 
+// POSIX libc
 extern "C" fn fopen(path: [*]u8, mode: [*]u8) -> ?[*]mut u8
 extern "C" fn fclose(f: [*]mut u8) -> i32
 extern "C" fn fread(buf: [*]mut u8, size: usize, n: usize, f: [*]mut u8) -> usize
@@ -16,13 +20,15 @@ extern "C" fn fwrite(buf: [*]u8, size: usize, n: usize, f: [*]mut u8) -> usize
 extern "C" fn ferror(f: [*]mut u8) -> i32
 extern "C" fn fflush(f: ?[*]mut u8) -> i32
 extern "C" fn remove(path: [*]u8) -> i32
-extern "C" fn _errno() -> [*]i32
 extern "C" fn __errno_location() -> [*]i32
-extern "C" fn malloc(size: usize) -> ?[*]mut u8
-extern "C" fn free(ptr: ?[*]mut u8)
-extern "C" fn strlen(s: [*]u8) -> usize
+extern "C" fn stat(path: [*]u8, out: [*]mut u8) -> i32
+extern "C" fn opendir(path: [*]u8) -> ?[*]mut u8
+extern "C" fn readdir(dir: [*]mut u8) -> ?[*]u8
+extern "C" fn closedir(dir: [*]mut u8) -> i32
+extern "C" fn realpath(path: [*]u8, out: ?[*]mut u8) -> ?[*]mut u8
 
-// Windows
+// Windows kernel32.dll
+extern "C" fn GetLastError() -> u32
 extern "C" fn GetFileAttributesA(path: [*]u8) -> u32
 extern "C" fn FindFirstFileA(pattern: [*]u8, data: [*]mut u8) -> isize
 extern "C" fn FindNextFileA(handle: isize, data: [*]mut u8) -> i32
@@ -54,6 +60,28 @@ extern "C" fn CreateFileW(
     flags: u32,
     template: isize,
 ) -> isize
+extern "C" fn ReadFile(
+    handle: isize,
+    buf: [*]mut u8,
+    n: u32,
+    bytes_read: *mut u32,
+    overlapped: ?[*]mut u8,
+) -> i32
+extern "C" fn WriteFile(
+    handle: isize,
+    buf: [*]u8,
+    n: u32,
+    written: *mut u32,
+    overlapped: ?[*]mut u8,
+) -> i32
+extern "C" fn GetFileSizeEx(handle: isize, file_size: *mut i64) -> i32
+extern "C" fn DeleteFileW(path: [*]u16) -> i32
+extern "C" fn GetFullPathNameW(
+    path: [*]u16,
+    buf_len: u32,
+    buf: ?[*]mut u16,
+    file_part: ?*mut ?[*]mut u16,
+) -> u32
 extern "C" fn GetFinalPathNameByHandleW(
     handle: isize,
     out: ?[*]mut u16,
@@ -61,14 +89,6 @@ extern "C" fn GetFinalPathNameByHandleW(
     flags: u32,
 ) -> u32
 extern "C" fn CloseHandle(handle: isize) -> i32
-extern "C" fn _fullpath(out: ?[*]mut u8, path: [*]u8, len: usize) -> ?[*]mut u8
-
-// POSIX
-extern "C" fn stat(path: [*]u8, out: [*]mut u8) -> i32
-extern "C" fn opendir(path: [*]u8) -> ?[*]mut u8
-extern "C" fn readdir(dir: [*]mut u8) -> ?[*]u8
-extern "C" fn closedir(dir: [*]mut u8) -> i32
-extern "C" fn realpath(path: [*]u8, out: ?[*]mut u8) -> ?[*]mut u8
 
 pub error FsError {
     NotFound,
@@ -85,8 +105,7 @@ pub error FsError {
 pub const MAX_PATH: usize = 4095
 
 // The text of a C string held in `bytes`: everything before the first NUL byte (all of
-// `bytes` if there is none). The length is bounded by the slice, so this is safe; making the
-// slice from a raw `[*]u8` and a size is the `unsafe` step: `unsafe { p[0..max] }`.
+// `bytes` if there is none).
 pub fn cstr_bytes(bytes: []u8) -> []u8 {
     for i in 0..bytes.len {
         if bytes[i] == 0 {
@@ -112,61 +131,147 @@ pub fn to_cstr(s: str, buf: []mut u8) -> ?[]u8 {
     return buf[0..s.len + 1]
 }
 
-fn last_error() -> FsError {
-    var code: i32 = 0
-    unsafe {
-        comptime if @target_os() == "windows" {
-            code = _errno()[0]
-        } else {
-            code = __errno_location()[0]
+fn win_last_error() -> FsError {
+    comptime if @target_os() == "windows" {
+        let code = unsafe { GetLastError() }
+        if code == 2 or code == 3 {
+            return FsError.NotFound
         }
-    }
-    if code == 2 {
-        return FsError.NotFound
-    }
-    if code == 13 or code == 1 {
-        return FsError.PermissionDenied
-    }
-    if code == 17 {
-        return FsError.AlreadyExists
-    }
-    if code == 12 {
-        return FsError.OutOfMemory
+        if code == 5 or code == 32 or code == 33 {
+            return FsError.PermissionDenied
+        }
+        if code == 80 or code == 183 {
+            return FsError.AlreadyExists
+        }
+        if code == 123 or code == 206 {
+            return FsError.InvalidPath
+        }
+        if code == 8 or code == 14 {
+            return FsError.OutOfMemory
+        }
     }
     return FsError.Failed
 }
 
-fn open_mode(path: str, mode: str) -> File ! FsError {
-    var pbuf: [4096]u8 = [0; 4096]
-    let cpath = to_cstr(path, &mut pbuf) orelse { return FsError.InvalidPath }
-    if path.len == 0 {
-        return FsError.InvalidPath
+fn posix_last_error() -> FsError {
+    comptime if @target_os() != "windows" {
+        let code = unsafe { __errno_location()[0] }
+        if code == 2 {
+            return FsError.NotFound
+        }
+        if code == 13 or code == 1 {
+            return FsError.PermissionDenied
+        }
+        if code == 17 {
+            return FsError.AlreadyExists
+        }
+        if code == 12 {
+            return FsError.OutOfMemory
+        }
     }
-    let h = unsafe { fopen(cpath.ptr, (mode as []u8).ptr) }
-    if h == null {
-        return last_error()
+    return FsError.Failed
+}
+
+// Converts a UTF-8 path (rejecting empty or NUL-containing paths) into NUL-terminated UTF-16.
+fn utf8_path_to_wide(path: str, wbuf: []mut u16) -> bool {
+    comptime if @target_os() == "windows" {
+        if path.len == 0 or path.len > MAX_PATH {
+            return false
+        }
+        for i in 0..path.len {
+            if path[i] == 0 {
+                return false
+            }
+        }
+        let bytes = path as []u8
+        let n = unsafe {
+            MultiByteToWideChar(
+                65001,
+                0,
+                bytes.ptr,
+                bytes.len as i32,
+                wbuf.ptr,
+                (wbuf.len - 1) as i32,
+            )
+        }
+        if n <= 0 or (n as usize) >= wbuf.len {
+            return false
+        }
+        wbuf[n as usize] = 0
+        return true
+    } else {
+        return false
     }
-    return File { handle: h }
+}
+
+fn open_mode_win(path: str, access: u32, disposition: u32) -> File ! FsError {
+    comptime if @target_os() == "windows" {
+        var wbuf: [4096]u16 = [0; 4096]
+        if not utf8_path_to_wide(path, &mut wbuf) {
+            return FsError.InvalidPath
+        }
+        let ws: []u16 = &wbuf
+        // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE = 7, FILE_ATTRIBUTE_NORMAL = 0x80
+        let h = unsafe { CreateFileW(ws.ptr, access, 7, null, disposition, 0x80, 0) }
+        if h == -1 or h == 0 {
+            return win_last_error()
+        }
+        return File { handle: unsafe { (h as usize) as [*]mut u8 } }
+    } else {
+        return FsError.Failed
+    }
+}
+
+fn open_mode_posix(path: str, mode: str) -> File ! FsError {
+    comptime if @target_os() != "windows" {
+        var pbuf: [4096]u8 = [0; 4096]
+        let cpath = to_cstr(path, &mut pbuf) orelse { return FsError.InvalidPath }
+        if path.len == 0 {
+            return FsError.InvalidPath
+        }
+        let h = unsafe { fopen(cpath.ptr, (mode as []u8).ptr) }
+        if h == null {
+            return posix_last_error()
+        }
+        return File { handle: h }
+    } else {
+        return FsError.Failed
+    }
 }
 
 // An open file. It closes itself when it goes out of scope (`with`, or an explicit
 // `close()` to see the error).
 pub struct File {
-    handle: ?[*]mut u8, // C `FILE *`
+    handle: ?[*]mut u8, // Win32 `HANDLE` on Windows, C `FILE *` on POSIX
 
     // Opens an existing file for reading
     pub fn open(path: str) -> File ! FsError {
-        return open_mode(path, "rb\0")
+        comptime if @target_os() == "windows" {
+            // GENERIC_READ = 0x80000000, OPEN_EXISTING = 3
+            return open_mode_win(path, 0x80000000, 3)
+        } else {
+            return open_mode_posix(path, "rb\0")
+        }
     }
 
     // Creates a file for writing, or empties an existing one
     pub fn create(path: str) -> File ! FsError {
-        return open_mode(path, "wb\0")
+        comptime if @target_os() == "windows" {
+            // GENERIC_WRITE = 0x40000000, CREATE_ALWAYS = 2
+            return open_mode_win(path, 0x40000000, 2)
+        } else {
+            return open_mode_posix(path, "wb\0")
+        }
     }
 
     // Opens a file for writing at its end, creating it if needed
     pub fn append(path: str) -> File ! FsError {
-        return open_mode(path, "ab\0")
+        comptime if @target_os() == "windows" {
+            // FILE_APPEND_DATA = 0x0004, OPEN_ALWAYS = 4
+            return open_mode_win(path, 0x0004, 4)
+        } else {
+            return open_mode_posix(path, "ab\0")
+        }
     }
 
     // Reads up to `buf.len` bytes; 0 means the end of the file
@@ -175,11 +280,22 @@ pub struct File {
             if buf.len == 0 {
                 return 0
             }
-            let n = unsafe { fread(buf.ptr, 1, buf.len, h) }
-            if n == 0 and unsafe { ferror(h) } != 0 {
-                return FsError.ReadFailed
+            comptime if @target_os() == "windows" {
+                let wh: isize = unsafe { (h as usize) as isize }
+                let want: u32 = if buf.len > 0x40000000 { 0x40000000 } else { buf.len as u32 }
+                var got: u32 = 0
+                let ok = unsafe { ReadFile(wh, buf.ptr, want, &mut got, null) }
+                if ok == 0 {
+                    return FsError.ReadFailed
+                }
+                return got as usize
+            } else {
+                let n = unsafe { fread(buf.ptr, 1, buf.len, h) }
+                if n == 0 and unsafe { ferror(h) } != 0 {
+                    return FsError.ReadFailed
+                }
+                return n
             }
-            return n
         }
         return FsError.ReadFailed
     }
@@ -190,36 +306,79 @@ pub struct File {
             if bytes.len == 0 {
                 return
             }
-            let n = unsafe { fwrite(bytes.ptr, 1, bytes.len, h) }
-            if n != bytes.len {
-                return FsError.WriteFailed
+            comptime if @target_os() == "windows" {
+                let wh: isize = unsafe { (h as usize) as isize }
+                var rest = bytes
+                while rest.len > 0 {
+                    let chunk: u32 = if rest.len > 0x40000000 {
+                        0x40000000
+                    } else {
+                        rest.len as u32
+                    }
+                    var written: u32 = 0
+                    let ok = unsafe { WriteFile(wh, rest.ptr, chunk, &mut written, null) }
+                    if ok == 0 or written == 0 {
+                        return FsError.WriteFailed
+                    }
+                    rest = rest[written as usize..]
+                }
+                return
+            } else {
+                let n = unsafe { fwrite(bytes.ptr, 1, bytes.len, h) }
+                if n != bytes.len {
+                    return FsError.WriteFailed
+                }
+                return
             }
-            return
         }
         return FsError.WriteFailed
     }
 
     // Appends the rest of the file to `out`; returns how many bytes it read
     pub fn read_to_end(mut self, out: *mut vec.ByteBuf) -> usize ! FsError {
-        var chunk: [4096]u8 = [0; 4096]
-        var total: usize = 0
-        loop {
-            let n = try self.read_some(&mut chunk)
-            if n == 0 {
-                return total
+        comptime if @target_os() == "windows" {
+            if let h = self.handle {
+                let wh: isize = unsafe { (h as usize) as isize }
+                var fsize: i64 = 0
+                if unsafe { GetFileSizeEx(wh, &mut fsize) } != 0 and fsize > 0 {
+                    let _ = out.reserve(out.len() + (fsize as usize))
+                }
             }
-            if not out.push_bytes(chunk[0..n]) {
-                return FsError.OutOfMemory
+            var chunk: [65536]u8 = [0; 65536]
+            var total: usize = 0
+            loop {
+                let n = try self.read_some(&mut chunk)
+                if n == 0 {
+                    return total
+                }
+                if not out.push_bytes(chunk[0..n]) {
+                    return FsError.OutOfMemory
+                }
+                total += n
             }
-            total += n
+        } else {
+            var chunk: [16384]u8 = [0; 16384]
+            var total: usize = 0
+            loop {
+                let n = try self.read_some(&mut chunk)
+                if n == 0 {
+                    return total
+                }
+                if not out.push_bytes(chunk[0..n]) {
+                    return FsError.OutOfMemory
+                }
+                total += n
+            }
         }
     }
 
-    // Writes out what C buffers for the file
+    // Writes out any userspace buffer for the file
     pub fn flush(mut self) -> void ! FsError {
         if let h = self.handle {
-            if unsafe { fflush(h) } != 0 {
-                return FsError.WriteFailed
+            comptime if @target_os() != "windows" {
+                if unsafe { fflush(h) } != 0 {
+                    return FsError.WriteFailed
+                }
             }
         }
     }
@@ -228,7 +387,14 @@ pub struct File {
     pub fn close(take self) -> void ! FsError {
         var rc: i32 = 0
         if let h = self.handle {
-            rc = unsafe { fclose(h) }
+            comptime if @target_os() == "windows" {
+                let wh: isize = unsafe { (h as usize) as isize }
+                if unsafe { CloseHandle(wh) } == 0 {
+                    rc = -1
+                }
+            } else {
+                rc = unsafe { fclose(h) }
+            }
         }
         var gone = self
         gone.handle = null
@@ -240,8 +406,15 @@ pub struct File {
 
     pub fn deinit(take self) {
         if let h = self.handle {
-            unsafe {
-                let _ = fclose(h)
+            comptime if @target_os() == "windows" {
+                let wh: isize = unsafe { (h as usize) as isize }
+                unsafe {
+                    let _ = CloseHandle(wh)
+                }
+            } else {
+                unsafe {
+                    let _ = fclose(h)
+                }
             }
         }
     }
@@ -289,10 +462,21 @@ pub fn write_file(path: str, bytes: []u8) -> void ! FsError {
 
 // Deletes the file at `path`
 pub fn remove_file(path: str) -> void ! FsError {
-    var pbuf: [4096]u8 = [0; 4096]
-    let cpath = to_cstr(path, &mut pbuf) orelse { return FsError.InvalidPath }
-    if unsafe { remove(cpath.ptr) } != 0 {
-        return last_error()
+    comptime if @target_os() == "windows" {
+        var wbuf: [4096]u16 = [0; 4096]
+        if not utf8_path_to_wide(path, &mut wbuf) {
+            return FsError.InvalidPath
+        }
+        let ws: []u16 = &wbuf
+        if unsafe { DeleteFileW(ws.ptr) } == 0 {
+            return win_last_error()
+        }
+    } else {
+        var pbuf: [4096]u8 = [0; 4096]
+        let cpath = to_cstr(path, &mut pbuf) orelse { return FsError.InvalidPath }
+        if unsafe { remove(cpath.ptr) } != 0 {
+            return posix_last_error()
+        }
     }
 }
 
@@ -465,7 +649,7 @@ pub fn list_dir(path: str) -> DirList ! FsError {
         }
         let opened = unsafe { opendir(cpath.ptr) }
         let d = opened orelse {
-            let e = last_error()
+            let e = posix_last_error()
             list.deinit()
             return e
         }
@@ -510,42 +694,35 @@ pub fn list_dir(path: str) -> DirList ! FsError {
 // are resolved, and on Windows the letter case and junctions as the file system records them.
 // The file must exist.
 pub fn real_path(path: str) -> vec.ByteBuf ! FsError {
-    var pbuf: [4096]u8 = [0; 4096]
-    let cpath = to_cstr(path, &mut pbuf) orelse { return FsError.InvalidPath }
-    if path.len == 0 {
+    if path.len == 0 or path.len > MAX_PATH {
         return FsError.InvalidPath
     }
     var out = vec.ByteBuf.new()
     comptime if @target_os() == "windows" {
-        if windows_final_path(cpath, &mut out) {
+        if windows_final_path(path, &mut out) {
             return out
         }
-        // Fallback (a path the ANSI code page can't express): the lexical full path
+        // Fallback: lexical full path via GetFullPathNameW
         out.clear()
-        let full = unsafe { _fullpath(null, cpath.ptr, 0) }
-        let p = full orelse {
-            out.deinit()
-            return FsError.NotFound
+        if windows_full_path(path, &mut out) and exists(out.as_str()) {
+            return out
         }
-        let _ = out.push_bytes(unsafe { p[0..strlen(p)] })
-        unsafe {
-            free(p)
-        }
-        if not exists(out.as_str()) {
-            out.deinit()
-            return FsError.NotFound
-        }
-        return out
+        out.deinit()
+        return FsError.NotFound
     } else {
-        let resolved = unsafe { realpath(cpath.ptr, null) }
+        var pbuf: [4096]u8 = [0; 4096]
+        let cpath = to_cstr(path, &mut pbuf) orelse {
+            out.deinit()
+            return FsError.InvalidPath
+        }
+        var rbuf: [4096]u8 = [0; 4096]
+        let rbs: []mut u8 = &mut rbuf
+        let resolved = unsafe { realpath(cpath.ptr, rbs.ptr) }
         let p = resolved orelse {
             out.deinit()
-            return last_error()
+            return posix_last_error()
         }
-        let pushed = out.push_bytes(unsafe { p[0..strlen(p)] })
-        unsafe {
-            free(p)
-        }
+        let pushed = out.push_bytes(unsafe { p[0..mem.cstr_len(p)] })
         if not pushed {
             out.deinit()
             return FsError.OutOfMemory
@@ -554,68 +731,89 @@ pub fn real_path(path: str) -> vec.ByteBuf ! FsError {
     }
 }
 
-// GetFinalPathNameByHandleW on the file `cpath` (ANSI code page, like `fopen`), with the
-// `\\?\` prefix removed (`\\?\UNC\server\share` becomes `\\server\share`)
-fn windows_final_path(cpath: []u8, out: *mut vec.ByteBuf) -> bool {
-    let wlen = unsafe { MultiByteToWideChar(0, 0, cpath.ptr, -1, null, 0) }
-    if wlen <= 0 {
+fn push_wide_utf8(w: [*]u16, out: *mut vec.ByteBuf) -> bool {
+    comptime if @target_os() == "windows" {
+        let len = unsafe { WideCharToMultiByte(65001, 0, w, -1, null, 0, null, null) }
+        if len <= 1 {
+            return false
+        }
+        let craw = mem.heap_alloc(len as usize)
+        let cmem = craw orelse { return false }
+        let got = unsafe { WideCharToMultiByte(65001, 0, w, -1, cmem, len, null, null) }
+        var ok = false
+        if got > 1 {
+            ok = out.push_bytes(unsafe { cmem[0..(got - 1) as usize] })
+        }
+        mem.heap_free(cmem)
+        return ok
+    } else {
         return false
     }
-    let wraw = unsafe { malloc(wlen as usize * 2) }
-    let wmem = wraw orelse { return false }
-    let wpath = unsafe { wmem as [*]mut u16 }
-    let _ = unsafe { MultiByteToWideChar(0, 0, cpath.ptr, -1, wpath, wlen) }
-    // FILE_SHARE_READ | WRITE | DELETE, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS (directories too)
-    let h = unsafe { CreateFileW(wpath as [*]u16, 0, 7, null, 3, 0x0200_0000, 0) }
-    unsafe {
-        free(wmem)
-    }
-    if h == -1 {
+}
+
+fn windows_full_path(path: str, out: *mut vec.ByteBuf) -> bool {
+    comptime if @target_os() == "windows" {
+        var wbuf: [4096]u16 = [0; 4096]
+        if not utf8_path_to_wide(path, &mut wbuf) {
+            return false
+        }
+        var fbuf: [4096]u16 = [0; 4096]
+        let ws: []u16 = &wbuf
+        let fs_mut: []mut u16 = &mut fbuf
+        let n = unsafe { GetFullPathNameW(ws.ptr, 4096, fs_mut.ptr, null) }
+        if n == 0 or n >= 4096 {
+            return false
+        }
+        return push_wide_utf8(fs_mut.ptr as [*]u16, out)
+    } else {
         return false
     }
-    var ok = false
-    let n = unsafe { GetFinalPathNameByHandleW(h, null, 0, 0) }
-    if n > 0 {
-        let fraw = unsafe { malloc((n as usize + 1) * 2) }
-        if let fmem = fraw {
-            let wfinal = unsafe { fmem as [*]mut u16 }
-            if unsafe { GetFinalPathNameByHandleW(h, wfinal, n + 1, 0) } > 0 {
-                let w = unsafe { wfinal as [*]u16 }
-                var skip: usize = 0
-                var unc = false
-                if wide_starts_with(w, "\\\\?\\UNC\\") {
-                    skip = 8
-                    unc = true
-                } else if wide_starts_with(w, "\\\\?\\") {
-                    skip = 4
-                }
-                let rest = unsafe { w[skip..skip + 1].ptr }
-                let len = unsafe { WideCharToMultiByte(0, 0, rest, -1, null, 0, null, null) }
-                if len > 1 {
-                    let craw = unsafe { malloc(len as usize) }
-                    if let cmem = craw {
-                        let got = unsafe {
-                            WideCharToMultiByte(0, 0, rest, -1, cmem, len, null, null)
-                        }
-                        if got > 1 {
-                            if unc {
-                                let _ = out.push_str("\\\\")
-                            }
-                            ok = out.push_bytes(unsafe { cmem[0..(got - 1) as usize] })
-                        }
-                        unsafe {
-                            free(cmem)
-                        }
+}
+
+// GetFinalPathNameByHandleW on `path`, with the `\\?\` prefix removed
+// (`\\?\UNC\server\share` becomes `\\server\share`).
+fn windows_final_path(path: str, out: *mut vec.ByteBuf) -> bool {
+    comptime if @target_os() == "windows" {
+        var wbuf: [4096]u16 = [0; 4096]
+        if not utf8_path_to_wide(path, &mut wbuf) {
+            return false
+        }
+        let ws: []u16 = &wbuf
+        // FILE_SHARE_READ | WRITE | DELETE, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS (directories too)
+        let h = unsafe { CreateFileW(ws.ptr, 0, 7, null, 3, 0x0200_0000, 0) }
+        if h == -1 {
+            return false
+        }
+        var ok = false
+        let n = unsafe { GetFinalPathNameByHandleW(h, null, 0, 0) }
+        if n > 0 {
+            let fraw = mem.heap_alloc((n as usize + 1) * 2)
+            if let fmem = fraw {
+                let wfinal = unsafe { fmem as [*]mut u16 }
+                if unsafe { GetFinalPathNameByHandleW(h, wfinal, n + 1, 0) } > 0 {
+                    let w = unsafe { wfinal as [*]u16 }
+                    var skip: usize = 0
+                    var unc = false
+                    if wide_starts_with(w, "\\\\?\\UNC\\") {
+                        skip = 8
+                        unc = true
+                    } else if wide_starts_with(w, "\\\\?\\") {
+                        skip = 4
                     }
+                    let rest = unsafe { w[skip..skip + 1].ptr }
+                    if unc {
+                        let _ = out.push_str("\\\\")
+                    }
+                    ok = push_wide_utf8(rest, out)
                 }
-            }
-            unsafe {
-                free(fmem)
+                mem.heap_free(fmem)
             }
         }
+        let _ = unsafe { CloseHandle(h) }
+        return ok
+    } else {
+        return false
     }
-    let _ = unsafe { CloseHandle(h) }
-    return ok
 }
 
 // Whether the NUL-terminated wide string `w` starts with the ASCII text `prefix`

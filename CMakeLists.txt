@@ -157,6 +157,7 @@ if(BUILD_TESTING)
         tests/test_systems.c
         tests/test_std.c
         tests/test_fmt.c
+        tests/test_selfhost.c
     )
     target_link_libraries(oc_tests PRIVATE oc_core oc_warnings)
     oc_reserve_stack(oc_tests)
@@ -200,9 +201,11 @@ if(BUILD_TESTING)
             if(oc_self_rel MATCHES "_test\\.oct$")
                 string(REGEX REPLACE "^tests/(.*)_test\\.oct$" "\\1" oc_self_name "${oc_self_rel}")
                 string(REPLACE "/" "." oc_self_name "${oc_self_name}")
+                set(oc_self_unit_dir "${OC_SELF_WORK}/unit_${oc_self_name}")
+                file(MAKE_DIRECTORY "${oc_self_unit_dir}")
                 add_test(NAME selfhost.unit.${oc_self_name}
                     COMMAND oc test -I "${CMAKE_CURRENT_SOURCE_DIR}" "${oc_self_file}"
-                    WORKING_DIRECTORY "${OC_SELF_WORK}")
+                    WORKING_DIRECTORY "${oc_self_unit_dir}")
             endif()
         else()
             string(REGEX REPLACE "\\.oct$" "" oc_self_name "${oc_self_rel}")
@@ -218,6 +221,15 @@ if(BUILD_TESTING)
     add_test(NAME selfhost.build
         COMMAND ${CMAKE_COMMAND} --build "${CMAKE_CURRENT_BINARY_DIR}" --target oc_self)
     set_tests_properties(selfhost.build PROPERTIES FIXTURES_SETUP oc_self_built)
+    add_test(NAME selfhost.rebuild
+        COMMAND ${CMAKE_COMMAND} --build "${CMAKE_CURRENT_BINARY_DIR}" --target oc_rebuilt)
+    set_tests_properties(selfhost.rebuild PROPERTIES
+        FIXTURES_REQUIRED oc_self_built
+        FIXTURES_SETUP oc_rebuilt_built)
+    set(OC_COMPARE_TIMEOUT 120)
+    if(OC_SANITIZE)
+        set(OC_COMPARE_TIMEOUT 300)
+    endif()
     if(Python3_Interpreter_FOUND)
         add_test(NAME selfhost.cli
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/selfhost/compare.py"
@@ -270,6 +282,7 @@ if(BUILD_TESTING)
         add_test(NAME selfhost.asm.o1
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/selfhost/compare.py"
                 --ref "$<TARGET_FILE:oc>" --new "${CMAKE_CURRENT_BINARY_DIR}/oc-self${CMAKE_EXECUTABLE_SUFFIX}"
+                --timeout ${OC_COMPARE_TIMEOUT}
                 --mode asm -O1 "${CMAKE_CURRENT_SOURCE_DIR}/std" "${CMAKE_CURRENT_SOURCE_DIR}/examples"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bench" "${CMAKE_CURRENT_SOURCE_DIR}/compiler")
         set_tests_properties(selfhost.asm.o1 PROPERTIES FIXTURES_REQUIRED oc_self_built)
@@ -282,6 +295,7 @@ if(BUILD_TESTING)
         add_test(NAME selfhost.obj.o1
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/selfhost/compare.py"
                 --ref "$<TARGET_FILE:oc>" --new "${CMAKE_CURRENT_BINARY_DIR}/oc-self${CMAKE_EXECUTABLE_SUFFIX}"
+                --timeout ${OC_COMPARE_TIMEOUT}
                 --mode obj -O1 "${CMAKE_CURRENT_SOURCE_DIR}/std" "${CMAKE_CURRENT_SOURCE_DIR}/examples"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bench" "${CMAKE_CURRENT_SOURCE_DIR}/compiler")
         set_tests_properties(selfhost.obj.o1 PROPERTIES FIXTURES_REQUIRED oc_self_built)
@@ -295,6 +309,20 @@ if(BUILD_TESTING)
                 --ref "$<TARGET_FILE:oc>" --new "${CMAKE_CURRENT_BINARY_DIR}/oc-self${CMAKE_EXECUTABLE_SUFFIX}"
                 --mode run -O1 "${CMAKE_CURRENT_SOURCE_DIR}/examples" "${CMAKE_CURRENT_SOURCE_DIR}/bench")
         set_tests_properties(selfhost.run.o1 PROPERTIES FIXTURES_REQUIRED oc_self_built)
+        add_test(NAME selfhost.fixed_point.obj.o0
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/selfhost/compare.py"
+                --ref "${CMAKE_CURRENT_BINARY_DIR}/oc-self${CMAKE_EXECUTABLE_SUFFIX}"
+                --new "${CMAKE_CURRENT_BINARY_DIR}/oc-rebuilt${CMAKE_EXECUTABLE_SUFFIX}"
+                --mode obj -O0 "${CMAKE_CURRENT_SOURCE_DIR}/std" "${CMAKE_CURRENT_SOURCE_DIR}/examples"
+                "${CMAKE_CURRENT_SOURCE_DIR}/bench" "${CMAKE_CURRENT_SOURCE_DIR}/compiler")
+        set_tests_properties(selfhost.fixed_point.obj.o0 PROPERTIES FIXTURES_REQUIRED oc_rebuilt_built)
+        add_test(NAME selfhost.fixed_point.obj.o1
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/selfhost/compare.py"
+                --ref "${CMAKE_CURRENT_BINARY_DIR}/oc-self${CMAKE_EXECUTABLE_SUFFIX}"
+                --new "${CMAKE_CURRENT_BINARY_DIR}/oc-rebuilt${CMAKE_EXECUTABLE_SUFFIX}"
+                --mode obj -O1 "${CMAKE_CURRENT_SOURCE_DIR}/std" "${CMAKE_CURRENT_SOURCE_DIR}/examples"
+                "${CMAKE_CURRENT_SOURCE_DIR}/bench" "${CMAKE_CURRENT_SOURCE_DIR}/compiler")
+        set_tests_properties(selfhost.fixed_point.obj.o1 PROPERTIES FIXTURES_REQUIRED oc_rebuilt_built)
     endif()
 endif()
 
@@ -318,3 +346,14 @@ add_custom_command(OUTPUT "${OC_SELF_EXE}"
     COMMENT "Building oc-self from compiler/"
     VERBATIM)
 add_custom_target(oc_self DEPENDS "${OC_SELF_EXE}")
+
+# `oc-rebuilt`: the compiler built by the self-built compiler (`oc-self`), for fixed-point checks.
+set(OC_REBUILT_EXE "${CMAKE_CURRENT_BINARY_DIR}/oc-rebuilt${CMAKE_EXECUTABLE_SUFFIX}")
+add_custom_command(OUTPUT "${OC_REBUILT_EXE}"
+    COMMAND "${OC_SELF_EXE}" -O1 -I "${CMAKE_CURRENT_SOURCE_DIR}" -o "${OC_REBUILT_EXE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/compiler/main.oct"
+    DEPENDS oc_self ${OC_SELF_SOURCES}
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+    COMMENT "Building oc-rebuilt from compiler/ using oc-self"
+    VERBATIM)
+add_custom_target(oc_rebuilt DEPENDS "${OC_REBUILT_EXE}")

@@ -88,5 +88,6 @@ void oc_register_ownership_tests(OcTestCtx *ctx);
 void oc_register_interface_tests(OcTestCtx *ctx);
 void oc_register_std_tests(OcTestCtx *ctx);
 void oc_register_fmt_tests(OcTestCtx *ctx);
+void oc_register_selfhost_tests(OcTestCtx *ctx);
 
 #endif /* OC_TEST_HARNESS_H */

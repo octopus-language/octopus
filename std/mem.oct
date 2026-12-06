@@ -1,31 +1,401 @@
-// Memory utilities and allocators: the `Allocator` interface, the C heap (`Heap`), the bump
-// allocators `Arena` (owns a malloc'd block) and `FixedBuffer` (over a caller's buffer).
+// Memory utilities and allocators: word-wide bulk memory primitives, a pure-Octopus
+// size-class slab heap allocator (`heap_alloc`/`heap_realloc`/`heap_free`, backed directly
+// by `VirtualAlloc` on Windows and `mmap` on POSIX with zero libc dependency), the
+// `Allocator` interface, `Heap`, `Arena`, and `FixedBuffer`.
 
-extern "C" fn malloc(size: usize) -> ?[*]mut u8
-extern "C" fn realloc(ptr: ?[*]mut u8, size: usize) -> ?[*]mut u8
-extern "C" fn free(ptr: ?[*]mut u8)
+extern "C" fn VirtualAlloc(
+    addr: ?[*]mut u8,
+    size: usize,
+    alloc_type: u32,
+    protect: u32,
+) -> ?[*]mut u8
+extern "C" fn VirtualFree(addr: [*]mut u8, size: usize, free_type: u32) -> i32
+extern "C" fn mmap(addr: ?[*]mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> isize
+extern "C" fn munmap(addr: [*]mut u8, len: usize) -> i32
+
+const SLAB_CLASSES: usize = 12
+const SLAB_MAX_PAYLOAD: usize = 32768
+const SLAB_HEADER_BYTES: usize = 16
+const PAGE_BYTES: usize = 4096
+const SLAB_CHUNK_SMALL: usize = 262144 // 256 KiB
+const SLAB_CHUNK_LARGE: usize = 524288 // 512 KiB
+
+// Global allocator state (zero-initialized in `.bss`):
+//   - `g_free_heads[c]`: intrusive LIFO singly-linked free list of payload pointers for class `c`
+//   - `g_slab_cur[c]` / `g_slab_end[c]`: active bump slab cursor and limit for class `c`
+var g_free_heads: [12]usize = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+var g_slab_cur: [12]usize = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+var g_slab_end: [12]usize = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+fn os_alloc_pages(size: usize) -> ?[*]mut u8 {
+    comptime if @target_os() == "windows" {
+        // MEM_COMMIT (0x1000) | MEM_RESERVE (0x2000) = 0x3000, PAGE_READWRITE = 0x04
+        return unsafe { VirtualAlloc(null, size, 0x3000, 0x04) }
+    } else {
+        // PROT_READ | PROT_WRITE = 3; MAP_PRIVATE | MAP_ANON = 0x22 (Linux) or 0x1002 (macOS)
+        let flags: i32 = comptime if @target_os() == "macos" { 0x1002 } else { 0x22 }
+        let res = unsafe { mmap(null, size, 3, flags, -1, 0) }
+        if res <= 0 and res >= -4095 {
+            return null
+        }
+        unsafe {
+            return (res as usize) as [*]mut u8
+        }
+    }
+}
+
+fn os_free_pages(ptr: [*]mut u8, size: usize) {
+    comptime if @target_os() == "windows" {
+        // MEM_RELEASE = 0x8000
+        unsafe {
+            let _ = VirtualFree(ptr, 0, 0x8000)
+        }
+    } else {
+        unsafe {
+            let _ = munmap(ptr, size)
+        }
+    }
+}
+
+fn size_class(size: usize) -> usize {
+    if size <= 256 {
+        if size <= 64 {
+            if size <= 16 {
+                return 0
+            }
+            if size <= 32 {
+                return 1
+            }
+            return 2
+        }
+        if size <= 128 {
+            return 3
+        }
+        return 4
+    }
+    if size <= 4096 {
+        if size <= 1024 {
+            if size <= 512 {
+                return 5
+            }
+            return 6
+        }
+        if size <= 2048 {
+            return 7
+        }
+        return 8
+    }
+    if size <= 8192 {
+        return 9
+    }
+    if size <= 16384 {
+        return 10
+    }
+    return 11
+}
+
+fn class_payload(c: usize) -> usize {
+    return (16 as usize) << c
+}
+
+// Fast 16-byte-aligned pure-Octopus heap allocation (zero libc dependency).
+pub fn heap_alloc(size: usize) -> ?[*]mut u8 {
+    if size > 0xFFFFFFFFFFFF0000 {
+        return null
+    }
+    if size <= SLAB_MAX_PAYLOAD {
+        let c = size_class(size)
+        // Fast path 1: pop hottest block from LIFO free list (~3 instructions)
+        let head = g_free_heads[c]
+        if head != 0 {
+            unsafe {
+                let p = head as [*]mut u8
+                let next_slot = p as [*]usize
+                g_free_heads[c] = next_slot[0]
+                return p
+            }
+        }
+        // Fast path 2: bump-allocate from current slab chunk (~4 instructions)
+        let stride = SLAB_HEADER_BYTES + class_payload(c)
+        var cur = g_slab_cur[c]
+        if cur + stride > g_slab_end[c] {
+            let chunk_size = if c == 11 { SLAB_CHUNK_LARGE } else { SLAB_CHUNK_SMALL }
+            let raw = os_alloc_pages(chunk_size)
+            if let base = raw {
+                cur = unsafe { base as usize }
+                g_slab_cur[c] = cur
+                g_slab_end[c] = cur + chunk_size
+            } else {
+                return null
+            }
+        }
+        g_slab_cur[c] = cur + stride
+        unsafe {
+            let hdr = cur as [*]mut usize
+            hdr[0] = c
+            return (cur + SLAB_HEADER_BYTES) as [*]mut u8
+        }
+    }
+    // Large allocation (> 32 KiB): dedicated page-aligned OS mapping
+    let raw_need = size + SLAB_HEADER_BYTES
+    let total = (raw_need + (PAGE_BYTES - 1)) & (~(PAGE_BYTES - 1))
+    let raw = os_alloc_pages(total)
+    if let base = raw {
+        unsafe {
+            let hdr = base as [*]mut usize
+            hdr[0] = total
+            return base + SLAB_HEADER_BYTES
+        }
+    }
+    return null
+}
+
+// Frees a block allocated by `heap_alloc` or `heap_realloc`.
+pub fn heap_free(ptr: ?[*]mut u8) {
+    if let p = ptr {
+        unsafe {
+            let addr = p as usize
+            let hdr = (addr - SLAB_HEADER_BYTES) as [*]usize
+            let tag = hdr[0]
+            if tag < SLAB_CLASSES {
+                let next_slot = p as [*]mut usize
+                next_slot[0] = g_free_heads[tag]
+                g_free_heads[tag] = addr
+            } else {
+                let base = (addr - SLAB_HEADER_BYTES) as [*]mut u8
+                os_free_pages(base, tag)
+            }
+        }
+    }
+}
+
+// Resizes a block allocated by `heap_alloc` or `heap_realloc`. In-place O(1) when
+// `new_size` still fits in the current size class or large mapping.
+pub fn heap_realloc(ptr: ?[*]mut u8, new_size: usize) -> ?[*]mut u8 {
+    if ptr == null {
+        return heap_alloc(new_size)
+    }
+    if new_size == 0 {
+        heap_free(ptr)
+        return null
+    }
+    if new_size > 0xFFFFFFFFFFFF0000 {
+        return null
+    }
+    let old_cap: usize = unsafe {
+        let addr = ptr as usize
+        let hdr = (addr - SLAB_HEADER_BYTES) as [*]usize
+        let tag = hdr[0]
+        if tag < SLAB_CLASSES { class_payload(tag) } else { tag - SLAB_HEADER_BYTES }
+    }
+    if new_size <= old_cap {
+        if old_cap <= SLAB_MAX_PAYLOAD or new_size >= old_cap / 2 {
+            return ptr
+        }
+    }
+    let fresh = heap_alloc(new_size)
+    if let np = fresh {
+        let copy_n = if old_cap < new_size { old_cap } else { new_size }
+        copy_raw(np, ptr, copy_n)
+        heap_free(ptr)
+        return np
+    }
+    return null
+}
+
+// Fast pure-Octopus word-wide (64-bit) bulk memory primitives (zero libc dependency).
+// Uses 4x-unrolled 32-byte loops and branchless overlapping tails (glibc/LLVM style).
+
+pub fn copy_raw(dst: [*]mut u8, src: [*]u8, n: usize) {
+    if n == 0 {
+        return
+    }
+    unsafe {
+        if n <= 32 {
+            if n >= 16 {
+                let d64: [*]mut u64 = dst as [*]mut u64
+                let s64: [*]u64 = src as [*]u64
+                let d64_end: [*]mut u64 = (dst + (n - 16)) as [*]mut u64
+                let s64_end: [*]u64 = (src + (n - 16)) as [*]u64
+                let a0 = s64[0]
+                let a1 = s64[1]
+                let b0 = s64_end[0]
+                let b1 = s64_end[1]
+                d64[0] = a0
+                d64[1] = a1
+                d64_end[0] = b0
+                d64_end[1] = b1
+                return
+            }
+            if n >= 8 {
+                let d64: [*]mut u64 = dst as [*]mut u64
+                let s64: [*]u64 = src as [*]u64
+                let d64_end: [*]mut u64 = (dst + (n - 8)) as [*]mut u64
+                let s64_end: [*]u64 = (src + (n - 8)) as [*]u64
+                let a0 = s64[0]
+                let b0 = s64_end[0]
+                d64[0] = a0
+                d64_end[0] = b0
+                return
+            }
+            if n >= 4 {
+                let d32: [*]mut u32 = dst as [*]mut u32
+                let s32: [*]u32 = src as [*]u32
+                let d32_end: [*]mut u32 = (dst + (n - 4)) as [*]mut u32
+                let s32_end: [*]u32 = (src + (n - 4)) as [*]u32
+                let a0 = s32[0]
+                let b0 = s32_end[0]
+                d32[0] = a0
+                d32_end[0] = b0
+                return
+            }
+            if n >= 2 {
+                let d16: [*]mut u16 = dst as [*]mut u16
+                let s16: [*]u16 = src as [*]u16
+                let d16_end: [*]mut u16 = (dst + (n - 2)) as [*]mut u16
+                let s16_end: [*]u16 = (src + (n - 2)) as [*]u16
+                let a0 = s16[0]
+                let b0 = s16_end[0]
+                d16[0] = a0
+                d16_end[0] = b0
+                return
+            }
+            dst[0] = src[0]
+            return
+        }
+        var off: usize = 0
+        while off + 32 <= n {
+            let d64: [*]mut u64 = (dst + off) as [*]mut u64
+            let s64: [*]u64 = (src + off) as [*]u64
+            d64[0] = s64[0]
+            d64[1] = s64[1]
+            d64[2] = s64[2]
+            d64[3] = s64[3]
+            off += 32
+        }
+        let d64_end: [*]mut u64 = (dst + (n - 32)) as [*]mut u64
+        let s64_end: [*]u64 = (src + (n - 32)) as [*]u64
+        d64_end[0] = s64_end[0]
+        d64_end[1] = s64_end[1]
+        d64_end[2] = s64_end[2]
+        d64_end[3] = s64_end[3]
+    }
+}
+
+pub fn zero_raw(dst: [*]mut u8, n: usize) {
+    if n == 0 {
+        return
+    }
+    unsafe {
+        if n <= 32 {
+            if n >= 16 {
+                let d64: [*]mut u64 = dst as [*]mut u64
+                let d64_end: [*]mut u64 = (dst + (n - 16)) as [*]mut u64
+                d64[0] = 0
+                d64[1] = 0
+                d64_end[0] = 0
+                d64_end[1] = 0
+                return
+            }
+            if n >= 8 {
+                let d64: [*]mut u64 = dst as [*]mut u64
+                let d64_end: [*]mut u64 = (dst + (n - 8)) as [*]mut u64
+                d64[0] = 0
+                d64_end[0] = 0
+                return
+            }
+            if n >= 4 {
+                let d32: [*]mut u32 = dst as [*]mut u32
+                let d32_end: [*]mut u32 = (dst + (n - 4)) as [*]mut u32
+                d32[0] = 0
+                d32_end[0] = 0
+                return
+            }
+            if n >= 2 {
+                let d16: [*]mut u16 = dst as [*]mut u16
+                let d16_end: [*]mut u16 = (dst + (n - 2)) as [*]mut u16
+                d16[0] = 0
+                d16_end[0] = 0
+                return
+            }
+            dst[0] = 0
+            return
+        }
+        var off: usize = 0
+        while off + 32 <= n {
+            let d64: [*]mut u64 = (dst + off) as [*]mut u64
+            d64[0] = 0
+            d64[1] = 0
+            d64[2] = 0
+            d64[3] = 0
+            off += 32
+        }
+        let d64_end: [*]mut u64 = (dst + (n - 32)) as [*]mut u64
+        d64_end[0] = 0
+        d64_end[1] = 0
+        d64_end[2] = 0
+        d64_end[3] = 0
+    }
+}
+
+pub fn cstr_len(s: [*]u8) -> usize {
+    var i: usize = 0
+    unsafe {
+        while s[i] != 0 {
+            i += 1
+        }
+    }
+    return i
+}
 
 pub fn copy_bytes(dst: []mut u8, src: []u8) -> usize {
     let n: usize = if src.len < dst.len { src.len } else { dst.len }
-    for i in 0..n {
-        dst[i] = src[i]
+    if n > 0 {
+        copy_raw(dst.ptr, src.ptr, n)
     }
     return n
 }
 
 pub fn zero_bytes(dst: []mut u8) {
-    for i in 0..dst.len {
-        dst[i] = 0
+    if dst.len > 0 {
+        zero_raw(dst.ptr, dst.len)
     }
 }
 
 pub fn eq_bytes(a: []u8, b: []u8) -> bool {
-    if a.len != b.len {
+    let n = a.len
+    if n != b.len {
         return false
     }
-    for i in 0..a.len {
-        if a[i] != b[i] {
-            return false
+    if n == 0 {
+        return true
+    }
+    unsafe {
+        if n >= 8 {
+            var off: usize = 0
+            while off + 8 <= n {
+                let a64: [*]u64 = (a.ptr + off) as [*]u64
+                let b64: [*]u64 = (b.ptr + off) as [*]u64
+                if a64[0] != b64[0] {
+                    return false
+                }
+                off += 8
+            }
+            let a64_end: [*]u64 = (a.ptr + (n - 8)) as [*]u64
+            let b64_end: [*]u64 = (b.ptr + (n - 8)) as [*]u64
+            return a64_end[0] == b64_end[0]
+        }
+        if n >= 4 {
+            let a32: [*]u32 = a.ptr as [*]u32
+            let b32: [*]u32 = b.ptr as [*]u32
+            let a32_end: [*]u32 = (a.ptr + (n - 4)) as [*]u32
+            let b32_end: [*]u32 = (b.ptr + (n - 4)) as [*]u32
+            return a32[0] == b32[0] and a32_end[0] == b32_end[0]
+        }
+        for i in 0..n {
+            if a.ptr[i] != b.ptr[i] {
+                return false
+            }
         }
     }
     return true
@@ -68,7 +438,7 @@ pub interface Allocator {
     fn free(self, block: []mut u8)
 }
 
-// The C heap: `malloc`, `realloc` and `free`. It has no state; `Heap {}` or `Heap.new()`.
+// The default heap allocator (`heap_alloc` / `heap_realloc` / `heap_free`).
 pub struct Heap {
     pub fn new() -> Heap {
         return Heap {}
@@ -80,7 +450,7 @@ impl Allocator for Heap {
         if size == 0 {
             return []
         }
-        let raw = unsafe { malloc(size) }
+        let raw = heap_alloc(size)
         if let p = raw {
             unsafe {
                 return p[0..size]
@@ -97,7 +467,7 @@ impl Allocator for Heap {
         if block.len == 0 {
             return self.alloc(new_size)
         }
-        let raw = unsafe { realloc(block.ptr, new_size) }
+        let raw = heap_realloc(block.ptr, new_size)
         if let p = raw {
             unsafe {
                 return p[0..new_size]
@@ -108,9 +478,7 @@ impl Allocator for Heap {
 
     fn free(self, block: []mut u8) {
         if block.len > 0 {
-            unsafe {
-                free(block.ptr)
-            }
+            heap_free(block.ptr)
         }
     }
 }
@@ -122,8 +490,8 @@ fn grow_by_copy(al: *dyn Allocator, old: []mut u8, new_size: usize) -> ?[]mut u8
         return old[0..new_size]
     }
     if let fresh = al.alloc(new_size) {
-        for i in 0..old.len {
-            fresh[i] = old[i]
+        if old.len > 0 {
+            copy_raw(fresh.ptr, old.ptr, old.len)
         }
         return fresh
     }
@@ -145,7 +513,7 @@ pub struct Arena {
         if capacity > 0xFFFFFFFFFFFFFFF0 {
             return Arena { block: null, capacity: 0 }
         }
-        let raw = unsafe { malloc(capacity + 8) }
+        let raw = heap_alloc(capacity + 8)
         if let b = raw {
             unsafe {
                 let header: [*]mut usize = b as [*]mut usize
@@ -216,8 +584,8 @@ pub struct Arena {
 
     pub fn alloc_str_copy(self, s: str) -> ?str {
         if let buf = self.alloc_bytes(s.len) {
-            for i in 0..s.len {
-                buf[i] = s[i]
+            if s.len > 0 {
+                copy_raw(buf.ptr, (s as []u8).ptr, s.len)
             }
             unsafe {
                 return buf as str
@@ -252,9 +620,7 @@ pub struct Arena {
 
     pub fn deinit(take self) {
         if let b = self.block {
-            unsafe {
-                free(b)
-            }
+            heap_free(b)
         }
     }
 }

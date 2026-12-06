@@ -1,22 +1,44 @@
 // Child processes: run a program and wait for its exit status.
+// On Windows, uses direct `kernel32.dll` `CreateProcessW` (zero UCRT dependency, full UTF-8).
 //
 //     let code = try process.run(["gcc", "main.o", "-o", "main"])
 //     let code = try process.shell("gcc main.o -o main")   // through the system shell
 
-import std.sys
+import std.mem as mem
 import std.vec
 
+// POSIX libc
 extern "C" fn system(cmd: [*]u8) -> i32
-
-// Windows
-extern "C" fn _spawnvp(mode: i32, cmd: [*]u8, argv: [*]?[*]u8) -> isize
-extern "C" fn _errno() -> [*]i32
-
-// POSIX
 extern "C" fn fork() -> i32
 extern "C" fn execvp(file: [*]u8, argv: [*]?[*]u8) -> i32
 extern "C" fn _exit(code: i32)
 extern "C" fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32
+
+// Windows kernel32.dll
+extern "C" fn MultiByteToWideChar(
+    code_page: u32,
+    flags: u32,
+    src: [*]u8,
+    src_len: i32,
+    dst: ?[*]mut u16,
+    dst_len: i32,
+) -> i32
+extern "C" fn CreateProcessW(
+    app_name: ?[*]u16,
+    cmd_line: [*]mut u16,
+    proc_attrs: ?[*]u8,
+    thread_attrs: ?[*]u8,
+    inherit_handles: i32,
+    creation_flags: u32,
+    env: ?[*]u8,
+    cur_dir: ?[*]u16,
+    startup_info: [*]mut u8,
+    proc_info: [*]mut u8,
+) -> i32
+extern "C" fn WaitForSingleObject(handle: isize, ms: u32) -> u32
+extern "C" fn GetExitCodeProcess(handle: isize, exit_code: *mut u32) -> i32
+extern "C" fn CloseHandle(handle: isize) -> i32
+extern "C" fn GetLastError() -> u32
 
 pub error ProcessError {
     NotFound, // the program could not be found
@@ -64,7 +86,7 @@ fn push_backslashes(out: *mut vec.ByteBuf, n: usize) {
     }
 }
 
-// Appends `a` quoted the way the Windows C runtime splits a command line back into
+// Appends `a` quoted the way the Windows command-line parser splits a command line back into
 // arguments: backslashes are literal except before a quote, where they are doubled.
 fn push_windows_arg(out: *mut vec.ByteBuf, a: str) {
     if not needs_quotes(a) {
@@ -94,22 +116,85 @@ fn push_windows_arg(out: *mut vec.ByteBuf, a: str) {
     let _ = out.push('"')
 }
 
+fn run_win32_cmdline(cmdline: str) -> i32 ! ProcessError {
+    comptime if @target_os() == "windows" {
+        let bytes = cmdline as []u8
+        let wlen = unsafe { MultiByteToWideChar(65001, 0, bytes.ptr, bytes.len as i32, null, 0) }
+        if wlen <= 0 {
+            return ProcessError.InvalidArgument
+        }
+        let wraw = mem.heap_alloc((wlen as usize + 1) * 2)
+        let wmem = wraw orelse { return ProcessError.OutOfMemory }
+        let wcmd = unsafe { wmem as [*]mut u16 }
+        let got = unsafe { MultiByteToWideChar(65001, 0, bytes.ptr, bytes.len as i32, wcmd, wlen) }
+        if got <= 0 {
+            mem.heap_free(wmem)
+            return ProcessError.InvalidArgument
+        }
+        unsafe {
+            wcmd[got as usize] = 0
+        }
+
+        // STARTUPINFOW (104 bytes on x86-64, cb = 104) and PROCESS_INFORMATION (24 bytes)
+        var si: [104]u8 = [0; 104]
+        si[0] = 104
+        var pi: [24]u8 = [0; 24]
+        let si_s: []mut u8 = &mut si
+        let pi_s: []mut u8 = &mut pi
+
+        let ok = unsafe {
+            CreateProcessW(null, wcmd, null, null, 1, 0, null, null, si_s.ptr, pi_s.ptr)
+        }
+        mem.heap_free(wmem)
+        if ok == 0 {
+            let err = unsafe { GetLastError() }
+            if err == 2 or err == 3 {
+                return ProcessError.NotFound
+            }
+            return ProcessError.Failed
+        }
+
+        let h_proc: isize = unsafe { (pi_s.ptr as [*]isize)[0] }
+        let h_thread: isize = unsafe { (pi_s.ptr as [*]isize)[1] }
+        let _ = unsafe { WaitForSingleObject(h_proc, 0xFFFF_FFFF) }
+        var exit_code: u32 = 0
+        let got_code = unsafe { GetExitCodeProcess(h_proc, &mut exit_code) }
+        let _ = unsafe { CloseHandle(h_thread) }
+        let _ = unsafe { CloseHandle(h_proc) }
+        if got_code == 0 {
+            return ProcessError.Failed
+        }
+        return exit_code as i32
+    } else {
+        return ProcessError.Failed
+    }
+}
+
 // Runs `cmd` through the system shell (`cmd.exe` on Windows, `/bin/sh` elsewhere) and
 // returns its exit status. Prefer `run`, which needs no quoting.
 pub fn shell(cmd: str) -> i32 ! ProcessError {
-    var buf = vec.ByteBuf.new()
-    defer buf.deinit()
-    if not push_cstr(&mut buf, cmd) {
-        return ProcessError.InvalidArgument
-    }
-    let _ = unsafe { sys.fflush(null) }
-    let raw = unsafe { system(buf.as_slice().ptr) }
-    if raw == -1 {
-        return ProcessError.Failed
+    for i in 0..cmd.len {
+        if cmd[i] == 0 {
+            return ProcessError.InvalidArgument
+        }
     }
     comptime if @target_os() == "windows" {
-        return raw
+        var full = vec.ByteBuf.with_capacity(cmd.len + 12)
+        defer full.deinit()
+        if not full.push_str("cmd.exe /c ") or not full.push_str(cmd) {
+            return ProcessError.OutOfMemory
+        }
+        return run_win32_cmdline(full.as_str())
     } else {
+        var buf = vec.ByteBuf.new()
+        defer buf.deinit()
+        if not push_cstr(&mut buf, cmd) {
+            return ProcessError.InvalidArgument
+        }
+        let raw = unsafe { system(buf.as_slice().ptr) }
+        if raw == -1 {
+            return ProcessError.Failed
+        }
         return decode_wait_status(raw)
     }
 }
@@ -122,64 +207,59 @@ pub fn run(argv: []str) -> i32 ! ProcessError {
         return ProcessError.InvalidArgument
     }
 
-    // Every argument as a C string in one buffer, then an array of pointers into it
-    var text = vec.ByteBuf.new()
-    defer text.deinit()
-    var starts = vec.Vec[usize].new()
-    defer starts.deinit()
-    for a in argv {
-        if not starts.push(text.len()) {
-            return ProcessError.OutOfMemory
-        }
-        comptime if @target_os() == "windows" {
-            for i in 0..a.len {
-                if a[i] == 0 {
+    comptime if @target_os() == "windows" {
+        var cmdline = vec.ByteBuf.new()
+        defer cmdline.deinit()
+        for i, a in argv {
+            for j in 0..a.len {
+                if a[j] == 0 {
                     return ProcessError.InvalidArgument
                 }
             }
-            push_windows_arg(&mut text, a)
-            if not text.push(0) {
+            if i > 0 {
+                if not cmdline.push(' ') {
+                    return ProcessError.OutOfMemory
+                }
+            }
+            push_windows_arg(&mut cmdline, a)
+        }
+        return run_win32_cmdline(cmdline.as_str())
+    } else {
+        // Every argument as a C string in one buffer, then an array of pointers into it
+        var text = vec.ByteBuf.new()
+        defer text.deinit()
+        var starts = vec.Vec[usize].new()
+        defer starts.deinit()
+        for a in argv {
+            if not starts.push(text.len()) {
                 return ProcessError.OutOfMemory
             }
-        } else {
             if not push_cstr(&mut text, a) {
                 return ProcessError.InvalidArgument
             }
         }
-    }
-    var program = vec.ByteBuf.new()
-    defer program.deinit()
-    if not push_cstr(&mut program, argv[0]) {
-        return ProcessError.InvalidArgument
-    }
+        var program = vec.ByteBuf.new()
+        defer program.deinit()
+        if not push_cstr(&mut program, argv[0]) {
+            return ProcessError.InvalidArgument
+        }
 
-    let raw = unsafe { sys.malloc((argv.len + 1) * sizeof(usize)) }
-    let mem = raw orelse { return ProcessError.OutOfMemory }
-    let ptrs = unsafe { mem as [*]mut ?[*]u8 }
-    let bytes = text.as_slice()
-    for i, s in starts.as_slice() {
+        let raw = mem.heap_alloc((argv.len + 1) * sizeof(usize))
+        let mem_buf = raw orelse { return ProcessError.OutOfMemory }
+        let ptrs = unsafe { mem_buf as [*]mut ?[*]u8 }
+        let bytes = text.as_slice()
+        for i, s in starts.as_slice() {
+            unsafe {
+                ptrs[i] = bytes[s..].ptr
+            }
+        }
         unsafe {
-            ptrs[i] = bytes[s..].ptr
+            ptrs[argv.len] = null
         }
-    }
-    unsafe {
-        ptrs[argv.len] = null
-    }
-    let argp = unsafe { ptrs as [*]?[*]u8 }
-    let _ = unsafe { sys.fflush(null) }
+        let argp = unsafe { ptrs as [*]?[*]u8 }
 
-    var result: i32 = 0
-    var failed = false
-    var not_found = false
-    comptime if @target_os() == "windows" {
-        let code = unsafe { _spawnvp(0, program.as_slice().ptr, argp) }
-        if code == -1 {
-            failed = true
-            not_found = unsafe { _errno()[0] } == 2
-        } else {
-            result = code as i32
-        }
-    } else {
+        var result: i32 = 0
+        var failed = false
         let pid = unsafe { fork() }
         if pid < 0 {
             failed = true
@@ -196,15 +276,10 @@ pub fn run(argv: []str) -> i32 ! ProcessError {
                 result = decode_wait_status(status)
             }
         }
+        mem.heap_free(mem_buf)
+        if failed {
+            return ProcessError.Failed
+        }
+        return result
     }
-    unsafe {
-        sys.free(mem)
-    }
-    if not_found {
-        return ProcessError.NotFound
-    }
-    if failed {
-        return ProcessError.Failed
-    }
-    return result
 }

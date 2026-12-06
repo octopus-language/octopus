@@ -1,112 +1,110 @@
 // Console input and output, and the `Writer` / `Reader` interfaces.
 //
-// Standard output goes through the C library's buffered `stdout`: it is flushed when the
-// program exits (also through `std.os.exit`), before a panic message, before anything is
-// written to standard error or read from standard input, and by `flush()`. A large write
-// flushes that buffer and then goes straight to the file descriptor, so order is kept.
+// Writes go directly to OS standard handles (`kernel32.dll` WriteFile/ReadFile on Windows,
+// POSIX `write`/`read` elsewhere) with zero C stdio dependency. Multi-part helpers (`println`,
+// `print_u64`, `print_i64`, etc.) assemble into a small stack buffer for single-call writes.
 
-extern "C" fn putchar(c: i32) -> i32
-extern "C" fn printf(fmt: [*]u8, ...) -> i32
-extern "C" fn fflush(stream: ?[*]mut u8) -> i32
 extern "C" fn write(fd: i32, buf: [*]u8, n: usize) -> isize
 extern "C" fn read(fd: i32, buf: [*]mut u8, n: usize) -> isize
-extern "C" fn _write(fd: i32, buf: [*]u8, n: u32) -> i32
-extern "C" fn _read(fd: i32, buf: [*]mut u8, n: u32) -> i32
+extern "C" fn GetStdHandle(std_handle: i32) -> isize
+extern "C" fn WriteFile(
+    handle: isize,
+    buf: [*]u8,
+    n: u32,
+    written: *mut u32,
+    overlapped: ?[*]mut u8,
+) -> i32
+extern "C" fn ReadFile(
+    handle: isize,
+    buf: [*]mut u8,
+    n: u32,
+    bytes_read: *mut u32,
+    overlapped: ?[*]mut u8,
+) -> i32
 
-pub fn putc(b: u8) {
-    unsafe {
-        let _ = putchar(b as i32)
-    }
-}
-
-// Writes `bytes` straight to file descriptor `fd`, retrying short writes. False on an error.
+// Writes `bytes` straight to standard stream `fd` (1 = stdout, 2 = stderr), retrying short
+// writes. False on an error.
 fn write_fd(fd: i32, bytes: []u8) -> bool {
     var rest: []u8 = bytes
-    while rest.len > 0 {
-        let chunk: usize = if rest.len > 0x40000000 { 0x40000000 } else { rest.len }
-        var got: i64 = 0
-        unsafe {
-            comptime if @target_os() == "windows" {
-                got = _write(fd, rest.ptr, chunk as u32) as i64
-            } else {
-                got = write(fd, rest.ptr, chunk) as i64
-            }
-        }
-        if got <= 0 {
+    comptime if @target_os() == "windows" {
+        let std_id: i32 = if fd == 1 { -11 } else { -12 }
+        let h = unsafe { GetStdHandle(std_id) }
+        if h == 0 or h == -1 {
             return false
         }
-        rest = rest[got as usize..]
-    }
-    return true
-}
-
-// Writes larger than this skip the C buffer (after flushing it) and go straight to the file
-// descriptor: the same bytes, written several times faster
-const DIRECT_WRITE_MIN: usize = 16384
-
-// Appends `bytes` to the standard output buffer
-pub fn write_stdout(bytes: []u8) {
-    if bytes.len >= DIRECT_WRITE_MIN {
-        flush()
-        let _ = write_fd(1, bytes)
-        return
-    }
-    var start: usize = 0
-    while start < bytes.len {
-        // `%.*s` stops at a NUL byte, and its length is an `int`: write NULs one by one and
-        // keep each run under 1 GiB
-        var end: usize = start
-        while end < bytes.len and bytes[end] != 0 and end - start < 0x40000000 {
-            end += 1
-        }
-        if end > start {
-            unsafe {
-                let _ = printf("%.*s\0".ptr, (end - start) as i32, bytes.ptr + start)
+        while rest.len > 0 {
+            let chunk: u32 = if rest.len > 0x40000000 { 0x40000000 } else { rest.len as u32 }
+            var written: u32 = 0
+            let ok = unsafe { WriteFile(h, rest.ptr, chunk, &mut written, null) }
+            if ok == 0 or written == 0 {
+                return false
             }
+            rest = rest[written as usize..]
         }
-        if end < bytes.len and bytes[end] == 0 {
-            putc(0)
-            end += 1
+        return true
+    } else {
+        while rest.len > 0 {
+            let chunk: usize = if rest.len > 0x40000000 { 0x40000000 } else { rest.len }
+            let got = unsafe { write(fd, rest.ptr, chunk) } as i64
+            if got <= 0 {
+                return false
+            }
+            rest = rest[got as usize..]
         }
-        start = end
+        return true
     }
 }
 
-// Writes `bytes` to standard error, unbuffered (after flushing standard output). Returns
-// false if the write fails.
+pub fn putc(b: u8) {
+    let buf: [1]u8 = [b]
+    let _ = write_fd(1, &buf)
+}
+
+// Writes `bytes` to standard output.
+pub fn write_stdout(bytes: []u8) {
+    if bytes.len > 0 {
+        let _ = write_fd(1, bytes)
+    }
+}
+
+// Writes `bytes` to standard error, unbuffered. Returns false if the write fails.
 pub fn write_stderr(bytes: []u8) -> bool {
-    flush()
+    if bytes.len == 0 {
+        return true
+    }
     return write_fd(2, bytes)
 }
 
-// Reads up to `buf.len` bytes of standard input (after flushing standard output); returns
-// the count, 0 at end of input, or null on an error.
+// Reads up to `buf.len` bytes of standard input; returns the count, 0 at end of input,
+// or null on an error.
 pub fn read_stdin(buf: []mut u8) -> ?usize {
-    flush()
     if buf.len == 0 {
         return 0
     }
     let want: usize = if buf.len > 0x40000000 { 0x40000000 } else { buf.len }
-    var got: i64 = 0
-    unsafe {
-        comptime if @target_os() == "windows" {
-            got = _read(0, buf.ptr, want as u32) as i64
-        } else {
-            got = read(0, buf.ptr, want) as i64
+    comptime if @target_os() == "windows" {
+        let h = unsafe { GetStdHandle(-10) }
+        if h == 0 or h == -1 {
+            return null
         }
+        var got: u32 = 0
+        let ok = unsafe { ReadFile(h, buf.ptr, want as u32, &mut got, null) }
+        if ok == 0 {
+            // Broken pipe (EOF on redirected stdin) returns 0 bytes rather than error
+            return 0
+        }
+        return got as usize
+    } else {
+        let got = unsafe { read(0, buf.ptr, want) } as i64
+        if got < 0 {
+            return null
+        }
+        return got as usize
     }
-    if got < 0 {
-        return null
-    }
-    return got as usize
 }
 
-// Writes out everything buffered for standard output
-pub fn flush() {
-    unsafe {
-        let _ = fflush(null)
-    }
-}
+// Flushes standard output (no-op since writes go directly to the OS handle).
+pub fn flush() {}
 
 pub fn print(s: str) {
     write_stdout(s as []u8)
@@ -117,54 +115,98 @@ pub fn eprint(s: str) {
 }
 
 pub fn eprintln(s: str) {
+    if s.len < 4095 {
+        var buf: [4096]u8 = [0; 4096]
+        for i in 0..s.len {
+            buf[i] = s[i]
+        }
+        buf[s.len] = '\n'
+        let _ = write_stderr(buf[0..s.len + 1])
+        return
+    }
     let _ = write_stderr(s as []u8)
     let _ = write_stderr("\n" as []u8)
 }
 
 pub fn println(s: str) {
-    print(s)
+    if s.len < 4095 {
+        var buf: [4096]u8 = [0; 4096]
+        for i in 0..s.len {
+            buf[i] = s[i]
+        }
+        buf[s.len] = '\n'
+        write_stdout(buf[0..s.len + 1])
+        return
+    }
+    write_stdout(s as []u8)
     putc('\n')
 }
 
-pub fn print_u64(n: u64) {
-    if n == 0 {
-        putc('0')
-        return
-    }
-    var digits: [24]u8 = [0; 24]
+fn format_u64_buf(n: u64, out: []mut u8, nl: bool) -> usize {
+    var tmp: [24]u8 = [0; 24]
     var count: usize = 0
-    var cur: u64 = n
-    while cur > 0 {
-        let d: u64 = cur % 10
-        digits[count] = (48 + d) as u8
-        count += 1
-        cur = cur / 10
+    if n == 0 {
+        tmp[0] = '0'
+        count = 1
+    } else {
+        var cur: u64 = n
+        while cur > 0 {
+            let d: u64 = cur % 10
+            tmp[count] = (48 + d) as u8
+            count += 1
+            cur = cur / 10
+        }
     }
+    var pos: usize = 0
     var i: usize = count
     while i > 0 {
         i -= 1
-        putc(digits[i])
+        out[pos] = tmp[i]
+        pos += 1
     }
+    if nl {
+        out[pos] = '\n'
+        pos += 1
+    }
+    return pos
+}
+
+pub fn print_u64(n: u64) {
+    var buf: [24]u8 = [0; 24]
+    let len = format_u64_buf(n, &mut buf, false)
+    write_stdout(buf[0..len])
 }
 
 pub fn println_u64(n: u64) {
-    print_u64(n)
-    putc('\n')
+    var buf: [25]u8 = [0; 25]
+    let len = format_u64_buf(n, &mut buf, true)
+    write_stdout(buf[0..len])
 }
 
 pub fn print_i64(n: i64) {
+    var buf: [25]u8 = [0; 25]
     if n < 0 {
-        putc('-')
+        buf[0] = '-'
         let mag: u64 = (0 as u64) -% (n as u64)
-        print_u64(mag)
+        let len = format_u64_buf(mag, buf[1..], false)
+        write_stdout(buf[0..len + 1])
     } else {
-        print_u64(n as u64)
+        let len = format_u64_buf(n as u64, &mut buf, false)
+        write_stdout(buf[0..len])
     }
 }
 
 pub fn println_i64(n: i64) {
-    print_i64(n)
-    putc('\n')
+    var buf: [26]u8 = [0; 26]
+    if n < 0 {
+        buf[0] = '-'
+        let mag: u64 = (0 as u64) -% (n as u64)
+        let len = format_u64_buf(mag, buf[1..], true)
+        write_stdout(buf[0..len + 1])
+    } else {
+        let len = format_u64_buf(n as u64, &mut buf, true)
+        write_stdout(buf[0..len])
+    }
 }
 
 pub fn print_bool(b: bool) {
@@ -172,8 +214,7 @@ pub fn print_bool(b: bool) {
 }
 
 pub fn println_bool(b: bool) {
-    print_bool(b)
-    putc('\n')
+    print(if b { "true\n" } else { "false\n" })
 }
 
 pub error IoError {
@@ -201,7 +242,7 @@ impl Writer for Stdout {
     }
 }
 
-// Writes to the process's standard error, unbuffered.
+// Writes to the process's standard error.
 pub struct Stderr {
     pub fn new() -> Stderr {
         return Stderr {}
@@ -217,13 +258,13 @@ impl Writer for Stderr {
     }
 }
 
-// A byte source. `read` fills a prefix of `buf` and returns how many bytes it wrote; 0 means
-// the end of the input.
+// A byte source. `read` fills a prefix of `buf` and returns how many bytes it read (0 at end
+// of input).
 pub interface Reader {
     fn read(mut self, buf: []mut u8) -> usize ! IoError
 }
 
-// Reads the process's standard input.
+// Reads from the process's standard input.
 pub struct Stdin {
     pub fn new() -> Stdin {
         return Stdin {}

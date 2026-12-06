@@ -34,6 +34,7 @@ int main(int argc, char **argv) {
     oc_register_systems_tests(&ctx);
     oc_register_std_tests(&ctx);
     oc_register_fmt_tests(&ctx);
+    oc_register_selfhost_tests(&ctx);
 
     if (ctx.list_only) return 0;
     if (ctx.only != NULL && ctx.total == 0) {

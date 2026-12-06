@@ -4,9 +4,6 @@
 
 import std.mem as mem
 
-extern "C" fn malloc(size: usize) -> ?[*]mut u8
-extern "C" fn free(ptr: ?[*]mut u8)
-
 const MAX_USIZE: usize = 0xFFFFFFFFFFFFFFFF
 const SLOT_EMPTY: u8 = 0
 const SLOT_FULL: u8 = 1
@@ -73,7 +70,7 @@ pub struct HashMap[K: Hash + Eq, V] {
             }
             return null
         }
-        return unsafe { malloc(req) }
+        return mem.heap_alloc(req)
     }
 
     fn raw_free(self, ptr: [*]mut u8, bytes: usize) {
@@ -82,9 +79,7 @@ pub struct HashMap[K: Hash + Eq, V] {
             a.free(unsafe { ptr[0..req] })
             return
         }
-        unsafe {
-            free(ptr)
-        }
+        mem.heap_free(ptr)
     }
 
     fn max_cap() -> usize {

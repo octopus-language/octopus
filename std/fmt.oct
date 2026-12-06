@@ -8,12 +8,9 @@
 // its type implements `Format`: integers, floats, `bool`, `str`, `anyerror` and `Hex` do. A
 // constant format string is checked against the values at compile time.
 
+import std.float as flt
 import std.io as io
 import std.vec as vec
-
-extern "C" fn snprintf(buf: [*]mut u8, n: usize, fmt: [*]u8, ...) -> i32
-extern "C" fn strtod(s: [*]u8, end: ?[*]mut u8) -> f64
-extern "C" fn strtof(s: [*]u8, end: ?[*]mut u8) -> f32
 
 // A type whose values can be written as text. `format` returns false if the writer fails.
 pub interface Format {
@@ -181,9 +178,9 @@ fn put_str(out: []mut u8, at: usize, s: str) -> usize {
     return at + s.len
 }
 
-// The text of `x` into `out` (at least 40 bytes); returns its length. The digits are the
-// fewest (1 to 17) for which C's correctly rounded `%e` reads back as `x`; they are laid out
-// in plain decimal when the exponent is in -5..15 and in scientific notation otherwise.
+// The text of `x` into `out` (at least 40 bytes); returns its length. Uses Ulf Adams's
+// Ryu algorithm for the provably shortest round-trip decimal digits, laid out in plain
+// decimal when the exponent is in -5..15 and in scientific notation otherwise.
 fn float_text(x: f64, is_f32: bool, out: []mut u8) -> usize {
     let bits: u64 = @bit_cast(u64, x)
     var o: usize = 0
@@ -202,54 +199,22 @@ fn float_text(x: f64, is_f32: bool, out: []mut u8) -> usize {
         return put_str(out, o, "0.0")
     }
     let mag: f64 = @bit_cast(f64, mag_bits)
+    let dec = if is_f32 { flt.ryu_f32(mag as f32) } else { flt.ryu_f64(mag) }
 
-    var tmp: [40]u8 = [0; 40]
-    let tm: []mut u8 = &mut tmp
-    var len: usize = 0
-    var prec: i32 = 0
-    while prec < 17 {
-        let n: i32 = unsafe { snprintf(tm.ptr, 40, "%.*e\0".ptr, prec, mag) }
-        if n <= 0 or n >= 40 {
-            return put_str(out, o, "nan")
-        }
-        len = n as usize
-        var back: f64 = 0.0
-        unsafe {
-            back = if is_f32 { strtof(tm.ptr, null) as f64 } else { strtod(tm.ptr, null) }
-        }
-        if back == mag {
-            break
-        }
-        prec += 1
+    var rev: [20]u8 = [0; 20]
+    var rlen: usize = 0
+    var mv: u64 = dec.mantissa
+    while mv > 0 {
+        rev[rlen] = (48 + (mv % 10)) as u8
+        rlen += 1
+        mv /= 10
     }
-
-    // "d.ddde+XX": the digits, then the exponent of the first digit
     var digits: [20]u8 = [0; 20]
-    var nd: usize = 0
-    var i: usize = 0
-    while i < len and tm[i] != 'e' {
-        if tm[i] >= '0' and tm[i] <= '9' and nd < 20 {
-            digits[nd] = tm[i]
-            nd += 1
-        }
-        i += 1
+    for k in 0..rlen {
+        digits[k] = rev[rlen - 1 - k]
     }
-    var exp: i64 = 0
-    var exp_neg = false
-    if i < len {
-        i += 1
-        if i < len and (tm[i] == '-' or tm[i] == '+') {
-            exp_neg = tm[i] == '-'
-            i += 1
-        }
-        while i < len {
-            exp = exp * 10 + ((tm[i] - '0') as i64)
-            i += 1
-        }
-    }
-    if exp_neg {
-        exp = -exp
-    }
+    var nd: usize = rlen
+    let exp: i64 = (dec.exponent as i64) + (nd as i64) - 1
     while nd > 1 and digits[nd - 1] == '0' {
         nd -= 1
     }

@@ -1,0 +1,449 @@
+// Native Linux x86-64 static ELF64 executable emitter (zero external linker or libc).
+// Directly encodes `MachModule` in memory, resolves internal relocations, emits `_start`
+// and minimal x86-64 Linux syscall thunks for core runtime primitives (`write`, `read`,
+// `close`, `open`, `mmap`, `munmap`, `exit`, `fflush`), and writes a W^X ELF64 binary
+// with `PT_GNU_STACK` (NX stack). Falls back cleanly to the system linker if any other
+// external symbol (e.g., glibc stdio) is referenced.
+
+import std.fs
+import std.vec
+import compiler.backend.x64_mach as mach
+import compiler.backend.x64_obj as x64_obj
+import compiler.common.diag
+import compiler.common.source
+
+extern "C" fn chmod(path: [*]u8, mode: u32) -> i32
+
+const ELF_BASE: u64 = 0x0000000000400000
+const PAGE_SIZE: u64 = 0x1000
+
+const SYSTHUNK_NONE: u8 = 0
+const SYSTHUNK_FFLUSH: u8 = 1
+const SYSTHUNK_WRITE: u8 = 2
+const SYSTHUNK_READ: u8 = 3
+const SYSTHUNK_OPEN: u8 = 4
+const SYSTHUNK_CLOSE: u8 = 5
+const SYSTHUNK_MMAP: u8 = 6
+const SYSTHUNK_MUNMAP: u8 = 7
+const SYSTHUNK_UNLINK: u8 = 8
+const SYSTHUNK_EXIT: u8 = 9
+
+fn align_up_u64(v: u64, align: u64) -> u64 {
+    let rem = v % align
+    if rem == 0 {
+        return v
+    }
+    return v + (align - rem)
+}
+
+fn classify_linux_syscall_thunk(name: str) -> u8 {
+    if name == "fflush" {
+        return SYSTHUNK_FFLUSH
+    }
+    if name == "write" {
+        return SYSTHUNK_WRITE
+    }
+    if name == "read" {
+        return SYSTHUNK_READ
+    }
+    if name == "open" {
+        return SYSTHUNK_OPEN
+    }
+    if name == "close" {
+        return SYSTHUNK_CLOSE
+    }
+    if name == "mmap" {
+        return SYSTHUNK_MMAP
+    }
+    if name == "munmap" {
+        return SYSTHUNK_MUNMAP
+    }
+    if name == "unlink" {
+        return SYSTHUNK_UNLINK
+    }
+    if name == "exit" or name == "_exit" {
+        return SYSTHUNK_EXIT
+    }
+    return SYSTHUNK_NONE
+}
+
+fn emit_syscall_thunk(b: *mut vec.Vec[u8], kind: u8) -> u32 {
+    while b.len() % 16 != 0 {
+        x64_obj.bb_u8(b, 0x90)
+    }
+    let off = b.len() as u32
+    if kind == SYSTHUNK_FFLUSH {
+        // xor eax, eax; ret
+        let code: [3]u8 = [0x31, 0xC0, 0xC3]
+        x64_obj.bb_bytes(b, &code)
+    } else if kind == SYSTHUNK_WRITE {
+        // mov eax, 1 (SYS_write); syscall; ret
+        let code: [8]u8 = [0xB8, 0x01, 0x00, 0x00, 0x00, 0x0F, 0x05, 0xC3]
+        x64_obj.bb_bytes(b, &code)
+    } else if kind == SYSTHUNK_READ {
+        // xor eax, eax (SYS_read = 0); syscall; ret
+        let code: [5]u8 = [0x31, 0xC0, 0x0F, 0x05, 0xC3]
+        x64_obj.bb_bytes(b, &code)
+    } else if kind == SYSTHUNK_OPEN {
+        // mov eax, 2 (SYS_open); syscall; ret
+        let code: [8]u8 = [0xB8, 0x02, 0x00, 0x00, 0x00, 0x0F, 0x05, 0xC3]
+        x64_obj.bb_bytes(b, &code)
+    } else if kind == SYSTHUNK_CLOSE {
+        // mov eax, 3 (SYS_close); syscall; ret
+        let code: [8]u8 = [0xB8, 0x03, 0x00, 0x00, 0x00, 0x0F, 0x05, 0xC3]
+        x64_obj.bb_bytes(b, &code)
+    } else if kind == SYSTHUNK_MMAP {
+        // mov r10, rcx; mov eax, 9 (SYS_mmap); syscall; ret
+        let code: [11]u8 = [0x49, 0x89, 0xCA, 0xB8, 0x09, 0x00, 0x00, 0x00, 0x0F, 0x05, 0xC3]
+        x64_obj.bb_bytes(b, &code)
+    } else if kind == SYSTHUNK_MUNMAP {
+        // mov eax, 11 (SYS_munmap); syscall; ret
+        let code: [8]u8 = [0xB8, 0x0B, 0x00, 0x00, 0x00, 0x0F, 0x05, 0xC3]
+        x64_obj.bb_bytes(b, &code)
+    } else if kind == SYSTHUNK_UNLINK {
+        // mov eax, 87 (SYS_unlink); syscall; ret
+        let code: [8]u8 = [0xB8, 0x57, 0x00, 0x00, 0x00, 0x0F, 0x05, 0xC3]
+        x64_obj.bb_bytes(b, &code)
+    } else if kind == SYSTHUNK_EXIT {
+        // mov eax, 231 (SYS_exit_group); syscall; ud2
+        let code: [9]u8 = [0xB8, 0xE7, 0x00, 0x00, 0x00, 0x0F, 0x05, 0x0F, 0x0B]
+        x64_obj.bb_bytes(b, &code)
+    }
+    return off
+}
+
+fn patch_u64_le(b: *mut vec.Vec[u8], off: usize, v: u64) {
+    let s = b.as_mut_slice()
+    s[off + 0] = (v & 0xFF) as u8
+    s[off + 1] = ((v >> 8) & 0xFF) as u8
+    s[off + 2] = ((v >> 16) & 0xFF) as u8
+    s[off + 3] = ((v >> 24) & 0xFF) as u8
+    s[off + 4] = ((v >> 32) & 0xFF) as u8
+    s[off + 5] = ((v >> 40) & 0xFF) as u8
+    s[off + 6] = ((v >> 48) & 0xFF) as u8
+    s[off + 7] = ((v >> 56) & 0xFF) as u8
+}
+
+fn emit_phdr(
+    out: *mut vec.Vec[u8],
+    p_type: u32,
+    p_flags: u32,
+    p_offset: u64,
+    p_vaddr: u64,
+    p_filesz: u64,
+    p_memsz: u64,
+    p_align: u64,
+) {
+    x64_obj.bb_u32(out, p_type)
+    x64_obj.bb_u32(out, p_flags)
+    x64_obj.bb_u64(out, p_offset)
+    x64_obj.bb_u64(out, p_vaddr)
+    x64_obj.bb_u64(out, p_vaddr) // p_paddr == p_vaddr
+    x64_obj.bb_u64(out, p_filesz)
+    x64_obj.bb_u64(out, p_memsz)
+    x64_obj.bb_u64(out, p_align)
+}
+
+fn mark_executable_posix(path: str) {
+    comptime if @target_os() != "windows" {
+        var cpath = vec.ByteBuf.with_capacity(path.len + 1)
+        defer cpath.deinit()
+        let _ = cpath.push_str(path)
+        let _ = cpath.push(0)
+        unsafe {
+            let _ = chmod(cpath.as_slice().ptr, 0x1ED) // 0755
+        }
+    }
+}
+
+// Attempts to directly link `m` into a standalone Linux x86-64 static ELF64 executable.
+// Returns `true` on success, `false` to fall back to the system linker (unless `out_hard_error`
+// is set true, meaning encoding or file I/O failed).
+pub fn try_emit_elf_exe(
+    m: *mach.MachModule,
+    output_path: str,
+    diags: ?*mut diag.DiagEngine,
+    out_hard_error: *mut bool,
+) -> bool {
+    out_hard_error.* = false
+
+    var st = x64_obj.ObjState.new(m.syms.len())
+    if not x64_obj.encode_module(m, diags, &mut st) {
+        out_hard_error.* = true
+        st.deinit()
+        return false
+    }
+
+    var rl = vec.Vec[x64_obj.ObjReloc].new()
+    x64_obj.resolve_fixups(&mut st, &mut rl)
+
+    // Locate `main` in `.text`
+    var main_sym: usize = 0xFFFFFFFFFFFFFFFF
+    for i in 0..st.syms.len() {
+        let s = st.syms.as_slice()[i]
+        if s.defined and s.section == x64_obj.SEC_TEXT and m.sym_name(s.sym_id) == "main" {
+            main_sym = i
+            break
+        }
+    }
+    if main_sym == 0xFFFFFFFFFFFFFFFF {
+        rl.deinit()
+        st.deinit()
+        return false
+    }
+
+    // Verify all referenced undefined symbols can be satisfied by direct Linux syscall thunks
+    var sym_thunk_kind = vec.Vec[u8].with_capacity(st.syms.len())
+    var sym_thunk_off = vec.Vec[u32].with_capacity(st.syms.len())
+    let _ = sym_thunk_kind.extend_zeros(st.syms.len())
+    let _ = sym_thunk_off.extend_zeros(st.syms.len())
+
+    var all_supported = true
+    for i in 0..st.syms.len() {
+        let s = st.syms.as_slice()[i]
+        if s.defined or not s.used_in_reloc {
+            continue
+        }
+        let tk = classify_linux_syscall_thunk(m.sym_name(s.sym_id))
+        if tk == SYSTHUNK_NONE {
+            all_supported = false
+            break
+        }
+        sym_thunk_kind.as_mut_slice()[i] = tk
+    }
+
+    if not all_supported {
+        sym_thunk_off.deinit()
+        sym_thunk_kind.deinit()
+        rl.deinit()
+        st.deinit()
+        return false
+    }
+
+    // Append `_start` and any needed syscall thunks to `.text`
+    var entry_text_off: u32 = 0
+    var entry_call_main_disp: u32 = 0
+    {
+        let tb = &mut st.secs.as_mut_slice()[x64_obj.SEC_TEXT]
+        while tb.len() % 16 != 0 {
+            x64_obj.bb_u8(tb, 0x90)
+        }
+        entry_text_off = tb.len() as u32
+        // xor ebp, ebp; mov edi, [rsp]; lea rsi, [rsp+8]; call main
+        let start_pre: [11]u8 = [0x31, 0xED, 0x8B, 0x3C, 0x24, 0x48, 0x8D, 0x74, 0x24, 0x08, 0xE8]
+        x64_obj.bb_bytes(tb, &start_pre)
+        entry_call_main_disp = tb.len() as u32
+        x64_obj.bb_u32(tb, 0)
+        // mov edi, eax; mov eax, 231 (SYS_exit_group); syscall; ud2
+        let start_post: [11]u8 = [0x89, 0xC7, 0xB8, 0xE7, 0x00, 0x00, 0x00, 0x0F, 0x05, 0x0F, 0x0B]
+        x64_obj.bb_bytes(tb, &start_post)
+
+        for i in 0..st.syms.len() {
+            let tk = sym_thunk_kind.as_slice()[i]
+            if tk != SYSTHUNK_NONE {
+                sym_thunk_off.as_mut_slice()[i] = emit_syscall_thunk(tb, tk)
+            }
+        }
+    }
+
+    // Merge SEC_RODATA + aligned SEC_RELRO into read-only payload right after ELF headers
+    var ro_buf = vec.Vec[u8].new()
+    var relro_off_in_ro: u64 = 0
+    {
+        let ro = st.secs.as_slice()[x64_obj.SEC_RODATA].as_slice()
+        let rr = st.secs.as_slice()[x64_obj.SEC_RELRO].as_slice()
+        if ro.len > 0 or rr.len > 0 {
+            let _ = ro_buf.reserve(ro.len + rr.len + 16)
+            x64_obj.bb_bytes(&mut ro_buf, ro)
+            if rr.len > 0 {
+                while ro_buf.len() % 16 != 0 {
+                    x64_obj.bb_u8(&mut ro_buf, 0)
+                }
+                relro_off_in_ro = ro_buf.len() as u64
+                x64_obj.bb_bytes(&mut ro_buf, rr)
+            }
+        }
+    }
+
+    let text_len = st.secs.as_slice()[x64_obj.SEC_TEXT].len() as u64
+    let ro_len = ro_buf.len() as u64
+    let data_len = st.secs.as_slice()[x64_obj.SEC_DATA].len() as u64
+    let bss_len = st.bss_len as u64
+    let has_rw = data_len > 0 or bss_len > 0
+
+    // Program headers:
+    //   [0] PT_LOAD (PF_R): ELF header + phdrs + .rodata/.relro
+    //   [1] PT_LOAD (PF_R | PF_X): .text
+    //   [2] PT_LOAD (PF_R | PF_W): .data + .bss (optional)
+    //   [last] PT_GNU_STACK (PF_R | PF_W): non-executable stack
+    let phnum: u16 = if has_rw { 4 } else { 3 }
+    let hdr_bytes: u64 = 64 + (phnum as u64) * 56
+    let ro_file_off = align_up_u64(hdr_bytes, 16)
+    let seg0_filesz = ro_file_off + ro_len
+
+    let text_file_off = align_up_u64(seg0_filesz, PAGE_SIZE)
+    let text_vaddr = ELF_BASE + text_file_off
+    let ro_vaddr = ELF_BASE + ro_file_off
+    let relro_vaddr = ro_vaddr + relro_off_in_ro
+
+    let rw_file_off = align_up_u64(text_file_off + text_len, PAGE_SIZE)
+    let data_vaddr = ELF_BASE + rw_file_off
+    let bss_vaddr = data_vaddr + align_up_u64(data_len, 16)
+    let rw_memsz = if bss_len > 0 { align_up_u64(data_len, 16) + bss_len } else { data_len }
+
+    // Compute final virtual address for every symbol
+    var sym_vaddr = vec.Vec[u64].with_capacity(st.syms.len())
+    for i in 0..st.syms.len() {
+        let s = st.syms.as_slice()[i]
+        var va: u64 = 0
+        if s.defined {
+            if s.section == x64_obj.SEC_TEXT {
+                va = text_vaddr + (s.offset as u64)
+            } else if s.section == x64_obj.SEC_RODATA {
+                va = ro_vaddr + (s.offset as u64)
+            } else if s.section == x64_obj.SEC_RELRO {
+                va = relro_vaddr + (s.offset as u64)
+            } else if s.section == x64_obj.SEC_DATA {
+                va = data_vaddr + (s.offset as u64)
+            } else if s.section == x64_obj.SEC_BSS {
+                va = bss_vaddr + (s.offset as u64)
+            }
+        } else if sym_thunk_kind.as_slice()[i] != SYSTHUNK_NONE {
+            va = text_vaddr + (sym_thunk_off.as_slice()[i] as u64)
+        }
+        let _ = sym_vaddr.push(va)
+    }
+
+    // Patch `_start`'s `call main`
+    {
+        let main_va = sym_vaddr.as_slice()[main_sym]
+        let next_va = text_vaddr + (entry_call_main_disp as u64) + 4
+        let disp = ((main_va as i64) - (next_va as i64)) as i32
+        x64_obj.bb_patch_i32(
+            &mut st.secs.as_mut_slice()[x64_obj.SEC_TEXT],
+            entry_call_main_disp as usize,
+            disp,
+        )
+    }
+
+    // Apply all relocations
+    for i in 0..rl.len() {
+        let r = rl.as_slice()[i]
+        let target_va = sym_vaddr.as_slice()[r.sym]
+        if r.kind == x64_obj.RelKind.Pc32 or r.kind == x64_obj.RelKind.Plt32 {
+            var site_va: u64 = 0
+            if r.sec == x64_obj.SEC_TEXT {
+                site_va = text_vaddr + (r.off as u64)
+            } else if r.sec == x64_obj.SEC_RODATA {
+                site_va = ro_vaddr + (r.off as u64)
+            } else if r.sec == x64_obj.SEC_RELRO {
+                site_va = relro_vaddr + (r.off as u64)
+            } else if r.sec == x64_obj.SEC_DATA {
+                site_va = data_vaddr + (r.off as u64)
+            }
+            let disp = ((target_va as i64) + (r.addend as i64) - ((site_va + 4) as i64)) as i32
+            if r.sec == x64_obj.SEC_RODATA {
+                x64_obj.bb_patch_i32(&mut ro_buf, r.off as usize, disp)
+            } else if r.sec == x64_obj.SEC_RELRO {
+                x64_obj.bb_patch_i32(
+                    &mut ro_buf,
+                    (relro_off_in_ro as usize) + (r.off as usize),
+                    disp,
+                )
+            } else {
+                x64_obj.bb_patch_i32(&mut st.secs.as_mut_slice()[r.sec], r.off as usize, disp)
+            }
+        } else if r.kind == x64_obj.RelKind.Abs64 {
+            let abs_val = ((target_va as i64) + (r.addend as i64)) as u64
+            if r.sec == x64_obj.SEC_RODATA {
+                patch_u64_le(&mut ro_buf, r.off as usize, abs_val)
+            } else if r.sec == x64_obj.SEC_RELRO {
+                patch_u64_le(&mut ro_buf, (relro_off_in_ro as usize) + (r.off as usize), abs_val)
+            } else {
+                patch_u64_le(&mut st.secs.as_mut_slice()[r.sec], r.off as usize, abs_val)
+            }
+        }
+    }
+
+    let total_file_size = if has_rw and data_len > 0 {
+        rw_file_off + data_len
+    } else {
+        text_file_off + text_len
+    }
+
+    var out = vec.Vec[u8].with_capacity(total_file_size as usize)
+
+    // 1. ELF64 Header (64 bytes)
+    let ident: [16]u8 = [0x7F, 'E', 'L', 'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    x64_obj.bb_bytes(&mut out, &ident)
+    x64_obj.bb_u16(&mut out, 2) // ET_EXEC
+    x64_obj.bb_u16(&mut out, 62) // EM_X86_64
+    x64_obj.bb_u32(&mut out, 1) // EV_CURRENT
+    x64_obj.bb_u64(&mut out, text_vaddr + (entry_text_off as u64)) // e_entry
+    x64_obj.bb_u64(&mut out, 64) // e_phoff
+    x64_obj.bb_u64(&mut out, 0) // e_shoff (none needed for execution)
+    x64_obj.bb_u32(&mut out, 0) // e_flags
+    x64_obj.bb_u16(&mut out, 64) // e_ehsize
+    x64_obj.bb_u16(&mut out, 56) // e_phentsize
+    x64_obj.bb_u16(&mut out, phnum) // e_phnum
+    x64_obj.bb_u16(&mut out, 0) // e_shentsize
+    x64_obj.bb_u16(&mut out, 0) // e_shnum
+    x64_obj.bb_u16(&mut out, 0) // e_shstrndx
+
+    // 2. Program Headers
+    // PT_LOAD (1), PF_R (4)
+    emit_phdr(&mut out, 1, 4, 0, ELF_BASE, seg0_filesz, seg0_filesz, PAGE_SIZE)
+    // PT_LOAD (1), PF_R | PF_X (5)
+    emit_phdr(&mut out, 1, 5, text_file_off, text_vaddr, text_len, text_len, PAGE_SIZE)
+    if has_rw {
+        // PT_LOAD (1), PF_R | PF_W (6)
+        emit_phdr(&mut out, 1, 6, rw_file_off, data_vaddr, data_len, rw_memsz, PAGE_SIZE)
+    }
+    // PT_GNU_STACK (0x6474e551), PF_R | PF_W (6) -> non-executable stack
+    emit_phdr(&mut out, 0x6474E551, 6, 0, 0, 0, 0, 16)
+
+    // 3. Read-only data
+    if (out.len() as u64) < ro_file_off {
+        x64_obj.bb_zeros(&mut out, (ro_file_off - (out.len() as u64)) as usize)
+    }
+    x64_obj.bb_bytes(&mut out, ro_buf.as_slice())
+
+    // 4. Executable `.text`
+    if (out.len() as u64) < text_file_off {
+        x64_obj.bb_zeros(&mut out, (text_file_off - (out.len() as u64)) as usize)
+    }
+    x64_obj.bb_bytes(&mut out, st.secs.as_slice()[x64_obj.SEC_TEXT].as_slice())
+
+    // 5. Writable `.data` (if any)
+    if has_rw and data_len > 0 {
+        if (out.len() as u64) < rw_file_off {
+            x64_obj.bb_zeros(&mut out, (rw_file_off - (out.len() as u64)) as usize)
+        }
+        x64_obj.bb_bytes(&mut out, st.secs.as_slice()[x64_obj.SEC_DATA].as_slice())
+    }
+
+    var ok = true
+    fs.write_file(output_path, out.as_slice()) catch |_| { ok = false }
+    if ok {
+        mark_executable_posix(output_path)
+    } else {
+        out_hard_error.* = true
+        if let d = diags {
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("failed writing ELF64 executable '")
+            let _ = msg.push_str(output_path)
+            let _ = msg.push('\'')
+            d.report(diag.Severity.Error, null, source.span(0, 0), msg.as_str())
+            msg.deinit()
+        }
+    }
+
+    out.deinit()
+    sym_vaddr.deinit()
+    ro_buf.deinit()
+    sym_thunk_off.deinit()
+    sym_thunk_kind.deinit()
+    rl.deinit()
+    st.deinit()
+    return ok
+}

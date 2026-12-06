@@ -46,7 +46,8 @@ def format_and_run(oc_bin, root_dir, lv, src, fsrc, exe):
     return compile_and_run(oc_bin, root_dir, lv, fsrc, exe)
 
 
-def run_seed(seed, oc_bin, root_dir, workdir, levels, cc_bin, exe_ext, keep_bad, check_fmt):
+def run_seed(seed, oc_bin, oc2_bin, root_dir, workdir, levels, cc_bin, exe_ext, keep_bad,
+             check_fmt):
     src = os.path.join(workdir, f"s{seed}.oct")
     csrc = os.path.join(workdir, f"s{seed}.c")
     o_code, c_code = gen_full.G(seed).program()
@@ -75,6 +76,11 @@ def run_seed(seed, oc_bin, root_dir, workdir, levels, cc_bin, exe_ext, keep_bad,
         exe = os.path.join(workdir, f"s{seed}{lv}{exe_ext}")
         res[lv] = compile_and_run(oc_bin, root_dir, lv, src, exe)
 
+    if oc2_bin is not None:
+        for lv in levels:
+            exe = os.path.join(workdir, f"s{seed}_oc2{lv}{exe_ext}")
+            res["oc2" + lv] = compile_and_run(oc2_bin, root_dir, lv, src, exe)
+
     fsrc = os.path.join(workdir, f"s{seed}_fmt.oct")
     if check_fmt:
         lv = levels[0] if levels else "-O0"
@@ -98,6 +104,8 @@ def main():
     ap.add_argument("root", help="Repository root containing std/")
     ap.add_argument("start", type=int, help="First seed")
     ap.add_argument("count", type=int, help="Number of seeds to run")
+    ap.add_argument("--oc2", default=None,
+                    help="Optional second oc compiler for three-way comparison (C, oc, oc2)")
     ap.add_argument("--levels", default="-O0,-O1",
                     help="Comma-separated optimization flags (default: -O0,-O1)")
     ap.add_argument("--cc", default=os.environ.get("CC", "gcc"),
@@ -116,6 +124,7 @@ def main():
     levels = [lv.strip() for lv in args.levels.split(",") if lv.strip()]
     exe_ext = ".exe" if sys.platform == "win32" else ""
     oc_bin = os.path.abspath(args.oc)
+    oc2_bin = os.path.abspath(args.oc2) if args.oc2 else None
     root_dir = os.path.abspath(args.root)
 
     tmp_ctx = None
@@ -132,8 +141,8 @@ def main():
         seeds = range(args.start, args.start + args.count)
         with ThreadPoolExecutor(max_workers=args.jobs) as ex:
             bad = [r for r in ex.map(
-                lambda s: run_seed(s, oc_bin, root_dir, workdir, levels, args.cc, exe_ext, keep_bad,
-                                   args.fmt),
+                lambda s: run_seed(s, oc_bin, oc2_bin, root_dir, workdir, levels, args.cc, exe_ext,
+                                   keep_bad, args.fmt),
                 seeds,
             ) if r is not None]
 

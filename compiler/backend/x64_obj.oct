@@ -16,58 +16,40 @@ const I32_MAX_64: i64 = 2147483647
 
 // --- Byte Buffer Helpers (backed by Vec[u8] for random-access patching) ---
 
-fn bb_u8(b: *mut vec.Vec[u8], v: u8) {
+pub fn bb_u8(b: *mut vec.Vec[u8], v: u8) {
     let _ = b.push(v)
 }
 
-fn bb_u16(b: *mut vec.Vec[u8], v: u16) {
+pub fn bb_u16(b: *mut vec.Vec[u8], v: u16) {
     let _ = b.push((v & 0xFF) as u8)
     let _ = b.push(((v >> 8) & 0xFF) as u8)
 }
 
-fn bb_u32(b: *mut vec.Vec[u8], v: u32) {
+pub fn bb_u32(b: *mut vec.Vec[u8], v: u32) {
     let _ = b.push((v & 0xFF) as u8)
     let _ = b.push(((v >> 8) & 0xFF) as u8)
     let _ = b.push(((v >> 16) & 0xFF) as u8)
     let _ = b.push(((v >> 24) & 0xFF) as u8)
 }
 
-fn bb_u64(b: *mut vec.Vec[u8], v: u64) {
+pub fn bb_u64(b: *mut vec.Vec[u8], v: u64) {
     bb_u32(b, (v & 0xFFFFFFFF) as u32)
     bb_u32(b, ((v >> 32) & 0xFFFFFFFF) as u32)
 }
 
-fn bb_bytes(b: *mut vec.Vec[u8], src: []u8) {
-    if src.len == 0 {
-        return
-    }
-    let _ = b.reserve(b.len() + src.len)
-    for x in src {
-        let _ = b.push(x)
-    }
+pub fn bb_bytes(b: *mut vec.Vec[u8], src: []u8) {
+    let _ = b.extend_slice(src)
 }
 
-fn bb_str(b: *mut vec.Vec[u8], s: str) {
-    if s.len == 0 {
-        return
-    }
-    let _ = b.reserve(b.len() + s.len)
-    for i in 0..s.len {
-        let _ = b.push(s[i])
-    }
+pub fn bb_str(b: *mut vec.Vec[u8], s: str) {
+    let _ = b.extend_slice(s as []u8)
 }
 
-fn bb_zeros(b: *mut vec.Vec[u8], n: usize) {
-    if n == 0 {
-        return
-    }
-    let _ = b.reserve(b.len() + n)
-    for _ in 0..n {
-        let _ = b.push(0)
-    }
+pub fn bb_zeros(b: *mut vec.Vec[u8], n: usize) {
+    let _ = b.extend_zeros(n)
 }
 
-fn bb_patch_i32(b: *mut vec.Vec[u8], off: usize, v: i32) {
+pub fn bb_patch_i32(b: *mut vec.Vec[u8], off: usize, v: i32) {
     let u = v as u32
     let s = b.as_mut_slice()
     s[off + 0] = (u & 0xFF) as u8
@@ -78,59 +60,59 @@ fn bb_patch_i32(b: *mut vec.Vec[u8], off: usize, v: i32) {
 
 // --- Object Emitter State ---
 
-const SEC_NONE: usize = 0
-const SEC_TEXT: usize = 1
-const SEC_RODATA: usize = 2
-const SEC_RELRO: usize = 3 // read-only data holding addresses
-const SEC_DATA: usize = 4
-const SEC_BSS: usize = 5
-const SEC_COUNT: usize = 6
+pub const SEC_NONE: usize = 0
+pub const SEC_TEXT: usize = 1
+pub const SEC_RODATA: usize = 2
+pub const SEC_RELRO: usize = 3 // read-only data holding addresses
+pub const SEC_DATA: usize = 4
+pub const SEC_BSS: usize = 5
+pub const SEC_COUNT: usize = 6
 
 @derive(Eq)
-enum RelKind: u8 {
+pub enum RelKind: u8 {
     Pc32, // RIP-relative data or label reference
     Plt32, // Direct CALL / JMP to external/global symbol
     Abs64, // 8-byte absolute address in a data section
 }
 
-struct ObjSym {
-    sym_id: u32,
-    section: usize,
-    offset: u32,
-    defined: bool,
-    is_global: bool,
-    is_extern: bool,
-    is_func: bool,
-    used_in_reloc: bool,
-    obj_sym_idx: u32,
+pub struct ObjSym {
+    pub sym_id: u32,
+    pub section: usize,
+    pub offset: u32,
+    pub defined: bool,
+    pub is_global: bool,
+    pub is_extern: bool,
+    pub is_func: bool,
+    pub used_in_reloc: bool,
+    pub obj_sym_idx: u32,
 }
 
-struct ObjFixup {
-    section: usize,
-    patch_off: u32,
-    sym_idx: usize,
-    kind: RelKind,
-    addend: i32,
+pub struct ObjFixup {
+    pub section: usize,
+    pub patch_off: u32,
+    pub sym_idx: usize,
+    pub kind: RelKind,
+    pub addend: i32,
 }
 
-struct ObjReloc {
-    sec: usize,
-    off: u32,
-    sym: usize,
-    kind: RelKind,
-    addend: i32,
+pub struct ObjReloc {
+    pub sec: usize,
+    pub off: u32,
+    pub sym: usize,
+    pub kind: RelKind,
+    pub addend: i32,
 }
 
-struct ObjState {
-    secs: vec.Vec[vec.Vec[u8]], // indexed by SEC_NONE..SEC_BSS
-    bss_len: u64,
-    cur_sec: usize,
+pub struct ObjState {
+    pub secs: vec.Vec[vec.Vec[u8]], // indexed by SEC_NONE..SEC_BSS
+    pub bss_len: u64,
+    pub cur_sec: usize,
 
-    syms: vec.Vec[ObjSym],
-    fixups: vec.Vec[ObjFixup],
-    had_error: bool,
+    pub syms: vec.Vec[ObjSym],
+    pub fixups: vec.Vec[ObjFixup],
+    pub had_error: bool,
 
-    fn new(sym_count: usize) -> ObjState {
+    pub fn new(sym_count: usize) -> ObjState {
         var secs = vec.Vec[vec.Vec[u8]].with_capacity(SEC_COUNT)
         for _ in 0..SEC_COUNT {
             let _ = secs.push(vec.Vec[u8].new())
@@ -161,7 +143,7 @@ struct ObjState {
         }
     }
 
-    fn deinit(take self) {
+    pub fn deinit(take self) {
         self.secs.deinit()
         self.syms.deinit()
         self.fixups.deinit()
@@ -1134,7 +1116,7 @@ fn encode_mach_inst(st: *mut ObjState, m: *mach.MachModule, inst: *mach.MachInst
 
 // --- Fixup Resolution (shared by both writers) ---
 
-fn resolve_fixups(st: *mut ObjState, out: *mut vec.Vec[ObjReloc]) {
+pub fn resolve_fixups(st: *mut ObjState, out: *mut vec.Vec[ObjReloc]) {
     let n = st.fixups.len()
     for i in 0..n {
         let fx = st.fixups.as_slice()[i]
@@ -1735,14 +1717,7 @@ fn write_elf64_x64(
 
 // --- Public Entry Point ---
 
-pub fn emit_object(
-    m: *mach.MachModule,
-    t: target.Target,
-    obj_path: str,
-    diags: ?*mut diag.DiagEngine,
-) -> bool {
-    var st = ObjState.new(m.syms.len())
-
+pub fn encode_module(m: *mach.MachModule, diags: ?*mut diag.DiagEngine, st: *mut ObjState) -> bool {
     let insts = m.insts.as_slice()
     for i in 0..insts.len {
         if st.had_error {
@@ -1752,7 +1727,7 @@ pub fn emit_object(
         if inst.removed {
             continue
         }
-        if not encode_mach_inst(&mut st, m, inst) {
+        if not encode_mach_inst(st, m, inst) {
             if let d = diags {
                 var msg = vec.ByteBuf.new()
                 let _ = msg.push_str(
@@ -1766,16 +1741,24 @@ pub fn emit_object(
             st.had_error = true
         }
     }
+    return not st.had_error
+}
 
+pub fn emit_object(
+    m: *mach.MachModule,
+    t: target.Target,
+    obj_path: str,
+    diags: ?*mut diag.DiagEngine,
+) -> bool {
+    var st = ObjState.new(m.syms.len())
     var ok = false
-    if not st.had_error {
+    if encode_module(m, diags, &mut st) {
         if t == target.Target.Win64 {
             ok = write_coff_x64(&mut st, m, obj_path, diags)
         } else {
             ok = write_elf64_x64(&mut st, m, obj_path, diags)
         }
     }
-
     st.deinit()
     return ok
 }
