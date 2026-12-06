@@ -3,6 +3,11 @@
 
 import std.io
 import std.vec
+import compiler.backend.driver
+import compiler.backend.target
+import compiler.backend.x64_codegen as x64_cg
+import compiler.backend.x64_mach as mach
+import compiler.backend.x64_obj as x64_obj
 import compiler.cli
 import compiler.common.diag
 import compiler.common.source
@@ -162,82 +167,182 @@ fn main(args: []str) -> i32 {
         return if d.has_errors() { 1 } else { 0 }
     }
 
-    if opts.dump_types or opts.audit_unsafe or opts.dump_ir or opts.check_only {
-        var prog = loader.Program.new()
-        defer prog.deinit()
-        let load_opts = loader.LoadOptions { search_paths: opts.search_paths.as_slice() }
-        let loaded = loader.load(input, load_opts, &mut map, &mut d, &mut prog)
-        var sres = sema_res.SemaResult.new(prog.len() as u32)
-        defer sres.deinit()
-        var ran_sema = false
-        if loaded and not d.has_errors() {
-            let _ = sema.analyze_program(&prog, &mut map, &mut d, &mut sres)
-            ran_sema = true
+    var prog = loader.Program.new()
+    defer prog.deinit()
+    let load_opts = loader.LoadOptions { search_paths: opts.search_paths.as_slice() }
+    let loaded = loader.load(input, load_opts, &mut map, &mut d, &mut prog)
+    var sres = sema_res.SemaResult.new(prog.len() as u32)
+    defer sres.deinit()
+    var ran_sema = false
+    if loaded and not d.has_errors() {
+        let _ = sema.analyze_program(&prog, &mut map, &mut d, &mut sres)
+        ran_sema = true
+    }
+    var ir_mod = ir.IrModule.new(null)
+    defer ir_mod.deinit()
+    var ran_ir = false
+    if ran_sema and not d.has_errors() and not opts.dump_types and not opts.audit_unsafe {
+        if ir_lower.lower_program(&prog, &map, &mut sres, &mut d, &mut ir_mod) {
+            let _ = ir_opt.optimize_module(&mut ir_mod, &sres.types, opts.opt_level, null, &mut d)
         }
-        var ir_mod = ir.IrModule.new(null)
-        defer ir_mod.deinit()
-        var ran_ir = false
-        if ran_sema and not d.has_errors() and not opts.dump_types {
-            if ir_lower.lower_program(&prog, &map, &mut sres, &mut d, &mut ir_mod) {
-                let _ = ir_opt.optimize_module(
-                    &mut ir_mod,
-                    &sres.types,
-                    opts.opt_level,
-                    null,
-                    &mut d,
-                )
-            }
-            ran_ir = true
-        }
-        print_diags(&d, &map)
-        if opts.dump_types {
-            if ran_sema {
-                var out = vec.ByteBuf.new()
-                sema_dump.dump_types(&prog, &map, &sres, &mut out)
-                io.print(out.as_str())
-                io.flush()
-                out.deinit()
-            }
-        } else if opts.audit_unsafe and ran_sema {
-            var out = vec.ByteBuf.new()
-            sema_diag.format_unsafe_audit(&sres, &map, &mut out)
-            io.print(out.as_str())
-            io.flush()
-            out.deinit()
-        } else if opts.dump_ir and ran_ir and not d.has_errors() {
-            var out = vec.ByteBuf.new()
-            ir.format_module(&ir_mod, &sres.types, &sres.strings, &mut out)
-            io.print(out.as_str())
-            io.flush()
-            out.deinit()
-        } else if opts.check_only {
-            if not d.has_errors() {
-                var out = vec.ByteBuf.new()
-                let mcount = prog.len()
-                let fcount: usize = if ran_ir { ir_mod.fns.len() } else { 0 }
-                let _ = out.push_str("oc: checked '") and out.push_str(input) and
-                    out.push_str("' (")
-                let _ = text.push_u64(&mut out, mcount as u64)
-                let _ = out.push_str(if mcount == 1 { " module, " } else { " modules, " })
-                let _ = text.push_u64(&mut out, fcount as u64)
-                let _ = out.push_str(" functions, -O")
-                let _ = text.push_u64(&mut out, ir_opt.level_number(opts.opt_level))
-                let _ = out.push_str(")\n")
-                io.print(out.as_str())
-                io.flush()
-                out.deinit()
-            }
-        }
-        return if d.has_errors() { 1 } else { 0 }
+        ran_ir = true
     }
 
-    // The stages after the lexer come as they are ported
-    d.report(
-        diag.Severity.Error,
-        null,
-        source.span(0, 0),
-        "this build of the compiler cannot compile programs yet",
-    )
-    print_diags(&d, &map)
-    return 1
+    if opts.dump_types {
+        print_diags(&d, &map)
+        if ran_sema {
+            var out = vec.ByteBuf.new()
+            sema_dump.dump_types(&prog, &map, &sres, &mut out)
+            io.print(out.as_str())
+            io.flush()
+            out.deinit()
+        }
+    } else if opts.audit_unsafe and ran_sema {
+        print_diags(&d, &map)
+        var out = vec.ByteBuf.new()
+        sema_diag.format_unsafe_audit(&sres, &map, &mut out)
+        io.print(out.as_str())
+        io.flush()
+        out.deinit()
+    } else if opts.dump_ir and ran_ir and not d.has_errors() {
+        print_diags(&d, &map)
+        var out = vec.ByteBuf.new()
+        ir.format_module(&ir_mod, &sres.types, &sres.strings, &mut out)
+        io.print(out.as_str())
+        io.flush()
+        out.deinit()
+    } else if opts.check_only {
+        print_diags(&d, &map)
+        if not d.has_errors() {
+            var out = vec.ByteBuf.new()
+            let mcount = prog.len()
+            let fcount: usize = if ran_ir { ir_mod.fns.len() } else { 0 }
+            let _ = out.push_str("oc: checked '") and out.push_str(input) and out.push_str("' (")
+            let _ = text.push_u64(&mut out, mcount as u64)
+            let _ = out.push_str(if mcount == 1 { " module, " } else { " modules, " })
+            let _ = text.push_u64(&mut out, fcount as u64)
+            let _ = out.push_str(" functions, -O")
+            let _ = text.push_u64(&mut out, ir_opt.level_number(opts.opt_level))
+            let _ = out.push_str(")\n")
+            io.print(out.as_str())
+            io.flush()
+            out.deinit()
+        }
+    } else if ran_ir and not d.has_errors() {
+        let cg_opts = x64_cg.CodegenOptions {
+            emit_debug_info: opts.emit_debug_info,
+            disable_peephole: false,
+        }
+        var cg_stats = x64_cg.codegen_stats_zero()
+        var m = mach.MachModule.new(opts.target)
+        x64_cg.codegen_module(
+            &ir_mod,
+            &mut sres.types,
+            &map,
+            opts.target,
+            cg_opts,
+            &mut m,
+            &mut cg_stats,
+        )
+
+        if opts.dump_asm {
+            var asm_buf = vec.ByteBuf.new()
+            mach.format(&m, &mut asm_buf)
+            print_diags(&d, &map)
+            io.print(asm_buf.as_str())
+            io.flush()
+            asm_buf.deinit()
+        } else if opts.emit_asm {
+            var asm_buf = vec.ByteBuf.new()
+            var out_path_buf = vec.ByteBuf.new()
+            mach.format(&m, &mut asm_buf)
+            {
+                let out_path = if let p = opts.output_path {
+                    p
+                } else {
+                    let stem = if ends_with(input, ".oct") {
+                        input[0..(input.len - 4)]
+                    } else {
+                        input
+                    }
+                    let _ = out_path_buf.push_str(stem)
+                    let _ = out_path_buf.push_str(".s")
+                    out_path_buf.as_str()
+                }
+                let _ = driver.write_text_file(out_path, asm_buf.as_str(), &mut d)
+            }
+            print_diags(&d, &map)
+            out_path_buf.deinit()
+            asm_buf.deinit()
+        } else if opts.emit_obj {
+            var out_path_buf = vec.ByteBuf.new()
+            {
+                let out_path = if let p = opts.output_path {
+                    p
+                } else {
+                    let stem = if ends_with(input, ".oct") {
+                        input[0..(input.len - 4)]
+                    } else {
+                        input
+                    }
+                    let _ = out_path_buf.push_str(stem)
+                    let _ = out_path_buf.push_str(
+                        if opts.target == target.Target.Win64 { ".obj" } else { ".o" },
+                    )
+                    out_path_buf.as_str()
+                }
+                let _ = x64_obj.emit_object(&m, opts.target, out_path, &mut d)
+            }
+            print_diags(&d, &map)
+            out_path_buf.deinit()
+        } else if not ir_mod.has_main() {
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("no 'main' function in '") and msg.push_str(input) and
+                msg.push_str(
+                    "': a program needs 'fn main()' or 'fn main() -> i32' (use -c to emit an object file without one)",
+                )
+            d.report(diag.Severity.Error, null, source.span(0, 0), msg.as_str())
+            msg.deinit()
+            print_diags(&d, &map)
+        } else {
+            var out_path_buf = vec.ByteBuf.new()
+            {
+                let out_path = if let p = opts.output_path {
+                    p
+                } else {
+                    driver.default_output_path(input, opts.target, &mut out_path_buf)
+                    out_path_buf.as_str()
+                }
+                // `-l` libraries, then the program's `@link` ones
+                var libs = vec.Vec[str].new()
+                for i in 0..opts.link_libs.len() {
+                    if libs.len() < 96 {
+                        let _ = libs.push(opts.link_libs.as_slice()[i])
+                    }
+                }
+                for i in 0..ir_mod.link_libs.len() {
+                    if libs.len() < 96 {
+                        let _ = libs.push(ir_mod.strings.get(ir_mod.link_libs.as_slice()[i]))
+                    }
+                }
+                let _ = driver.emit_and_link(
+                    &m,
+                    opts.target,
+                    out_path,
+                    false,
+                    libs.as_slice(),
+                    &mut d,
+                )
+                libs.deinit()
+            }
+            print_diags(&d, &map)
+            out_path_buf.deinit()
+        }
+
+        m.deinit()
+    } else {
+        print_diags(&d, &map)
+    }
+
+    return if d.has_errors() { 1 } else { 0 }
 }

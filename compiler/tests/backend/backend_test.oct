@@ -1,0 +1,258 @@
+import std.fs
+import std.testing as t
+import std.vec
+import compiler.backend.driver
+import compiler.backend.peephole
+import compiler.backend.regalloc
+import compiler.backend.target
+import compiler.backend.x64_codegen as x64_cg
+import compiler.backend.x64_mach as mach
+import compiler.backend.x64_obj as x64_obj
+import compiler.common.diag
+import compiler.common.source
+import compiler.frontend.loader
+import compiler.ir.ir
+import compiler.ir.ir_lower
+import compiler.ir.ir_opt
+import compiler.sema.result as sres
+import compiler.sema.sema
+import compiler.sema.types as ty
+
+fn write_oct(path: str, content: str) {
+    fs.write_file(path, content as []u8) catch |_| { t.fail("write_file") }
+}
+
+fn rm_file(path: str) {
+    fs.remove_file(path) catch |_| {}
+}
+
+fn contains(haystack: str, needle: str) -> bool {
+    if needle.len == 0 {
+        return true
+    }
+    if needle.len > haystack.len {
+        return false
+    }
+    for i in 0..haystack.len - needle.len + 1 {
+        if haystack[i..i + needle.len] == needle {
+            return true
+        }
+    }
+    return false
+}
+
+fn test_target_abi_and_types() {
+    let win = target.info(target.Target.Win64)
+    let sysv = target.info(target.Target.Sysv)
+    t.expect_eq(win.arg_gpr_count, 4 as usize)
+    t.expect_eq(win.shadow_space, 32 as u32)
+    t.expect_eq(sysv.arg_gpr_count, 6 as usize)
+    t.expect_eq(sysv.shadow_space, 0 as u32)
+    t.expect_true(not win.emit_gnu_stack_note)
+    t.expect_true(sysv.emit_gnu_stack_note)
+
+    t.expect_eq(target.reg_name(target.REG_RAX, 8), "rax")
+    t.expect_eq(target.reg_name(target.REG_RAX, 4), "eax")
+    t.expect_eq(target.reg_name(target.REG_RAX, 2), "ax")
+    t.expect_eq(target.reg_name(target.REG_RAX, 1), "al")
+    t.expect_eq(target.reg_name(target.REG_R12, 1), "r12b")
+
+    var types = ty.TypeTable.new()
+    defer types.deinit()
+    t.expect_true(target.type_val_class(&mut types, ty.TY_VOID) == target.ValClass.Void)
+    t.expect_true(target.type_val_class(&mut types, ty.TY_I64) == target.ValClass.Int)
+    t.expect_true(target.type_val_class(&mut types, ty.TY_F64) == target.ValClass.Float)
+    t.expect_true(target.type_val_class(&mut types, ty.TY_STR) == target.ValClass.Pair)
+    t.expect_eq(target.type_scalar_bytes(&types, ty.TY_I8), 1 as u32)
+    t.expect_eq(target.type_scalar_bytes(&types, ty.TY_U16), 2 as u32)
+    t.expect_eq(target.type_scalar_bytes(&types, ty.TY_I32), 4 as u32)
+    t.expect_eq(target.type_scalar_bytes(&types, ty.TY_I64), 8 as u32)
+    t.expect_eq(target.type_storage_size(&mut types, ty.TY_STR), 16 as u64)
+}
+
+fn test_x64_mach_and_peephole() {
+    var m = mach.MachModule.new(target.Target.Sysv)
+    defer m.deinit()
+
+    let fn_sym = m.intern_sym("demo")
+    let lbl_sym = m.intern_sym(".Lnext")
+    m.emit_section(false)
+    m.emit_globl(fn_sym)
+    m.emit_type_func(fn_sym)
+    m.emit_label(fn_sym)
+    // Redundant self-move
+    m.emit2(mach.MachOpcode.Mov, mach.mop_r64(target.REG_RAX), mach.mop_r64(target.REG_RAX))
+    // Inverse move pair: `mov rdx, rcx` followed by `mov rcx, rdx`
+    m.emit2(mach.MachOpcode.Mov, mach.mop_r64(target.REG_RDX), mach.mop_r64(target.REG_RCX))
+    m.emit2(mach.MachOpcode.Mov, mach.mop_r64(target.REG_RCX), mach.mop_r64(target.REG_RDX))
+    // Fallthrough jump to immediate next label
+    m.emit1(mach.MachOpcode.Jmp, mach.mop_sym(lbl_sym))
+    m.emit_label(lbl_sym)
+    // `mov rcx, 0` before `ret` -> `xor ecx, ecx`
+    m.emit2(mach.MachOpcode.Mov, mach.mop_r64(target.REG_RCX), mach.mop_imm(0))
+    m.emit0(mach.MachOpcode.Ret)
+
+    let edits = peephole.optimize_mach(&mut m)
+    t.expect_eq(edits, 4 as usize)
+
+    var out = vec.ByteBuf.new()
+    defer out.deinit()
+    mach.format(&m, &mut out)
+    let text = out.as_str()
+    t.expect_true(contains(text, ".intel_syntax noprefix"))
+    t.expect_true(contains(text, "xor ecx, ecx"))
+    t.expect_true(not contains(text, "mov rax, rax"))
+    t.expect_true(not contains(text, "jmp .Lnext"))
+    t.expect_true(contains(text, ".note.GNU-stack"))
+}
+
+fn test_regalloc_graph_coloring() {
+    var types = ty.TypeTable.new()
+    defer types.deinit()
+    var m = ir.IrModule.new(null)
+    defer m.deinit()
+
+    let pts: [2]ty.TypeId = [ty.TY_I64, ty.TY_I64]
+    let fidx = m.fn_new("compute", &pts, ty.TY_I64, false, "")
+    let entry_lbl = m.strings.intern("entry")
+    let helper_name = m.strings.intern("helper")
+    {
+        let f = &mut m.fns.as_mut_slice()[fidx]
+        let b0 = f.block_new(entry_lbl)
+        let p0 = f.block_add_param(b0, ty.TY_I64)
+        let p1 = f.block_add_param(b0, ty.TY_I64)
+        let cargs: [1]u32 = [p0]
+        let r = f.val_new(ty.TY_I64, ir.ValDefKind.Inst, b0, 0)
+        var cinst = ir.make_base_inst(ir.IrOp.Call, r, ty.TY_I64)
+        cinst.str_val = helper_name
+        cinst.args = f.new_arg_list(&cargs)
+        let _ = f.block_append(b0, cinst)
+        // p1 crosses the call -> must get a callee-saved register
+        let sum = f.emit_binary(b0, ir.IrOp.WrapAdd, ty.TY_I64, r, p1)
+        f.emit_ret(b0, sum)
+    }
+
+    let ti = target.info(target.Target.Win64)
+    let ra = regalloc.run(&m.fns.as_slice()[fidx], &mut types, &ti)
+    defer ra.deinit()
+    t.expect_eq(ra.spills, 0 as usize)
+    t.expect_true(ra.used_callee_count >= 1)
+    t.expect_eq(ra.frame_size % 16, 0 as u32)
+}
+
+fn test_codegen_and_obj_win64_and_sysv() {
+    let src_path = "tmp_backend_test_prog.oct"
+    let obj_win = "tmp_backend_test_win.obj"
+    let obj_elf = "tmp_backend_test_elf.o"
+    write_oct(
+        src_path,
+        "fn add(a: i64, b: i64) -> i64 {\n    return a + b\n}\nfn main() -> i32 {\n    return add(20, 22) as i32\n}\n",
+    )
+
+    var sources = source.SourceMap.new()
+    defer sources.deinit()
+    var diags = diag.DiagEngine.new()
+    defer diags.deinit()
+    var prog = loader.Program.new()
+    defer prog.deinit()
+
+    let empty_paths: []str = []
+    let loaded = loader.load(
+        src_path,
+        loader.LoadOptions { search_paths: empty_paths },
+        &mut sources,
+        &mut diags,
+        &mut prog,
+    )
+    rm_file(src_path)
+    t.expect_true(loaded)
+    t.expect_true(not diags.has_errors())
+
+    var sem = sres.SemaResult.new(prog.len() as u32)
+    defer sem.deinit()
+    let _ = sema.analyze_program(&prog, &mut sources, &mut diags, &mut sem)
+    t.expect_true(not diags.has_errors())
+
+    var ir_mod = ir.IrModule.new(null)
+    defer ir_mod.deinit()
+    t.expect_true(ir_lower.lower_program(&prog, &sources, &mut sem, &mut diags, &mut ir_mod))
+    t.expect_true(
+        ir_opt.optimize_module(&mut ir_mod, &sem.types, ir_opt.OptLevel.O1, null, &mut diags),
+    )
+
+    // Win64 PE/COFF object
+    {
+        var m = mach.MachModule.new(target.Target.Win64)
+        defer m.deinit()
+        var stats = x64_cg.codegen_stats_zero()
+        x64_cg.codegen_module(
+            &ir_mod,
+            &mut sem.types,
+            &sources,
+            target.Target.Win64,
+            x64_cg.codegen_options_default(),
+            &mut m,
+            &mut stats,
+        )
+        t.expect_true(stats.functions_emitted >= 2)
+        t.expect_true(x64_obj.emit_object(&m, target.Target.Win64, obj_win, &mut diags))
+        let bytes = fs.read_file(obj_win) catch |_| {
+            rm_file(obj_win)
+            t.fail("read win obj")
+        }
+        rm_file(obj_win)
+        // COFF AMD64 machine magic 0x8664 (little-endian: 0x64, 0x86)
+        t.expect_true(bytes.len() >= 20)
+        t.expect_eq(bytes.as_slice()[0], 0x64 as u8)
+        t.expect_eq(bytes.as_slice()[1], 0x86 as u8)
+        bytes.deinit()
+    }
+
+    // SysV ELF64 object
+    {
+        var m = mach.MachModule.new(target.Target.Sysv)
+        defer m.deinit()
+        var stats = x64_cg.codegen_stats_zero()
+        x64_cg.codegen_module(
+            &ir_mod,
+            &mut sem.types,
+            &sources,
+            target.Target.Sysv,
+            x64_cg.codegen_options_default(),
+            &mut m,
+            &mut stats,
+        )
+        t.expect_true(x64_obj.emit_object(&m, target.Target.Sysv, obj_elf, &mut diags))
+        let bytes = fs.read_file(obj_elf) catch |_| {
+            rm_file(obj_elf)
+            t.fail("read elf obj")
+        }
+        rm_file(obj_elf)
+        // ELF64 magic 0x7F 'E' 'L' 'F', class 2 (64-bit)
+        t.expect_true(bytes.len() >= 64)
+        t.expect_eq(bytes.as_slice()[0], 0x7F as u8)
+        t.expect_eq(bytes.as_slice()[1], 'E' as u8)
+        t.expect_eq(bytes.as_slice()[2], 'L' as u8)
+        t.expect_eq(bytes.as_slice()[3], 'F' as u8)
+        t.expect_eq(bytes.as_slice()[4], 2 as u8)
+        bytes.deinit()
+    }
+}
+
+fn test_driver_helpers() {
+    t.expect_true(driver.link_lib_name_ok("m"))
+    t.expect_true(driver.link_lib_name_ok("ws2_32"))
+    t.expect_true(not driver.link_lib_name_ok(""))
+    t.expect_true(not driver.link_lib_name_ok("-lm"))
+    t.expect_true(not driver.link_lib_name_ok("bad!lib"))
+
+    var wout = vec.ByteBuf.new()
+    defer wout.deinit()
+    driver.default_output_path("foo/bar.oct", target.Target.Win64, &mut wout)
+    t.expect_eq(wout.as_str(), "foo/bar.exe")
+
+    var sout = vec.ByteBuf.new()
+    defer sout.deinit()
+    driver.default_output_path("foo/bar.oct", target.Target.Sysv, &mut sout)
+    t.expect_eq(sout.as_str(), "foo/bar")
+}

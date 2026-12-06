@@ -1,0 +1,1781 @@
+// Native x86-64 machine code encoder and object file writer:
+//   - Target.Win64 -> PE/COFF x86-64 (.obj)
+//   - Target.Sysv  -> ELF64 x86-64 (.o)
+// Zero external assembler and zero assembly text parsing.
+
+import std.fs
+import std.vec
+import compiler.backend.target
+import compiler.backend.x64_mach as mach
+import compiler.common.diag
+import compiler.common.source
+import compiler.common.text
+
+const I32_MIN_64: i64 = -2147483648
+const I32_MAX_64: i64 = 2147483647
+
+// --- Byte Buffer Helpers (backed by Vec[u8] for random-access patching) ---
+
+fn bb_u8(b: *mut vec.Vec[u8], v: u8) {
+    let _ = b.push(v)
+}
+
+fn bb_u16(b: *mut vec.Vec[u8], v: u16) {
+    let _ = b.push((v & 0xFF) as u8)
+    let _ = b.push(((v >> 8) & 0xFF) as u8)
+}
+
+fn bb_u32(b: *mut vec.Vec[u8], v: u32) {
+    let _ = b.push((v & 0xFF) as u8)
+    let _ = b.push(((v >> 8) & 0xFF) as u8)
+    let _ = b.push(((v >> 16) & 0xFF) as u8)
+    let _ = b.push(((v >> 24) & 0xFF) as u8)
+}
+
+fn bb_u64(b: *mut vec.Vec[u8], v: u64) {
+    bb_u32(b, (v & 0xFFFFFFFF) as u32)
+    bb_u32(b, ((v >> 32) & 0xFFFFFFFF) as u32)
+}
+
+fn bb_bytes(b: *mut vec.Vec[u8], src: []u8) {
+    if src.len == 0 {
+        return
+    }
+    let _ = b.reserve(b.len() + src.len)
+    for x in src {
+        let _ = b.push(x)
+    }
+}
+
+fn bb_str(b: *mut vec.Vec[u8], s: str) {
+    if s.len == 0 {
+        return
+    }
+    let _ = b.reserve(b.len() + s.len)
+    for i in 0..s.len {
+        let _ = b.push(s[i])
+    }
+}
+
+fn bb_zeros(b: *mut vec.Vec[u8], n: usize) {
+    if n == 0 {
+        return
+    }
+    let _ = b.reserve(b.len() + n)
+    for _ in 0..n {
+        let _ = b.push(0)
+    }
+}
+
+fn bb_patch_i32(b: *mut vec.Vec[u8], off: usize, v: i32) {
+    let u = v as u32
+    let s = b.as_mut_slice()
+    s[off + 0] = (u & 0xFF) as u8
+    s[off + 1] = ((u >> 8) & 0xFF) as u8
+    s[off + 2] = ((u >> 16) & 0xFF) as u8
+    s[off + 3] = ((u >> 24) & 0xFF) as u8
+}
+
+// --- Object Emitter State ---
+
+const SEC_NONE: usize = 0
+const SEC_TEXT: usize = 1
+const SEC_RODATA: usize = 2
+const SEC_RELRO: usize = 3 // read-only data holding addresses
+const SEC_DATA: usize = 4
+const SEC_BSS: usize = 5
+const SEC_COUNT: usize = 6
+
+@derive(Eq)
+enum RelKind: u8 {
+    Pc32, // RIP-relative data or label reference
+    Plt32, // Direct CALL / JMP to external/global symbol
+    Abs64, // 8-byte absolute address in a data section
+}
+
+struct ObjSym {
+    sym_id: u32,
+    section: usize,
+    offset: u32,
+    defined: bool,
+    is_global: bool,
+    is_extern: bool,
+    is_func: bool,
+    used_in_reloc: bool,
+    obj_sym_idx: u32,
+}
+
+struct ObjFixup {
+    section: usize,
+    patch_off: u32,
+    sym_idx: usize,
+    kind: RelKind,
+    addend: i32,
+}
+
+struct ObjReloc {
+    sec: usize,
+    off: u32,
+    sym: usize,
+    kind: RelKind,
+    addend: i32,
+}
+
+struct ObjState {
+    secs: vec.Vec[vec.Vec[u8]], // indexed by SEC_NONE..SEC_BSS
+    bss_len: u64,
+    cur_sec: usize,
+
+    syms: vec.Vec[ObjSym],
+    fixups: vec.Vec[ObjFixup],
+    had_error: bool,
+
+    fn new(sym_count: usize) -> ObjState {
+        var secs = vec.Vec[vec.Vec[u8]].with_capacity(SEC_COUNT)
+        for _ in 0..SEC_COUNT {
+            let _ = secs.push(vec.Vec[u8].new())
+        }
+        var syms = vec.Vec[ObjSym].with_capacity(sym_count)
+        for i in 0..sym_count {
+            let _ = syms.push(
+                ObjSym {
+                    sym_id: i as u32,
+                    section: SEC_NONE,
+                    offset: 0,
+                    defined: false,
+                    is_global: false,
+                    is_extern: false,
+                    is_func: false,
+                    used_in_reloc: false,
+                    obj_sym_idx: 0,
+                },
+            )
+        }
+        return ObjState {
+            secs: secs,
+            bss_len: 0,
+            cur_sec: SEC_TEXT,
+            syms: syms,
+            fixups: vec.Vec[ObjFixup].new(),
+            had_error: false,
+        }
+    }
+
+    fn deinit(take self) {
+        self.secs.deinit()
+        self.syms.deinit()
+        self.fixups.deinit()
+    }
+}
+
+fn sec_buf_idx(sec: usize) -> usize {
+    if sec == SEC_RODATA or sec == SEC_RELRO or sec == SEC_DATA {
+        return sec
+    }
+    return SEC_TEXT
+}
+
+fn sec_len(st: *ObjState, sec: usize) -> u64 {
+    if sec == SEC_BSS {
+        return st.bss_len
+    }
+    return st.secs.as_slice()[sec_buf_idx(sec)].len() as u64
+}
+
+fn add_fixup(
+    st: *mut ObjState,
+    sec: usize,
+    patch_off: u32,
+    sym_idx: usize,
+    kind: RelKind,
+    addend: i32,
+) {
+    let _ = st.fixups.push(
+        ObjFixup {
+            section: sec,
+            patch_off: patch_off,
+            sym_idx: sym_idx,
+            kind: kind,
+            addend: addend,
+        },
+    )
+}
+
+// --- Direct x86-64 Instruction Encoder (MachInst -> Machine Bytes) ---
+
+fn cc_code(cc: mach.MachCC) -> u8 {
+    return match cc {
+        mach.MachCC.O => 0x0
+        mach.MachCC.NO => 0x1
+        mach.MachCC.B => 0x2
+        mach.MachCC.AE => 0x3
+        mach.MachCC.E => 0x4
+        mach.MachCC.NE => 0x5
+        mach.MachCC.BE => 0x6
+        mach.MachCC.A => 0x7
+        mach.MachCC.S => 0x8
+        mach.MachCC.NS => 0x9
+        mach.MachCC.P => 0xA
+        mach.MachCC.NP => 0xB
+        mach.MachCC.L => 0xC
+        mach.MachCC.GE => 0xD
+        mach.MachCC.LE => 0xE
+        mach.MachCC.G => 0xF
+    }
+}
+
+fn emit_rex(b: *mut vec.Vec[u8], w: bool, r: bool, x: bool, b_bit: bool, force: bool) {
+    let rex: u8 = 0x40 | (if w { 8 } else { 0 }) | (if r { 4 } else { 0 }) |
+        (if x { 2 } else { 0 }) | (if b_bit { 1 } else { 0 })
+    if rex != 0x40 or force {
+        bb_u8(b, rex)
+    }
+}
+
+fn emit_modrm_rr(b: *mut vec.Vec[u8], reg: u8, rm: u8) {
+    bb_u8(b, 0xC0 | ((reg & 7) << 3) | (rm & 7))
+}
+
+fn emit_modrm_mem(st: *mut ObjState, reg_field: u8, mem: *mach.MachOp) {
+    if mem.rip_rel {
+        var patch: u32 = 0
+        {
+            let b = &mut st.secs.as_mut_slice()[SEC_TEXT]
+            bb_u8(b, ((reg_field & 7) << 3) | 5)
+            patch = b.len() as u32
+            bb_u32(b, 0)
+        }
+        add_fixup(st, SEC_TEXT, patch, mem.sym_id as usize, RelKind.Pc32, mem.disp)
+        return
+    }
+
+    let b = &mut st.secs.as_mut_slice()[SEC_TEXT]
+    let base: u8 = if mem.has_base { mem.base_reg } else { 5 }
+    let need_sib = mem.has_index or ((base & 7) == 4) or not mem.has_base
+
+    var mod_bits: u8 = 0
+    if not mem.has_base {
+        mod_bits = 0
+    } else if mem.disp == 0 and (base & 7) != 5 {
+        mod_bits = 0
+    } else if mem.disp >= -128 and mem.disp <= 127 {
+        mod_bits = 1
+    } else {
+        mod_bits = 2
+    }
+
+    if need_sib {
+        bb_u8(b, (mod_bits << 6) | ((reg_field & 7) << 3) | 4)
+        let sc: u8 = if mem.scale == 8 {
+            3
+        } else if mem.scale == 4 {
+            2
+        } else if mem.scale == 2 {
+            1
+        } else {
+            0
+        }
+        let idx: u8 = if mem.has_index { mem.index_reg & 7 } else { 4 }
+        bb_u8(b, (sc << 6) | (idx << 3) | (base & 7))
+    } else {
+        bb_u8(b, (mod_bits << 6) | ((reg_field & 7) << 3) | (base & 7))
+    }
+
+    if not mem.has_base or mod_bits == 2 {
+        bb_u32(b, mem.disp as u32)
+    } else if mod_bits == 1 {
+        bb_u8(b, (mem.disp as i8) as u8)
+    }
+}
+
+fn emit_rex_for_mem(b: *mut vec.Vec[u8], w: bool, reg: u8, mem: *mach.MachOp, force: bool) {
+    let r = reg >= 8
+    let x = mem.has_index and mem.index_reg >= 8
+    let b_bit = mem.has_base and mem.base_reg >= 8
+    emit_rex(b, w, r, x, b_bit, force)
+}
+
+fn encode_alu_op(st: *mut ObjState, alu_idx: u8, dst: *mach.MachOp, src: *mach.MachOp) -> bool {
+    // alu_idx: 0=add, 1=or, 4=and, 5=sub, 6=xor, 7=cmp
+    if dst.kind == mach.OpKind.Gpr and src.kind == mach.OpKind.Gpr {
+        let b = &mut st.secs.as_mut_slice()[SEC_TEXT]
+        let w = dst.width
+        if w == 2 {
+            bb_u8(b, 0x66)
+        }
+        let force = w == 1 and (dst.reg >= 4 or src.reg >= 4)
+        emit_rex(b, w == 8, src.reg >= 8, false, dst.reg >= 8, force)
+        bb_u8(b, (alu_idx << 3) | (if w == 1 { 0 } else { 1 }))
+        emit_modrm_rr(b, src.reg, dst.reg)
+        return true
+    }
+    if dst.kind == mach.OpKind.Gpr and src.kind == mach.OpKind.Imm {
+        let b = &mut st.secs.as_mut_slice()[SEC_TEXT]
+        let w = dst.width
+        if w == 2 {
+            bb_u8(b, 0x66)
+        }
+        let force = w == 1 and dst.reg >= 4
+        emit_rex(b, w == 8, false, false, dst.reg >= 8, force)
+        if w == 1 {
+            bb_u8(b, 0x80)
+            emit_modrm_rr(b, alu_idx, dst.reg)
+            bb_u8(b, src.imm as u8)
+        } else if src.imm >= -128 and src.imm <= 127 {
+            bb_u8(b, 0x83)
+            emit_modrm_rr(b, alu_idx, dst.reg)
+            bb_u8(b, (src.imm as i8) as u8)
+        } else {
+            bb_u8(b, 0x81)
+            emit_modrm_rr(b, alu_idx, dst.reg)
+            if w == 2 {
+                bb_u16(b, src.imm as u16)
+            } else {
+                bb_u32(b, src.imm as u32)
+            }
+        }
+        return true
+    }
+    if dst.kind == mach.OpKind.Mem and src.kind == mach.OpKind.Imm {
+        let w: u8 = if dst.width > 0 { dst.width } else { 8 }
+        {
+            let b = &mut st.secs.as_mut_slice()[SEC_TEXT]
+            if w == 2 {
+                bb_u8(b, 0x66)
+            }
+            emit_rex_for_mem(b, w == 8, 0, dst, false)
+            if w == 1 {
+                bb_u8(b, 0x80)
+            } else if src.imm >= -128 and src.imm <= 127 {
+                bb_u8(b, 0x83)
+            } else {
+                bb_u8(b, 0x81)
+            }
+        }
+        emit_modrm_mem(st, alu_idx, dst)
+        {
+            let b = &mut st.secs.as_mut_slice()[SEC_TEXT]
+            if w == 1 {
+                bb_u8(b, src.imm as u8)
+            } else if src.imm >= -128 and src.imm <= 127 {
+                bb_u8(b, (src.imm as i8) as u8)
+            } else {
+                bb_u32(b, src.imm as u32)
+            }
+        }
+        return true
+    }
+    if dst.kind == mach.OpKind.Gpr and src.kind == mach.OpKind.Mem {
+        let w = dst.width
+        {
+            let b = &mut st.secs.as_mut_slice()[SEC_TEXT]
+            if w == 2 {
+                bb_u8(b, 0x66)
+            }
+            emit_rex_for_mem(b, w == 8, dst.reg, src, false)
+            bb_u8(b, (alu_idx << 3) | (if w == 1 { 2 } else { 3 }))
+        }
+        emit_modrm_mem(st, dst.reg, src)
+        return true
+    }
+    return false
+}
+
+fn encode_sse2_2op(
+    st: *mut ObjState,
+    pfx: u8,
+    op2: u8,
+    rex_w: bool,
+    dst: *mach.MachOp,
+    src: *mach.MachOp,
+) -> bool {
+    let rw = rex_w and
+        ((dst.kind == mach.OpKind.Gpr and dst.width == 8) or
+            (src.kind == mach.OpKind.Gpr and src.width == 8))
+    if src.kind == mach.OpKind.Mem {
+        {
+            let b = &mut st.secs.as_mut_slice()[SEC_TEXT]
+            if pfx != 0 {
+                bb_u8(b, pfx)
+            }
+            emit_rex_for_mem(b, rw, dst.reg, src, false)
+            bb_u8(b, 0x0F)
+            bb_u8(b, op2)
+        }
+        emit_modrm_mem(st, dst.reg, src)
+        return true
+    }
+    if src.kind == mach.OpKind.Xmm or src.kind == mach.OpKind.Gpr {
+        let b = &mut st.secs.as_mut_slice()[SEC_TEXT]
+        if pfx != 0 {
+            bb_u8(b, pfx)
+        }
+        emit_rex(b, rw, dst.reg >= 8, false, src.reg >= 8, false)
+        bb_u8(b, 0x0F)
+        bb_u8(b, op2)
+        emit_modrm_rr(b, dst.reg, src.reg)
+        return true
+    }
+    return false
+}
+
+fn encode_unary_gpr(st: *mut ObjState, ext: u8, nops: u8, op0: *mach.MachOp) -> bool {
+    if nops != 1 or op0.kind != mach.OpKind.Gpr {
+        return false
+    }
+    let b = &mut st.secs.as_mut_slice()[SEC_TEXT]
+    let w = op0.width
+    if w == 2 {
+        bb_u8(b, 0x66)
+    }
+    emit_rex(b, w == 8, false, false, op0.reg >= 8, w == 1 and op0.reg >= 4)
+    bb_u8(b, if w == 1 { 0xF6 } else { 0xF7 })
+    emit_modrm_rr(b, ext, op0.reg)
+    return true
+}
+
+fn encode_movsx_zx(
+    st: *mut ObjState,
+    is_sx: bool,
+    nops: u8,
+    op0: *mach.MachOp,
+    op1: *mach.MachOp,
+) -> bool {
+    if nops != 2 or op0.kind != mach.OpKind.Gpr {
+        return false
+    }
+    let sw: u8 = if op1.width > 0 { op1.width } else { 1 }
+    let op2: u8 = if is_sx {
+        if sw == 1 { 0xBE } else { 0xBF }
+    } else {
+        if sw == 1 { 0xB6 } else { 0xB7 }
+    }
+    if op1.kind == mach.OpKind.Gpr {
+        let b = &mut st.secs.as_mut_slice()[SEC_TEXT]
+        let force = sw == 1 and op1.reg >= 4
+        emit_rex(b, op0.width == 8, op0.reg >= 8, false, op1.reg >= 8, force)
+        bb_u8(b, 0x0F)
+        bb_u8(b, op2)
+        emit_modrm_rr(b, op0.reg, op1.reg)
+        return true
+    }
+    if op1.kind == mach.OpKind.Mem {
+        {
+            let b = &mut st.secs.as_mut_slice()[SEC_TEXT]
+            emit_rex_for_mem(b, op0.width == 8, op0.reg, op1, false)
+            bb_u8(b, 0x0F)
+            bb_u8(b, op2)
+        }
+        emit_modrm_mem(st, op0.reg, op1)
+        return true
+    }
+    return false
+}
+
+fn encode_shift_gpr(
+    st: *mut ObjState,
+    ext: u8,
+    nops: u8,
+    op0: *mach.MachOp,
+    op1: *mach.MachOp,
+) -> bool {
+    if nops != 2 or op0.kind != mach.OpKind.Gpr {
+        return false
+    }
+    let b = &mut st.secs.as_mut_slice()[SEC_TEXT]
+    let w = op0.width
+    if w == 2 {
+        bb_u8(b, 0x66)
+    }
+    emit_rex(b, w == 8, false, false, op0.reg >= 8, w == 1 and op0.reg >= 4)
+    if op1.kind == mach.OpKind.Imm {
+        bb_u8(b, if w == 1 { 0xC0 } else { 0xC1 })
+        emit_modrm_rr(b, ext, op0.reg)
+        bb_u8(b, op1.imm as u8)
+        return true
+    }
+    if op1.kind == mach.OpKind.Gpr and op1.reg == 1 and op1.width == 1 {
+        bb_u8(b, if w == 1 { 0xD2 } else { 0xD3 })
+        emit_modrm_rr(b, ext, op0.reg)
+        return true
+    }
+    return false
+}
+
+fn encode_sse_mov(
+    st: *mut ObjState,
+    pfx: u8,
+    op_ld: u8,
+    op_st: u8,
+    nops: u8,
+    op0: *mach.MachOp,
+    op1: *mach.MachOp,
+) -> bool {
+    if nops != 2 {
+        return false
+    }
+    if op0.kind == mach.OpKind.Xmm and op1.kind == mach.OpKind.Xmm {
+        let b = &mut st.secs.as_mut_slice()[SEC_TEXT]
+        bb_u8(b, pfx)
+        emit_rex(b, false, op0.reg >= 8, false, op1.reg >= 8, false)
+        bb_u8(b, 0x0F)
+        bb_u8(b, op_ld)
+        emit_modrm_rr(b, op0.reg, op1.reg)
+        return true
+    }
+    if op0.kind == mach.OpKind.Xmm and op1.kind == mach.OpKind.Mem {
+        {
+            let b = &mut st.secs.as_mut_slice()[SEC_TEXT]
+            bb_u8(b, pfx)
+            emit_rex_for_mem(b, false, op0.reg, op1, false)
+            bb_u8(b, 0x0F)
+            bb_u8(b, op_ld)
+        }
+        emit_modrm_mem(st, op0.reg, op1)
+        return true
+    }
+    if op0.kind == mach.OpKind.Mem and op1.kind == mach.OpKind.Xmm {
+        {
+            let b = &mut st.secs.as_mut_slice()[SEC_TEXT]
+            bb_u8(b, pfx)
+            emit_rex_for_mem(b, false, op1.reg, op0, false)
+            bb_u8(b, 0x0F)
+            bb_u8(b, op_st)
+        }
+        emit_modrm_mem(st, op1.reg, op0)
+        return true
+    }
+    return false
+}
+
+fn encode_mach_inst(st: *mut ObjState, m: *mach.MachModule, inst: *mach.MachInst) -> bool {
+    let op0 = inst.ops[0]
+    let op1 = inst.ops[1]
+    let op2 = inst.ops[2]
+    let nops = inst.nops
+
+    return match inst.op {
+        // Directives & metadata
+        mach.MachOpcode.SectionText => {
+            st.cur_sec = SEC_TEXT
+            true
+        }
+        mach.MachOpcode.SectionRodata => {
+            st.cur_sec = SEC_RODATA
+            true
+        }
+        mach.MachOpcode.SectionRelro => {
+            st.cur_sec = SEC_RELRO
+            true
+        }
+        mach.MachOpcode.SectionData => {
+            st.cur_sec = SEC_DATA
+            true
+        }
+        mach.MachOpcode.SectionBss => {
+            st.cur_sec = SEC_BSS
+            true
+        }
+        mach.MachOpcode.Globl => {
+            st.syms.as_mut_slice()[inst.sym_id as usize].is_global = true
+            true
+        }
+        mach.MachOpcode.Extern => {
+            st.syms.as_mut_slice()[inst.sym_id as usize].is_extern = true
+            true
+        }
+        mach.MachOpcode.TypeFunc => {
+            st.syms.as_mut_slice()[inst.sym_id as usize].is_func = true
+            true
+        }
+        mach.MachOpcode.Label => {
+            let off = sec_len(st, st.cur_sec) as u32
+            let s = &mut st.syms.as_mut_slice()[inst.sym_id as usize]
+            s.defined = true
+            s.section = st.cur_sec
+            s.offset = off
+            if st.cur_sec == SEC_TEXT {
+                s.is_func = true
+            }
+            true
+        }
+        mach.MachOpcode.Balign => {
+            if inst.aux_u32 > 1 {
+                if st.cur_sec == SEC_BSS {
+                    let rem = st.bss_len % (inst.aux_u32 as u64)
+                    if rem != 0 {
+                        st.bss_len += (inst.aux_u32 as u64) - rem
+                    }
+                } else {
+                    let sec = &mut st.secs.as_mut_slice()[sec_buf_idx(st.cur_sec)]
+                    let rem = sec.len() % (inst.aux_u32 as usize)
+                    if rem != 0 {
+                        bb_zeros(sec, (inst.aux_u32 as usize) - rem)
+                    }
+                }
+            }
+            true
+        }
+        mach.MachOpcode.DataZero => {
+            if st.cur_sec == SEC_BSS {
+                st.bss_len += inst.aux_u64
+            } else {
+                bb_zeros(
+                    &mut st.secs.as_mut_slice()[sec_buf_idx(st.cur_sec)],
+                    inst.aux_u64 as usize,
+                )
+            }
+            true
+        }
+        mach.MachOpcode.DataBytes => {
+            if st.cur_sec == SEC_BSS {
+                false
+            } else {
+                bb_bytes(
+                    &mut st.secs.as_mut_slice()[sec_buf_idx(st.cur_sec)],
+                    m.data_slice(inst.data_start, inst.data_len),
+                )
+                true
+            }
+        }
+        mach.MachOpcode.DataU32 => {
+            if st.cur_sec == SEC_BSS {
+                false
+            } else {
+                bb_u32(&mut st.secs.as_mut_slice()[sec_buf_idx(st.cur_sec)], inst.aux_u32)
+                true
+            }
+        }
+        mach.MachOpcode.DataU64 => {
+            if st.cur_sec == SEC_BSS {
+                false
+            } else {
+                bb_u64(&mut st.secs.as_mut_slice()[sec_buf_idx(st.cur_sec)], inst.aux_u64)
+                true
+            }
+        }
+        mach.MachOpcode.DataAddr64 => {
+            if st.cur_sec == SEC_BSS or st.cur_sec == SEC_TEXT {
+                false
+            } else {
+                var patch: u32 = 0
+                {
+                    let sec = &mut st.secs.as_mut_slice()[sec_buf_idx(st.cur_sec)]
+                    patch = sec.len() as u32
+                    bb_u64(sec, 0)
+                }
+                add_fixup(
+                    st,
+                    st.cur_sec,
+                    patch,
+                    inst.sym_id as usize,
+                    RelKind.Abs64,
+                    (inst.aux_u64 as i64) as i32,
+                )
+                true
+            }
+        }
+        mach.MachOpcode.DebugFile => true
+        mach.MachOpcode.DebugLoc => true
+
+        // 0-operand instructions
+        mach.MachOpcode.Ret => {
+            bb_u8(&mut st.secs.as_mut_slice()[SEC_TEXT], 0xC3)
+            true
+        }
+        mach.MachOpcode.Ud2 => {
+            let b = &mut st.secs.as_mut_slice()[SEC_TEXT]
+            bb_u8(b, 0x0F)
+            bb_u8(b, 0x0B)
+            true
+        }
+        mach.MachOpcode.Cdq => {
+            bb_u8(&mut st.secs.as_mut_slice()[SEC_TEXT], 0x99)
+            true
+        }
+        mach.MachOpcode.Cqo => {
+            let b = &mut st.secs.as_mut_slice()[SEC_TEXT]
+            bb_u8(b, 0x48)
+            bb_u8(b, 0x99)
+            true
+        }
+        mach.MachOpcode.Nop => {
+            bb_u8(&mut st.secs.as_mut_slice()[SEC_TEXT], 0x90)
+            true
+        }
+
+        // push / pop
+        mach.MachOpcode.Push => {
+            if nops != 1 or op0.kind != mach.OpKind.Gpr {
+                false
+            } else {
+                let b = &mut st.secs.as_mut_slice()[SEC_TEXT]
+                if op0.reg >= 8 {
+                    bb_u8(b, 0x41)
+                }
+                bb_u8(b, 0x50 + (op0.reg & 7))
+                true
+            }
+        }
+        mach.MachOpcode.Pop => {
+            if nops != 1 or op0.kind != mach.OpKind.Gpr {
+                false
+            } else {
+                let b = &mut st.secs.as_mut_slice()[SEC_TEXT]
+                if op0.reg >= 8 {
+                    bb_u8(b, 0x41)
+                }
+                bb_u8(b, 0x58 + (op0.reg & 7))
+                true
+            }
+        }
+
+        // call / jmp / jcc / setcc
+        mach.MachOpcode.Call => {
+            if nops != 1 {
+                false
+            } else if op0.kind == mach.OpKind.Sym {
+                var patch: u32 = 0
+                {
+                    let b = &mut st.secs.as_mut_slice()[SEC_TEXT]
+                    bb_u8(b, 0xE8)
+                    patch = b.len() as u32
+                    bb_u32(b, 0)
+                }
+                add_fixup(st, SEC_TEXT, patch, op0.sym_id as usize, RelKind.Plt32, 0)
+                true
+            } else if op0.kind == mach.OpKind.Gpr {
+                let b = &mut st.secs.as_mut_slice()[SEC_TEXT]
+                if op0.reg >= 8 {
+                    bb_u8(b, 0x41)
+                }
+                bb_u8(b, 0xFF)
+                emit_modrm_rr(b, 2, op0.reg)
+                true
+            } else {
+                false
+            }
+        }
+
+        mach.MachOpcode.Jmp => {
+            if nops != 1 or op0.kind != mach.OpKind.Sym {
+                false
+            } else {
+                var patch: u32 = 0
+                {
+                    let b = &mut st.secs.as_mut_slice()[SEC_TEXT]
+                    bb_u8(b, 0xE9)
+                    patch = b.len() as u32
+                    bb_u32(b, 0)
+                }
+                add_fixup(st, SEC_TEXT, patch, op0.sym_id as usize, RelKind.Plt32, 0)
+                true
+            }
+        }
+
+        mach.MachOpcode.Jcc => {
+            if nops != 1 or op0.kind != mach.OpKind.Sym {
+                false
+            } else {
+                var patch: u32 = 0
+                {
+                    let b = &mut st.secs.as_mut_slice()[SEC_TEXT]
+                    bb_u8(b, 0x0F)
+                    bb_u8(b, 0x80 + cc_code(inst.cc))
+                    patch = b.len() as u32
+                    bb_u32(b, 0)
+                }
+                add_fixup(st, SEC_TEXT, patch, op0.sym_id as usize, RelKind.Pc32, 0)
+                true
+            }
+        }
+
+        mach.MachOpcode.Setcc => {
+            if nops != 1 or op0.kind != mach.OpKind.Gpr {
+                false
+            } else {
+                let b = &mut st.secs.as_mut_slice()[SEC_TEXT]
+                let force = op0.reg >= 4 and op0.reg <= 7
+                emit_rex(b, false, false, false, op0.reg >= 8, force)
+                bb_u8(b, 0x0F)
+                bb_u8(b, 0x90 + cc_code(inst.cc))
+                emit_modrm_rr(b, 0, op0.reg)
+                true
+            }
+        }
+
+        // Unary GPR
+        mach.MachOpcode.Not => encode_unary_gpr(st, 2, nops, &op0)
+        mach.MachOpcode.Neg => encode_unary_gpr(st, 3, nops, &op0)
+        mach.MachOpcode.Mul => encode_unary_gpr(st, 4, nops, &op0)
+        mach.MachOpcode.Div => encode_unary_gpr(st, 6, nops, &op0)
+        mach.MachOpcode.Idiv => encode_unary_gpr(st, 7, nops, &op0)
+
+        // mov
+        mach.MachOpcode.Mov => {
+            if nops != 2 {
+                false
+            } else if op0.kind == mach.OpKind.Gpr and op1.kind == mach.OpKind.Gpr {
+                let b = &mut st.secs.as_mut_slice()[SEC_TEXT]
+                let w = op0.width
+                if w == 2 {
+                    bb_u8(b, 0x66)
+                }
+                let force = w == 1 and (op0.reg >= 4 or op1.reg >= 4)
+                emit_rex(b, w == 8, op1.reg >= 8, false, op0.reg >= 8, force)
+                bb_u8(b, if w == 1 { 0x88 } else { 0x89 })
+                emit_modrm_rr(b, op1.reg, op0.reg)
+                true
+            } else if op0.kind == mach.OpKind.Gpr and op1.kind == mach.OpKind.Imm {
+                let b = &mut st.secs.as_mut_slice()[SEC_TEXT]
+                let w = op0.width
+                if w == 8 {
+                    if op1.imm >= I32_MIN_64 and op1.imm <= I32_MAX_64 {
+                        emit_rex(b, true, false, false, op0.reg >= 8, false)
+                        bb_u8(b, 0xC7)
+                        emit_modrm_rr(b, 0, op0.reg)
+                        bb_u32(b, (op1.imm as i32) as u32)
+                    } else {
+                        emit_rex(b, true, false, false, op0.reg >= 8, false)
+                        bb_u8(b, 0xB8 + (op0.reg & 7))
+                        bb_u64(b, op1.imm as u64)
+                    }
+                    true
+                } else if w == 4 {
+                    emit_rex(b, false, false, false, op0.reg >= 8, false)
+                    bb_u8(b, 0xB8 + (op0.reg & 7))
+                    bb_u32(b, op1.imm as u32)
+                    true
+                } else if w == 2 {
+                    bb_u8(b, 0x66)
+                    emit_rex(b, false, false, false, op0.reg >= 8, false)
+                    bb_u8(b, 0xB8 + (op0.reg & 7))
+                    bb_u16(b, op1.imm as u16)
+                    true
+                } else {
+                    emit_rex(b, false, false, false, op0.reg >= 8, op0.reg >= 4)
+                    bb_u8(b, 0xB0 + (op0.reg & 7))
+                    bb_u8(b, op1.imm as u8)
+                    true
+                }
+            } else if op0.kind == mach.OpKind.Gpr and op1.kind == mach.OpKind.Mem {
+                let w = op0.width
+                {
+                    let b = &mut st.secs.as_mut_slice()[SEC_TEXT]
+                    if w == 2 {
+                        bb_u8(b, 0x66)
+                    }
+                    emit_rex_for_mem(b, w == 8, op0.reg, &op1, w == 1 and op0.reg >= 4)
+                    bb_u8(b, if w == 1 { 0x8A } else { 0x8B })
+                }
+                emit_modrm_mem(st, op0.reg, &op1)
+                true
+            } else if op0.kind == mach.OpKind.Mem and op1.kind == mach.OpKind.Gpr {
+                let w = op1.width
+                {
+                    let b = &mut st.secs.as_mut_slice()[SEC_TEXT]
+                    if w == 2 {
+                        bb_u8(b, 0x66)
+                    }
+                    emit_rex_for_mem(b, w == 8, op1.reg, &op0, w == 1 and op1.reg >= 4)
+                    bb_u8(b, if w == 1 { 0x88 } else { 0x89 })
+                }
+                emit_modrm_mem(st, op1.reg, &op0)
+                true
+            } else if op0.kind == mach.OpKind.Mem and op1.kind == mach.OpKind.Imm {
+                let w: u8 = if op0.width > 0 { op0.width } else { 8 }
+                {
+                    let b = &mut st.secs.as_mut_slice()[SEC_TEXT]
+                    if w == 2 {
+                        bb_u8(b, 0x66)
+                    }
+                    emit_rex_for_mem(b, w == 8, 0, &op0, false)
+                    bb_u8(b, if w == 1 { 0xC6 } else { 0xC7 })
+                }
+                emit_modrm_mem(st, 0, &op0)
+                {
+                    let b = &mut st.secs.as_mut_slice()[SEC_TEXT]
+                    if w == 1 {
+                        bb_u8(b, op1.imm as u8)
+                    } else if w == 2 {
+                        bb_u16(b, op1.imm as u16)
+                    } else {
+                        bb_u32(b, (op1.imm as i32) as u32)
+                    }
+                }
+                true
+            } else {
+                false
+            }
+        }
+
+        mach.MachOpcode.Movabs => {
+            if nops != 2 or op0.kind != mach.OpKind.Gpr or op1.kind != mach.OpKind.Imm {
+                false
+            } else {
+                let b = &mut st.secs.as_mut_slice()[SEC_TEXT]
+                emit_rex(b, true, false, false, op0.reg >= 8, false)
+                bb_u8(b, 0xB8 + (op0.reg & 7))
+                bb_u64(b, op1.imm as u64)
+                true
+            }
+        }
+
+        mach.MachOpcode.Movsxd => {
+            if nops != 2 or op0.kind != mach.OpKind.Gpr {
+                false
+            } else if op1.kind == mach.OpKind.Gpr {
+                let b = &mut st.secs.as_mut_slice()[SEC_TEXT]
+                emit_rex(b, true, op0.reg >= 8, false, op1.reg >= 8, false)
+                bb_u8(b, 0x63)
+                emit_modrm_rr(b, op0.reg, op1.reg)
+                true
+            } else if op1.kind == mach.OpKind.Mem {
+                {
+                    let b = &mut st.secs.as_mut_slice()[SEC_TEXT]
+                    emit_rex_for_mem(b, true, op0.reg, &op1, false)
+                    bb_u8(b, 0x63)
+                }
+                emit_modrm_mem(st, op0.reg, &op1)
+                true
+            } else {
+                false
+            }
+        }
+
+        mach.MachOpcode.Movsx => encode_movsx_zx(st, true, nops, &op0, &op1)
+        mach.MachOpcode.Movzx => encode_movsx_zx(st, false, nops, &op0, &op1)
+
+        mach.MachOpcode.Lea => {
+            if nops != 2 or op0.kind != mach.OpKind.Gpr or op1.kind != mach.OpKind.Mem {
+                false
+            } else {
+                {
+                    let b = &mut st.secs.as_mut_slice()[SEC_TEXT]
+                    emit_rex_for_mem(b, op0.width == 8, op0.reg, &op1, false)
+                    bb_u8(b, 0x8D)
+                }
+                emit_modrm_mem(st, op0.reg, &op1)
+                true
+            }
+        }
+
+        // ALU
+        mach.MachOpcode.Add => nops == 2 and encode_alu_op(st, 0, &op0, &op1)
+        mach.MachOpcode.Or => nops == 2 and encode_alu_op(st, 1, &op0, &op1)
+        mach.MachOpcode.And => nops == 2 and encode_alu_op(st, 4, &op0, &op1)
+        mach.MachOpcode.Sub => nops == 2 and encode_alu_op(st, 5, &op0, &op1)
+        mach.MachOpcode.Xor => nops == 2 and encode_alu_op(st, 6, &op0, &op1)
+        mach.MachOpcode.Cmp => nops == 2 and encode_alu_op(st, 7, &op0, &op1)
+
+        mach.MachOpcode.Test => {
+            if nops != 2 or op0.kind != mach.OpKind.Gpr or op1.kind != mach.OpKind.Gpr {
+                false
+            } else {
+                let b = &mut st.secs.as_mut_slice()[SEC_TEXT]
+                let w = op0.width
+                if w == 2 {
+                    bb_u8(b, 0x66)
+                }
+                emit_rex(
+                    b,
+                    w == 8,
+                    op1.reg >= 8,
+                    false,
+                    op0.reg >= 8,
+                    w == 1 and (op0.reg >= 4 or op1.reg >= 4),
+                )
+                bb_u8(b, if w == 1 { 0x84 } else { 0x85 })
+                emit_modrm_rr(b, op1.reg, op0.reg)
+                true
+            }
+        }
+
+        mach.MachOpcode.Imul => {
+            if nops == 2 and op0.kind == mach.OpKind.Gpr and op1.kind == mach.OpKind.Gpr {
+                let b = &mut st.secs.as_mut_slice()[SEC_TEXT]
+                emit_rex(b, op0.width == 8, op0.reg >= 8, false, op1.reg >= 8, false)
+                bb_u8(b, 0x0F)
+                bb_u8(b, 0xAF)
+                emit_modrm_rr(b, op0.reg, op1.reg)
+                true
+            } else if nops == 3 and op0.kind == mach.OpKind.Gpr and op1.kind == mach.OpKind.Gpr and
+                    op2.kind == mach.OpKind.Imm {
+                let b = &mut st.secs.as_mut_slice()[SEC_TEXT]
+                emit_rex(b, op0.width == 8, op0.reg >= 8, false, op1.reg >= 8, false)
+                if op2.imm >= -128 and op2.imm <= 127 {
+                    bb_u8(b, 0x6B)
+                    emit_modrm_rr(b, op0.reg, op1.reg)
+                    bb_u8(b, (op2.imm as i8) as u8)
+                } else {
+                    bb_u8(b, 0x69)
+                    emit_modrm_rr(b, op0.reg, op1.reg)
+                    bb_u32(b, (op2.imm as i32) as u32)
+                }
+                true
+            } else {
+                false
+            }
+        }
+
+        mach.MachOpcode.Shl => encode_shift_gpr(st, 4, nops, &op0, &op1)
+        mach.MachOpcode.Shr => encode_shift_gpr(st, 5, nops, &op0, &op1)
+        mach.MachOpcode.Sar => encode_shift_gpr(st, 7, nops, &op0, &op1)
+
+        // SSE2 moves
+        mach.MachOpcode.Movss => encode_sse_mov(st, 0xF3, 0x10, 0x11, nops, &op0, &op1)
+        mach.MachOpcode.Movsd => encode_sse_mov(st, 0xF2, 0x10, 0x11, nops, &op0, &op1)
+        mach.MachOpcode.Movdqu => encode_sse_mov(st, 0xF3, 0x6F, 0x7F, nops, &op0, &op1)
+        mach.MachOpcode.Movupd => encode_sse_mov(st, 0x66, 0x10, 0x11, nops, &op0, &op1)
+
+        mach.MachOpcode.Movd => {
+            if nops != 2 {
+                false
+            } else if op0.kind == mach.OpKind.Xmm and op1.kind == mach.OpKind.Gpr {
+                let b = &mut st.secs.as_mut_slice()[SEC_TEXT]
+                bb_u8(b, 0x66)
+                emit_rex(b, false, op0.reg >= 8, false, op1.reg >= 8, false)
+                bb_u8(b, 0x0F)
+                bb_u8(b, 0x6E)
+                emit_modrm_rr(b, op0.reg, op1.reg)
+                true
+            } else if op0.kind == mach.OpKind.Gpr and op1.kind == mach.OpKind.Xmm {
+                let b = &mut st.secs.as_mut_slice()[SEC_TEXT]
+                bb_u8(b, 0x66)
+                emit_rex(b, false, op1.reg >= 8, false, op0.reg >= 8, false)
+                bb_u8(b, 0x0F)
+                bb_u8(b, 0x7E)
+                emit_modrm_rr(b, op1.reg, op0.reg)
+                true
+            } else {
+                false
+            }
+        }
+
+        mach.MachOpcode.Psrldq => {
+            if nops != 2 or op0.kind != mach.OpKind.Xmm or op1.kind != mach.OpKind.Imm {
+                false
+            } else {
+                let b = &mut st.secs.as_mut_slice()[SEC_TEXT]
+                bb_u8(b, 0x66)
+                emit_rex(b, false, false, false, op0.reg >= 8, false)
+                bb_u8(b, 0x0F)
+                bb_u8(b, 0x73)
+                emit_modrm_rr(b, 3, op0.reg)
+                bb_u8(b, op1.imm as u8)
+                true
+            }
+        }
+
+        // General SSE2 2-op
+        mach.MachOpcode.Addss => nops == 2 and encode_sse2_2op(st, 0xF3, 0x58, false, &op0, &op1)
+        mach.MachOpcode.Subss => nops == 2 and encode_sse2_2op(st, 0xF3, 0x5C, false, &op0, &op1)
+        mach.MachOpcode.Mulss => nops == 2 and encode_sse2_2op(st, 0xF3, 0x59, false, &op0, &op1)
+        mach.MachOpcode.Divss => nops == 2 and encode_sse2_2op(st, 0xF3, 0x5E, false, &op0, &op1)
+        mach.MachOpcode.Addsd => nops == 2 and encode_sse2_2op(st, 0xF2, 0x58, false, &op0, &op1)
+        mach.MachOpcode.Subsd => nops == 2 and encode_sse2_2op(st, 0xF2, 0x5C, false, &op0, &op1)
+        mach.MachOpcode.Mulsd => nops == 2 and encode_sse2_2op(st, 0xF2, 0x59, false, &op0, &op1)
+        mach.MachOpcode.Divsd => nops == 2 and encode_sse2_2op(st, 0xF2, 0x5E, false, &op0, &op1)
+        mach.MachOpcode.Addps => nops == 2 and encode_sse2_2op(st, 0x00, 0x58, false, &op0, &op1)
+        mach.MachOpcode.Subps => nops == 2 and encode_sse2_2op(st, 0x00, 0x5C, false, &op0, &op1)
+        mach.MachOpcode.Mulps => nops == 2 and encode_sse2_2op(st, 0x00, 0x59, false, &op0, &op1)
+        mach.MachOpcode.Addpd => nops == 2 and encode_sse2_2op(st, 0x66, 0x58, false, &op0, &op1)
+        mach.MachOpcode.Subpd => nops == 2 and encode_sse2_2op(st, 0x66, 0x5C, false, &op0, &op1)
+        mach.MachOpcode.Mulpd => nops == 2 and encode_sse2_2op(st, 0x66, 0x59, false, &op0, &op1)
+        mach.MachOpcode.Paddd => nops == 2 and encode_sse2_2op(st, 0x66, 0xFE, false, &op0, &op1)
+        mach.MachOpcode.Psubd => nops == 2 and encode_sse2_2op(st, 0x66, 0xFA, false, &op0, &op1)
+        mach.MachOpcode.Pxor => nops == 2 and encode_sse2_2op(st, 0x66, 0xEF, false, &op0, &op1)
+        mach.MachOpcode.Xorps => nops == 2 and encode_sse2_2op(st, 0x00, 0x57, false, &op0, &op1)
+        mach.MachOpcode.Xorpd => nops == 2 and encode_sse2_2op(st, 0x66, 0x57, false, &op0, &op1)
+        mach.MachOpcode.Movhlps => nops == 2 and encode_sse2_2op(st, 0x00, 0x12, false, &op0, &op1)
+        mach.MachOpcode.Unpcklpd => nops == 2 and encode_sse2_2op(st, 0x66, 0x14, false, &op0, &op1)
+        mach.MachOpcode.Unpckhpd => nops == 2 and encode_sse2_2op(st, 0x66, 0x15, false, &op0, &op1)
+        mach.MachOpcode.Ucomiss => nops == 2 and encode_sse2_2op(st, 0x00, 0x2E, false, &op0, &op1)
+        mach.MachOpcode.Ucomisd => nops == 2 and encode_sse2_2op(st, 0x66, 0x2E, false, &op0, &op1)
+        mach.MachOpcode.Cvtss2sd => nops == 2 and encode_sse2_2op(st, 0xF3, 0x5A, false, &op0, &op1)
+        mach.MachOpcode.Cvtsd2ss => nops == 2 and encode_sse2_2op(st, 0xF2, 0x5A, false, &op0, &op1)
+        mach.MachOpcode.Cvtsi2ss => nops == 2 and encode_sse2_2op(st, 0xF3, 0x2A, true, &op0, &op1)
+        mach.MachOpcode.Cvtsi2sd => nops == 2 and encode_sse2_2op(st, 0xF2, 0x2A, true, &op0, &op1)
+        mach.MachOpcode.Cvttss2si => nops == 2 and encode_sse2_2op(st, 0xF3, 0x2C, true, &op0, &op1)
+        mach.MachOpcode.Cvttsd2si => nops == 2 and encode_sse2_2op(st, 0xF2, 0x2C, true, &op0, &op1)
+
+        // SSE2 3-op shuffles
+        mach.MachOpcode.Pshufd => {
+            if nops != 3 or op0.kind != mach.OpKind.Xmm or op1.kind != mach.OpKind.Xmm or
+                    op2.kind != mach.OpKind.Imm {
+                false
+            } else {
+                let b = &mut st.secs.as_mut_slice()[SEC_TEXT]
+                bb_u8(b, 0x66)
+                emit_rex(b, false, op0.reg >= 8, false, op1.reg >= 8, false)
+                bb_u8(b, 0x0F)
+                bb_u8(b, 0x70)
+                emit_modrm_rr(b, op0.reg, op1.reg)
+                bb_u8(b, op2.imm as u8)
+                true
+            }
+        }
+        mach.MachOpcode.Shufps => {
+            if nops != 3 or op0.kind != mach.OpKind.Xmm or op1.kind != mach.OpKind.Xmm or
+                    op2.kind != mach.OpKind.Imm {
+                false
+            } else {
+                let b = &mut st.secs.as_mut_slice()[SEC_TEXT]
+                emit_rex(b, false, op0.reg >= 8, false, op1.reg >= 8, false)
+                bb_u8(b, 0x0F)
+                bb_u8(b, 0xC6)
+                emit_modrm_rr(b, op0.reg, op1.reg)
+                bb_u8(b, op2.imm as u8)
+                true
+            }
+        }
+    }
+}
+
+// --- Fixup Resolution (shared by both writers) ---
+
+fn resolve_fixups(st: *mut ObjState, out: *mut vec.Vec[ObjReloc]) {
+    let n = st.fixups.len()
+    for i in 0..n {
+        let fx = st.fixups.as_slice()[i]
+        let sym = st.syms.as_slice()[fx.sym_idx]
+        if fx.section == SEC_TEXT and fx.kind != RelKind.Abs64 and sym.defined and
+                sym.section == SEC_TEXT and (not sym.is_global or fx.kind == RelKind.Plt32) {
+            let rel = ((sym.offset as i32) -% ((fx.patch_off +% 4) as i32)) +% fx.addend
+            bb_patch_i32(&mut st.secs.as_mut_slice()[SEC_TEXT], fx.patch_off as usize, rel)
+            continue
+        }
+        st.syms.as_mut_slice()[fx.sym_idx].used_in_reloc = true
+        let _ = out.push(
+            ObjReloc {
+                sec: fx.section,
+                off: fx.patch_off,
+                sym: fx.sym_idx,
+                kind: fx.kind,
+                addend: fx.addend,
+            },
+        )
+    }
+}
+
+fn sections_present(st: *ObjState) -> [6]bool {
+    var present: [6]bool = [false, true, false, false, false, false]
+    present[SEC_RODATA] = st.secs.as_slice()[SEC_RODATA].len() > 0
+    present[SEC_RELRO] = st.secs.as_slice()[SEC_RELRO].len() > 0
+    present[SEC_DATA] = st.secs.as_slice()[SEC_DATA].len() > 0
+    present[SEC_BSS] = st.bss_len > 0
+    let syms = st.syms.as_slice()
+    for i in 0..syms.len {
+        let s = syms[i]
+        if s.defined and s.section > SEC_NONE and s.section < SEC_COUNT {
+            present[s.section] = true
+        }
+    }
+    return present
+}
+
+// --- Native PE/COFF x86-64 Writer (.obj for Win64) ---
+
+fn coff_write_sym_name(out: *mut vec.Vec[u8], strtab: *mut vec.Vec[u8], name: str) {
+    if name.len <= 8 {
+        bb_str(out, name)
+        bb_zeros(out, 8 - name.len)
+    } else {
+        let off = (strtab.len() + 4) as u32
+        bb_u32(out, 0)
+        bb_u32(out, off)
+        bb_str(strtab, name)
+        bb_u8(strtab, 0)
+    }
+}
+
+fn report_write_err(diags: ?*mut diag.DiagEngine, fmt_prefix: str, path: str) {
+    if let d = diags {
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push_str(fmt_prefix)
+        let _ = msg.push_str(path)
+        let _ = msg.push('\'')
+        d.report(diag.Severity.Error, null, source.span(0, 0), msg.as_str())
+        msg.deinit()
+    }
+}
+
+fn write_coff_x64(
+    st: *mut ObjState,
+    m: *mach.MachModule,
+    obj_path: str,
+    diags: ?*mut diag.DiagEngine,
+) -> bool {
+    var rl = vec.Vec[ObjReloc].new()
+    resolve_fixups(st, &mut rl)
+
+    // COFF keeps implicit addends in the patched field
+    for i in 0..rl.len() {
+        let r = rl.as_slice()[i]
+        if r.kind == RelKind.Abs64 {
+            let b = st.secs.as_mut_slice()[sec_buf_idx(r.sec)].as_mut_slice()
+            let a = (r.addend as i64) as u64
+            for k in 0..8 {
+                b[(r.off as usize) + (k as usize)] = ((a >> ((8 * k) as u64)) & 0xFF) as u8
+            }
+        } else if r.addend != 0 {
+            bb_patch_i32(&mut st.secs.as_mut_slice()[sec_buf_idx(r.sec)], r.off as usize, r.addend)
+        }
+    }
+
+    let names: [6]str = ["", ".text", ".rdata", ".rdata", ".data", ".bss"]
+    let flags: [6]u32 = [
+        0,
+        0x60500020, // CODE | EXECUTE | READ | ALIGN_16
+        0x40500040, // INITIALIZED_DATA | READ | ALIGN_16
+        0x40500040,
+        0xC0500040, // INITIALIZED_DATA | READ | WRITE | ALIGN_16
+        0xC0500080, // UNINITIALIZED_DATA | READ | WRITE | ALIGN_16
+    ]
+    let present = sections_present(st)
+    var sec_num: [6]u16 = [0, 0, 0, 0, 0, 0]
+    var num_sections: u16 = 0
+    for k in SEC_TEXT..SEC_COUNT {
+        if present[k] {
+            num_sections += 1
+            sec_num[k] = num_sections
+        }
+    }
+
+    var symtab = vec.Vec[u8].new()
+    var strtab = vec.Vec[u8].new()
+    var num_syms: u32 = 0
+
+    for k in SEC_TEXT..SEC_COUNT {
+        if not present[k] {
+            continue
+        }
+        coff_write_sym_name(&mut symtab, &mut strtab, names[k])
+        bb_u32(&mut symtab, 0)
+        bb_u16(&mut symtab, sec_num[k])
+        bb_u16(&mut symtab, 0)
+        bb_u8(&mut symtab, 3)
+        bb_u8(&mut symtab, 0)
+        num_syms += 1
+    }
+
+    for i in 0..st.syms.len() {
+        let s = st.syms.as_slice()[i]
+        if not s.is_global and not s.used_in_reloc {
+            continue
+        }
+        st.syms.as_mut_slice()[i].obj_sym_idx = num_syms
+        num_syms += 1
+        coff_write_sym_name(&mut symtab, &mut strtab, m.sym_name(s.sym_id))
+        let val: u32 = if s.defined { s.offset } else { 0 }
+        let sn: u16 = if s.defined { sec_num[s.section] } else { 0 }
+        let sym_type: u16 = if s.is_func { 0x0020 } else { 0 }
+        let sclass: u8 = if s.is_global or not s.defined { 2 } else { 3 }
+        bb_u32(&mut symtab, val)
+        bb_u16(&mut symtab, sn)
+        bb_u16(&mut symtab, sym_type)
+        bb_u8(&mut symtab, sclass)
+        bb_u8(&mut symtab, 0)
+    }
+
+    // File layout: header, section headers, raw data of each section, relocations of each
+    let hdr_size: u32 = 20 + (num_sections as u32) * 40
+    var raw_off: [6]u32 = [0, 0, 0, 0, 0, 0]
+    var raw_size: [6]u32 = [0, 0, 0, 0, 0, 0]
+    var cursor = hdr_size
+    for k in SEC_TEXT..SEC_COUNT {
+        if not present[k] or k == SEC_BSS {
+            continue
+        }
+        raw_size[k] = st.secs.as_slice()[sec_buf_idx(k)].len() as u32
+        raw_off[k] = if raw_size[k] > 0 { cursor } else { 0 }
+        cursor += raw_size[k]
+    }
+    var rel_count: [6]usize = [0, 0, 0, 0, 0, 0]
+    for i in 0..rl.len() {
+        rel_count[rl.as_slice()[i].sec] += 1
+    }
+    var rel_off: [6]u32 = [0, 0, 0, 0, 0, 0]
+    for k in SEC_TEXT..SEC_COUNT {
+        if rel_count[k] == 0 {
+            continue
+        }
+        rel_off[k] = cursor
+        let stored = if rel_count[k] >= 0xFFFF { rel_count[k] + 1 } else { rel_count[k] }
+        cursor += (stored * 10) as u32
+    }
+    let symtab_off = cursor
+
+    var out = vec.Vec[u8].new()
+
+    // IMAGE_FILE_HEADER (20 bytes)
+    bb_u16(&mut out, 0x8664)
+    bb_u16(&mut out, num_sections)
+    bb_u32(&mut out, 0)
+    bb_u32(&mut out, symtab_off)
+    bb_u32(&mut out, num_syms)
+    bb_u16(&mut out, 0)
+    bb_u16(&mut out, 0)
+
+    for k in SEC_TEXT..SEC_COUNT {
+        if not present[k] {
+            continue
+        }
+        let nm = names[k]
+        let ovfl = rel_count[k] >= 0xFFFF
+        bb_str(&mut out, nm)
+        bb_zeros(&mut out, 8 - nm.len)
+        bb_u32(&mut out, 0)
+        bb_u32(&mut out, 0)
+        bb_u32(&mut out, if k == SEC_BSS { st.bss_len as u32 } else { raw_size[k] })
+        bb_u32(&mut out, raw_off[k])
+        bb_u32(&mut out, rel_off[k])
+        bb_u32(&mut out, 0)
+        bb_u16(&mut out, if ovfl { 0xFFFF } else { rel_count[k] as u16 })
+        bb_u16(&mut out, 0)
+        bb_u32(&mut out, flags[k] | (if ovfl { 0x01000000 } else { 0 }))
+    }
+
+    for k in SEC_TEXT..SEC_COUNT {
+        if not present[k] or k == SEC_BSS {
+            continue
+        }
+        bb_bytes(&mut out, st.secs.as_slice()[sec_buf_idx(k)].as_slice())
+    }
+
+    for k in SEC_TEXT..SEC_COUNT {
+        if rel_count[k] == 0 {
+            continue
+        }
+        if rel_count[k] >= 0xFFFF {
+            bb_u32(&mut out, (rel_count[k] + 1) as u32)
+            bb_u32(&mut out, 0)
+            bb_u16(&mut out, 0)
+        }
+        for i in 0..rl.len() {
+            let r = rl.as_slice()[i]
+            if r.sec != k {
+                continue
+            }
+            bb_u32(&mut out, r.off)
+            bb_u32(&mut out, st.syms.as_slice()[r.sym].obj_sym_idx)
+            bb_u16(&mut out, if r.kind == RelKind.Abs64 { 0x0001 } else { 0x0004 })
+        }
+    }
+
+    bb_bytes(&mut out, symtab.as_slice())
+    bb_u32(&mut out, (strtab.len() + 4) as u32)
+    bb_bytes(&mut out, strtab.as_slice())
+
+    var ok = true
+    fs.write_file(obj_path, out.as_slice()) catch |_| { ok = false }
+    if not ok {
+        report_write_err(diags, "failed writing COFF object file '", obj_path)
+    }
+
+    rl.deinit()
+    symtab.deinit()
+    strtab.deinit()
+    out.deinit()
+    return ok
+}
+
+// --- Native ELF64 x86-64 Writer (.o for System V AMD64) ---
+
+fn elf_str_add(strtab: *mut vec.Vec[u8], s: str) -> u32 {
+    let off = strtab.len() as u32
+    bb_str(strtab, s)
+    bb_u8(strtab, 0)
+    return off
+}
+
+fn elf_emit_shdr(
+    out: *mut vec.Vec[u8],
+    name: u32,
+    sh_type: u32,
+    flags: u64,
+    off: u64,
+    size: u64,
+    link: u32,
+    info: u32,
+    align: u64,
+    entsize: u64,
+) {
+    bb_u32(out, name)
+    bb_u32(out, sh_type)
+    bb_u64(out, flags)
+    bb_u64(out, 0)
+    bb_u64(out, off)
+    bb_u64(out, size)
+    bb_u32(out, link)
+    bb_u32(out, info)
+    bb_u64(out, align)
+    bb_u64(out, entsize)
+}
+
+fn elf_emit_sym(
+    out: *mut vec.Vec[u8],
+    name: u32,
+    bind: u8,
+    sym_type: u8,
+    shndx: u16,
+    val: u64,
+    size: u64,
+) {
+    bb_u32(out, name)
+    bb_u8(out, (bind << 4) | (sym_type & 0xF))
+    bb_u8(out, 0)
+    bb_u16(out, shndx)
+    bb_u64(out, val)
+    bb_u64(out, size)
+}
+
+const ELF_SH_NULL: u32 = 0
+const ELF_SH_TEXT: u32 = 1
+const ELF_SH_RODATA: u32 = 2
+const ELF_SH_RELRO: u32 = 3
+const ELF_SH_DATA: u32 = 4
+const ELF_SH_BSS: u32 = 5
+const ELF_SH_RELA_TEXT: u32 = 6
+const ELF_SH_RELA_RELRO: u32 = 7
+const ELF_SH_RELA_DATA: u32 = 8
+const ELF_SH_SYMTAB: u32 = 9
+const ELF_SH_STRTAB: u32 = 10
+const ELF_SH_SHSTRTAB: u32 = 11
+const ELF_SH_GNUSTACK: u32 = 12
+const ELF_SH_COUNT: u32 = 13
+
+fn write_elf64_x64(
+    st: *mut ObjState,
+    m: *mach.MachModule,
+    obj_path: str,
+    diags: ?*mut diag.DiagEngine,
+) -> bool {
+    var rl = vec.Vec[ObjReloc].new()
+    resolve_fixups(st, &mut rl)
+
+    var shstrtab = vec.Vec[u8].new()
+    var strtab = vec.Vec[u8].new()
+    var symtab = vec.Vec[u8].new()
+    var rela = vec.Vec[vec.Vec[u8]].with_capacity(SEC_COUNT)
+    for _ in 0..SEC_COUNT {
+        let _ = rela.push(vec.Vec[u8].new())
+    }
+
+    bb_u8(&mut shstrtab, 0)
+    bb_u8(&mut strtab, 0)
+
+    let sh_text = elf_str_add(&mut shstrtab, ".text")
+    let sh_rodata = elf_str_add(&mut shstrtab, ".rodata")
+    let sh_relro = elf_str_add(&mut shstrtab, ".data.rel.ro")
+    let sh_data = elf_str_add(&mut shstrtab, ".data")
+    let sh_bss = elf_str_add(&mut shstrtab, ".bss")
+    let sh_rela_text = elf_str_add(&mut shstrtab, ".rela.text")
+    let sh_rela_relro = elf_str_add(&mut shstrtab, ".rela.data.rel.ro")
+    let sh_rela_data = elf_str_add(&mut shstrtab, ".rela.data")
+    let sh_symtab = elf_str_add(&mut shstrtab, ".symtab")
+    let sh_strtab = elf_str_add(&mut shstrtab, ".strtab")
+    let sh_shstrtab = elf_str_add(&mut shstrtab, ".shstrtab")
+    let sh_gnustack = elf_str_add(&mut shstrtab, ".note.GNU-stack")
+
+    // Null symbol, then one section symbol per content section
+    var sym_idx: u32 = 0
+    elf_emit_sym(&mut symtab, 0, 0, 0, 0, 0, 0)
+    sym_idx += 1
+    for k in SEC_TEXT..SEC_COUNT {
+        elf_emit_sym(&mut symtab, 0, 0, 3, k as u16, 0, 0)
+        sym_idx += 1
+    }
+
+    for i in 0..st.syms.len() {
+        let s = st.syms.as_slice()[i]
+        if not s.defined or s.is_global or not s.used_in_reloc {
+            continue
+        }
+        st.syms.as_mut_slice()[i].obj_sym_idx = sym_idx
+        sym_idx += 1
+        let noff = elf_str_add(&mut strtab, m.sym_name(s.sym_id))
+        let stype: u8 = if s.section == SEC_TEXT { 0 } else { 1 }
+        elf_emit_sym(&mut symtab, noff, 0, stype, s.section as u16, s.offset as u64, 0)
+    }
+
+    let first_global = sym_idx
+
+    for i in 0..st.syms.len() {
+        let s = st.syms.as_slice()[i]
+        if not s.is_global and s.defined {
+            continue
+        }
+        if not s.is_global and not s.used_in_reloc {
+            continue
+        }
+        st.syms.as_mut_slice()[i].obj_sym_idx = sym_idx
+        sym_idx += 1
+        let noff = elf_str_add(&mut strtab, m.sym_name(s.sym_id))
+        let shndx: u16 = if s.defined { s.section as u16 } else { 0 }
+        let stype: u8 = if s.is_func { 2 } else if s.defined { 1 } else { 0 }
+        elf_emit_sym(
+            &mut symtab,
+            noff,
+            1,
+            stype,
+            shndx,
+            if s.defined { s.offset as u64 } else { 0 },
+            0,
+        )
+    }
+
+    for i in 0..rl.len() {
+        let r = rl.as_slice()[i]
+        let rtype: u32 = if r.kind == RelKind.Abs64 {
+            1 // R_X86_64_64
+        } else if r.kind == RelKind.Plt32 {
+            4 // R_X86_64_PLT32
+        } else {
+            2 // R_X86_64_PC32
+        }
+        let addend: i64 = if r.kind == RelKind.Abs64 {
+            r.addend as i64
+        } else {
+            (r.addend as i64) - 4
+        }
+        let r_info = ((st.syms.as_slice()[r.sym].obj_sym_idx as u64) << 32) | (rtype as u64)
+        let rb = &mut rela.as_mut_slice()[r.sec]
+        bb_u64(rb, r.off as u64)
+        bb_u64(rb, r_info)
+        bb_u64(rb, addend as u64)
+    }
+
+    var out = vec.Vec[u8].new()
+    bb_zeros(&mut out, 64)
+
+    var off_sec: [6]u64 = [0, 0, 0, 0, 0, 0]
+    for k in SEC_TEXT..SEC_COUNT {
+        while out.len() % 16 != 0 {
+            bb_u8(&mut out, 0)
+        }
+        off_sec[k] = out.len() as u64
+        if k != SEC_BSS {
+            bb_bytes(&mut out, st.secs.as_slice()[sec_buf_idx(k)].as_slice())
+        }
+    }
+    var off_rela: [6]u64 = [0, 0, 0, 0, 0, 0]
+    for k in SEC_TEXT..SEC_COUNT {
+        while out.len() % 8 != 0 {
+            bb_u8(&mut out, 0)
+        }
+        off_rela[k] = out.len() as u64
+        bb_bytes(&mut out, rela.as_slice()[k].as_slice())
+    }
+
+    while out.len() % 8 != 0 {
+        bb_u8(&mut out, 0)
+    }
+    let off_symtab = out.len() as u64
+    bb_bytes(&mut out, symtab.as_slice())
+
+    let off_strtab = out.len() as u64
+    bb_bytes(&mut out, strtab.as_slice())
+
+    let off_shstrtab = out.len() as u64
+    bb_bytes(&mut out, shstrtab.as_slice())
+
+    while out.len() % 8 != 0 {
+        bb_u8(&mut out, 0)
+    }
+    let off_shdrs = out.len() as u64
+
+    elf_emit_shdr(&mut out, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    elf_emit_shdr(
+        &mut out,
+        sh_text,
+        1,
+        6,
+        off_sec[SEC_TEXT],
+        st.secs.as_slice()[SEC_TEXT].len() as u64,
+        0,
+        0,
+        16,
+        0,
+    )
+    elf_emit_shdr(
+        &mut out,
+        sh_rodata,
+        1,
+        2,
+        off_sec[SEC_RODATA],
+        st.secs.as_slice()[SEC_RODATA].len() as u64,
+        0,
+        0,
+        16,
+        0,
+    )
+    elf_emit_shdr(
+        &mut out,
+        sh_relro,
+        1,
+        3,
+        off_sec[SEC_RELRO],
+        st.secs.as_slice()[SEC_RELRO].len() as u64,
+        0,
+        0,
+        16,
+        0,
+    )
+    elf_emit_shdr(
+        &mut out,
+        sh_data,
+        1,
+        3,
+        off_sec[SEC_DATA],
+        st.secs.as_slice()[SEC_DATA].len() as u64,
+        0,
+        0,
+        16,
+        0,
+    )
+    elf_emit_shdr(&mut out, sh_bss, 8, 3, off_sec[SEC_BSS], st.bss_len, 0, 0, 16, 0)
+    elf_emit_shdr(
+        &mut out,
+        sh_rela_text,
+        4,
+        0x40,
+        off_rela[SEC_TEXT],
+        rela.as_slice()[SEC_TEXT].len() as u64,
+        ELF_SH_SYMTAB,
+        ELF_SH_TEXT,
+        8,
+        24,
+    )
+    elf_emit_shdr(
+        &mut out,
+        sh_rela_relro,
+        4,
+        0x40,
+        off_rela[SEC_RELRO],
+        rela.as_slice()[SEC_RELRO].len() as u64,
+        ELF_SH_SYMTAB,
+        ELF_SH_RELRO,
+        8,
+        24,
+    )
+    elf_emit_shdr(
+        &mut out,
+        sh_rela_data,
+        4,
+        0x40,
+        off_rela[SEC_DATA],
+        rela.as_slice()[SEC_DATA].len() as u64,
+        ELF_SH_SYMTAB,
+        ELF_SH_DATA,
+        8,
+        24,
+    )
+    elf_emit_shdr(
+        &mut out,
+        sh_symtab,
+        2,
+        0,
+        off_symtab,
+        symtab.len() as u64,
+        ELF_SH_STRTAB,
+        first_global,
+        8,
+        24,
+    )
+    elf_emit_shdr(&mut out, sh_strtab, 3, 0, off_strtab, strtab.len() as u64, 0, 0, 1, 0)
+    elf_emit_shdr(&mut out, sh_shstrtab, 3, 0, off_shstrtab, shstrtab.len() as u64, 0, 0, 1, 0)
+    elf_emit_shdr(&mut out, sh_gnustack, 1, 0, off_shdrs, 0, 0, 0, 1, 0)
+
+    var ehdr = vec.Vec[u8].with_capacity(64)
+    bb_u8(&mut ehdr, 0x7F)
+    bb_u8(&mut ehdr, 'E')
+    bb_u8(&mut ehdr, 'L')
+    bb_u8(&mut ehdr, 'F')
+    bb_u8(&mut ehdr, 2)
+    bb_u8(&mut ehdr, 1)
+    bb_u8(&mut ehdr, 1)
+    bb_zeros(&mut ehdr, 9)
+    bb_u16(&mut ehdr, 1)
+    bb_u16(&mut ehdr, 62)
+    bb_u32(&mut ehdr, 1)
+    bb_u64(&mut ehdr, 0)
+    bb_u64(&mut ehdr, 0)
+    bb_u64(&mut ehdr, off_shdrs)
+    bb_u32(&mut ehdr, 0)
+    bb_u16(&mut ehdr, 64)
+    bb_u16(&mut ehdr, 0)
+    bb_u16(&mut ehdr, 0)
+    bb_u16(&mut ehdr, 64)
+    bb_u16(&mut ehdr, ELF_SH_COUNT as u16)
+    bb_u16(&mut ehdr, ELF_SH_SHSTRTAB as u16)
+    {
+        let es = ehdr.as_slice()
+        let os = out.as_mut_slice()
+        for i in 0..64 {
+            os[i] = es[i]
+        }
+    }
+
+    var ok = true
+    fs.write_file(obj_path, out.as_slice()) catch |_| { ok = false }
+    if not ok {
+        report_write_err(diags, "failed writing ELF64 object file '", obj_path)
+    }
+
+    rl.deinit()
+    ehdr.deinit()
+    shstrtab.deinit()
+    strtab.deinit()
+    symtab.deinit()
+    rela.deinit()
+    out.deinit()
+    return ok
+}
+
+// --- Public Entry Point ---
+
+pub fn emit_object(
+    m: *mach.MachModule,
+    t: target.Target,
+    obj_path: str,
+    diags: ?*mut diag.DiagEngine,
+) -> bool {
+    var st = ObjState.new(m.syms.len())
+
+    let insts = m.insts.as_slice()
+    for i in 0..insts.len {
+        if st.had_error {
+            break
+        }
+        let inst = &insts[i]
+        if inst.removed {
+            continue
+        }
+        if not encode_mach_inst(&mut st, m, inst) {
+            if let d = diags {
+                var msg = vec.ByteBuf.new()
+                let _ = msg.push_str(
+                    "internal x86-64 encoder: unsupported machine instruction (opcode ",
+                )
+                text.push_u64(&mut msg, inst.op as u64)
+                let _ = msg.push(')')
+                d.report(diag.Severity.Error, null, source.span(0, 0), msg.as_str())
+                msg.deinit()
+            }
+            st.had_error = true
+        }
+    }
+
+    var ok = false
+    if not st.had_error {
+        if t == target.Target.Win64 {
+            ok = write_coff_x64(&mut st, m, obj_path, diags)
+        } else {
+            ok = write_elf64_x64(&mut st, m, obj_path, diags)
+        }
+    }
+
+    st.deinit()
+    return ok
+}

@@ -1,0 +1,884 @@
+// Structured x86-64 Machine IR shared between x64_codegen, peephole, x64_obj, and --dump-asm.
+
+import std.map
+import std.vec
+import compiler.backend.target
+import compiler.common.strpool
+import compiler.common.text
+
+pub const SYM_NONE: u32 = 0xFFFFFFFF
+
+@derive(Eq)
+pub enum MachCC: u8 {
+    E,
+    NE,
+    B,
+    AE,
+    BE,
+    A,
+    L,
+    GE,
+    LE,
+    G,
+    O,
+    NO,
+    S,
+    NS,
+    P,
+    NP,
+}
+
+@derive(Eq)
+pub enum MachOpcode: u8 {
+    // Directives & metadata
+    SectionText,
+    SectionRodata,
+    SectionData,
+    SectionRelro,
+    SectionBss,
+    Globl,
+    Extern,
+    TypeFunc,
+    Label,
+    Balign,
+    DataBytes,
+    DataU32,
+    DataU64,
+    DataZero,
+    DataAddr64,
+    DebugFile,
+    DebugLoc,
+
+    // 0-operand instructions
+    Ret,
+    Ud2,
+    Cdq,
+    Cqo,
+    Nop,
+
+    // Stack & control flow
+    Push,
+    Pop,
+    Call,
+    Jmp,
+    Jcc,
+    Setcc,
+
+    // Data movement & address
+    Mov,
+    Movabs,
+    Movsx,
+    Movzx,
+    Movsxd,
+    Lea,
+
+    // Integer ALU, unary & shifts
+    Add,
+    Or,
+    And,
+    Sub,
+    Xor,
+    Cmp,
+    Test,
+    Imul,
+    Mul,
+    Idiv,
+    Div,
+    Neg,
+    Not,
+    Shl,
+    Shr,
+    Sar,
+
+    // SSE2 scalar & packed
+    Movss,
+    Movsd,
+    Movdqu,
+    Movupd,
+    Movd,
+    Psrldq,
+    Addss,
+    Subss,
+    Mulss,
+    Divss,
+    Addsd,
+    Subsd,
+    Mulsd,
+    Divsd,
+    Addps,
+    Subps,
+    Mulps,
+    Addpd,
+    Subpd,
+    Mulpd,
+    Paddd,
+    Psubd,
+    Pxor,
+    Xorps,
+    Xorpd,
+    Movhlps,
+    Unpcklpd,
+    Unpckhpd,
+    Ucomiss,
+    Ucomisd,
+    Cvtss2sd,
+    Cvtsd2ss,
+    Cvtsi2ss,
+    Cvtsi2sd,
+    Cvttss2si,
+    Cvttsd2si,
+    Pshufd,
+    Shufps,
+}
+
+@derive(Eq)
+pub enum OpKind: u8 {
+    None,
+    Gpr,
+    Xmm,
+    Imm,
+    Mem,
+    Sym,
+}
+
+pub struct MachOp {
+    pub kind: OpKind,
+    pub reg: u8, // 0..15 for GPR or XMM
+    pub width: u8, // 1, 2, 4, 8, 16; 0 for unsized memory (e.g. lea)
+    pub is_hex: bool,
+
+    pub rip_rel: bool,
+    pub has_base: bool,
+    pub has_index: bool,
+    pub base_reg: u8,
+    pub index_reg: u8,
+    pub scale: u8, // 1, 2, 4, 8
+    pub disp: i32,
+
+    pub imm: i64,
+    pub sym_id: u32,
+}
+
+pub fn mop_none() -> MachOp {
+    return MachOp {
+        kind: OpKind.None,
+        reg: 0,
+        width: 0,
+        is_hex: false,
+        rip_rel: false,
+        has_base: false,
+        has_index: false,
+        base_reg: 0,
+        index_reg: 0,
+        scale: 1,
+        disp: 0,
+        imm: 0,
+        sym_id: SYM_NONE,
+    }
+}
+
+pub fn mop_gpr(reg: u8, width: u8) -> MachOp {
+    var op = mop_none()
+    op.kind = OpKind.Gpr
+    op.reg = reg
+    op.width = width
+    return op
+}
+
+pub fn mop_r64(reg: u8) -> MachOp {
+    return mop_gpr(reg, 8)
+}
+
+pub fn mop_r32(reg: u8) -> MachOp {
+    return mop_gpr(reg, 4)
+}
+
+pub fn mop_r16(reg: u8) -> MachOp {
+    return mop_gpr(reg, 2)
+}
+
+pub fn mop_r8(reg: u8) -> MachOp {
+    return mop_gpr(reg, 1)
+}
+
+pub fn mop_xmm(xmm: u8) -> MachOp {
+    var op = mop_none()
+    op.kind = OpKind.Xmm
+    op.reg = xmm
+    op.width = 16
+    return op
+}
+
+pub fn mop_imm(imm: i64) -> MachOp {
+    var op = mop_none()
+    op.kind = OpKind.Imm
+    op.imm = imm
+    return op
+}
+
+pub fn mop_imm_hex(imm: u64) -> MachOp {
+    var op = mop_imm(imm as i64)
+    op.is_hex = true
+    return op
+}
+
+pub fn mop_sym(sym_id: u32) -> MachOp {
+    var op = mop_none()
+    op.kind = OpKind.Sym
+    op.sym_id = sym_id
+    return op
+}
+
+pub fn mop_mem(width: u8, base: u8, disp: i32) -> MachOp {
+    var op = mop_none()
+    op.kind = OpKind.Mem
+    op.width = width
+    op.has_base = true
+    op.base_reg = base
+    op.disp = disp
+    return op
+}
+
+pub fn mop_mem_sib(width: u8, base: u8, index: u8, scale: u8, disp: i32) -> MachOp {
+    var op = mop_mem(width, base, disp)
+    op.has_index = true
+    op.index_reg = index
+    op.scale = scale
+    return op
+}
+
+pub fn mop_mem_rip(width: u8, sym_id: u32, disp: i32) -> MachOp {
+    var op = mop_none()
+    op.kind = OpKind.Mem
+    op.width = width
+    op.rip_rel = true
+    op.sym_id = sym_id
+    op.disp = disp
+    return op
+}
+
+pub fn mop_eq(a: *MachOp, b: *MachOp) -> bool {
+    if a.kind != b.kind {
+        return false
+    }
+    return match a.kind {
+        OpKind.None => true
+        OpKind.Gpr => a.reg == b.reg and a.width == b.width
+        OpKind.Xmm => a.reg == b.reg
+        OpKind.Imm => a.imm == b.imm
+        OpKind.Sym => a.sym_id == b.sym_id
+        OpKind.Mem => a.width == b.width and a.rip_rel == b.rip_rel and a.has_base == b.has_base and
+            (not a.has_base or a.base_reg == b.base_reg) and a.has_index == b.has_index and
+            (not a.has_index or (a.index_reg == b.index_reg and a.scale == b.scale)) and
+            a.disp == b.disp and a.sym_id == b.sym_id
+    }
+}
+
+pub struct MachInst {
+    pub op: MachOpcode,
+    pub cc: MachCC,
+    pub nops: u8,
+    pub removed: bool,
+    pub ops: [3]MachOp,
+
+    pub sym_id: u32,
+    pub aux_u32: u32,
+    pub aux_u64: u64,
+    pub data_start: usize,
+    pub data_len: usize,
+}
+
+fn make_inst(op: MachOpcode) -> MachInst {
+    let none = mop_none()
+    return MachInst {
+        op: op,
+        cc: MachCC.E,
+        nops: 0,
+        removed: false,
+        ops: [none, none, none],
+        sym_id: SYM_NONE,
+        aux_u32: 0,
+        aux_u64: 0,
+        data_start: 0,
+        data_len: 0,
+    }
+}
+
+pub struct MachModule {
+    pub target: target.Target,
+    pub insts: vec.Vec[MachInst],
+    pub sym_pool: strpool.StrPool,
+    pub syms: vec.Vec[strpool.StrId],
+    sym_map: map.HashMap[u32, u32],
+    pub data_pool: vec.ByteBuf,
+
+    pub fn new(t: target.Target) -> MachModule {
+        return MachModule {
+            target: t,
+            insts: vec.Vec[MachInst].new(),
+            sym_pool: strpool.StrPool.new(),
+            syms: vec.Vec[strpool.StrId].new(),
+            sym_map: map.HashMap[u32, u32].new(),
+            data_pool: vec.ByteBuf.new(),
+        }
+    }
+
+    pub fn deinit(take self) {
+        self.insts.deinit()
+        self.sym_pool.deinit()
+        self.syms.deinit()
+        self.sym_map.deinit()
+        self.data_pool.deinit()
+    }
+
+    pub fn sym_name(self, sym_id: u32) -> str {
+        if (sym_id as usize) < self.syms.len() {
+            return self.sym_pool.get(self.syms.as_slice()[sym_id as usize])
+        }
+        return ""
+    }
+
+    pub fn intern_sym(mut self, name: str) -> u32 {
+        let sid = self.sym_pool.intern(name)
+        let k = sid.v
+        if let hit = self.sym_map.get(&k) {
+            return hit.*
+        }
+        let id = self.syms.len() as u32
+        let _ = self.syms.push(sid)
+        let _ = self.sym_map.insert(k, id)
+        return id
+    }
+
+    pub fn intern_mangled_sym(mut self, name: str) -> u32 {
+        var buf = vec.ByteBuf.new()
+        for i in 0..name.len {
+            let c = name[i]
+            if c == '.' {
+                let _ = buf.push_str("__")
+            } else {
+                let _ = buf.push(c)
+            }
+        }
+        let id = self.intern_sym(buf.as_str())
+        buf.deinit()
+        return id
+    }
+
+    pub fn data_slice(self, start: usize, len: usize) -> []u8 {
+        if len == 0 {
+            let empty: []u8 = []
+            return empty
+        }
+        return self.data_pool.as_slice()[start..start + len]
+    }
+
+    pub fn emit0(mut self, op: MachOpcode) {
+        let _ = self.insts.push(make_inst(op))
+    }
+
+    pub fn emit1(mut self, op: MachOpcode, a: MachOp) {
+        var inst = make_inst(op)
+        inst.nops = 1
+        inst.ops[0] = a
+        let _ = self.insts.push(inst)
+    }
+
+    pub fn emit2(mut self, op: MachOpcode, a: MachOp, b: MachOp) {
+        var inst = make_inst(op)
+        inst.nops = 2
+        inst.ops[0] = a
+        inst.ops[1] = b
+        let _ = self.insts.push(inst)
+    }
+
+    pub fn emit3(mut self, op: MachOpcode, a: MachOp, b: MachOp, c: MachOp) {
+        var inst = make_inst(op)
+        inst.nops = 3
+        inst.ops[0] = a
+        inst.ops[1] = b
+        inst.ops[2] = c
+        let _ = self.insts.push(inst)
+    }
+
+    pub fn emit_jcc(mut self, cc: MachCC, sym_id: u32) {
+        var inst = make_inst(MachOpcode.Jcc)
+        inst.cc = cc
+        inst.nops = 1
+        inst.ops[0] = mop_sym(sym_id)
+        let _ = self.insts.push(inst)
+    }
+
+    pub fn emit_setcc(mut self, cc: MachCC, dst: MachOp) {
+        var inst = make_inst(MachOpcode.Setcc)
+        inst.cc = cc
+        inst.nops = 1
+        inst.ops[0] = dst
+        let _ = self.insts.push(inst)
+    }
+
+    pub fn emit_section(mut self, is_rodata: bool) {
+        self.emit0(if is_rodata { MachOpcode.SectionRodata } else { MachOpcode.SectionText })
+    }
+
+    pub fn emit_section_op(mut self, section: MachOpcode) {
+        self.emit0(section)
+    }
+
+    pub fn emit_globl(mut self, sym_id: u32) {
+        var inst = make_inst(MachOpcode.Globl)
+        inst.sym_id = sym_id
+        let _ = self.insts.push(inst)
+    }
+
+    pub fn emit_extern(mut self, sym_id: u32) {
+        var inst = make_inst(MachOpcode.Extern)
+        inst.sym_id = sym_id
+        let _ = self.insts.push(inst)
+    }
+
+    pub fn emit_type_func(mut self, sym_id: u32) {
+        var inst = make_inst(MachOpcode.TypeFunc)
+        inst.sym_id = sym_id
+        let _ = self.insts.push(inst)
+    }
+
+    pub fn emit_label(mut self, sym_id: u32) {
+        var inst = make_inst(MachOpcode.Label)
+        inst.sym_id = sym_id
+        let _ = self.insts.push(inst)
+    }
+
+    pub fn emit_balign(mut self, align: u32) {
+        var inst = make_inst(MachOpcode.Balign)
+        inst.aux_u32 = align
+        let _ = self.insts.push(inst)
+    }
+
+    pub fn emit_data_bytes(mut self, bytes: []u8, null_term: bool) {
+        let start = self.data_pool.len()
+        if bytes.len > 0 {
+            let _ = self.data_pool.push_bytes(bytes)
+        }
+        if null_term {
+            let _ = self.data_pool.push(0)
+        }
+        let total = self.data_pool.len() - start
+        var inst = make_inst(MachOpcode.DataBytes)
+        inst.data_start = start
+        inst.data_len = total
+        let _ = self.insts.push(inst)
+    }
+
+    pub fn emit_data_u32(mut self, val: u32) {
+        var inst = make_inst(MachOpcode.DataU32)
+        inst.aux_u32 = val
+        let _ = self.insts.push(inst)
+    }
+
+    pub fn emit_data_u64(mut self, val: u64) {
+        var inst = make_inst(MachOpcode.DataU64)
+        inst.aux_u64 = val
+        let _ = self.insts.push(inst)
+    }
+
+    pub fn emit_data_zero(mut self, count: u64) {
+        var inst = make_inst(MachOpcode.DataZero)
+        inst.aux_u64 = count
+        let _ = self.insts.push(inst)
+    }
+
+    pub fn emit_data_addr64(mut self, sym_id: u32, addend: i64) {
+        var inst = make_inst(MachOpcode.DataAddr64)
+        inst.sym_id = sym_id
+        inst.aux_u64 = addend as u64
+        let _ = self.insts.push(inst)
+    }
+
+    pub fn emit_debug_file(mut self, file_id: u32, path: str) {
+        let start = self.data_pool.len()
+        if path.len > 0 {
+            let _ = self.data_pool.push_str(path)
+        }
+        var inst = make_inst(MachOpcode.DebugFile)
+        inst.aux_u32 = file_id
+        inst.data_start = start
+        inst.data_len = path.len
+        let _ = self.insts.push(inst)
+    }
+
+    pub fn emit_debug_loc(mut self, file_id: u32, line: u32) {
+        var inst = make_inst(MachOpcode.DebugLoc)
+        inst.aux_u32 = file_id
+        inst.aux_u64 = line as u64
+        let _ = self.insts.push(inst)
+    }
+}
+
+// --- Intel-Syntax Formatter ---
+
+fn push_i64(out: *mut vec.ByteBuf, val: i64) {
+    if val < 0 {
+        let _ = out.push('-')
+        let mag: u64 = 0 -% (val as u64)
+        let _ = text.push_u64(out, mag)
+    } else {
+        let _ = text.push_u64(out, val as u64)
+    }
+}
+
+const HEX_DIGITS: str = "0123456789abcdef"
+
+fn push_hex_u64(out: *mut vec.ByteBuf, v_in: u64) {
+    if v_in == 0 {
+        let _ = out.push('0')
+        return
+    }
+    var buf: [16]u8 = [0; 16]
+    var n: usize = 0
+    var v = v_in
+    while v > 0 {
+        buf[n] = HEX_DIGITS[(v & 0xF) as usize]
+        n += 1
+        v = v >> 4
+    }
+    var i = n
+    while i > 0 {
+        i -= 1
+        let _ = out.push(buf[i])
+    }
+}
+
+fn cc_suffix(cc: MachCC) -> str {
+    return match cc {
+        MachCC.E => "e"
+        MachCC.NE => "ne"
+        MachCC.B => "b"
+        MachCC.AE => "ae"
+        MachCC.BE => "be"
+        MachCC.A => "a"
+        MachCC.L => "l"
+        MachCC.GE => "ge"
+        MachCC.LE => "le"
+        MachCC.G => "g"
+        MachCC.O => "o"
+        MachCC.NO => "no"
+        MachCC.S => "s"
+        MachCC.NS => "ns"
+        MachCC.P => "p"
+        MachCC.NP => "np"
+    }
+}
+
+fn opcode_mnemonic(op: MachOpcode) -> str {
+    return match op {
+        MachOpcode.Ret => "ret"
+        MachOpcode.Ud2 => "ud2"
+        MachOpcode.Cdq => "cdq"
+        MachOpcode.Cqo => "cqo"
+        MachOpcode.Nop => "nop"
+        MachOpcode.Push => "push"
+        MachOpcode.Pop => "pop"
+        MachOpcode.Call => "call"
+        MachOpcode.Jmp => "jmp"
+        MachOpcode.Mov => "mov"
+        MachOpcode.Movabs => "movabs"
+        MachOpcode.Movsx => "movsx"
+        MachOpcode.Movzx => "movzx"
+        MachOpcode.Movsxd => "movsxd"
+        MachOpcode.Lea => "lea"
+        MachOpcode.Add => "add"
+        MachOpcode.Or => "or"
+        MachOpcode.And => "and"
+        MachOpcode.Sub => "sub"
+        MachOpcode.Xor => "xor"
+        MachOpcode.Cmp => "cmp"
+        MachOpcode.Test => "test"
+        MachOpcode.Imul => "imul"
+        MachOpcode.Mul => "mul"
+        MachOpcode.Idiv => "idiv"
+        MachOpcode.Div => "div"
+        MachOpcode.Neg => "neg"
+        MachOpcode.Not => "not"
+        MachOpcode.Shl => "shl"
+        MachOpcode.Shr => "shr"
+        MachOpcode.Sar => "sar"
+        MachOpcode.Movss => "movss"
+        MachOpcode.Movsd => "movsd"
+        MachOpcode.Movdqu => "movdqu"
+        MachOpcode.Movupd => "movupd"
+        MachOpcode.Movd => "movd"
+        MachOpcode.Psrldq => "psrldq"
+        MachOpcode.Addss => "addss"
+        MachOpcode.Subss => "subss"
+        MachOpcode.Mulss => "mulss"
+        MachOpcode.Divss => "divss"
+        MachOpcode.Addsd => "addsd"
+        MachOpcode.Subsd => "subsd"
+        MachOpcode.Mulsd => "mulsd"
+        MachOpcode.Divsd => "divsd"
+        MachOpcode.Addps => "addps"
+        MachOpcode.Subps => "subps"
+        MachOpcode.Mulps => "mulps"
+        MachOpcode.Addpd => "addpd"
+        MachOpcode.Subpd => "subpd"
+        MachOpcode.Mulpd => "mulpd"
+        MachOpcode.Paddd => "paddd"
+        MachOpcode.Psubd => "psubd"
+        MachOpcode.Pxor => "pxor"
+        MachOpcode.Xorps => "xorps"
+        MachOpcode.Xorpd => "xorpd"
+        MachOpcode.Movhlps => "movhlps"
+        MachOpcode.Unpcklpd => "unpcklpd"
+        MachOpcode.Unpckhpd => "unpckhpd"
+        MachOpcode.Ucomiss => "ucomiss"
+        MachOpcode.Ucomisd => "ucomisd"
+        MachOpcode.Cvtss2sd => "cvtss2sd"
+        MachOpcode.Cvtsd2ss => "cvtsd2ss"
+        MachOpcode.Cvtsi2ss => "cvtsi2ss"
+        MachOpcode.Cvtsi2sd => "cvtsi2sd"
+        MachOpcode.Cvttss2si => "cvttss2si"
+        MachOpcode.Cvttsd2si => "cvttsd2si"
+        MachOpcode.Pshufd => "pshufd"
+        MachOpcode.Shufps => "shufps"
+        _ => ""
+    }
+}
+
+fn format_operand(m: *MachModule, op: *MachOp, out: *mut vec.ByteBuf) {
+    match op.kind {
+        OpKind.None => {}
+        OpKind.Gpr => {
+            let _ = out.push_str(target.reg_name(op.reg, op.width as u32))
+        }
+        OpKind.Xmm => {
+            let _ = out.push_str("xmm")
+            let _ = text.push_u64(out, op.reg as u64)
+        }
+        OpKind.Imm => {
+            if op.is_hex {
+                let _ = out.push_str("0x")
+                push_hex_u64(out, op.imm as u64)
+            } else {
+                push_i64(out, op.imm)
+            }
+        }
+        OpKind.Sym => {
+            if (op.sym_id as usize) < m.syms.len() {
+                let _ = out.push_str(m.sym_name(op.sym_id))
+            }
+        }
+        OpKind.Mem => {
+            if op.width == 1 {
+                let _ = out.push_str("byte ptr ")
+            } else if op.width == 2 {
+                let _ = out.push_str("word ptr ")
+            } else if op.width == 4 {
+                let _ = out.push_str("dword ptr ")
+            } else if op.width == 8 {
+                let _ = out.push_str("qword ptr ")
+            } else if op.width == 16 {
+                let _ = out.push_str("xmmword ptr ")
+            }
+            let _ = out.push('[')
+            var any = false
+            if op.rip_rel {
+                let _ = out.push_str("rip")
+                any = true
+                if (op.sym_id as usize) < m.syms.len() {
+                    let _ = out.push_str(" + ")
+                    let _ = out.push_str(m.sym_name(op.sym_id))
+                }
+            }
+            if op.has_base {
+                if any {
+                    let _ = out.push_str(" + ")
+                }
+                let _ = out.push_str(target.reg_name(op.base_reg, 8))
+                any = true
+            }
+            if op.has_index {
+                if any {
+                    let _ = out.push_str(" + ")
+                }
+                let _ = out.push_str(target.reg_name(op.index_reg, 8))
+                if op.scale > 1 {
+                    let _ = out.push('*')
+                    let _ = text.push_u64(out, op.scale as u64)
+                }
+                any = true
+            }
+            if op.disp != 0 or not any {
+                if not any {
+                    push_i64(out, op.disp as i64)
+                } else if op.disp > 0 {
+                    let _ = out.push_str(" + ")
+                    let _ = text.push_u64(out, op.disp as u64)
+                } else {
+                    let mag: u64 = 0 -% ((op.disp as i64) as u64)
+                    let _ = out.push_str(" - ")
+                    let _ = text.push_u64(out, mag)
+                }
+            }
+            let _ = out.push(']')
+        }
+    }
+}
+
+pub fn format_body(m: *MachModule, out: *mut vec.ByteBuf) {
+    let t = target.info(m.target)
+    let insts = m.insts.as_slice()
+    for i in 0..insts.len {
+        let inst = &insts[i]
+        if inst.removed {
+            continue
+        }
+        match inst.op {
+            MachOpcode.SectionText => {
+                let _ = out.push_str(".text\n")
+            }
+            MachOpcode.SectionRodata => {
+                let _ = out.push_str(t.rodata_section)
+                let _ = out.push('\n')
+            }
+            MachOpcode.SectionData => {
+                let _ = out.push_str(".data\n")
+            }
+            MachOpcode.SectionRelro => {
+                let _ = out.push_str(
+                    if m.target == target.Target.Win64 {
+                        ".section .rdata,\"dr\"\n"
+                    } else {
+                        ".section .data.rel.ro,\"aw\"\n"
+                    },
+                )
+            }
+            MachOpcode.SectionBss => {
+                let _ = out.push_str(".bss\n")
+            }
+            MachOpcode.DataZero => {
+                let _ = out.push_str("    .zero ")
+                let _ = text.push_u64(out, inst.aux_u64)
+                let _ = out.push('\n')
+            }
+            MachOpcode.DataAddr64 => {
+                let add = inst.aux_u64 as i64
+                let _ = out.push_str("    .quad ")
+                let _ = out.push_str(m.sym_name(inst.sym_id))
+                if add > 0 {
+                    let _ = out.push_str(" + ")
+                    let _ = text.push_u64(out, add as u64)
+                } else if add < 0 {
+                    let mag: u64 = 0 -% inst.aux_u64
+                    let _ = out.push_str(" - ")
+                    let _ = text.push_u64(out, mag)
+                }
+                let _ = out.push('\n')
+            }
+            MachOpcode.Globl => {
+                let _ = out.push_str(".globl ")
+                let _ = out.push_str(m.sym_name(inst.sym_id))
+                let _ = out.push('\n')
+            }
+            MachOpcode.Extern => {
+                let _ = out.push_str(".extern ")
+                let _ = out.push_str(m.sym_name(inst.sym_id))
+                let _ = out.push('\n')
+            }
+            MachOpcode.TypeFunc => {
+                let _ = out.push_str(".type ")
+                let _ = out.push_str(m.sym_name(inst.sym_id))
+                let _ = out.push_str(", @function\n")
+            }
+            MachOpcode.Label => {
+                let _ = out.push_str(m.sym_name(inst.sym_id))
+                let _ = out.push_str(":\n")
+            }
+            MachOpcode.Balign => {
+                let _ = out.push_str(".balign ")
+                let _ = text.push_u64(out, inst.aux_u32 as u64)
+                let _ = out.push('\n')
+            }
+            MachOpcode.DataBytes => {
+                if inst.data_len > 0 {
+                    let _ = out.push_str("    .byte ")
+                    let bytes = m.data_slice(inst.data_start, inst.data_len)
+                    for b in 0..bytes.len {
+                        if b > 0 {
+                            let _ = out.push_str(", ")
+                        }
+                        let _ = text.push_u64(out, bytes[b] as u64)
+                    }
+                    let _ = out.push('\n')
+                }
+            }
+            MachOpcode.DataU32 => {
+                let _ = out.push_str("    .long 0x")
+                push_hex_u64(out, inst.aux_u32 as u64)
+                let _ = out.push('\n')
+            }
+            MachOpcode.DataU64 => {
+                let _ = out.push_str("    .quad 0x")
+                push_hex_u64(out, inst.aux_u64)
+                let _ = out.push('\n')
+            }
+            MachOpcode.DebugFile => {
+                let _ = out.push_str(".file ")
+                let _ = text.push_u64(out, inst.aux_u32 as u64)
+                let _ = out.push_str(" \"")
+                let bytes = m.data_slice(inst.data_start, inst.data_len)
+                for k in 0..bytes.len {
+                    let c = bytes[k]
+                    if c == '\\' {
+                        let _ = out.push('/')
+                    } else if c == '"' {
+                        let _ = out.push_str("\\\"")
+                    } else {
+                        let _ = out.push(c)
+                    }
+                }
+                let _ = out.push_str("\"\n")
+            }
+            MachOpcode.DebugLoc => {
+                let _ = out.push_str("    .loc ")
+                let _ = text.push_u64(out, inst.aux_u32 as u64)
+                let _ = out.push(' ')
+                let _ = text.push_u64(out, inst.aux_u64)
+                let _ = out.push_str(" 0\n")
+            }
+            MachOpcode.Jcc => {
+                let _ = out.push_str("    j")
+                let _ = out.push_str(cc_suffix(inst.cc))
+                let _ = out.push(' ')
+                format_operand(m, &inst.ops[0], out)
+                let _ = out.push('\n')
+            }
+            MachOpcode.Setcc => {
+                let _ = out.push_str("    set")
+                let _ = out.push_str(cc_suffix(inst.cc))
+                let _ = out.push(' ')
+                format_operand(m, &inst.ops[0], out)
+                let _ = out.push('\n')
+            }
+            _ => {
+                let _ = out.push_str("    ")
+                let _ = out.push_str(opcode_mnemonic(inst.op))
+                let n = inst.nops as usize
+                for k in 0..n {
+                    let _ = out.push_str(if k == 0 { " " } else { ", " })
+                    format_operand(m, &inst.ops[k], out)
+                }
+                let _ = out.push('\n')
+            }
+        }
+    }
+}
+
+pub fn format(m: *MachModule, out_asm: *mut vec.ByteBuf) {
+    let t = target.info(m.target)
+    let _ = out_asm.push_str(".intel_syntax noprefix\n")
+    format_body(m, out_asm)
+    if t.emit_gnu_stack_note {
+        let _ = out_asm.push_str("\n.section .note.GNU-stack,\"\",@progbits\n")
+    }
+}

@@ -1,0 +1,164 @@
+// Post-codegen x86-64 peephole optimizations directly on structured machine IR (`MachModule`).
+
+import compiler.backend.target
+import compiler.backend.x64_mach as mach
+
+// True when an operand is a full 64-bit location (64-bit GPR or `qword ptr` memory).
+// Moves between narrower locations are never no-ops on x86-64: a 32-bit register
+// write zero-extends into the upper half, so `mov ecx, ecx` must be kept.
+fn is_full_width_op(op: *mach.MachOp) -> bool {
+    if op.kind == mach.OpKind.Gpr {
+        return op.width == 8
+    }
+    if op.kind == mach.OpKind.Mem {
+        return op.width == 8
+    }
+    return false
+}
+
+fn inst_reads_flags(inst: *mach.MachInst) -> bool {
+    return inst.op == mach.MachOpcode.Jcc or inst.op == mach.MachOpcode.Setcc
+}
+
+fn inst_writes_flags_only(inst: *mach.MachInst) -> bool {
+    return match inst.op {
+        mach.MachOpcode.Cmp => true
+        mach.MachOpcode.Test => true
+        mach.MachOpcode.Add => true
+        mach.MachOpcode.Sub => true
+        mach.MachOpcode.And => true
+        mach.MachOpcode.Or => true
+        mach.MachOpcode.Xor => true
+        mach.MachOpcode.Neg => true
+        mach.MachOpcode.Imul => true
+        mach.MachOpcode.Shl => true
+        mach.MachOpcode.Shr => true
+        mach.MachOpcode.Sar => true
+        mach.MachOpcode.Ucomisd => true
+        mach.MachOpcode.Ucomiss => true
+        _ => false
+    }
+}
+
+fn inst_preserves_flags(inst: *mach.MachInst) -> bool {
+    return match inst.op {
+        mach.MachOpcode.Mov => true
+        mach.MachOpcode.Movabs => true
+        mach.MachOpcode.Movsx => true
+        mach.MachOpcode.Movzx => true
+        mach.MachOpcode.Movsxd => true
+        mach.MachOpcode.Lea => true
+        mach.MachOpcode.Push => true
+        mach.MachOpcode.Pop => true
+        mach.MachOpcode.Nop => true
+        mach.MachOpcode.DebugLoc => true
+        mach.MachOpcode.Movss => true
+        mach.MachOpcode.Movsd => true
+        mach.MachOpcode.Movdqu => true
+        mach.MachOpcode.Movupd => true
+        mach.MachOpcode.Movd => true
+        _ => false
+    }
+}
+
+fn next_live_inst(insts: []mach.MachInst, start: usize) -> ?usize {
+    var i = start
+    while i < insts.len {
+        if not insts[i].removed {
+            return i
+        }
+        i += 1
+    }
+    return null
+}
+
+// Performs post-codegen x86-64 peephole optimizations directly on `MachModule` in-place:
+//   - Eliminates redundant 64-bit self-moves (`mov reg64, reg64` / `mov qword ptr, same`)
+//   - Strength-reduces `mov reg64, 0` to `xor reg32, reg32` when flags are dead
+//   - Eliminates redundant 64-bit store-then-immediate-reload and inverse moves
+//   - Eliminates fallthrough jumps (`jmp .Lfoo` directly followed by `.Lfoo:`)
+// Returns the number of peephole transformations applied.
+pub fn optimize_mach(m: *mut mach.MachModule) -> usize {
+    let n = m.insts.len()
+    if n == 0 {
+        return 0
+    }
+
+    var edits: usize = 0
+    let insts = m.insts.as_mut_slice()
+
+    for i in 0..n {
+        if insts[i].removed {
+            continue
+        }
+
+        // Rules 1-3: `mov dst, src`
+        if insts[i].op == mach.MachOpcode.Mov and insts[i].nops == 2 {
+            let dst = insts[i].ops[0]
+            let src = insts[i].ops[1]
+
+            // Rule 1: Redundant 64-bit self-move `mov X, X`
+            if mach.mop_eq(&dst, &src) and is_full_width_op(&dst) {
+                insts[i].removed = true
+                edits += 1
+                continue
+            }
+
+            // Rule 2: `mov reg64, 0` -> `xor reg32, reg32` when flags are provably dead
+            if dst.kind == mach.OpKind.Gpr and dst.width == 8 and dst.reg != target.REG_RSP and
+                    dst.reg != target.REG_RBP and src.kind == mach.OpKind.Imm and src.imm == 0 {
+                var flag_sensitive = true
+                var k_opt = next_live_inst(insts, i + 1)
+                while let k = k_opt {
+                    let ni = &insts[k]
+                    if inst_reads_flags(ni) {
+                        break
+                    }
+                    if inst_writes_flags_only(ni) or ni.op == mach.MachOpcode.Call or
+                            ni.op == mach.MachOpcode.Ret {
+                        flag_sensitive = false
+                        break
+                    }
+                    if not inst_preserves_flags(ni) {
+                        break
+                    }
+                    k_opt = next_live_inst(insts, k + 1)
+                }
+                if not flag_sensitive {
+                    let r32 = mach.mop_r32(dst.reg)
+                    insts[i].op = mach.MachOpcode.Xor
+                    insts[i].ops[0] = r32
+                    insts[i].ops[1] = r32
+                    edits += 1
+                    continue
+                }
+            }
+
+            // Rule 3: `mov A, B` immediately followed by `mov B, A` (full 64-bit operands)
+            if let nxt_idx = next_live_inst(insts, i + 1) {
+                if insts[nxt_idx].op == mach.MachOpcode.Mov and insts[nxt_idx].nops == 2 and
+                        mach.mop_eq(&insts[nxt_idx].ops[0], &src) and
+                        mach.mop_eq(&insts[nxt_idx].ops[1], &dst) and is_full_width_op(&dst) and
+                        is_full_width_op(&src) {
+                    insts[nxt_idx].removed = true
+                    edits += 1
+                }
+            }
+            continue
+        }
+
+        // Rule 4: Fallthrough jump `jmp L` directly followed by `L:`
+        if insts[i].op == mach.MachOpcode.Jmp and insts[i].nops == 1 and
+                insts[i].ops[0].kind == mach.OpKind.Sym {
+            if let nxt_idx = next_live_inst(insts, i + 1) {
+                if insts[nxt_idx].op == mach.MachOpcode.Label and
+                        insts[nxt_idx].sym_id == insts[i].ops[0].sym_id {
+                    insts[i].removed = true
+                    edits += 1
+                }
+            }
+        }
+    }
+
+    return edits
+}

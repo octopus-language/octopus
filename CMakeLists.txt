@@ -261,6 +261,40 @@ if(BUILD_TESTING)
                 --mode ir -O1 "${CMAKE_CURRENT_SOURCE_DIR}/std" "${CMAKE_CURRENT_SOURCE_DIR}/examples"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bench" "${CMAKE_CURRENT_SOURCE_DIR}/compiler")
         set_tests_properties(selfhost.ir.o1 PROPERTIES FIXTURES_REQUIRED oc_self_built)
+        add_test(NAME selfhost.asm.o0
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/selfhost/compare.py"
+                --ref "$<TARGET_FILE:oc>" --new "${CMAKE_CURRENT_BINARY_DIR}/oc-self${CMAKE_EXECUTABLE_SUFFIX}"
+                --mode asm -O0 "${CMAKE_CURRENT_SOURCE_DIR}/std" "${CMAKE_CURRENT_SOURCE_DIR}/examples"
+                "${CMAKE_CURRENT_SOURCE_DIR}/bench" "${CMAKE_CURRENT_SOURCE_DIR}/compiler")
+        set_tests_properties(selfhost.asm.o0 PROPERTIES FIXTURES_REQUIRED oc_self_built)
+        add_test(NAME selfhost.asm.o1
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/selfhost/compare.py"
+                --ref "$<TARGET_FILE:oc>" --new "${CMAKE_CURRENT_BINARY_DIR}/oc-self${CMAKE_EXECUTABLE_SUFFIX}"
+                --mode asm -O1 "${CMAKE_CURRENT_SOURCE_DIR}/std" "${CMAKE_CURRENT_SOURCE_DIR}/examples"
+                "${CMAKE_CURRENT_SOURCE_DIR}/bench" "${CMAKE_CURRENT_SOURCE_DIR}/compiler")
+        set_tests_properties(selfhost.asm.o1 PROPERTIES FIXTURES_REQUIRED oc_self_built)
+        add_test(NAME selfhost.obj.o0
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/selfhost/compare.py"
+                --ref "$<TARGET_FILE:oc>" --new "${CMAKE_CURRENT_BINARY_DIR}/oc-self${CMAKE_EXECUTABLE_SUFFIX}"
+                --mode obj -O0 "${CMAKE_CURRENT_SOURCE_DIR}/std" "${CMAKE_CURRENT_SOURCE_DIR}/examples"
+                "${CMAKE_CURRENT_SOURCE_DIR}/bench" "${CMAKE_CURRENT_SOURCE_DIR}/compiler")
+        set_tests_properties(selfhost.obj.o0 PROPERTIES FIXTURES_REQUIRED oc_self_built)
+        add_test(NAME selfhost.obj.o1
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/selfhost/compare.py"
+                --ref "$<TARGET_FILE:oc>" --new "${CMAKE_CURRENT_BINARY_DIR}/oc-self${CMAKE_EXECUTABLE_SUFFIX}"
+                --mode obj -O1 "${CMAKE_CURRENT_SOURCE_DIR}/std" "${CMAKE_CURRENT_SOURCE_DIR}/examples"
+                "${CMAKE_CURRENT_SOURCE_DIR}/bench" "${CMAKE_CURRENT_SOURCE_DIR}/compiler")
+        set_tests_properties(selfhost.obj.o1 PROPERTIES FIXTURES_REQUIRED oc_self_built)
+        add_test(NAME selfhost.run.o0
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/selfhost/compare.py"
+                --ref "$<TARGET_FILE:oc>" --new "${CMAKE_CURRENT_BINARY_DIR}/oc-self${CMAKE_EXECUTABLE_SUFFIX}"
+                --mode run -O0 "${CMAKE_CURRENT_SOURCE_DIR}/examples" "${CMAKE_CURRENT_SOURCE_DIR}/bench")
+        set_tests_properties(selfhost.run.o0 PROPERTIES FIXTURES_REQUIRED oc_self_built)
+        add_test(NAME selfhost.run.o1
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/selfhost/compare.py"
+                --ref "$<TARGET_FILE:oc>" --new "${CMAKE_CURRENT_BINARY_DIR}/oc-self${CMAKE_EXECUTABLE_SUFFIX}"
+                --mode run -O1 "${CMAKE_CURRENT_SOURCE_DIR}/examples" "${CMAKE_CURRENT_SOURCE_DIR}/bench")
+        set_tests_properties(selfhost.run.o1 PROPERTIES FIXTURES_REQUIRED oc_self_built)
     endif()
 endif()
 

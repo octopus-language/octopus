@@ -64,3 +64,12 @@ x.oct --dump-ast y.oct
 --check -I . examples/hello.oct
 --check -O1 -I . examples/hello.oct
 --check nope.oct
+
+# --dump-asm and backend diagnostics
+--dump-asm -I . examples/hello.oct
+--dump-asm -O1 -I . examples/hello.oct
+--dump-asm -g -I . examples/hello.oct
+--dump-asm --target win64 -I . examples/hello.oct
+--dump-asm --target sysv -I . examples/hello.oct
+--dump-asm nope.oct
+-I . compiler/backend/target.oct

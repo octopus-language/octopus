@@ -29,7 +29,7 @@ import subprocess
 import sys
 import tempfile
 
-TIMEOUT = 30
+TIMEOUT = 120
 CONTEXT = 3
 DUMP_FLAGS = {
     "tokens": "--dump-tokens",
@@ -110,10 +110,10 @@ def text(data):
     return data.decode("utf-8", "replace").replace("\r\n", "\n")
 
 
-def run(cmd, cwd):
+def run(cmd, cwd, timeout=TIMEOUT):
     """(exit code, stdout, stderr) of `cmd`, or None on timeout."""
     try:
-        p = subprocess.run(cmd, cwd=cwd, capture_output=True, timeout=TIMEOUT)
+        p = subprocess.run(cmd, cwd=cwd, capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return None
     return (p.returncode, text(p.stdout), text(p.stderr))
@@ -123,18 +123,18 @@ def outcome(oc, case, args, work):
     """What one compiler does with a case: a list of (label, value) pairs to compare."""
     mode = args.mode
     if mode == "cli":
-        r = run([oc] + case.argv, case.cwd)
+        r = run([oc] + case.argv, case.cwd, args.timeout)
         return [("timeout", True)] if r is None else results("", r)
     base = [oc, args.opt, "-I", args.repo]
     if mode in DUMP_FLAGS:
-        r = run(base + [DUMP_FLAGS[mode], case.entry], case.cwd)
+        r = run(base + [DUMP_FLAGS[mode], case.entry], case.cwd, args.timeout)
         return [("timeout", True)] if r is None else results("", r)
 
     out_path = os.path.join(work, "out.obj" if mode == "obj" else "prog" + EXE_SUFFIX)
     if os.path.exists(out_path):
         os.remove(out_path)
     flags = ["-c"] if mode == "obj" else []
-    r = run(base + flags + [case.entry, "-o", out_path], case.cwd)
+    r = run(base + flags + [case.entry, "-o", out_path], case.cwd, args.timeout)
     if r is None:
         return [("timeout", True)]
     res = results("compile ", r)
@@ -144,7 +144,7 @@ def outcome(oc, case, args, work):
         with open(out_path, "rb") as f:
             res.append(("object bytes", f.read()))
         return res
-    r = run([out_path], case.cwd)
+    r = run([out_path], case.cwd, args.timeout)
     if r is None:
         return res + [("run timeout", True)]
     return res + results("run ", r)
@@ -205,6 +205,7 @@ def main():
     ap.add_argument("--repo", default=os.path.normpath(os.path.join(here, "..", "..")),
                     help="directory passed as -I (default: this repository)")
     ap.add_argument("-j", type=int, default=os.cpu_count() or 1, help="parallel cases")
+    ap.add_argument("--timeout", type=int, default=TIMEOUT, help="per-process timeout in seconds")
     ap.add_argument("paths", nargs="+")
     args = ap.parse_args()
     args.ref = os.path.abspath(args.ref)

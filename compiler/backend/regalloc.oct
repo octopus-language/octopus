@@ -1,0 +1,1123 @@
+// Chaitin-Briggs graph-coloring register allocator with conservative Briggs coalescing
+// and stack frame layout for x86-64 code generation.
+
+import std.vec
+import compiler.backend.target
+import compiler.ir.ir
+import compiler.sema.types as ty
+
+@derive(Eq)
+pub enum ValLocKind: u8 {
+    None,
+    Reg,
+    Stack,
+}
+
+pub struct ValLoc {
+    pub kind: ValLocKind,
+    pub reg: u8,
+    pub stack_off: u32, // Positive offset from rbp: [rbp - stack_off]
+    pub size: u32,
+}
+
+pub fn val_loc_none() -> ValLoc {
+    return ValLoc { kind: ValLocKind.None, reg: target.REG_NONE, stack_off: 0, size: 0 }
+}
+
+pub struct RegAllocResult {
+    pub block_order: vec.Vec[u32],
+    pub val_locs: vec.Vec[ValLoc],
+    pub slot_offs: vec.Vec[u32],
+
+    pub used_callee_regs: [16]u8,
+    pub used_callee_count: usize,
+
+    pub local_bytes: u32,
+    pub max_call_bytes: u32,
+    pub sret_save_off: u32, // Non-zero if function receives hidden sret pointer
+    pub frame_size: u32, // Exact `sub rsp, frame_size` keeping 16-byte alignment
+
+    pub regs_assigned: usize,
+    pub spills: usize,
+    pub copies_coalesced: usize,
+
+    pub fn new() -> RegAllocResult {
+        return RegAllocResult {
+            block_order: vec.Vec[u32].new(),
+            val_locs: vec.Vec[ValLoc].new(),
+            slot_offs: vec.Vec[u32].new(),
+            used_callee_regs: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            used_callee_count: 0,
+            local_bytes: 0,
+            max_call_bytes: 0,
+            sret_save_off: 0,
+            frame_size: 0,
+            regs_assigned: 0,
+            spills: 0,
+            copies_coalesced: 0,
+        }
+    }
+
+    pub fn deinit(take self) {
+        self.block_order.deinit()
+        self.val_locs.deinit()
+        self.slot_offs.deinit()
+    }
+}
+
+struct RegNode {
+    val: u32,
+    start: u32,
+    end: u32,
+    weight: u32,
+    crosses_call: bool,
+    crosses_div: bool,
+    crosses_var_shift: bool,
+    assigned: bool,
+    reg: u8,
+}
+
+struct MoveEdge {
+    u: usize,
+    v: usize,
+}
+
+struct RpoFrame {
+    b: u32,
+    step: u8,
+}
+
+const NODE_NONE: usize = 0xFFFFFFFFFFFFFFFF
+
+fn is_const_int_val(f: *ir.IrFn, v: u32) -> bool {
+    if v == ir.VAL_INVALID or (v as usize) >= f.values.len() {
+        return false
+    }
+    let val = &f.values.as_slice()[v as usize]
+    if val.is_dead or val.def_kind != ir.ValDefKind.Inst {
+        return false
+    }
+    let blk = &f.blocks.as_slice()[val.def_block as usize]
+    if blk.removed or (val.def_index as usize) >= blk.insts.len() {
+        return false
+    }
+    return blk.insts.as_slice()[val.def_index as usize].op == ir.IrOp.ConstInt
+}
+
+fn bitset_set(bits: []mut u64, base: usize, idx: usize) {
+    bits[base + (idx >> 6)] |= (1 as u64) << ((idx & 63) as u64)
+}
+
+fn bitset_get(bits: []u64, base: usize, idx: usize) -> bool {
+    return (bits[base + (idx >> 6)] & ((1 as u64) << ((idx & 63) as u64))) != 0
+}
+
+fn bitset_clear(bits: []mut u64, base: usize, idx: usize) {
+    bits[base + (idx >> 6)] &= ~((1 as u64) << ((idx & 63) as u64))
+}
+
+fn ctz64(x_in: u64) -> u32 {
+    var x = x_in
+    var n: u32 = 0
+    if (x & 0xFFFFFFFF) == 0 {
+        n += 32
+        x >>= 32
+    }
+    if (x & 0xFFFF) == 0 {
+        n += 16
+        x >>= 16
+    }
+    if (x & 0xFF) == 0 {
+        n += 8
+        x >>= 8
+    }
+    if (x & 0xF) == 0 {
+        n += 4
+        x >>= 4
+    }
+    if (x & 0x3) == 0 {
+        n += 2
+        x >>= 2
+    }
+    if (x & 0x1) == 0 {
+        n += 1
+    }
+    return n
+}
+
+fn popcount64(x_in: u64) -> u32 {
+    var x = x_in
+    x = x -% ((x >> 1) & 0x5555555555555555)
+    x = (x & 0x3333333333333333) +% ((x >> 2) & 0x3333333333333333)
+    x = (x +% (x >> 4)) & 0x0F0F0F0F0F0F0F0F
+    return ((x *% 0x0101010101010101) >> 56) as u32
+}
+
+fn alloc_stack_bytes(cur_off: *mut u32, size_in: u32, align_in: u32) -> u32 {
+    let align: u32 = if align_in < 8 { 8 } else { align_in }
+    let size: u32 = if size_in < 8 { 8 } else { size_in }
+    var next = cur_off.* + size
+    let rem = next % align
+    if rem != 0 {
+        next += align - rem
+    }
+    cur_off.* = next
+    return next
+}
+
+fn compute_rpo(f: *ir.IrFn, out_order: *mut vec.Vec[u32]) {
+    let nb = f.blocks.len()
+    var vis = vec.Vec[bool].with_capacity(nb)
+    for _ in 0..nb {
+        let _ = vis.push(false)
+    }
+    var post = vec.Vec[u32].with_capacity(nb)
+    var stk = vec.Vec[RpoFrame].with_capacity(nb)
+
+    if nb > 0 and not f.blocks.as_slice()[0].removed {
+        vis.as_mut_slice()[0] = true
+        let _ = stk.push(RpoFrame { b: 0, step: 0 })
+    }
+
+    while stk.len() > 0 {
+        let top_idx = stk.len() - 1
+        let top_b = stk.as_slice()[top_idx].b
+        let top_step = stk.as_slice()[top_idx].step
+        let blk = &f.blocks.as_slice()[top_b as usize]
+        var next_b: u32 = ir.BLOCK_INVALID
+        if blk.insts.len() > 0 {
+            let term = &blk.insts.as_slice()[blk.insts.len() - 1]
+            if term.op == ir.IrOp.Br and top_step == 0 {
+                stk.as_mut_slice()[top_idx].step = 1
+                next_b = term.br_true.target
+            } else if term.op == ir.IrOp.BrCond {
+                if top_step == 0 {
+                    stk.as_mut_slice()[top_idx].step = 1
+                    next_b = term.br_true.target
+                } else if top_step == 1 {
+                    stk.as_mut_slice()[top_idx].step = 2
+                    next_b = term.br_false.target
+                }
+            }
+        }
+        if next_b != ir.BLOCK_INVALID and (next_b as usize) < nb and
+                not f.blocks.as_slice()[next_b as usize].removed and
+                not vis.as_slice()[next_b as usize] {
+            vis.as_mut_slice()[next_b as usize] = true
+            let _ = stk.push(RpoFrame { b: next_b, step: 0 })
+        } else if next_b == ir.BLOCK_INVALID {
+            let _ = post.push(top_b)
+            let _ = stk.pop()
+        }
+    }
+
+    let pc = post.len()
+    let _ = out_order.reserve(pc)
+    for i in 0..pc {
+        let _ = out_order.push(post.as_slice()[pc - 1 - i])
+    }
+
+    vis.deinit()
+    post.deinit()
+    stk.deinit()
+}
+
+fn reg_allowed_for_node(r: u8, n: *RegNode, ti: *target.TargetInfo) -> bool {
+    if n.crosses_call and not ti.is_callee_saved[r as usize] {
+        return false
+    }
+    if n.crosses_div and r == target.REG_RDX {
+        return false
+    }
+    if n.crosses_var_shift and r == target.REG_RCX {
+        return false
+    }
+    return true
+}
+
+fn count_allowed_regs(n: *RegNode, ti: *target.TargetInfo) -> u32 {
+    var k: u32 = 0
+    for r in 0..ti.caller_alloc_count {
+        if reg_allowed_for_node(ti.caller_alloc_regs[r], n, ti) {
+            k += 1
+        }
+    }
+    for r in 0..ti.callee_alloc_count {
+        if reg_allowed_for_node(ti.callee_alloc_regs[r], n, ti) {
+            k += 1
+        }
+    }
+    return k
+}
+
+fn uf_find(parent: []mut usize, x_in: usize) -> usize {
+    var x = x_in
+    while parent[x] != x {
+        parent[x] = parent[parent[x]]
+        x = parent[x]
+    }
+    return x
+}
+
+fn add_interference(adj: []mut u64, row_words: usize, u: usize, v: usize) {
+    if u == v {
+        return
+    }
+    bitset_set(adj, u * row_words, v)
+    bitset_set(adj, v * row_words, u)
+}
+
+fn interferes(adj: []u64, row_words: usize, u: usize, v: usize) -> bool {
+    return bitset_get(adj, u * row_words, v)
+}
+
+pub fn run(f: *ir.IrFn, types: *mut ty.TypeTable, ti: *target.TargetInfo) -> RegAllocResult {
+    var out = RegAllocResult.new()
+    if f.is_extern or f.blocks.len() == 0 {
+        return out
+    }
+
+    compute_rpo(f, &mut out.block_order)
+
+    let nb = f.blocks.len()
+    let nv = f.values.len()
+    let ns = f.slots.len()
+
+    let _ = out.val_locs.reserve(nv)
+    for _ in 0..nv {
+        let _ = out.val_locs.push(val_loc_none())
+    }
+    let _ = out.slot_offs.reserve(ns)
+    for _ in 0..ns {
+        let _ = out.slot_offs.push(0)
+    }
+
+    // Identify loop-header blocks via RPO backedges to weight hot loop values higher
+    var rpo_pos = vec.Vec[u32].with_capacity(nb)
+    var is_loop_block = vec.Vec[bool].with_capacity(nb)
+    for _ in 0..nb {
+        let _ = rpo_pos.push(0xFFFFFFFF)
+        let _ = is_loop_block.push(false)
+    }
+    let bo_len = out.block_order.len()
+    for r in 0..bo_len {
+        rpo_pos.as_mut_slice()[out.block_order.as_slice()[r] as usize] = r as u32
+    }
+
+    var max_call_stack_args: u32 = 0
+    var has_any_call = false
+
+    for r in 0..bo_len {
+        let b = out.block_order.as_slice()[r]
+        let blk = &f.blocks.as_slice()[b as usize]
+        for i in 0..blk.insts.len() {
+            let inst = &blk.insts.as_slice()[i]
+            if inst.is_dead {
+                continue
+            }
+            if inst.op == ir.IrOp.Call or inst.op == ir.IrOp.CallIndirect {
+                has_any_call = true
+                var arg_slots: u32 = 0
+                if inst.result != ir.VAL_INVALID and
+                        target.type_val_class(types, inst.ty) == target.ValClass.Aggregate and
+                        target.type_storage_size(types, inst.ty) > 16 {
+                    arg_slots += 1
+                }
+                let args = f.args_slice(inst.args)
+                for a in 0..args.len {
+                    let vc = target.type_val_class(types, f.values.as_slice()[args[a] as usize].ty)
+                    arg_slots += if vc == target.ValClass.Pair { 2 } else { 1 }
+                }
+                if (arg_slots as usize) > ti.arg_gpr_count {
+                    let extra = (arg_slots - (ti.arg_gpr_count as u32)) * 8
+                    if extra > max_call_stack_args {
+                        max_call_stack_args = extra
+                    }
+                }
+            } else if inst.op == ir.IrOp.Br or inst.op == ir.IrOp.BrCond {
+                let t1 = inst.br_true.target
+                let t2 = inst.br_false.target
+                if (t1 as usize) < nb and
+                        rpo_pos.as_slice()[t1 as usize] <= rpo_pos.as_slice()[b as usize] {
+                    is_loop_block.as_mut_slice()[t1 as usize] = true
+                    is_loop_block.as_mut_slice()[b as usize] = true
+                }
+                if (t2 as usize) < nb and
+                        rpo_pos.as_slice()[t2 as usize] <= rpo_pos.as_slice()[b as usize] {
+                    is_loop_block.as_mut_slice()[t2 as usize] = true
+                    is_loop_block.as_mut_slice()[b as usize] = true
+                }
+            }
+        }
+    }
+
+    // 1. Exact backward dataflow liveness over SSA CFG
+    var words: usize = (nv + 63) / 64
+    if words == 0 {
+        words = 1
+    }
+    let total_words = nb * words
+    var live_in = vec.Vec[u64].with_capacity(total_words)
+    var live_out = vec.Vec[u64].with_capacity(total_words)
+    var b_use = vec.Vec[u64].with_capacity(total_words)
+    var b_def = vec.Vec[u64].with_capacity(total_words)
+    for _ in 0..total_words {
+        let _ = live_in.push(0)
+        let _ = live_out.push(0)
+        let _ = b_use.push(0)
+        let _ = b_def.push(0)
+    }
+    var val_seen = vec.Vec[bool].with_capacity(nv)
+    var val_weight = vec.Vec[u32].with_capacity(nv)
+    for _ in 0..nv {
+        let _ = val_seen.push(false)
+        let _ = val_weight.push(0)
+    }
+
+    for r in 0..bo_len {
+        let b = out.block_order.as_slice()[r]
+        let blk = &f.blocks.as_slice()[b as usize]
+        let w_add: u32 = if is_loop_block.as_slice()[b as usize] { 10 } else { 1 }
+        let base = (b as usize) * words
+        for p in 0..blk.params.len() {
+            let pv = blk.params.as_slice()[p] as usize
+            if pv < nv {
+                bitset_set(b_def.as_mut_slice(), base, pv)
+                val_seen.as_mut_slice()[pv] = true
+                val_weight.as_mut_slice()[pv] += w_add
+            }
+        }
+        for i in 0..blk.insts.len() {
+            let inst = &blk.insts.as_slice()[i]
+            if inst.is_dead {
+                continue
+            }
+            if inst.op0 != ir.VAL_INVALID and (inst.op0 as usize) < nv {
+                let v0 = inst.op0 as usize
+                if not bitset_get(b_def.as_slice(), base, v0) {
+                    bitset_set(b_use.as_mut_slice(), base, v0)
+                }
+                val_seen.as_mut_slice()[v0] = true
+                val_weight.as_mut_slice()[v0] += w_add
+            }
+            if inst.op1 != ir.VAL_INVALID and (inst.op1 as usize) < nv {
+                let v1 = inst.op1 as usize
+                if not bitset_get(b_def.as_slice(), base, v1) {
+                    bitset_set(b_use.as_mut_slice(), base, v1)
+                }
+                val_seen.as_mut_slice()[v1] = true
+                val_weight.as_mut_slice()[v1] += w_add
+            }
+            let args = f.args_slice(inst.args)
+            for a in 0..args.len {
+                let av = args[a] as usize
+                if av < nv {
+                    if not bitset_get(b_def.as_slice(), base, av) {
+                        bitset_set(b_use.as_mut_slice(), base, av)
+                    }
+                    val_seen.as_mut_slice()[av] = true
+                    val_weight.as_mut_slice()[av] += w_add
+                }
+            }
+            let bt_args = f.args_slice(inst.br_true.args)
+            for a in 0..bt_args.len {
+                let av = bt_args[a] as usize
+                if av < nv {
+                    if not bitset_get(b_def.as_slice(), base, av) {
+                        bitset_set(b_use.as_mut_slice(), base, av)
+                    }
+                    val_seen.as_mut_slice()[av] = true
+                    val_weight.as_mut_slice()[av] += w_add
+                }
+            }
+            let bf_args = f.args_slice(inst.br_false.args)
+            for a in 0..bf_args.len {
+                let av = bf_args[a] as usize
+                if av < nv {
+                    if not bitset_get(b_def.as_slice(), base, av) {
+                        bitset_set(b_use.as_mut_slice(), base, av)
+                    }
+                    val_seen.as_mut_slice()[av] = true
+                    val_weight.as_mut_slice()[av] += w_add
+                }
+            }
+            if inst.result != ir.VAL_INVALID and (inst.result as usize) < nv {
+                let rv = inst.result as usize
+                bitset_set(b_def.as_mut_slice(), base, rv)
+                val_seen.as_mut_slice()[rv] = true
+                val_weight.as_mut_slice()[rv] += w_add
+            }
+        }
+    }
+
+    var tmp_out = vec.Vec[u64].with_capacity(words)
+    var tmp_in = vec.Vec[u64].with_capacity(words)
+    for _ in 0..words {
+        let _ = tmp_out.push(0)
+        let _ = tmp_in.push(0)
+    }
+
+    var changed = true
+    while changed {
+        changed = false
+        var r = bo_len
+        while r > 0 {
+            r -= 1
+            let b = out.block_order.as_slice()[r]
+            let blk = &f.blocks.as_slice()[b as usize]
+            for w in 0..words {
+                tmp_out.as_mut_slice()[w] = 0
+            }
+
+            if blk.insts.len() > 0 {
+                let term = &blk.insts.as_slice()[blk.insts.len() - 1]
+                var brs: [2]ir.IrBranch = [ir.branch_none(), ir.branch_none()]
+                var bc: usize = 0
+                if term.op == ir.IrOp.Br {
+                    brs[0] = term.br_true
+                    bc = 1
+                } else if term.op == ir.IrOp.BrCond {
+                    brs[0] = term.br_true
+                    brs[1] = term.br_false
+                    bc = 2
+                }
+                for k in 0..bc {
+                    let s = brs[k].target
+                    if (s as usize) >= nb or f.blocks.as_slice()[s as usize].removed {
+                        continue
+                    }
+                    let s_base = (s as usize) * words
+                    for w in 0..words {
+                        tmp_out.as_mut_slice()[w] |= live_in.as_slice()[s_base + w]
+                    }
+                    let sblk = &f.blocks.as_slice()[s as usize]
+                    for p in 0..sblk.params.len() {
+                        bitset_clear(tmp_out.as_mut_slice(), 0, sblk.params.as_slice()[p] as usize)
+                    }
+                    let bargs = f.args_slice(brs[k].args)
+                    for a in 0..bargs.len {
+                        let av = bargs[a] as usize
+                        if av < nv {
+                            bitset_set(tmp_out.as_mut_slice(), 0, av)
+                        }
+                    }
+                }
+            }
+
+            let base = (b as usize) * words
+            for w in 0..words {
+                tmp_in.as_mut_slice()[w] = b_use.as_slice()[base + w] |
+                    (tmp_out.as_slice()[w] & (~b_def.as_slice()[base + w]))
+            }
+            for p in 0..blk.params.len() {
+                bitset_clear(tmp_in.as_mut_slice(), 0, blk.params.as_slice()[p] as usize)
+            }
+
+            var diff = false
+            for w in 0..words {
+                if live_out.as_slice()[base + w] != tmp_out.as_slice()[w] or
+                        live_in.as_slice()[base + w] != tmp_in.as_slice()[w] {
+                    diff = true
+                    break
+                }
+            }
+            if diff {
+                for w in 0..words {
+                    live_out.as_mut_slice()[base + w] = tmp_out.as_slice()[w]
+                    live_in.as_mut_slice()[base + w] = tmp_in.as_slice()[w]
+                }
+                changed = true
+            }
+        }
+    }
+
+    // 2. Allocate stack homes for non-promoted slots & non-GPR values; collect GPR nodes
+    var stack_cur: u32 = 0
+    if target.type_val_class(types, f.ret_type) == target.ValClass.Aggregate and
+            target.type_storage_size(types, f.ret_type) > 16 {
+        out.sret_save_off = alloc_stack_bytes(&mut stack_cur, 8, 8)
+    }
+    for s in 0..ns {
+        if f.slots.as_slice()[s].promoted {
+            continue
+        }
+        let sty = f.slots.as_slice()[s].ty
+        var sz = target.type_storage_size(types, sty)
+        if sz == 0 {
+            sz = 8
+        }
+        var al: u64 = 8
+        if let lay = types.layout(sty) {
+            if lay.align > al {
+                al = lay.align
+            }
+        }
+        out.slot_offs.as_mut_slice()[s] = alloc_stack_bytes(&mut stack_cur, sz as u32, al as u32)
+    }
+
+    var val_to_node = vec.Vec[usize].with_capacity(nv)
+    var nodes = vec.Vec[RegNode].new()
+
+    for v in 0..nv {
+        let _ = val_to_node.push(NODE_NONE)
+        if f.values.as_slice()[v].is_dead or not val_seen.as_slice()[v] {
+            continue
+        }
+        let vty = f.values.as_slice()[v].ty
+        let vc = target.type_val_class(types, vty)
+        if vc == target.ValClass.Void {
+            continue
+        }
+
+        if vc != target.ValClass.Int {
+            let sz = target.type_storage_size(types, vty) as u32
+            let off = alloc_stack_bytes(&mut stack_cur, sz, 8)
+            out.val_locs.as_mut_slice()[v] = ValLoc {
+                kind: ValLocKind.Stack,
+                reg: target.REG_NONE,
+                stack_off: off,
+                size: sz,
+            }
+            continue
+        }
+
+        val_to_node.as_mut_slice()[v] = nodes.len()
+        let w = val_weight.as_slice()[v]
+        let _ = nodes.push(
+            RegNode {
+                val: v as u32,
+                start: 0,
+                end: 0,
+                weight: if w > 0 { w } else { 1 },
+                crosses_call: false,
+                crosses_div: false,
+                crosses_var_shift: false,
+                assigned: false,
+                reg: target.REG_NONE,
+            },
+        )
+    }
+
+    let node_count = nodes.len()
+
+    // 3. Build exact interference graph + move-affinity edges by backward walk per block
+    var row_words: usize = (node_count + 63) / 64
+    if row_words == 0 {
+        row_words = 1
+    }
+    let adj_words = (if node_count > 0 { node_count } else { 1 }) * row_words
+    var adj = vec.Vec[u64].with_capacity(adj_words)
+    for _ in 0..adj_words {
+        let _ = adj.push(0)
+    }
+    var live = vec.Vec[u64].with_capacity(words)
+    for _ in 0..words {
+        let _ = live.push(0)
+    }
+
+    var moves = vec.Vec[MoveEdge].new()
+
+    for r in 0..bo_len {
+        let b = out.block_order.as_slice()[r]
+        let blk = &f.blocks.as_slice()[b as usize]
+        let b_base = (b as usize) * words
+        for w in 0..words {
+            live.as_mut_slice()[w] = live_out.as_slice()[b_base + w]
+        }
+
+        // Collect move-affinity edges from outgoing branch args -> successor block params
+        if blk.insts.len() > 0 {
+            let term = &blk.insts.as_slice()[blk.insts.len() - 1]
+            var brs: [2]ir.IrBranch = [ir.branch_none(), ir.branch_none()]
+            var bc: usize = 0
+            if term.op == ir.IrOp.Br {
+                brs[0] = term.br_true
+                bc = 1
+            } else if term.op == ir.IrOp.BrCond {
+                brs[0] = term.br_true
+                brs[1] = term.br_false
+                bc = 2
+            }
+            for k in 0..bc {
+                let s = brs[k].target
+                if (s as usize) >= nb or f.blocks.as_slice()[s as usize].removed {
+                    continue
+                }
+                let sblk = &f.blocks.as_slice()[s as usize]
+                let bargs = f.args_slice(brs[k].args)
+                let np = if sblk.params.len() < bargs.len { sblk.params.len() } else { bargs.len }
+                for p in 0..np {
+                    let src_v = bargs[p] as usize
+                    let dst_v = sblk.params.as_slice()[p] as usize
+                    if src_v < nv and dst_v < nv {
+                        let sn = val_to_node.as_slice()[src_v]
+                        let dn = val_to_node.as_slice()[dst_v]
+                        if sn != NODE_NONE and dn != NODE_NONE and sn != dn {
+                            let _ = moves.push(MoveEdge { u: sn, v: dn })
+                        }
+                    }
+                }
+            }
+        }
+
+        var i = blk.insts.len()
+        while i > 0 {
+            i -= 1
+            let inst = &blk.insts.as_slice()[i]
+            if inst.is_dead {
+                continue
+            }
+
+            // Result interferes with all currently live values (except copy source)
+            if inst.result != ir.VAL_INVALID and (inst.result as usize) < nv {
+                let res_v = inst.result as usize
+                let dn = val_to_node.as_slice()[res_v]
+                if dn != NODE_NONE {
+                    let skip_v: u32 = if inst.op == ir.IrOp.Copy {
+                        inst.op0
+                    } else {
+                        ir.VAL_INVALID
+                    }
+                    if inst.op == ir.IrOp.Copy and (skip_v as usize) < nv {
+                        let sn = val_to_node.as_slice()[skip_v as usize]
+                        if sn != NODE_NONE {
+                            let _ = moves.push(MoveEdge { u: dn, v: sn })
+                        }
+                    }
+                    for w in 0..words {
+                        var mask = live.as_slice()[w]
+                        while mask != 0 {
+                            let lsb = mask & ((~mask) +% 1)
+                            let bit = ctz64(lsb)
+                            let lv = w * 64 + (bit as usize)
+                            if lv < nv and (lv as u32) != skip_v {
+                                let ln = val_to_node.as_slice()[lv]
+                                if ln != NODE_NONE {
+                                    add_interference(adj.as_mut_slice(), row_words, dn, ln)
+                                }
+                            }
+                            mask ^= lsb
+                        }
+                    }
+                    bitset_clear(live.as_mut_slice(), 0, res_v)
+                }
+            }
+
+            // Record exact clobber constraints for values live across call/div/var-shift
+            let is_call = inst.op == ir.IrOp.Call or inst.op == ir.IrOp.CallIndirect
+            var is_unsigned_mul64 = false
+            if inst.op == ir.IrOp.Mul {
+                if let ity = inst.ty {
+                    if ty.is_int(ity) and not ty.is_signed_int(ity) and
+                            target.type_scalar_bytes(types, ity) == 8 {
+                        is_unsigned_mul64 = true
+                    }
+                }
+            }
+            let is_div = inst.op == ir.IrOp.Div or inst.op == ir.IrOp.Mod or is_unsigned_mul64
+            let is_vshift = (inst.op == ir.IrOp.Shl or inst.op == ir.IrOp.Shr) and
+                not is_const_int_val(f, inst.op1)
+            if is_call or is_div or is_vshift {
+                for w in 0..words {
+                    var mask = live.as_slice()[w]
+                    while mask != 0 {
+                        let lsb = mask & ((~mask) +% 1)
+                        let bit = ctz64(lsb)
+                        let lv = w * 64 + (bit as usize)
+                        if lv < nv {
+                            let ln = val_to_node.as_slice()[lv]
+                            if ln != NODE_NONE {
+                                if is_call {
+                                    nodes.as_mut_slice()[ln].crosses_call = true
+                                }
+                                if is_div {
+                                    nodes.as_mut_slice()[ln].crosses_div = true
+                                }
+                                if is_vshift {
+                                    nodes.as_mut_slice()[ln].crosses_var_shift = true
+                                }
+                            }
+                        }
+                        mask ^= lsb
+                    }
+                }
+            }
+
+            // Add instruction uses to live set
+            if inst.op0 != ir.VAL_INVALID and (inst.op0 as usize) < nv {
+                bitset_set(live.as_mut_slice(), 0, inst.op0 as usize)
+            }
+            if inst.op1 != ir.VAL_INVALID and (inst.op1 as usize) < nv {
+                bitset_set(live.as_mut_slice(), 0, inst.op1 as usize)
+            }
+            let args = f.args_slice(inst.args)
+            for a in 0..args.len {
+                let av = args[a] as usize
+                if av < nv {
+                    bitset_set(live.as_mut_slice(), 0, av)
+                }
+            }
+            let bt_args = f.args_slice(inst.br_true.args)
+            for a in 0..bt_args.len {
+                let av = bt_args[a] as usize
+                if av < nv {
+                    bitset_set(live.as_mut_slice(), 0, av)
+                }
+            }
+            let bf_args = f.args_slice(inst.br_false.args)
+            for a in 0..bf_args.len {
+                let av = bf_args[a] as usize
+                if av < nv {
+                    bitset_set(live.as_mut_slice(), 0, av)
+                }
+            }
+        }
+
+        // Block parameters all interfere with each other and with live values at block entry
+        for p in 0..blk.params.len() {
+            let pv = blk.params.as_slice()[p] as usize
+            if pv >= nv or val_to_node.as_slice()[pv] == NODE_NONE {
+                continue
+            }
+            let pn = val_to_node.as_slice()[pv]
+            for q in (p + 1)..blk.params.len() {
+                let qv = blk.params.as_slice()[q] as usize
+                if qv < nv {
+                    let qn = val_to_node.as_slice()[qv]
+                    if qn != NODE_NONE {
+                        add_interference(adj.as_mut_slice(), row_words, pn, qn)
+                    }
+                }
+            }
+            for w in 0..words {
+                var mask = live.as_slice()[w]
+                while mask != 0 {
+                    let lsb = mask & ((~mask) +% 1)
+                    let bit = ctz64(lsb)
+                    let lv = w * 64 + (bit as usize)
+                    if lv < nv {
+                        let ln = val_to_node.as_slice()[lv]
+                        if ln != NODE_NONE {
+                            add_interference(adj.as_mut_slice(), row_words, pn, ln)
+                        }
+                    }
+                    mask ^= lsb
+                }
+            }
+        }
+    }
+
+    // 4. Conservative Briggs Move/Copy Coalescing
+    var uf = vec.Vec[usize].with_capacity(node_count)
+    var active_roots = vec.Vec[u64].with_capacity(row_words)
+    for _ in 0..row_words {
+        let _ = active_roots.push(0)
+    }
+    for i in 0..node_count {
+        let _ = uf.push(i)
+        bitset_set(active_roots.as_mut_slice(), 0, i)
+    }
+
+    for m in 0..moves.len() {
+        let edge = moves.as_slice()[m]
+        let ru = uf_find(uf.as_mut_slice(), edge.u)
+        let rv = uf_find(uf.as_mut_slice(), edge.v)
+        if ru == rv {
+            continue
+        }
+        if interferes(adj.as_slice(), row_words, ru, rv) {
+            continue
+        }
+
+        // Check Briggs criterion: merged neighbor count < merged K_avail
+        var merged = nodes.as_slice()[ru]
+        merged.crosses_call = merged.crosses_call or nodes.as_slice()[rv].crosses_call
+        merged.crosses_div = merged.crosses_div or nodes.as_slice()[rv].crosses_div
+        merged.crosses_var_shift = merged.crosses_var_shift or
+            nodes.as_slice()[rv].crosses_var_shift
+        let k_merged = count_allowed_regs(&merged, ti)
+
+        var combined_deg: u32 = 0
+        {
+            let adj_s = adj.as_slice()
+            let ar_s = active_roots.as_slice()
+            let ru_base = ru * row_words
+            let rv_base = rv * row_words
+            for w in 0..row_words {
+                let bits = (adj_s[ru_base + w] | adj_s[rv_base + w]) & ar_s[w]
+                if bits != 0 {
+                    combined_deg += popcount64(bits)
+                }
+            }
+        }
+        if combined_deg < k_merged {
+            // Merge rv into ru
+            uf.as_mut_slice()[rv] = ru
+            bitset_clear(active_roots.as_mut_slice(), 0, rv)
+            nodes.as_mut_slice()[ru].crosses_call = merged.crosses_call
+            nodes.as_mut_slice()[ru].crosses_div = merged.crosses_div
+            nodes.as_mut_slice()[ru].crosses_var_shift = merged.crosses_var_shift
+            nodes.as_mut_slice()[ru].weight += nodes.as_slice()[rv].weight
+            {
+                let adj_m = adj.as_mut_slice()
+                let ru_base = ru * row_words
+                let rv_base = rv * row_words
+                let ru_word = ru >> 6
+                let ru_bit = (1 as u64) << ((ru & 63) as u64)
+                for w in 0..row_words {
+                    var mask = adj_m[rv_base + w]
+                    if mask == 0 {
+                        continue
+                    }
+                    adj_m[ru_base + w] |= mask
+                    while mask != 0 {
+                        let lsb = mask & ((~mask) +% 1)
+                        let n = w * 64 + (ctz64(lsb) as usize)
+                        if n != ru {
+                            adj_m[n * row_words + ru_word] |= ru_bit
+                        }
+                        mask ^= lsb
+                    }
+                }
+            }
+            out.copies_coalesced += 1
+        }
+    }
+
+    // 5. Chaitin-Briggs Simplify / Potential-Spill / Select Graph Coloring
+    var in_graph = vec.Vec[bool].with_capacity(node_count)
+    var in_graph_bits = vec.Vec[u64].with_capacity(row_words)
+    var allowed_k = vec.Vec[u32].with_capacity(node_count)
+    var deg_arr = vec.Vec[u32].with_capacity(node_count)
+    var stack = vec.Vec[usize].with_capacity(node_count)
+    var remaining: usize = 0
+
+    for _ in 0..row_words {
+        let _ = in_graph_bits.push(0)
+    }
+    for i in 0..node_count {
+        let _ = allowed_k.push(count_allowed_regs(&nodes.as_slice()[i], ti))
+        let _ = deg_arr.push(0)
+        if uf.as_slice()[i] == i {
+            let _ = in_graph.push(true)
+            bitset_set(in_graph_bits.as_mut_slice(), 0, i)
+            remaining += 1
+        } else {
+            let _ = in_graph.push(false)
+        }
+    }
+
+    // Compute initial degrees in O(N^2 / 64)
+    {
+        let adj_s = adj.as_slice()
+        let igb = in_graph_bits.as_slice()
+        let ig = in_graph.as_slice()
+        let dm = deg_arr.as_mut_slice()
+        for i in 0..node_count {
+            if not ig[i] {
+                continue
+            }
+            let base = i * row_words
+            var d: u32 = 0
+            for w in 0..row_words {
+                let bits = adj_s[base + w] & igb[w]
+                if bits != 0 {
+                    d += popcount64(bits)
+                }
+            }
+            dm[i] = d
+        }
+    }
+
+    {
+        let adj_s = adj.as_slice()
+        let ig = in_graph.as_mut_slice()
+        let igb = in_graph_bits.as_mut_slice()
+        let ak = allowed_k.as_slice()
+        let dm = deg_arr.as_mut_slice()
+        let ns_s = nodes.as_slice()
+
+        while remaining > 0 {
+            var pick: usize = NODE_NONE
+            for i in 0..node_count {
+                if ig[i] and dm[i] < ak[i] {
+                    pick = i
+                    break
+                }
+            }
+            if pick == NODE_NONE {
+                // Potential spill: choose node with lowest weight / (deg + 1)
+                var best_score: f64 = 1.0e30
+                for i in 0..node_count {
+                    if not ig[i] {
+                        continue
+                    }
+                    let deg = dm[i] + 1
+                    let score = (ns_s[i].weight as f64) / (deg as f64)
+                    if score < best_score {
+                        best_score = score
+                        pick = i
+                    }
+                }
+            }
+            ig[pick] = false
+            igb[pick >> 6] &= ~((1 as u64) << ((pick & 63) as u64))
+            let pbase = pick * row_words
+            for w in 0..row_words {
+                var mask = adj_s[pbase + w] & igb[w]
+                while mask != 0 {
+                    let lsb = mask & ((~mask) +% 1)
+                    let j = w * 64 + (ctz64(lsb) as usize)
+                    dm[j] -= 1
+                    mask ^= lsb
+                }
+            }
+            let _ = stack.push(pick)
+            remaining -= 1
+        }
+    }
+
+    var callee_ever_used: [16]bool = [
+        false, false, false, false, false, false, false, false, false, false, false, false, false,
+        false, false, false,
+    ]
+    var assigned_bits = vec.Vec[u64].with_capacity(row_words)
+    for _ in 0..row_words {
+        let _ = assigned_bits.push(0)
+    }
+
+    while stack.len() > 0 {
+        let u = stack.pop() orelse { break }
+        var forbidden: [16]bool = [
+            false, false, false, false, false, false, false, false, false, false, false, false,
+            false, false, false, false,
+        ]
+
+        {
+            let adj_s = adj.as_slice()
+            let ab_s = assigned_bits.as_slice()
+            let ns_s = nodes.as_slice()
+            let ubase = u * row_words
+            for w in 0..row_words {
+                var mask = adj_s[ubase + w] & ab_s[w]
+                while mask != 0 {
+                    let lsb = mask & ((~mask) +% 1)
+                    let j = w * 64 + (ctz64(lsb) as usize)
+                    forbidden[ns_s[j].reg as usize] = true
+                    mask ^= lsb
+                }
+            }
+        }
+
+        var chosen: u8 = target.REG_NONE
+        // Prefer caller-saved when not crossing calls (saves prologue push/pop)
+        if not nodes.as_slice()[u].crosses_call {
+            for r in 0..ti.caller_alloc_count {
+                let cand = ti.caller_alloc_regs[r]
+                if not forbidden[cand as usize] and
+                        reg_allowed_for_node(cand, &nodes.as_slice()[u], ti) {
+                    chosen = cand
+                    break
+                }
+            }
+        }
+        if chosen == target.REG_NONE {
+            for r in 0..ti.callee_alloc_count {
+                let cand = ti.callee_alloc_regs[r]
+                if not forbidden[cand as usize] and
+                        reg_allowed_for_node(cand, &nodes.as_slice()[u], ti) {
+                    chosen = cand
+                    break
+                }
+            }
+        }
+
+        if chosen != target.REG_NONE {
+            nodes.as_mut_slice()[u].assigned = true
+            nodes.as_mut_slice()[u].reg = chosen
+            bitset_set(assigned_bits.as_mut_slice(), 0, u)
+            if ti.is_callee_saved[chosen as usize] {
+                callee_ever_used[chosen as usize] = true
+            }
+        }
+    }
+
+    assigned_bits.deinit()
+    allowed_k.deinit()
+    deg_arr.deinit()
+    in_graph_bits.deinit()
+    active_roots.deinit()
+
+    // Propagate coalesced root colors & allocate spill slots for uncolored roots
+    var root_spill_off = vec.Vec[u32].with_capacity(node_count)
+    for _ in 0..node_count {
+        let _ = root_spill_off.push(0)
+    }
+
+    for i in 0..node_count {
+        let root = uf_find(uf.as_mut_slice(), i)
+        let val_idx = nodes.as_slice()[i].val as usize
+        if nodes.as_slice()[root].assigned {
+            out.val_locs.as_mut_slice()[val_idx] = ValLoc {
+                kind: ValLocKind.Reg,
+                reg: nodes.as_slice()[root].reg,
+                stack_off: 0,
+                size: 8,
+            }
+            out.regs_assigned += 1
+        } else {
+            if root_spill_off.as_slice()[root] == 0 {
+                root_spill_off.as_mut_slice()[root] = alloc_stack_bytes(&mut stack_cur, 8, 8)
+                out.spills += 1
+            }
+            out.val_locs.as_mut_slice()[val_idx] = ValLoc {
+                kind: ValLocKind.Stack,
+                reg: target.REG_NONE,
+                stack_off: root_spill_off.as_slice()[root],
+                size: 8,
+            }
+        }
+    }
+
+    for r in 0..ti.callee_alloc_count {
+        let reg = ti.callee_alloc_regs[r]
+        if callee_ever_used[reg as usize] {
+            out.used_callee_regs[out.used_callee_count] = reg
+            out.used_callee_count += 1
+        }
+    }
+
+    // Compute 16-byte aligned stack frame size
+    out.local_bytes = stack_cur
+    out.max_call_bytes = if has_any_call { ti.shadow_space + max_call_stack_args } else { 0 }
+    let raw_frame = out.local_bytes + out.max_call_bytes
+    let callee_save_bytes = (out.used_callee_count as u32) * 8
+    var total = raw_frame + callee_save_bytes
+    let rem = total % 16
+    if rem != 0 {
+        total += 16 - rem
+    }
+    out.frame_size = total
+
+    root_spill_off.deinit()
+    in_graph.deinit()
+    stack.deinit()
+    uf.deinit()
+    moves.deinit()
+    live.deinit()
+    adj.deinit()
+    nodes.deinit()
+    val_to_node.deinit()
+    tmp_out.deinit()
+    tmp_in.deinit()
+    val_seen.deinit()
+    val_weight.deinit()
+    live_in.deinit()
+    live_out.deinit()
+    b_use.deinit()
+    b_def.deinit()
+    rpo_pos.deinit()
+    is_loop_block.deinit()
+
+    return out
+}

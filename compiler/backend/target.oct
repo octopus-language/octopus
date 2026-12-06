@@ -1,8 +1,59 @@
 // Target ABIs: Windows x64 (PE/COFF) and System V AMD64 (ELF).
 
+import compiler.sema.types as ty
+
+@derive(Eq)
 pub enum Target: u8 {
     Win64, // Windows x64 PE/COFF ABI
     Sysv, // System V AMD64 ELF ABI (Linux/Unix)
+}
+
+pub const REG_RAX: u8 = 0
+pub const REG_RCX: u8 = 1
+pub const REG_RDX: u8 = 2
+pub const REG_RBX: u8 = 3
+pub const REG_RSP: u8 = 4
+pub const REG_RBP: u8 = 5
+pub const REG_RSI: u8 = 6
+pub const REG_RDI: u8 = 7
+pub const REG_R8: u8 = 8
+pub const REG_R9: u8 = 9
+pub const REG_R10: u8 = 10
+pub const REG_R11: u8 = 11
+pub const REG_R12: u8 = 12
+pub const REG_R13: u8 = 13
+pub const REG_R14: u8 = 14
+pub const REG_R15: u8 = 15
+pub const REG_COUNT: usize = 16
+pub const REG_NONE: u8 = 255
+
+@derive(Eq)
+pub enum ValClass: u8 {
+    Void,
+    Int, // <= 8-byte integer, bool, ptr, ?*T, fieldless enum, error set, fn
+    Float, // f32 or f64
+    Pair, // 2x64-bit register pair / 16-byte stack home (slice, str, ?T, T!E)
+    Aggregate, // Struct/array/tagged-enum kept in stack home slot
+}
+
+pub struct TargetInfo {
+    pub kind: Target,
+    pub name: str,
+    pub exe_ext: str,
+    pub rodata_section: str,
+
+    pub arg_gprs: [6]u8,
+    pub arg_gpr_count: usize,
+    pub arg_xmm_count: usize,
+    pub shadow_space: u32,
+
+    pub caller_alloc_regs: [8]u8,
+    pub caller_alloc_count: usize,
+    pub callee_alloc_regs: [8]u8,
+    pub callee_alloc_count: usize,
+
+    pub is_callee_saved: [16]bool,
+    pub emit_gnu_stack_note: bool,
 }
 
 // The ABI of the machine the compiler runs on
@@ -23,4 +74,235 @@ pub fn parse(name: str) -> ?Target {
         return Target.Sysv
     }
     return null
+}
+
+pub fn info(kind: Target) -> TargetInfo {
+    if kind == Target.Win64 {
+        return TargetInfo {
+            kind: Target.Win64,
+            name: "win64",
+            exe_ext: ".exe",
+            rodata_section: ".section .rdata,\"dr\"",
+            arg_gprs: [REG_RCX, REG_RDX, REG_R8, REG_R9, REG_NONE, REG_NONE],
+            arg_gpr_count: 4,
+            arg_xmm_count: 4,
+            shadow_space: 32,
+            caller_alloc_regs: [
+                REG_RCX,
+                REG_RDX,
+                REG_R8,
+                REG_R9,
+                REG_NONE,
+                REG_NONE,
+                REG_NONE,
+                REG_NONE,
+            ],
+            caller_alloc_count: 4,
+            callee_alloc_regs: [
+                REG_RBX,
+                REG_R12,
+                REG_R13,
+                REG_R14,
+                REG_R15,
+                REG_RSI,
+                REG_RDI,
+                REG_NONE,
+            ],
+            callee_alloc_count: 7,
+            is_callee_saved: [
+                false, false, false, true, false, true, true, true, false, false, false, false,
+                true, true, true, true,
+            ],
+            emit_gnu_stack_note: false,
+        }
+    }
+    return TargetInfo {
+        kind: Target.Sysv,
+        name: "sysv",
+        exe_ext: "",
+        rodata_section: ".section .rodata",
+        arg_gprs: [REG_RDI, REG_RSI, REG_RDX, REG_RCX, REG_R8, REG_R9],
+        arg_gpr_count: 6,
+        arg_xmm_count: 8,
+        shadow_space: 0,
+        caller_alloc_regs: [REG_RCX, REG_RDX, REG_RSI, REG_RDI, REG_R8, REG_R9, REG_NONE, REG_NONE],
+        caller_alloc_count: 6,
+        callee_alloc_regs: [
+            REG_RBX,
+            REG_R12,
+            REG_R13,
+            REG_R14,
+            REG_R15,
+            REG_NONE,
+            REG_NONE,
+            REG_NONE,
+        ],
+        callee_alloc_count: 5,
+        is_callee_saved: [
+            false, false, false, true, false, true, false, false, false, false, false, false, true,
+            true, true, true,
+        ],
+        emit_gnu_stack_note: true,
+    }
+}
+
+const R64: [16]str = [
+    "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13",
+    "r14", "r15",
+]
+const R32: [16]str = [
+    "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi", "r8d", "r9d", "r10d", "r11d", "r12d",
+    "r13d", "r14d", "r15d",
+]
+const R16: [16]str = [
+    "ax", "cx", "dx", "bx", "sp", "bp", "si", "di", "r8w", "r9w", "r10w", "r11w", "r12w", "r13w",
+    "r14w", "r15w",
+]
+const R8: [16]str = [
+    "al", "cl", "dl", "bl", "spl", "bpl", "sil", "dil", "r8b", "r9b", "r10b", "r11b", "r12b",
+    "r13b", "r14b", "r15b",
+]
+
+pub fn reg_name(reg: u8, bytes: u32) -> str {
+    let idx = reg as usize
+    if bytes == 1 {
+        return R8[idx]
+    }
+    if bytes == 2 {
+        return R16[idx]
+    }
+    if bytes == 4 {
+        return R32[idx]
+    }
+    return R64[idx]
+}
+
+pub fn type_val_class(types: *mut ty.TypeTable, t_opt: ?ty.TypeId) -> ValClass {
+    let t = t_opt orelse { return ValClass.Void }
+    if t.v == ty.TY_VOID.v or t.v == ty.TY_NORETURN.v {
+        return ValClass.Void
+    }
+    if ty.is_int(t) or t.v == ty.TY_BOOL.v or t.v == ty.TY_ANY_ERROR.v {
+        return ValClass.Int
+    }
+    if ty.is_float(t) {
+        return ValClass.Float
+    }
+    match types.get(t).* {
+        ty.TypeKind.Ptr(_) => { return ValClass.Int }
+        ty.TypeKind.ManyPtr(_) => { return ValClass.Int }
+        ty.TypeKind.Fn(_) => { return ValClass.Int }
+        ty.TypeKind.ErrorSet(_) => { return ValClass.Int }
+        ty.TypeKind.Optional(inner) => {
+            match types.get(inner).* {
+                ty.TypeKind.Ptr(_) => { return ValClass.Int }
+                ty.TypeKind.ManyPtr(_) => { return ValClass.Int }
+                _ => {}
+            }
+            if type_storage_size(types, inner) > 8 {
+                return ValClass.Aggregate
+            }
+            return ValClass.Pair
+        }
+        ty.TypeKind.Slice(_) => { return ValClass.Pair }
+        ty.TypeKind.Str => { return ValClass.Pair }
+        ty.TypeKind.DynPtr(_) => { return ValClass.Pair }
+        ty.TypeKind.ErrorUnion(eu) => {
+            if type_storage_size(types, eu.ok_type) > 8 {
+                return ValClass.Aggregate
+            }
+            return ValClass.Pair
+        }
+        ty.TypeKind.Enum(eid) => {
+            if types.enum_info(eid).has_payloads {
+                return ValClass.Aggregate
+            }
+            return ValClass.Int
+        }
+        ty.TypeKind.Struct(_) => { return ValClass.Aggregate }
+        ty.TypeKind.Array(_) => { return ValClass.Aggregate }
+        _ => { return ValClass.Int }
+    }
+}
+
+pub fn type_scalar_bytes(types: *ty.TypeTable, t_opt: ?ty.TypeId) -> u32 {
+    let t = t_opt orelse { return 8 }
+    if t.v == ty.TY_BOOL.v or t.v == ty.TY_I8.v or t.v == ty.TY_U8.v {
+        return 1
+    }
+    if t.v == ty.TY_I16.v or t.v == ty.TY_U16.v {
+        return 2
+    }
+    if t.v == ty.TY_I32.v or t.v == ty.TY_U32.v or t.v == ty.TY_F32.v or t.v == ty.TY_ANY_ERROR.v {
+        return 4
+    }
+    match types.get(t).* {
+        ty.TypeKind.ErrorSet(_) => { return 4 }
+        ty.TypeKind.Enum(eid) => {
+            let ts = types.enum_info(eid).tag_size
+            return if ts != 0 { ts } else { 4 }
+        }
+        _ => { return 8 }
+    }
+}
+
+pub fn type_storage_size(types: *mut ty.TypeTable, t_opt: ?ty.TypeId) -> u64 {
+    let t = t_opt orelse { return 0 }
+    let vc = type_val_class(types, t)
+    if vc == ValClass.Void {
+        return 0
+    }
+    if vc == ValClass.Int or vc == ValClass.Float {
+        return 8
+    }
+    if vc == ValClass.Pair {
+        return 16
+    }
+
+    match types.get(t).* {
+        ty.TypeKind.Optional(inner) => {
+            var isz = type_storage_size(types, inner)
+            if isz < 8 {
+                isz = 8
+            }
+            return isz + 8
+        }
+        ty.TypeKind.ErrorUnion(eu) => {
+            var osz = type_storage_size(types, eu.ok_type)
+            if osz < 8 {
+                osz = 8
+            }
+            return osz + 8
+        }
+        ty.TypeKind.Enum(eid) => {
+            let ei = types.enum_info(eid).*
+            if ei.has_payloads {
+                var max_bytes: u64 = 8
+                let vc_n = ei.variants.len as usize
+                for i in 0..vc_n {
+                    let v = types.variants.get(ei.variants)[i]
+                    var v_bytes: u64 = 0
+                    let pc = v.payload_types.len as usize
+                    for j in 0..pc {
+                        let pt = types.type_lists.get(v.payload_types)[j]
+                        let ps = type_storage_size(types, pt)
+                        v_bytes += if ps < 8 { 8 } else { ps }
+                    }
+                    if v_bytes > max_bytes {
+                        max_bytes = v_bytes
+                    }
+                }
+                return 8 + max_bytes
+            }
+        }
+        _ => {}
+    }
+
+    if let lay = types.layout(t) {
+        if lay.size < 8 {
+            return 8
+        }
+        return (lay.size + 7) & (~(7 as u64))
+    }
+    return 16
 }

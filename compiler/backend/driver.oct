@@ -1,5 +1,13 @@
-// Linking: runs the system C compiler on the emitted object. For now this holds the check on
-// library names, which the command line uses.
+// Backend driver: writing assembly/object files and invoking the system C linker (`gcc`/`clang`).
+
+import std.fs
+import std.process
+import std.vec
+import compiler.backend.target
+import compiler.backend.x64_mach as mach
+import compiler.backend.x64_obj as x64_obj
+import compiler.common.diag
+import compiler.common.source
 
 // Whether `name` is acceptable after `-l` or in `@link`: letters, digits, '_', '-', '.' and
 // '+', not empty and not starting with '-'
@@ -15,4 +23,160 @@ pub fn link_lib_name_ok(name: str) -> bool {
         }
     }
     return true
+}
+
+pub fn write_text_file(path: str, content: str, diags: ?*mut diag.DiagEngine) -> bool {
+    var ok = true
+    fs.write_file(path, content as []u8) catch |_| { ok = false }
+    if not ok {
+        if let d = diags {
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("could not open '")
+            let _ = msg.push_str(path)
+            let _ = msg.push_str("' for writing")
+            d.report(diag.Severity.Error, null, source.span(0, 0), msg.as_str())
+            msg.deinit()
+        }
+    }
+    return ok
+}
+
+fn ends_with(s: str, suffix: str) -> bool {
+    if s.len < suffix.len {
+        return false
+    }
+    let off = s.len - suffix.len
+    for i in 0..suffix.len {
+        if s[off + i] != suffix[i] {
+            return false
+        }
+    }
+    return true
+}
+
+pub fn default_output_path(input_path: str, t: target.Target, out: *mut vec.ByteBuf) {
+    let ti = target.info(t)
+    var p = input_path
+    if ends_with(p, ".oct") {
+        p = p[0..(p.len - 4)]
+    }
+    let _ = out.push_str(p)
+    let _ = out.push_str(ti.exe_ext)
+}
+
+fn has_unsafe_shell_chars(path: str) -> bool {
+    for i in 0..path.len {
+        let c = path[i]
+        if c == '"' or c == ';' or c == '&' or c == '|' or c == '`' or c == '$' or c == '\n' or
+                c == '\r' {
+            return true
+        }
+    }
+    return false
+}
+
+fn run_tool_cmd(cmd: str) -> i32 {
+    let code = process.shell(cmd) catch |_| { return -1 }
+    return code
+}
+
+// Directly encodes structured machine IR to a native object file and links it
+// into a native executable (PE .exe on Windows, ELF on Linux/Unix).
+pub fn emit_and_link(
+    m: *mach.MachModule,
+    t: target.Target,
+    output_path: str,
+    keep_temps: bool,
+    libs: []str,
+    diags: ?*mut diag.DiagEngine,
+) -> bool {
+    if has_unsafe_shell_chars(output_path) {
+        if let d = diags {
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push_str("output path '")
+            let _ = msg.push_str(output_path)
+            let _ = msg.push_str("' contains unsupported characters")
+            d.report(diag.Severity.Error, null, source.span(0, 0), msg.as_str())
+            msg.deinit()
+        }
+        return false
+    }
+
+    var obj_path = vec.ByteBuf.new()
+    let _ = obj_path.push_str(output_path)
+    let _ = obj_path.push_str(".tmp.")
+    let _ = obj_path.push_str(if t == target.Target.Win64 { "obj" } else { "o" })
+
+    var ok = false
+    if x64_obj.emit_object(m, t, obj_path.as_str(), diags) {
+        var extra = vec.ByteBuf.new()
+        if t == target.Target.Sysv {
+            let _ = extra.push_str(" -pthread")
+        }
+        // Windows reserves 1 MB for the main thread's stack; reserve 8 MB, the usual default on
+        // Linux, so recursive programs behave the same on both
+        if t == target.Target.Win64 {
+            let _ = extra.push_str(" -Wl,--stack,8388608")
+        }
+        var libs_ok = true
+        for i in 0..libs.len {
+            if not link_lib_name_ok(libs[i]) {
+                if let d = diags {
+                    var msg = vec.ByteBuf.new()
+                    let _ = msg.push_str("invalid library name '")
+                    let _ = msg.push_str(libs[i])
+                    let _ = msg.push('\'')
+                    d.report(diag.Severity.Error, null, source.span(0, 0), msg.as_str())
+                    msg.deinit()
+                }
+                libs_ok = false
+                break
+            }
+            let _ = extra.push_str(" -l")
+            let _ = extra.push_str(libs[i])
+        }
+
+        if libs_ok {
+            var cmd = vec.ByteBuf.new()
+            let _ = cmd.push_str("gcc \"")
+            let _ = cmd.push_str(obj_path.as_str())
+            let _ = cmd.push_str("\" -o \"")
+            let _ = cmd.push_str(output_path)
+            let _ = cmd.push('"')
+            let _ = cmd.push_str(extra.as_str())
+
+            if run_tool_cmd(cmd.as_str()) == 0 {
+                ok = true
+            } else {
+                cmd.clear()
+                let _ = cmd.push_str("clang \"")
+                let _ = cmd.push_str(obj_path.as_str())
+                let _ = cmd.push_str("\" -o \"")
+                let _ = cmd.push_str(output_path)
+                let _ = cmd.push('"')
+                let _ = cmd.push_str(extra.as_str())
+
+                if run_tool_cmd(cmd.as_str()) == 0 {
+                    ok = true
+                } else {
+                    if let d = diags {
+                        var msg = vec.ByteBuf.new()
+                        let _ = msg.push_str("linker failed while producing '")
+                        let _ = msg.push_str(output_path)
+                        let _ = msg.push_str("' (tried 'gcc' and 'clang')")
+                        d.report(diag.Severity.Error, null, source.span(0, 0), msg.as_str())
+                        msg.deinit()
+                    }
+                }
+            }
+            cmd.deinit()
+        }
+        extra.deinit()
+    }
+
+    if not keep_temps {
+        fs.remove_file(obj_path.as_str()) catch |_| {}
+    }
+    obj_path.deinit()
+    return ok
 }

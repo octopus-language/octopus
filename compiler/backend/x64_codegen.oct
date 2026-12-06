@@ -1,0 +1,3861 @@
+// x86-64 code generator: lowers `IrModule` into structured `MachModule` machine IR,
+// runs Chaitin-Briggs register allocation and post-codegen peephole optimization.
+
+import std.map
+import std.mem
+import std.vec
+import compiler.backend.peephole
+import compiler.backend.regalloc
+import compiler.backend.target
+import compiler.backend.x64_mach as mach
+import compiler.common.source
+import compiler.common.strpool
+import compiler.common.text
+import compiler.ir.ir
+import compiler.sema.types as ty
+
+pub struct CodegenStats {
+    pub functions_emitted: usize,
+    pub regs_assigned: usize,
+    pub spills: usize,
+    pub copies_coalesced: usize,
+    pub lea_folded: usize,
+    pub cmp_branch_fused: usize,
+    pub div_strength_reduced: usize,
+    pub peephole_edits: usize,
+}
+
+pub fn codegen_stats_zero() -> CodegenStats {
+    return CodegenStats {
+        functions_emitted: 0,
+        regs_assigned: 0,
+        spills: 0,
+        copies_coalesced: 0,
+        lea_folded: 0,
+        cmp_branch_fused: 0,
+        div_strength_reduced: 0,
+        peephole_edits: 0,
+    }
+}
+
+pub struct CodegenOptions {
+    pub emit_debug_info: bool,
+    pub disable_peephole: bool,
+}
+
+pub fn codegen_options_default() -> CodegenOptions {
+    return CodegenOptions { emit_debug_info: false, disable_peephole: false }
+}
+
+const I32_MIN_64: i64 = -2147483648
+const I32_MAX_64: i64 = 2147483647
+const U32_MAX_64: u64 = 0xFFFFFFFF
+const PANIC_EXIT_CODE: i64 = 101
+
+struct StrPoolEntry {
+    id: u32,
+    start: usize,
+    len: usize,
+}
+
+struct FloatPoolEntry {
+    id: u32,
+    bits: u64,
+    is_f32: bool,
+}
+
+@derive(Eq)
+enum TrapKind: u8 {
+    Bounds,
+    Null,
+    DivZero,
+    Overflow,
+    DivOverflow,
+    Shift,
+    Unreachable,
+}
+
+struct TrapSite {
+    kind: TrapKind,
+    line: u32,
+    msg: strpool.StrId, // StrId in ir_mod.strings (EMPTY if none)
+}
+
+struct HashSlot {
+    hash: u64,
+    index_plus_1: usize,
+}
+
+struct HashIndex {
+    slots: vec.Vec[HashSlot],
+    count: usize,
+
+    fn new() -> HashIndex {
+        return HashIndex { slots: vec.Vec[HashSlot].new(), count: 0 }
+    }
+
+    fn deinit(take self) {
+        self.slots.deinit()
+    }
+
+    fn clear(mut self) {
+        let s = self.slots.as_mut_slice()
+        for i in 0..s.len {
+            s[i] = HashSlot { hash: 0, index_plus_1: 0 }
+        }
+        self.count = 0
+    }
+
+    fn grow(mut self) {
+        let old_cap = self.slots.len()
+        let new_cap: usize = if old_cap == 0 { 32 } else { old_cap * 2 }
+        var next = vec.Vec[HashSlot].with_capacity(new_cap)
+        for _ in 0..new_cap {
+            let _ = next.push(HashSlot { hash: 0, index_plus_1: 0 })
+        }
+        let mask = new_cap - 1
+        {
+            let old = self.slots.as_slice()
+            for i in 0..old_cap {
+                if old[i].index_plus_1 == 0 {
+                    continue
+                }
+                var pos = (old[i].hash as usize) & mask
+                while next.as_slice()[pos].index_plus_1 != 0 {
+                    pos = (pos + 1) & mask
+                }
+                next.as_mut_slice()[pos] = old[i]
+            }
+        }
+        mem.replace(&mut self.slots, next).deinit()
+    }
+
+    fn insert(mut self, hash: u64, idx: usize) {
+        if self.slots.len() == 0 or (self.count + 1) * 4 >= self.slots.len() * 3 {
+            self.grow()
+        }
+        let mask = self.slots.len() - 1
+        var pos = (hash as usize) & mask
+        while self.slots.as_slice()[pos].index_plus_1 != 0 {
+            pos = (pos + 1) & mask
+        }
+        self.slots.as_mut_slice()[pos] = HashSlot { hash: hash, index_plus_1: idx + 1 }
+        self.count += 1
+    }
+}
+
+fn fnv1a_bytes(bytes: []u8) -> u64 {
+    var h: u64 = 14695981039346656037
+    for b in bytes {
+        h ^= b as u64
+        h = h *% 1099511628211
+    }
+    return h
+}
+
+fn hash_u64(x_in: u64) -> u64 {
+    var x = x_in
+    x = (x ^ (x >> 30)) *% 0xbf58476d1ce4e5b9
+    x = (x ^ (x >> 27)) *% 0x94d049bb133111eb
+    return x ^ (x >> 31)
+}
+
+fn hash_combine(a: u64, b: u64) -> u64 {
+    return a ^ (b +% 0x9e3779b97f4a7c15 +% (a << 6) +% (a >> 2))
+}
+
+struct CopyOp {
+    dst: regalloc.ValLoc,
+    src: regalloc.ValLoc,
+    done: bool,
+}
+
+struct PostLea {
+    reg: u8,
+    rbp_off: u32,
+}
+
+struct StackUnpack {
+    pv: u32,
+    in_off: u32,
+    dst_off: u32,
+    agg_size: u32,
+    kind: u8,
+}
+
+struct X64Ctx {
+    ir_mod: *ir.IrModule,
+    types: *mut ty.TypeTable,
+    sources: ?*source.SourceMap,
+    ti: target.TargetInfo,
+    mach: *mut mach.MachModule,
+    stats: *mut CodegenStats,
+
+    emit_debug_info: bool,
+    last_debug_line: u32,
+    debug_file_map: map.HashMap[u32, u32], // FileId.v -> 1-based DWARF file_id
+    debug_file_count: u32,
+    cur_debug_file: u32,
+
+    str_bytes: vec.ByteBuf,
+    strings: vec.Vec[StrPoolEntry],
+    string_index: HashIndex,
+
+    floats: vec.Vec[FloatPoolEntry],
+    float_index: HashIndex,
+
+    traps: vec.Vec[TrapSite],
+    trap_index: HashIndex,
+    used_panic: bool,
+    used_eprint: bool,
+
+    fn_idx: u32,
+    ra: regalloc.RegAllocResult,
+    edge_label_counter: u32,
+    fused_cmp_val: vec.Vec[bool],
+
+    fn deinit(take self) {
+        self.debug_file_map.deinit()
+        self.str_bytes.deinit()
+        self.strings.deinit()
+        self.string_index.deinit()
+        self.floats.deinit()
+        self.float_index.deinit()
+        self.traps.deinit()
+        self.trap_index.deinit()
+        self.ra.deinit()
+        self.fused_cmp_val.deinit()
+    }
+}
+
+fn rbp_mem(width: u8, neg_off: u32) -> mach.MachOp {
+    return mach.mop_mem(width, target.REG_RBP, -(neg_off as i32))
+}
+
+fn rbp_pos_mem(width: u8, pos_off: u32) -> mach.MachOp {
+    return mach.mop_mem(width, target.REG_RBP, pos_off as i32)
+}
+
+fn rsp_mem(width: u8, pos_off: u32) -> mach.MachOp {
+    return mach.mop_mem(width, target.REG_RSP, pos_off as i32)
+}
+
+fn intern_fmt_1(m: *mut mach.MachModule, prefix: str, a: u32) -> u32 {
+    var sb = vec.ByteBuf.new()
+    let _ = sb.push_str(prefix)
+    text.push_u64(&mut sb, a as u64)
+    let id = m.intern_sym(sb.as_str())
+    sb.deinit()
+    return id
+}
+
+fn intern_fmt_2(m: *mut mach.MachModule, p0: str, a: u32, p1: str, b: u32) -> u32 {
+    var sb = vec.ByteBuf.new()
+    let _ = sb.push_str(p0)
+    text.push_u64(&mut sb, a as u64)
+    let _ = sb.push_str(p1)
+    text.push_u64(&mut sb, b as u64)
+    let id = m.intern_sym(sb.as_str())
+    sb.deinit()
+    return id
+}
+
+fn intern_fmt_2_suf(m: *mut mach.MachModule, p0: str, a: u32, p1: str, b: u32, suf: str) -> u32 {
+    var sb = vec.ByteBuf.new()
+    let _ = sb.push_str(p0)
+    text.push_u64(&mut sb, a as u64)
+    let _ = sb.push_str(p1)
+    text.push_u64(&mut sb, b as u64)
+    let _ = sb.push_str(suf)
+    let id = m.intern_sym(sb.as_str())
+    sb.deinit()
+    return id
+}
+
+fn intern_fmt_1_suf(m: *mut mach.MachModule, p0: str, a: u32, suf: str) -> u32 {
+    var sb = vec.ByteBuf.new()
+    let _ = sb.push_str(p0)
+    text.push_u64(&mut sb, a as u64)
+    let _ = sb.push_str(suf)
+    let id = m.intern_sym(sb.as_str())
+    sb.deinit()
+    return id
+}
+
+fn block_sym(cg: *mut X64Ctx, bid: u32) -> u32 {
+    return intern_fmt_2(cg.mach, ".Lf", cg.fn_idx, "_b", bid)
+}
+
+fn trap_sym(cg: *mut X64Ctx, trap: u32) -> u32 {
+    return intern_fmt_2(cg.mach, ".Lf", cg.fn_idx, "_trap", trap)
+}
+
+fn hex_val(c: u8) -> i32 {
+    if c >= '0' and c <= '9' {
+        return (c - '0') as i32
+    }
+    if c >= 'a' and c <= 'f' {
+        return 10 + ((c - 'a') as i32)
+    }
+    if c >= 'A' and c <= 'F' {
+        return 10 + ((c - 'A') as i32)
+    }
+    return -1
+}
+
+fn bytes_eq(a: []u8, b: []u8) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+fn intern_string_lit(
+    str_bytes: *mut vec.ByteBuf,
+    strings: *mut vec.Vec[StrPoolEntry],
+    string_index: *mut HashIndex,
+    lexeme: str,
+    out_decoded_len: *mut usize,
+) -> u32 {
+    var s = lexeme
+    if s.len >= 2 and s[0] == '"' and s[s.len - 1] == '"' {
+        s = s[1..(s.len - 1)]
+    }
+
+    var buf = vec.ByteBuf.new()
+    var i: usize = 0
+    while i < s.len {
+        if s[i] == '\\' and i + 1 < s.len {
+            i += 1
+            let esc = s[i]
+            if esc == 'n' {
+                let _ = buf.push('\n')
+            } else if esc == 'r' {
+                let _ = buf.push('\r')
+            } else if esc == 't' {
+                let _ = buf.push('\t')
+            } else if esc == '\\' {
+                let _ = buf.push('\\')
+            } else if esc == '"' {
+                let _ = buf.push('"')
+            } else if esc == '\'' {
+                let _ = buf.push('\'')
+            } else if esc == '0' {
+                let _ = buf.push(0)
+            } else if esc == 'x' {
+                if i + 2 < s.len {
+                    let h1 = hex_val(s[i + 1])
+                    let h2 = hex_val(s[i + 2])
+                    if h1 >= 0 and h2 >= 0 {
+                        let _ = buf.push(((h1 << 4) | h2) as u8)
+                        i += 2
+                    }
+                }
+            } else {
+                let _ = buf.push(esc)
+            }
+        } else {
+            let _ = buf.push(s[i])
+        }
+        i += 1
+    }
+
+    var found_id: ?u32 = null
+    let len = buf.len()
+    var h: u64 = 0
+    {
+        let decoded = buf.as_slice()
+        h = fnv1a_bytes(decoded)
+        let cap = string_index.slots.len()
+        if cap > 0 {
+            let mask = cap - 1
+            var pos = (h as usize) & mask
+            while true {
+                let sl = string_index.slots.as_slice()[pos]
+                if sl.index_plus_1 == 0 {
+                    break
+                }
+                if sl.hash == h {
+                    let e = strings.as_slice()[sl.index_plus_1 - 1]
+                    if e.len == len {
+                        let eb = str_bytes.as_slice()[e.start..(e.start + e.len)]
+                        if bytes_eq(eb, decoded) {
+                            found_id = e.id
+                            break
+                        }
+                    }
+                }
+                pos = (pos + 1) & mask
+            }
+        }
+    }
+
+    if let hit = found_id {
+        buf.deinit()
+        out_decoded_len.* = len
+        return hit
+    }
+
+    let idx = strings.len()
+    let id = idx as u32
+    let start = str_bytes.len()
+    if len > 0 {
+        let _ = str_bytes.push_bytes(buf.as_slice())
+    }
+    let _ = strings.push(StrPoolEntry { id: id, start: start, len: len })
+    string_index.insert(h, idx)
+    buf.deinit()
+    out_decoded_len.* = len
+    return id
+}
+
+fn intern_float_const(cg: *mut X64Ctx, val: f64, is_f32: bool) -> u32 {
+    var bits: u64 = 0
+    if is_f32 {
+        let fv = val as f32
+        let b32 = @bit_cast(u32, fv)
+        bits = b32 as u64
+    } else {
+        bits = @bit_cast(u64, val)
+    }
+
+    let h = hash_combine(hash_u64(bits), if is_f32 { 1 } else { 0 })
+    let cap = cg.float_index.slots.len()
+    if cap > 0 {
+        let mask = cap - 1
+        var pos = (h as usize) & mask
+        while true {
+            let sl = cg.float_index.slots.as_slice()[pos]
+            if sl.index_plus_1 == 0 {
+                break
+            }
+            if sl.hash == h {
+                let e = cg.floats.as_slice()[sl.index_plus_1 - 1]
+                if e.is_f32 == is_f32 and e.bits == bits {
+                    return e.id
+                }
+            }
+            pos = (pos + 1) & mask
+        }
+    }
+
+    let idx = cg.floats.len()
+    let id = idx as u32
+    let _ = cg.floats.push(FloatPoolEntry { id: id, bits: bits, is_f32: is_f32 })
+    cg.float_index.insert(h, idx)
+    return id
+}
+
+// --- Runtime Safety-Check Failures (panics) ---
+
+fn trap_reason(kind: TrapKind) -> str {
+    return match kind {
+        TrapKind.Bounds => "index out of bounds"
+        TrapKind.Null => "unwrapped a null optional"
+        TrapKind.DivZero => "division by zero"
+        TrapKind.Overflow => "integer overflow"
+        TrapKind.DivOverflow => "integer overflow in division"
+        TrapKind.Shift => "shift amount out of range"
+        TrapKind.Unreachable => "reached unreachable code"
+    }
+}
+
+fn trap_site_msg(cg: *mut X64Ctx, kind: TrapKind, line: u32, msg: strpool.StrId) -> u32 {
+    let h = hash_combine(
+        hash_combine(hash_u64(kind as u64), hash_u64(line as u64)),
+        hash_u64(msg.v as u64),
+    )
+    let cap = cg.trap_index.slots.len()
+    if cap > 0 {
+        let mask = cap - 1
+        var pos = (h as usize) & mask
+        while true {
+            let sl = cg.trap_index.slots.as_slice()[pos]
+            if sl.index_plus_1 == 0 {
+                break
+            }
+            if sl.hash == h {
+                let idx = sl.index_plus_1 - 1
+                let t = cg.traps.as_slice()[idx]
+                if t.kind == kind and t.line == line and t.msg.v == msg.v {
+                    return idx as u32
+                }
+            }
+            pos = (pos + 1) & mask
+        }
+    }
+    let idx = cg.traps.len()
+    let _ = cg.traps.push(TrapSite { kind: kind, line: line, msg: msg })
+    cg.trap_index.insert(h, idx)
+    return idx as u32
+}
+
+fn trap_site(cg: *mut X64Ctx, kind: TrapKind, line: u32) -> u32 {
+    return trap_site_msg(cg, kind, line, strpool.EMPTY)
+}
+
+fn source_path_for(cg: *X64Ctx, f: *ir.IrFn) -> str {
+    if let smap = cg.sources {
+        if let fid = f.source_file {
+            if let sf = smap.get(fid) {
+                let p = sf.path()
+                if p.len > 0 {
+                    return p
+                }
+            }
+        }
+        if let fid = cg.ir_mod.source_file {
+            if let sf = smap.get(fid) {
+                let p = sf.path()
+                if p.len > 0 {
+                    return p
+                }
+            }
+        }
+    }
+    return "<unknown>"
+}
+
+fn push_panic_location(path: str, line: u32, out: *mut vec.ByteBuf) {
+    let _ = out.push('"')
+    for i in 0..path.len {
+        let c = path[i]
+        if c == '\\' {
+            let _ = out.push('/')
+        } else if c == '"' {
+            let _ = out.push_str("\\\"")
+        } else {
+            let _ = out.push(c)
+        }
+    }
+    if line > 0 {
+        let _ = out.push(':')
+        text.push_u64(out, line as u64)
+    }
+}
+
+fn build_panic_lexeme(path: str, msg: str, site: *TrapSite, out: *mut vec.ByteBuf) {
+    push_panic_location(path, site.line, out)
+    if msg.len > 0 {
+        let _ = out.push_str(": panic: ")
+        let _ = out.push_str(msg)
+        let _ = out.push_str("\\n\"")
+    } else {
+        let _ = out.push_str(": panic: ")
+        let _ = out.push_str(trap_reason(site.kind))
+        let _ = out.push_str("\\n\"")
+    }
+}
+
+fn emit_trap_stubs(cg: *mut X64Ctx, f: *ir.IrFn) {
+    if cg.traps.len() == 0 {
+        return
+    }
+    let win64 = cg.ti.kind == target.Target.Win64
+    let panic_sym = cg.mach.intern_sym("__oc_panic")
+    let n = cg.traps.len()
+    for i in 0..n {
+        let site = cg.traps.as_slice()[i]
+        var lex = vec.ByteBuf.new()
+        build_panic_lexeme(source_path_for(cg, f), cg.ir_mod.strings.get(site.msg), &site, &mut lex)
+        var msg_len: usize = 0
+        let sid = intern_string_lit(
+            &mut cg.str_bytes,
+            &mut cg.strings,
+            &mut cg.string_index,
+            lex.as_str(),
+            &mut msg_len,
+        )
+        lex.deinit()
+
+        let str_sym = intern_fmt_1(cg.mach, ".Lstr_", sid)
+        let tsym = trap_sym(cg, i as u32)
+        cg.mach.emit_label(tsym)
+        cg.mach.emit2(
+            mach.MachOpcode.Lea,
+            mach.mop_r64(if win64 { target.REG_RCX } else { target.REG_RDI }),
+            mach.mop_mem_rip(0, str_sym, 0),
+        )
+        cg.mach.emit2(
+            mach.MachOpcode.Mov,
+            mach.mop_r32(if win64 { target.REG_RDX } else { target.REG_RSI }),
+            mach.mop_imm(msg_len as i64),
+        )
+        cg.mach.emit1(mach.MachOpcode.Call, mach.mop_sym(panic_sym))
+    }
+    cg.used_panic = true
+}
+
+// `__oc_eprint(ptr, len)`: flushes C stdio, writes the bytes to standard error, returns
+fn emit_eprint_routine(cg: *mut X64Ctx) {
+    let win64 = cg.ti.kind == target.Target.Win64
+    let s_fflush = cg.mach.intern_sym("fflush")
+    let s_write = cg.mach.intern_sym(if win64 { "_write" } else { "write" })
+    let s_eprint = cg.mach.intern_sym("__oc_eprint")
+    let a0 = if win64 { target.REG_RCX } else { target.REG_RDI }
+    let a1 = if win64 { target.REG_RDX } else { target.REG_RSI }
+    let a2 = if win64 { target.REG_R8 } else { target.REG_RDX }
+
+    cg.mach.emit_label(s_eprint)
+    cg.mach.emit1(mach.MachOpcode.Push, mach.mop_r64(target.REG_RBP))
+    cg.mach.emit2(mach.MachOpcode.Mov, mach.mop_r64(target.REG_RBP), mach.mop_r64(target.REG_RSP))
+    cg.mach.emit2(mach.MachOpcode.And, mach.mop_r64(target.REG_RSP), mach.mop_imm(-16))
+    cg.mach.emit2(mach.MachOpcode.Sub, mach.mop_r64(target.REG_RSP), mach.mop_imm(48))
+    cg.mach.emit2(mach.MachOpcode.Mov, rbp_mem(8, 8), mach.mop_r64(a0))
+    cg.mach.emit2(mach.MachOpcode.Mov, rbp_mem(8, 16), mach.mop_r64(a1))
+    cg.mach.emit2(mach.MachOpcode.Xor, mach.mop_r32(a0), mach.mop_r32(a0))
+    cg.mach.emit1(mach.MachOpcode.Call, mach.mop_sym(s_fflush))
+    cg.mach.emit2(mach.MachOpcode.Mov, mach.mop_r32(a0), mach.mop_imm(2))
+    cg.mach.emit2(mach.MachOpcode.Mov, mach.mop_r64(a1), rbp_mem(8, 8))
+    cg.mach.emit2(mach.MachOpcode.Mov, mach.mop_r64(a2), rbp_mem(8, 16))
+    cg.mach.emit1(mach.MachOpcode.Call, mach.mop_sym(s_write))
+    cg.mach.emit2(mach.MachOpcode.Mov, mach.mop_r64(target.REG_RSP), mach.mop_r64(target.REG_RBP))
+    cg.mach.emit1(mach.MachOpcode.Pop, mach.mop_r64(target.REG_RBP))
+    cg.mach.emit0(mach.MachOpcode.Ret)
+}
+
+// `@panic(msg)` with a run-time message: "file:line: panic: " msg "\n", then exit 101
+fn emit_runtime_panic(cg: *mut X64Ctx, f: *ir.IrFn, inst: *ir.IrInst) {
+    let win64 = cg.ti.kind == target.Target.Win64
+    let a0 = if win64 { target.REG_RCX } else { target.REG_RDI }
+    let a1 = if win64 { target.REG_RDX } else { target.REG_RSI }
+    let s_eprint = cg.mach.intern_sym("__oc_eprint")
+    let s_panic = cg.mach.intern_sym("__oc_panic")
+
+    var lex = vec.ByteBuf.new()
+    push_panic_location(source_path_for(cg, f), inst.debug_line, &mut lex)
+    let _ = lex.push_str(": panic: \"")
+    var prefix_len: usize = 0
+    let prefix_id = intern_string_lit(
+        &mut cg.str_bytes,
+        &mut cg.strings,
+        &mut cg.string_index,
+        lex.as_str(),
+        &mut prefix_len,
+    )
+    lex.deinit()
+    var nl_len: usize = 0
+    let nl_id = intern_string_lit(
+        &mut cg.str_bytes,
+        &mut cg.strings,
+        &mut cg.string_index,
+        "\"\\n\"",
+        &mut nl_len,
+    )
+
+    let prefix_sym = intern_fmt_1(cg.mach, ".Lstr_", prefix_id)
+    cg.mach.emit2(mach.MachOpcode.Lea, mach.mop_r64(a0), mach.mop_mem_rip(0, prefix_sym, 0))
+    cg.mach.emit2(mach.MachOpcode.Mov, mach.mop_r32(a1), mach.mop_imm(prefix_len as i64))
+    cg.mach.emit1(mach.MachOpcode.Call, mach.mop_sym(s_eprint))
+
+    let mloc = cg.ra.val_locs.as_slice()[inst.op0 as usize]
+    cg.mach.emit2(mach.MachOpcode.Mov, mach.mop_r64(a0), rbp_mem(8, mloc.stack_off))
+    cg.mach.emit2(mach.MachOpcode.Mov, mach.mop_r64(a1), rbp_mem(8, mloc.stack_off - 8))
+    cg.mach.emit1(mach.MachOpcode.Call, mach.mop_sym(s_eprint))
+
+    let nl_sym = intern_fmt_1(cg.mach, ".Lstr_", nl_id)
+    cg.mach.emit2(mach.MachOpcode.Lea, mach.mop_r64(a0), mach.mop_mem_rip(0, nl_sym, 0))
+    cg.mach.emit2(mach.MachOpcode.Mov, mach.mop_r32(a1), mach.mop_imm(nl_len as i64))
+    cg.mach.emit1(mach.MachOpcode.Call, mach.mop_sym(s_panic))
+    cg.used_panic = true
+    cg.used_eprint = true
+}
+
+fn emit_panic_routine(cg: *mut X64Ctx) {
+    let win64 = cg.ti.kind == target.Target.Win64
+    let write_fn = if win64 { "_write" } else { "write" }
+    let s_fflush = cg.mach.intern_sym("fflush")
+    let s_write = cg.mach.intern_sym(write_fn)
+    let s_exit = cg.mach.intern_sym("exit")
+    let s_panic = cg.mach.intern_sym("__oc_panic")
+
+    cg.mach.emit_extern(s_fflush)
+    cg.mach.emit_extern(s_write)
+    cg.mach.emit_extern(s_exit)
+
+    cg.mach.emit_label(s_panic)
+    cg.mach.emit1(mach.MachOpcode.Push, mach.mop_r64(target.REG_RBP))
+    cg.mach.emit2(mach.MachOpcode.Mov, mach.mop_r64(target.REG_RBP), mach.mop_r64(target.REG_RSP))
+    cg.mach.emit2(mach.MachOpcode.And, mach.mop_r64(target.REG_RSP), mach.mop_imm(-16))
+    cg.mach.emit2(mach.MachOpcode.Sub, mach.mop_r64(target.REG_RSP), mach.mop_imm(48))
+
+    if win64 {
+        cg.mach.emit2(mach.MachOpcode.Mov, rbp_mem(8, 8), mach.mop_r64(target.REG_RCX))
+        cg.mach.emit2(mach.MachOpcode.Mov, rbp_mem(8, 16), mach.mop_r64(target.REG_RDX))
+        cg.mach.emit2(
+            mach.MachOpcode.Xor,
+            mach.mop_r32(target.REG_RCX),
+            mach.mop_r32(target.REG_RCX),
+        )
+        cg.mach.emit1(mach.MachOpcode.Call, mach.mop_sym(s_fflush))
+        cg.mach.emit2(mach.MachOpcode.Mov, mach.mop_r32(target.REG_RCX), mach.mop_imm(2))
+        cg.mach.emit2(mach.MachOpcode.Mov, mach.mop_r64(target.REG_RDX), rbp_mem(8, 8))
+        cg.mach.emit2(mach.MachOpcode.Mov, mach.mop_r64(target.REG_R8), rbp_mem(8, 16))
+        cg.mach.emit1(mach.MachOpcode.Call, mach.mop_sym(s_write))
+        cg.mach.emit2(
+            mach.MachOpcode.Mov,
+            mach.mop_r32(target.REG_RCX),
+            mach.mop_imm(PANIC_EXIT_CODE),
+        )
+        cg.mach.emit1(mach.MachOpcode.Call, mach.mop_sym(s_exit))
+    } else {
+        cg.mach.emit2(mach.MachOpcode.Mov, rbp_mem(8, 8), mach.mop_r64(target.REG_RDI))
+        cg.mach.emit2(mach.MachOpcode.Mov, rbp_mem(8, 16), mach.mop_r64(target.REG_RSI))
+        cg.mach.emit2(
+            mach.MachOpcode.Xor,
+            mach.mop_r32(target.REG_RDI),
+            mach.mop_r32(target.REG_RDI),
+        )
+        cg.mach.emit1(mach.MachOpcode.Call, mach.mop_sym(s_fflush))
+        cg.mach.emit2(mach.MachOpcode.Mov, mach.mop_r32(target.REG_RDI), mach.mop_imm(2))
+        cg.mach.emit2(mach.MachOpcode.Mov, mach.mop_r64(target.REG_RSI), rbp_mem(8, 8))
+        cg.mach.emit2(mach.MachOpcode.Mov, mach.mop_r64(target.REG_RDX), rbp_mem(8, 16))
+        cg.mach.emit1(mach.MachOpcode.Call, mach.mop_sym(s_write))
+        cg.mach.emit2(
+            mach.MachOpcode.Mov,
+            mach.mop_r32(target.REG_RDI),
+            mach.mop_imm(PANIC_EXIT_CODE),
+        )
+        cg.mach.emit1(mach.MachOpcode.Call, mach.mop_sym(s_exit))
+    }
+    cg.mach.emit0(mach.MachOpcode.Ud2)
+}
+
+// --- Low-Level Register/Stack Move Helpers ---
+
+fn emit_mov_rr(cg: *mut X64Ctx, dst: u8, src: u8) {
+    if dst == src {
+        return
+    }
+    cg.mach.emit2(mach.MachOpcode.Mov, mach.mop_r64(dst), mach.mop_r64(src))
+}
+
+fn emit_load_val_to_reg(cg: *mut X64Ctx, v: u32, dst: u8) {
+    let loc = cg.ra.val_locs.as_slice()[v as usize]
+    if loc.kind == regalloc.ValLocKind.Reg {
+        emit_mov_rr(cg, dst, loc.reg)
+    } else if loc.kind == regalloc.ValLocKind.Stack {
+        cg.mach.emit2(mach.MachOpcode.Mov, mach.mop_r64(dst), rbp_mem(8, loc.stack_off))
+    }
+}
+
+fn get_val_in_reg(cg: *mut X64Ctx, v: u32, scratch: u8) -> u8 {
+    let loc = cg.ra.val_locs.as_slice()[v as usize]
+    if loc.kind == regalloc.ValLocKind.Reg {
+        return loc.reg
+    }
+    emit_load_val_to_reg(cg, v, scratch)
+    return scratch
+}
+
+fn emit_store_reg_to_val(cg: *mut X64Ctx, src: u8, v: u32) {
+    let loc = cg.ra.val_locs.as_slice()[v as usize]
+    if loc.kind == regalloc.ValLocKind.Reg {
+        emit_mov_rr(cg, loc.reg, src)
+    } else if loc.kind == regalloc.ValLocKind.Stack {
+        cg.mach.emit2(mach.MachOpcode.Mov, rbp_mem(8, loc.stack_off), mach.mop_r64(src))
+    }
+}
+
+fn emit_load_imm64(cg: *mut X64Ctx, dst: u8, val: u64) {
+    let sval = val as i64
+    if val == 0 {
+        cg.mach.emit2(mach.MachOpcode.Xor, mach.mop_r32(dst), mach.mop_r32(dst))
+    } else if val <= 0x7FFFFFFF {
+        cg.mach.emit2(mach.MachOpcode.Mov, mach.mop_r32(dst), mach.mop_imm(sval))
+    } else if sval >= I32_MIN_64 and sval <= I32_MAX_64 {
+        cg.mach.emit2(mach.MachOpcode.Mov, mach.mop_r64(dst), mach.mop_imm(sval))
+    } else {
+        cg.mach.emit2(mach.MachOpcode.Movabs, mach.mop_r64(dst), mach.mop_imm_hex(val))
+    }
+}
+
+fn emit_mem_copy_words(
+    cg: *mut X64Ctx,
+    dst_ptr: u8,
+    dst_disp: u32,
+    src_ptr: u8,
+    src_disp: u32,
+    bytes: u32,
+    dst_neg_rbp: bool,
+    src_neg_rbp: bool,
+) {
+    var off: u32 = 0
+    while off < bytes {
+        let sm = if src_neg_rbp {
+            rbp_mem(8, src_disp - off)
+        } else {
+            mach.mop_mem(8, src_ptr, (src_disp + off) as i32)
+        }
+        let dm = if dst_neg_rbp {
+            rbp_mem(8, dst_disp - off)
+        } else {
+            mach.mop_mem(8, dst_ptr, (dst_disp + off) as i32)
+        }
+        cg.mach.emit2(mach.MachOpcode.Mov, mach.mop_r64(target.REG_RAX), sm)
+        cg.mach.emit2(mach.MachOpcode.Mov, dm, mach.mop_r64(target.REG_RAX))
+        off += 8
+    }
+}
+
+fn emit_mem_copy_exact(
+    cg: *mut X64Ctx,
+    dst_ptr: u8,
+    dst_disp: u32,
+    src_ptr: u8,
+    src_disp: u32,
+    bytes: u32,
+    dst_neg_rbp: bool,
+    src_neg_rbp: bool,
+) {
+    let words = bytes & (~(7 as u32))
+    emit_mem_copy_words(cg, dst_ptr, dst_disp, src_ptr, src_disp, words, dst_neg_rbp, src_neg_rbp)
+    var off = words
+    let widths: [3]u8 = [4, 2, 1]
+    for k in 0..3 {
+        let w = widths[k]
+        if bytes - off < (w as u32) {
+            continue
+        }
+        let sm = if src_neg_rbp {
+            rbp_mem(w, src_disp - off)
+        } else {
+            mach.mop_mem(w, src_ptr, (src_disp + off) as i32)
+        }
+        let dm = if dst_neg_rbp {
+            rbp_mem(w, dst_disp - off)
+        } else {
+            mach.mop_mem(w, dst_ptr, (dst_disp + off) as i32)
+        }
+        cg.mach.emit2(mach.MachOpcode.Mov, mach.mop_gpr(target.REG_RAX, w), sm)
+        cg.mach.emit2(mach.MachOpcode.Mov, dm, mach.mop_gpr(target.REG_RAX, w))
+        off += w as u32
+    }
+}
+
+fn mem_image_bytes(types: *mut ty.TypeTable, t_opt: ?ty.TypeId, home_size: u32) -> u32 {
+    let t = t_opt orelse { return home_size }
+    if let lay = types.layout(t) {
+        if lay.size <= (home_size as u64) {
+            return lay.size as u32
+        }
+    }
+    return home_size
+}
+
+// --- Parallel Copy Resolver ---
+
+fn loc_eq(a: regalloc.ValLoc, b: regalloc.ValLoc) -> bool {
+    if a.kind != b.kind {
+        return false
+    }
+    if a.kind == regalloc.ValLocKind.Reg {
+        return a.reg == b.reg
+    }
+    if a.kind == regalloc.ValLocKind.Stack {
+        return a.stack_off == b.stack_off
+    }
+    return true
+}
+
+fn emit_single_loc_copy(cg: *mut X64Ctx, dst: regalloc.ValLoc, src: regalloc.ValLoc) {
+    if loc_eq(dst, src) or dst.kind == regalloc.ValLocKind.None or
+            src.kind == regalloc.ValLocKind.None {
+        return
+    }
+    if dst.kind == regalloc.ValLocKind.Reg and src.kind == regalloc.ValLocKind.Reg {
+        emit_mov_rr(cg, dst.reg, src.reg)
+    } else if dst.kind == regalloc.ValLocKind.Reg and src.kind == regalloc.ValLocKind.Stack {
+        cg.mach.emit2(mach.MachOpcode.Mov, mach.mop_r64(dst.reg), rbp_mem(8, src.stack_off))
+    } else if dst.kind == regalloc.ValLocKind.Stack and src.kind == regalloc.ValLocKind.Reg {
+        cg.mach.emit2(mach.MachOpcode.Mov, rbp_mem(8, dst.stack_off), mach.mop_r64(src.reg))
+    } else if dst.kind == regalloc.ValLocKind.Stack and src.kind == regalloc.ValLocKind.Stack {
+        let sz: u32 = if dst.size > 0 { dst.size } else { 8 }
+        emit_mem_copy_words(
+            cg,
+            target.REG_RBP,
+            dst.stack_off,
+            target.REG_RBP,
+            src.stack_off,
+            sz,
+            true,
+            true,
+        )
+    }
+}
+
+fn emit_parallel_copies(cg: *mut X64Ctx, copies: []mut CopyOp) {
+    let count = copies.len
+    var remaining: usize = 0
+    for i in 0..count {
+        if loc_eq(copies[i].dst, copies[i].src) or copies[i].dst.kind == regalloc.ValLocKind.None or
+                copies[i].src.kind == regalloc.ValLocKind.None {
+            copies[i].done = true
+        } else {
+            copies[i].done = false
+            remaining += 1
+        }
+    }
+
+    while remaining > 0 {
+        var progressed = false
+        for i in 0..count {
+            if copies[i].done {
+                continue
+            }
+            var blocked = false
+            for j in 0..count {
+                if i == j or copies[j].done {
+                    continue
+                }
+                if loc_eq(copies[i].dst, copies[j].src) {
+                    blocked = true
+                    break
+                }
+            }
+            if not blocked {
+                emit_single_loc_copy(cg, copies[i].dst, copies[i].src)
+                copies[i].done = true
+                remaining -= 1
+                progressed = true
+            }
+        }
+        if not progressed {
+            var cyc: usize = 0
+            while cyc < count and copies[cyc].done {
+                cyc += 1
+            }
+            let saved_src = copies[cyc].src
+            let tmp = regalloc.ValLoc {
+                kind: regalloc.ValLocKind.Reg,
+                reg: target.REG_R11,
+                stack_off: 0,
+                size: 8,
+            }
+            emit_single_loc_copy(cg, tmp, saved_src)
+            for j in 0..count {
+                if not copies[j].done and loc_eq(copies[j].src, saved_src) {
+                    copies[j].src = tmp
+                }
+            }
+        }
+    }
+}
+
+// --- Constant & Compare-Fusion Queries ---
+
+fn find_local_def(f: *ir.IrFn, bid: u32, v: u32) -> ?ir.IrInst {
+    if v == ir.VAL_INVALID or (v as usize) >= f.values.len() {
+        return null
+    }
+    let val = &f.values.as_slice()[v as usize]
+    if val.is_dead or val.def_kind != ir.ValDefKind.Inst or val.def_block != bid {
+        return null
+    }
+    return f.blocks.as_slice()[bid as usize].insts.as_slice()[val.def_index as usize]
+}
+
+fn get_const_int(f: *ir.IrFn, v: u32, out_u: *mut u64) -> bool {
+    if v == ir.VAL_INVALID or (v as usize) >= f.values.len() {
+        return false
+    }
+    let val = &f.values.as_slice()[v as usize]
+    if val.is_dead or val.def_kind != ir.ValDefKind.Inst {
+        return false
+    }
+    let blk = &f.blocks.as_slice()[val.def_block as usize]
+    if blk.removed or (val.def_index as usize) >= blk.insts.len() {
+        return false
+    }
+    let inst = &blk.insts.as_slice()[val.def_index as usize]
+    if inst.op == ir.IrOp.ConstInt {
+        var r = inst.imm_u64
+        if let ity = inst.ty {
+            if ty.is_int(ity) {
+                r = ty.int_canonical(ity, inst.imm_u64)
+            }
+        }
+        out_u.* = r
+        return true
+    }
+    return false
+}
+
+fn cmp_cc(op_in: ir.IrOp, t: ty.TypeId, invert: bool) -> mach.MachCC {
+    let is_signed = ty.is_signed_int(t)
+    var op = op_in
+    if invert {
+        op = match op {
+            ir.IrOp.CmpEq => ir.IrOp.CmpNe
+            ir.IrOp.CmpNe => ir.IrOp.CmpEq
+            ir.IrOp.CmpLt => ir.IrOp.CmpGe
+            ir.IrOp.CmpLe => ir.IrOp.CmpGt
+            ir.IrOp.CmpGt => ir.IrOp.CmpLe
+            ir.IrOp.CmpGe => ir.IrOp.CmpLt
+            _ => op
+        }
+    }
+    return match op {
+        ir.IrOp.CmpEq => mach.MachCC.E
+        ir.IrOp.CmpNe => mach.MachCC.NE
+        ir.IrOp.CmpLt => if is_signed { mach.MachCC.L } else { mach.MachCC.B }
+        ir.IrOp.CmpLe => if is_signed { mach.MachCC.LE } else { mach.MachCC.BE }
+        ir.IrOp.CmpGt => if is_signed { mach.MachCC.G } else { mach.MachCC.A }
+        ir.IrOp.CmpGe => if is_signed { mach.MachCC.GE } else { mach.MachCC.AE }
+        _ => mach.MachCC.NE
+    }
+}
+
+fn emit_int_cmp_flags(cg: *mut X64Ctx, f: *ir.IrFn, a: u32, b: u32, t: ty.TypeId) {
+    var w = target.type_scalar_bytes(cg.types, t) as u8
+    if w < 4 {
+        w = 4
+    }
+    let ra = get_val_in_reg(cg, a, target.REG_RAX)
+    var imm: u64 = 0
+    if get_const_int(f, b, &mut imm) {
+        let is_sgn = ty.is_signed_int(t)
+        let simm: i64 = if is_sgn {
+            if w == 4 { ((imm as u32) as i32) as i64 } else { imm as i64 }
+        } else {
+            imm as i64
+        }
+        if simm == 0 {
+            cg.mach.emit2(mach.MachOpcode.Test, mach.mop_gpr(ra, w), mach.mop_gpr(ra, w))
+            return
+        }
+        if simm >= I32_MIN_64 and simm <= I32_MAX_64 and (is_sgn or imm <= (I32_MAX_64 as u64)) {
+            cg.mach.emit2(mach.MachOpcode.Cmp, mach.mop_gpr(ra, w), mach.mop_imm(simm))
+            return
+        }
+    }
+    let rb = get_val_in_reg(cg, b, target.REG_R10)
+    cg.mach.emit2(mach.MachOpcode.Cmp, mach.mop_gpr(ra, w), mach.mop_gpr(rb, w))
+}
+
+fn emit_float_cmp_flags(cg: *mut X64Ctx, a: u32, b: u32, t: ty.TypeId) {
+    let is_f32 = t.v == ty.TY_F32.v
+    let la = cg.ra.val_locs.as_slice()[a as usize]
+    let lb = cg.ra.val_locs.as_slice()[b as usize]
+    if is_f32 {
+        cg.mach.emit2(mach.MachOpcode.Movss, mach.mop_xmm(0), rbp_mem(4, la.stack_off))
+        cg.mach.emit2(mach.MachOpcode.Ucomiss, mach.mop_xmm(0), rbp_mem(4, lb.stack_off))
+    } else {
+        cg.mach.emit2(mach.MachOpcode.Movsd, mach.mop_xmm(0), rbp_mem(8, la.stack_off))
+        cg.mach.emit2(mach.MachOpcode.Ucomisd, mach.mop_xmm(0), rbp_mem(8, lb.stack_off))
+    }
+}
+
+// --- Branch Edge Copies ---
+
+fn emit_edge_copies(cg: *mut X64Ctx, f: *ir.IrFn, br: *ir.IrBranch) {
+    let dst = &f.blocks.as_slice()[br.target as usize]
+    let bargs = f.args_slice(br.args)
+    if bargs.len == 0 or dst.params.len() == 0 {
+        return
+    }
+    var ops = vec.Vec[CopyOp].with_capacity(bargs.len)
+    for i in 0..bargs.len {
+        let _ = ops.push(
+            CopyOp {
+                dst: cg.ra.val_locs.as_slice()[dst.params.as_slice()[i] as usize],
+                src: cg.ra.val_locs.as_slice()[bargs[i] as usize],
+                done: false,
+            },
+        )
+    }
+    emit_parallel_copies(cg, ops.as_mut_slice())
+    ops.deinit()
+}
+
+// --- Call Emission ---
+
+fn type_uses_sret(types: *mut ty.TypeTable, t: ?ty.TypeId) -> bool {
+    return target.type_val_class(types, t) == target.ValClass.Aggregate and
+        target.type_storage_size(types, t) > 16
+}
+
+// --- Integer Width Discipline & Checked Arithmetic ---
+
+fn emit_canonicalize_narrow(cg: *mut X64Ctx, v: u32, t_opt: ?ty.TypeId) {
+    if v == ir.VAL_INVALID {
+        return
+    }
+    let t = t_opt orelse { return }
+    let is_bool = t.v == ty.TY_BOOL.v
+    if not is_bool and not ty.is_int(t) {
+        return
+    }
+    let bytes = target.type_scalar_bytes(cg.types, t) as u8
+    if bytes >= 4 {
+        return
+    }
+    let sgn = not is_bool and ty.is_signed_int(t)
+    let loc = cg.ra.val_locs.as_slice()[v as usize]
+    if loc.kind != regalloc.ValLocKind.Reg and loc.kind != regalloc.ValLocKind.Stack {
+        return
+    }
+    let r = if loc.kind == regalloc.ValLocKind.Reg { loc.reg } else { target.REG_RAX }
+    if loc.kind == regalloc.ValLocKind.Stack {
+        emit_load_val_to_reg(cg, v, target.REG_RAX)
+    }
+    cg.mach.emit2(
+        if sgn { mach.MachOpcode.Movsx } else { mach.MachOpcode.Movzx },
+        mach.mop_r32(r),
+        mach.mop_gpr(r, bytes),
+    )
+    if loc.kind == regalloc.ValLocKind.Stack {
+        emit_store_reg_to_val(cg, target.REG_RAX, v)
+    }
+}
+
+fn emit_narrow_range_check(cg: *mut X64Ctx, bytes: u8, sgn: bool, trap: u32) {
+    cg.mach.emit2(
+        if sgn { mach.MachOpcode.Movsx } else { mach.MachOpcode.Movzx },
+        mach.mop_r32(target.REG_R11),
+        mach.mop_gpr(target.REG_RAX, bytes),
+    )
+    cg.mach.emit2(mach.MachOpcode.Cmp, mach.mop_r32(target.REG_R11), mach.mop_r32(target.REG_RAX))
+    let tsym = trap_sym(cg, trap)
+    cg.mach.emit_jcc(mach.MachCC.NE, tsym)
+}
+
+fn emit_checked_int_arith(cg: *mut X64Ctx, inst: *ir.IrInst) {
+    let t = inst.ty orelse { return }
+    let bytes = target.type_scalar_bytes(cg.types, t) as u8
+    let sgn = ty.is_signed_int(t)
+    let trap = trap_site(cg, TrapKind.Overflow, inst.debug_line)
+    let op = if inst.op == ir.IrOp.Add {
+        mach.MachOpcode.Add
+    } else if inst.op == ir.IrOp.Sub {
+        mach.MachOpcode.Sub
+    } else {
+        mach.MachOpcode.Imul
+    }
+
+    emit_load_val_to_reg(cg, inst.op0, target.REG_RAX)
+    emit_load_val_to_reg(cg, inst.op1, target.REG_R11)
+
+    if bytes < 4 {
+        let ext = if sgn { mach.MachOpcode.Movsx } else { mach.MachOpcode.Movzx }
+        cg.mach.emit2(ext, mach.mop_r32(target.REG_RAX), mach.mop_gpr(target.REG_RAX, bytes))
+        cg.mach.emit2(ext, mach.mop_r32(target.REG_R11), mach.mop_gpr(target.REG_R11, bytes))
+        cg.mach.emit2(op, mach.mop_r32(target.REG_RAX), mach.mop_r32(target.REG_R11))
+        emit_narrow_range_check(cg, bytes, sgn, trap)
+    } else if inst.op == ir.IrOp.Mul and not sgn {
+        if bytes == 4 {
+            cg.mach.emit2(
+                mach.MachOpcode.Mov,
+                mach.mop_r32(target.REG_RAX),
+                mach.mop_r32(target.REG_RAX),
+            )
+            cg.mach.emit2(
+                mach.MachOpcode.Mov,
+                mach.mop_r32(target.REG_R11),
+                mach.mop_r32(target.REG_R11),
+            )
+            cg.mach.emit2(
+                mach.MachOpcode.Imul,
+                mach.mop_r64(target.REG_RAX),
+                mach.mop_r64(target.REG_R11),
+            )
+            cg.mach.emit2(
+                mach.MachOpcode.Mov,
+                mach.mop_r64(target.REG_R11),
+                mach.mop_r64(target.REG_RAX),
+            )
+            cg.mach.emit2(mach.MachOpcode.Shr, mach.mop_r64(target.REG_R11), mach.mop_imm(32))
+            let tsym = trap_sym(cg, trap)
+            cg.mach.emit_jcc(mach.MachCC.NE, tsym)
+        } else {
+            cg.mach.emit1(mach.MachOpcode.Mul, mach.mop_r64(target.REG_R11))
+            let tsym = trap_sym(cg, trap)
+            cg.mach.emit_jcc(mach.MachCC.O, tsym)
+        }
+    } else {
+        cg.mach.emit2(op, mach.mop_gpr(target.REG_RAX, bytes), mach.mop_gpr(target.REG_R11, bytes))
+        let tsym = trap_sym(cg, trap)
+        cg.mach.emit_jcc(if sgn { mach.MachCC.O } else { mach.MachCC.B }, tsym)
+    }
+    emit_store_reg_to_val(cg, target.REG_RAX, inst.result)
+}
+
+fn emit_call(cg: *mut X64Ctx, f: *ir.IrFn, inst: *ir.IrInst) {
+    let ti = target.info(cg.ti.kind)
+
+    var reg_copies = vec.Vec[CopyOp].new()
+    var post_leas = vec.Vec[PostLea].new()
+
+    var gpr_idx: u32 = 0
+    var xmm_idx: u32 = 0
+    var stack_slot: u32 = 0
+    let variadic = (inst.op == ir.IrOp.Call or inst.op == ir.IrOp.CallIndirect) and inst.imm_bool
+
+    let uses_sret = inst.result != ir.VAL_INVALID and type_uses_sret(cg.types, inst.ty)
+    if uses_sret {
+        let r = ti.arg_gprs[gpr_idx as usize]
+        gpr_idx += 1
+        let _ = post_leas.push(
+            PostLea { reg: r, rbp_off: cg.ra.val_locs.as_slice()[inst.result as usize].stack_off },
+        )
+    }
+
+    let args = f.args_slice(inst.args)
+    for i in 0..args.len {
+        let av = args[i]
+        let at = f.values.as_slice()[av as usize].ty
+        let vc = target.type_val_class(cg.types, at)
+        let aloc = cg.ra.val_locs.as_slice()[av as usize]
+
+        if vc == target.ValClass.Float {
+            let slot_idx: u32 = if ti.kind == target.Target.Win64 { gpr_idx } else { xmm_idx }
+            if (slot_idx as usize) < ti.arg_xmm_count {
+                if at.v == ty.TY_F32.v {
+                    cg.mach.emit2(
+                        mach.MachOpcode.Movss,
+                        mach.mop_xmm(slot_idx as u8),
+                        rbp_mem(4, aloc.stack_off),
+                    )
+                } else {
+                    cg.mach.emit2(
+                        mach.MachOpcode.Movsd,
+                        mach.mop_xmm(slot_idx as u8),
+                        rbp_mem(8, aloc.stack_off),
+                    )
+                }
+                if variadic and ti.kind == target.Target.Win64 {
+                    let d = regalloc.ValLoc {
+                        kind: regalloc.ValLocKind.Reg,
+                        reg: ti.arg_gprs[gpr_idx as usize],
+                        stack_off: 0,
+                        size: 8,
+                    }
+                    let s = regalloc.ValLoc {
+                        kind: regalloc.ValLocKind.Stack,
+                        reg: target.REG_NONE,
+                        stack_off: aloc.stack_off,
+                        size: 8,
+                    }
+                    let _ = reg_copies.push(CopyOp { dst: d, src: s, done: false })
+                }
+                if ti.kind == target.Target.Win64 {
+                    gpr_idx += 1
+                }
+                xmm_idx += 1
+            } else {
+                cg.mach.emit2(
+                    mach.MachOpcode.Mov,
+                    mach.mop_r64(target.REG_RAX),
+                    rbp_mem(8, aloc.stack_off),
+                )
+                cg.mach.emit2(
+                    mach.MachOpcode.Mov,
+                    rsp_mem(8, ti.shadow_space + stack_slot * 8),
+                    mach.mop_r64(target.REG_RAX),
+                )
+                stack_slot += 1
+            }
+        } else if vc == target.ValClass.Pair {
+            for w in 0..2 {
+                let word_off = aloc.stack_off - ((w as u32) * 8)
+                if (gpr_idx as usize) < ti.arg_gpr_count {
+                    let d = regalloc.ValLoc {
+                        kind: regalloc.ValLocKind.Reg,
+                        reg: ti.arg_gprs[gpr_idx as usize],
+                        stack_off: 0,
+                        size: 8,
+                    }
+                    let s = regalloc.ValLoc {
+                        kind: regalloc.ValLocKind.Stack,
+                        reg: target.REG_NONE,
+                        stack_off: word_off,
+                        size: 8,
+                    }
+                    let _ = reg_copies.push(CopyOp { dst: d, src: s, done: false })
+                    gpr_idx += 1
+                } else {
+                    cg.mach.emit2(
+                        mach.MachOpcode.Mov,
+                        mach.mop_r64(target.REG_RAX),
+                        rbp_mem(8, word_off),
+                    )
+                    cg.mach.emit2(
+                        mach.MachOpcode.Mov,
+                        rsp_mem(8, ti.shadow_space + stack_slot * 8),
+                        mach.mop_r64(target.REG_RAX),
+                    )
+                    stack_slot += 1
+                }
+            }
+        } else if vc == target.ValClass.Aggregate {
+            let sz = aloc.size
+            if sz <= 8 {
+                if (gpr_idx as usize) < ti.arg_gpr_count {
+                    let d = regalloc.ValLoc {
+                        kind: regalloc.ValLocKind.Reg,
+                        reg: ti.arg_gprs[gpr_idx as usize],
+                        stack_off: 0,
+                        size: 8,
+                    }
+                    let s = regalloc.ValLoc {
+                        kind: regalloc.ValLocKind.Stack,
+                        reg: target.REG_NONE,
+                        stack_off: aloc.stack_off,
+                        size: 8,
+                    }
+                    let _ = reg_copies.push(CopyOp { dst: d, src: s, done: false })
+                    gpr_idx += 1
+                } else {
+                    cg.mach.emit2(
+                        mach.MachOpcode.Mov,
+                        mach.mop_r64(target.REG_RAX),
+                        rbp_mem(8, aloc.stack_off),
+                    )
+                    cg.mach.emit2(
+                        mach.MachOpcode.Mov,
+                        rsp_mem(8, ti.shadow_space + stack_slot * 8),
+                        mach.mop_r64(target.REG_RAX),
+                    )
+                    stack_slot += 1
+                }
+            } else {
+                if (gpr_idx as usize) < ti.arg_gpr_count {
+                    let r = ti.arg_gprs[gpr_idx as usize]
+                    gpr_idx += 1
+                    let _ = post_leas.push(PostLea { reg: r, rbp_off: aloc.stack_off })
+                } else {
+                    cg.mach.emit2(
+                        mach.MachOpcode.Lea,
+                        mach.mop_r64(target.REG_RAX),
+                        rbp_mem(0, aloc.stack_off),
+                    )
+                    cg.mach.emit2(
+                        mach.MachOpcode.Mov,
+                        rsp_mem(8, ti.shadow_space + stack_slot * 8),
+                        mach.mop_r64(target.REG_RAX),
+                    )
+                    stack_slot += 1
+                }
+            }
+        } else {
+            if (gpr_idx as usize) < ti.arg_gpr_count {
+                let d = regalloc.ValLoc {
+                    kind: regalloc.ValLocKind.Reg,
+                    reg: ti.arg_gprs[gpr_idx as usize],
+                    stack_off: 0,
+                    size: 8,
+                }
+                let _ = reg_copies.push(CopyOp { dst: d, src: aloc, done: false })
+                gpr_idx += 1
+            } else {
+                emit_load_val_to_reg(cg, av, target.REG_RAX)
+                cg.mach.emit2(
+                    mach.MachOpcode.Mov,
+                    rsp_mem(8, ti.shadow_space + stack_slot * 8),
+                    mach.mop_r64(target.REG_RAX),
+                )
+                stack_slot += 1
+            }
+        }
+    }
+
+    if inst.op == ir.IrOp.CallIndirect {
+        emit_load_val_to_reg(cg, inst.op0, target.REG_R10)
+    }
+
+    emit_parallel_copies(cg, reg_copies.as_mut_slice())
+    for i in 0..post_leas.len() {
+        let pl = post_leas.as_slice()[i]
+        cg.mach.emit2(mach.MachOpcode.Lea, mach.mop_r64(pl.reg), rbp_mem(0, pl.rbp_off))
+    }
+
+    reg_copies.deinit()
+    post_leas.deinit()
+
+    if variadic and ti.kind != target.Target.Win64 {
+        let xc: i64 = if xmm_idx < 8 { xmm_idx as i64 } else { 8 }
+        cg.mach.emit2(mach.MachOpcode.Mov, mach.mop_r32(target.REG_RAX), mach.mop_imm(xc))
+    }
+
+    if inst.op == ir.IrOp.Call {
+        let callee_sym = cg.mach.intern_mangled_sym(cg.ir_mod.strings.get(inst.str_val))
+        cg.mach.emit1(mach.MachOpcode.Call, mach.mop_sym(callee_sym))
+    } else {
+        cg.mach.emit1(mach.MachOpcode.Call, mach.mop_r64(target.REG_R10))
+    }
+
+    if inst.result != ir.VAL_INVALID {
+        let rvc = target.type_val_class(cg.types, inst.ty)
+        let rloc = cg.ra.val_locs.as_slice()[inst.result as usize]
+        if rvc == target.ValClass.Int {
+            emit_store_reg_to_val(cg, target.REG_RAX, inst.result)
+        } else if rvc == target.ValClass.Float {
+            var is_f32 = false
+            if let ity = inst.ty {
+                is_f32 = ity.v == ty.TY_F32.v
+            }
+            if is_f32 {
+                cg.mach.emit2(mach.MachOpcode.Movss, rbp_mem(4, rloc.stack_off), mach.mop_xmm(0))
+            } else {
+                cg.mach.emit2(mach.MachOpcode.Movsd, rbp_mem(8, rloc.stack_off), mach.mop_xmm(0))
+            }
+        } else if rvc == target.ValClass.Pair {
+            cg.mach.emit2(
+                mach.MachOpcode.Mov,
+                rbp_mem(8, rloc.stack_off),
+                mach.mop_r64(target.REG_RAX),
+            )
+            cg.mach.emit2(
+                mach.MachOpcode.Mov,
+                rbp_mem(8, rloc.stack_off - 8),
+                mach.mop_r64(target.REG_RDX),
+            )
+        } else if rvc == target.ValClass.Aggregate {
+            if rloc.size <= 8 {
+                cg.mach.emit2(
+                    mach.MachOpcode.Mov,
+                    rbp_mem(8, rloc.stack_off),
+                    mach.mop_r64(target.REG_RAX),
+                )
+            } else if rloc.size <= 16 {
+                cg.mach.emit2(
+                    mach.MachOpcode.Mov,
+                    rbp_mem(8, rloc.stack_off),
+                    mach.mop_r64(target.REG_RAX),
+                )
+                cg.mach.emit2(
+                    mach.MachOpcode.Mov,
+                    rbp_mem(8, rloc.stack_off - 8),
+                    mach.mop_r64(target.REG_RDX),
+                )
+            }
+        }
+    }
+}
+
+// --- Instruction Emission ---
+
+fn emit_epilogue(cg: *mut X64Ctx) {
+    for k in 0..cg.ra.used_callee_count {
+        let off = cg.ra.local_bytes + ((k + 1) as u32) * 8
+        cg.mach.emit2(mach.MachOpcode.Mov, mach.mop_r64(cg.ra.used_callee_regs[k]), rbp_mem(8, off))
+    }
+    cg.mach.emit2(mach.MachOpcode.Mov, mach.mop_r64(target.REG_RSP), mach.mop_r64(target.REG_RBP))
+    cg.mach.emit1(mach.MachOpcode.Pop, mach.mop_r64(target.REG_RBP))
+    cg.mach.emit0(mach.MachOpcode.Ret)
+}
+
+fn emit_const_sym(cg: *mut X64Ctx, inst: *ir.IrInst) {
+    let loc = cg.ra.val_locs.as_slice()[inst.result as usize]
+    let dst = if loc.kind == regalloc.ValLocKind.Reg { loc.reg } else { target.REG_RAX }
+    let fn_sym = cg.mach.intern_mangled_sym(cg.ir_mod.strings.get(inst.str_val))
+    cg.mach.emit2(mach.MachOpcode.Lea, mach.mop_r64(dst), mach.mop_mem_rip(0, fn_sym, 0))
+    if loc.kind == regalloc.ValLocKind.Stack {
+        emit_store_reg_to_val(cg, dst, inst.result)
+    }
+}
+
+fn emit_add_sub_mul(cg: *mut X64Ctx, f: *ir.IrFn, inst: *ir.IrInst) {
+    let ity = inst.ty orelse { return }
+    if ty.is_float(ity) {
+        let f32_flag = ity.v == ty.TY_F32.v
+        let fw: u8 = if f32_flag { 4 } else { 8 }
+        let mov_op = if f32_flag { mach.MachOpcode.Movss } else { mach.MachOpcode.Movsd }
+        let fop = if inst.op == ir.IrOp.Add {
+            if f32_flag { mach.MachOpcode.Addss } else { mach.MachOpcode.Addsd }
+        } else if inst.op == ir.IrOp.Sub {
+            if f32_flag { mach.MachOpcode.Subss } else { mach.MachOpcode.Subsd }
+        } else {
+            if f32_flag { mach.MachOpcode.Mulss } else { mach.MachOpcode.Mulsd }
+        }
+        cg.mach.emit2(
+            mov_op,
+            mach.mop_xmm(0),
+            rbp_mem(fw, cg.ra.val_locs.as_slice()[inst.op0 as usize].stack_off),
+        )
+        cg.mach.emit2(
+            fop,
+            mach.mop_xmm(0),
+            rbp_mem(fw, cg.ra.val_locs.as_slice()[inst.op1 as usize].stack_off),
+        )
+        cg.mach.emit2(
+            mov_op,
+            rbp_mem(fw, cg.ra.val_locs.as_slice()[inst.result as usize].stack_off),
+            mach.mop_xmm(0),
+        )
+        return
+    }
+    if inst.op == ir.IrOp.Add or inst.op == ir.IrOp.Sub or inst.op == ir.IrOp.Mul {
+        emit_checked_int_arith(cg, inst)
+        return
+    }
+
+    var w = target.type_scalar_bytes(cg.types, ity) as u8
+    if w < 4 {
+        w = 4
+    }
+    let dloc = cg.ra.val_locs.as_slice()[inst.result as usize]
+    let dst = if dloc.kind == regalloc.ValLocKind.Reg { dloc.reg } else { target.REG_RAX }
+
+    if inst.op == ir.IrOp.WrapAdd {
+        var imm: u64 = 0
+        if get_const_int(f, inst.op1, &mut imm) and (imm as i64) >= I32_MIN_64 and
+                (imm as i64) <= I32_MAX_64 {
+            let ra = get_val_in_reg(cg, inst.op0, target.REG_RAX)
+            cg.mach.emit2(
+                mach.MachOpcode.Lea,
+                mach.mop_gpr(dst, w),
+                mach.mop_mem(0, ra, (imm as i64) as i32),
+            )
+            cg.stats.lea_folded += 1
+            if dloc.kind == regalloc.ValLocKind.Stack {
+                emit_store_reg_to_val(cg, dst, inst.result)
+            }
+            return
+        }
+        let ra = get_val_in_reg(cg, inst.op0, target.REG_RAX)
+        let rb = get_val_in_reg(cg, inst.op1, target.REG_R10)
+        if dst != ra and dst != rb {
+            cg.mach.emit2(
+                mach.MachOpcode.Lea,
+                mach.mop_gpr(dst, w),
+                mach.mop_mem_sib(0, ra, rb, 1, 0),
+            )
+            cg.stats.lea_folded += 1
+            if dloc.kind == regalloc.ValLocKind.Stack {
+                emit_store_reg_to_val(cg, dst, inst.result)
+            }
+            return
+        }
+    } else if inst.op == ir.IrOp.WrapMul {
+        var imm: u64 = 0
+        if get_const_int(f, inst.op1, &mut imm) and (imm == 3 or imm == 5 or imm == 9) {
+            let ra = get_val_in_reg(cg, inst.op0, target.REG_RAX)
+            cg.mach.emit2(
+                mach.MachOpcode.Lea,
+                mach.mop_gpr(dst, w),
+                mach.mop_mem_sib(0, ra, ra, (imm - 1) as u8, 0),
+            )
+            cg.stats.lea_folded += 1
+            if dloc.kind == regalloc.ValLocKind.Stack {
+                emit_store_reg_to_val(cg, dst, inst.result)
+            }
+            return
+        }
+    }
+
+    let ra = get_val_in_reg(cg, inst.op0, target.REG_RAX)
+    let rb = get_val_in_reg(cg, inst.op1, target.REG_R10)
+    let work = if dst == rb and dst != ra { target.REG_RAX } else { dst }
+    emit_mov_rr(cg, work, ra)
+    let op = if inst.op == ir.IrOp.WrapAdd {
+        mach.MachOpcode.Add
+    } else if inst.op == ir.IrOp.WrapSub {
+        mach.MachOpcode.Sub
+    } else {
+        mach.MachOpcode.Imul
+    }
+    cg.mach.emit2(op, mach.mop_gpr(work, w), mach.mop_gpr(rb, w))
+    if work != dst {
+        emit_mov_rr(cg, dst, work)
+    }
+    if dloc.kind == regalloc.ValLocKind.Stack {
+        emit_store_reg_to_val(cg, dst, inst.result)
+    }
+}
+
+fn emit_div_mod(cg: *mut X64Ctx, f: *ir.IrFn, inst: *ir.IrInst) {
+    let ity = inst.ty orelse { return }
+    if ty.is_float(ity) {
+        let f32_flag = ity.v == ty.TY_F32.v
+        let fw: u8 = if f32_flag { 4 } else { 8 }
+        let mov_op = if f32_flag { mach.MachOpcode.Movss } else { mach.MachOpcode.Movsd }
+        let div_op = if f32_flag { mach.MachOpcode.Divss } else { mach.MachOpcode.Divsd }
+        cg.mach.emit2(
+            mov_op,
+            mach.mop_xmm(0),
+            rbp_mem(fw, cg.ra.val_locs.as_slice()[inst.op0 as usize].stack_off),
+        )
+        cg.mach.emit2(
+            div_op,
+            mach.mop_xmm(0),
+            rbp_mem(fw, cg.ra.val_locs.as_slice()[inst.op1 as usize].stack_off),
+        )
+        cg.mach.emit2(
+            mov_op,
+            rbp_mem(fw, cg.ra.val_locs.as_slice()[inst.result as usize].stack_off),
+            mach.mop_xmm(0),
+        )
+        return
+    }
+    var w = target.type_scalar_bytes(cg.types, ity) as u8
+    if w < 4 {
+        w = 4
+    }
+    let is_signed = ty.is_signed_int(ity)
+    var div_imm: u64 = 0
+
+    if get_const_int(f, inst.op1, &mut div_imm) {
+        let simm: i64 = if w == 4 {
+            ((div_imm & U32_MAX_64) as u32 as i32) as i64
+        } else {
+            div_imm as i64
+        }
+        let uimm: u64 = if w == 4 { div_imm & U32_MAX_64 } else { div_imm }
+
+        // 1. Unsigned power of two
+        if not is_signed and uimm >= 2 and (uimm & (uimm - 1)) == 0 {
+            var sh: u32 = 0
+            while (uimm >> (sh as u64)) > 1 {
+                sh += 1
+            }
+            emit_load_val_to_reg(cg, inst.op0, target.REG_RAX)
+            if inst.op == ir.IrOp.Div {
+                cg.mach.emit2(
+                    mach.MachOpcode.Shr,
+                    mach.mop_gpr(target.REG_RAX, w),
+                    mach.mop_imm(sh as i64),
+                )
+            } else if uimm - 1 <= (I32_MAX_64 as u64) {
+                cg.mach.emit2(
+                    mach.MachOpcode.And,
+                    mach.mop_gpr(target.REG_RAX, w),
+                    mach.mop_imm((uimm - 1) as i64),
+                )
+            } else {
+                emit_load_imm64(cg, target.REG_R10, uimm - 1)
+                cg.mach.emit2(
+                    mach.MachOpcode.And,
+                    mach.mop_r64(target.REG_RAX),
+                    mach.mop_r64(target.REG_R10),
+                )
+            }
+            emit_store_reg_to_val(cg, target.REG_RAX, inst.result)
+            cg.stats.div_strength_reduced += 1
+            return
+        }
+
+        // 2. Signed positive power of two
+        if is_signed and simm >= 2 and (((simm as u64) & ((simm as u64) - 1)) == 0) {
+            var sh: u32 = 0
+            let d = simm as u64
+            while (d >> (sh as u64)) > 1 {
+                sh += 1
+            }
+            let bits = (w as u32) * 8
+            emit_load_val_to_reg(cg, inst.op0, target.REG_RAX)
+            if inst.op == ir.IrOp.Mod {
+                cg.mach.emit2(
+                    mach.MachOpcode.Mov,
+                    mach.mop_gpr(target.REG_R11, w),
+                    mach.mop_gpr(target.REG_RAX, w),
+                )
+            }
+            cg.mach.emit2(
+                mach.MachOpcode.Mov,
+                mach.mop_gpr(target.REG_R10, w),
+                mach.mop_gpr(target.REG_RAX, w),
+            )
+            cg.mach.emit2(
+                mach.MachOpcode.Sar,
+                mach.mop_gpr(target.REG_R10, w),
+                mach.mop_imm((bits - 1) as i64),
+            )
+            cg.mach.emit2(
+                mach.MachOpcode.Shr,
+                mach.mop_gpr(target.REG_R10, w),
+                mach.mop_imm((bits - sh) as i64),
+            )
+            cg.mach.emit2(
+                mach.MachOpcode.Add,
+                mach.mop_gpr(target.REG_RAX, w),
+                mach.mop_gpr(target.REG_R10, w),
+            )
+            cg.mach.emit2(
+                mach.MachOpcode.Sar,
+                mach.mop_gpr(target.REG_RAX, w),
+                mach.mop_imm(sh as i64),
+            )
+            if inst.op == ir.IrOp.Mod {
+                cg.mach.emit2(
+                    mach.MachOpcode.Shl,
+                    mach.mop_gpr(target.REG_RAX, w),
+                    mach.mop_imm(sh as i64),
+                )
+                cg.mach.emit2(
+                    mach.MachOpcode.Sub,
+                    mach.mop_gpr(target.REG_R11, w),
+                    mach.mop_gpr(target.REG_RAX, w),
+                )
+                cg.mach.emit2(
+                    mach.MachOpcode.Mov,
+                    mach.mop_gpr(target.REG_RAX, w),
+                    mach.mop_gpr(target.REG_R11, w),
+                )
+            }
+            emit_store_reg_to_val(cg, target.REG_RAX, inst.result)
+            cg.stats.div_strength_reduced += 1
+            return
+        }
+
+        // 3. Unsigned 32-bit magic-multiply
+        if not is_signed and w == 4 and uimm >= 3 {
+            var magic: u64 = 0
+            var shift: u32 = 0
+            var found_magic = false
+            for s in 0..32 {
+                let pow_p = (1 as u64) << ((32 + (s as u32)) as u64)
+                let m = (pow_p +% uimm -% 1) / uimm
+                if m > U32_MAX_64 {
+                    continue
+                }
+                let rem = (m *% uimm) -% pow_p
+                let qmax = U32_MAX_64 / uimm
+                let denom: u64 = if rem > 0 { rem } else { 1 }
+                if qmax <= (pow_p - 1) / denom and (qmax *% rem) +% ((uimm - 1) *% m) < pow_p {
+                    magic = m
+                    shift = 32 + (s as u32)
+                    found_magic = true
+                    break
+                }
+            }
+            if found_magic {
+                emit_load_val_to_reg(cg, inst.op0, target.REG_RAX)
+                cg.mach.emit2(
+                    mach.MachOpcode.Mov,
+                    mach.mop_r32(target.REG_RAX),
+                    mach.mop_r32(target.REG_RAX),
+                )
+                if inst.op == ir.IrOp.Mod {
+                    cg.mach.emit2(
+                        mach.MachOpcode.Mov,
+                        mach.mop_r32(target.REG_R11),
+                        mach.mop_r32(target.REG_RAX),
+                    )
+                }
+                emit_load_imm64(cg, target.REG_R10, magic)
+                cg.mach.emit2(
+                    mach.MachOpcode.Imul,
+                    mach.mop_r64(target.REG_RAX),
+                    mach.mop_r64(target.REG_R10),
+                )
+                cg.mach.emit2(
+                    mach.MachOpcode.Shr,
+                    mach.mop_r64(target.REG_RAX),
+                    mach.mop_imm(shift as i64),
+                )
+                if inst.op == ir.IrOp.Mod {
+                    cg.mach.emit3(
+                        mach.MachOpcode.Imul,
+                        mach.mop_r32(target.REG_R10),
+                        mach.mop_r32(target.REG_RAX),
+                        mach.mop_imm(uimm as i64),
+                    )
+                    cg.mach.emit2(
+                        mach.MachOpcode.Sub,
+                        mach.mop_r32(target.REG_R11),
+                        mach.mop_r32(target.REG_R10),
+                    )
+                    cg.mach.emit2(
+                        mach.MachOpcode.Mov,
+                        mach.mop_r32(target.REG_RAX),
+                        mach.mop_r32(target.REG_R11),
+                    )
+                }
+                emit_store_reg_to_val(cg, target.REG_RAX, inst.result)
+                cg.stats.div_strength_reduced += 1
+                return
+            }
+        }
+
+        // 4. Signed 32-bit magic-multiply
+        if is_signed and w == 4 and simm >= 3 and simm <= I32_MAX_64 {
+            let d = simm as u64
+            var magic: u64 = 0
+            var shift: u32 = 0
+            var found_magic = false
+            for s in 0..31 {
+                let pow_p = (1 as u64) << ((32 + (s as u32)) as u64)
+                let m = (pow_p +% d -% 1) / d
+                if m >= ((1 as u64) << 31) {
+                    continue
+                }
+                let rem = (m *% d) -% pow_p
+                let max_mag: u64 = (I32_MAX_64 as u64) + 1
+                let qmax = max_mag / d
+                if (qmax *% rem) +% ((d - 1) *% m) < pow_p {
+                    magic = m
+                    shift = 32 + (s as u32)
+                    found_magic = true
+                    break
+                }
+            }
+            if found_magic {
+                emit_load_val_to_reg(cg, inst.op0, target.REG_RAX)
+                if inst.op == ir.IrOp.Mod {
+                    cg.mach.emit2(
+                        mach.MachOpcode.Mov,
+                        mach.mop_r32(target.REG_R11),
+                        mach.mop_r32(target.REG_RAX),
+                    )
+                }
+                cg.mach.emit2(
+                    mach.MachOpcode.Movsxd,
+                    mach.mop_r64(target.REG_RAX),
+                    mach.mop_r32(target.REG_RAX),
+                )
+                emit_load_imm64(cg, target.REG_R10, magic)
+                cg.mach.emit2(
+                    mach.MachOpcode.Imul,
+                    mach.mop_r64(target.REG_RAX),
+                    mach.mop_r64(target.REG_R10),
+                )
+                cg.mach.emit2(
+                    mach.MachOpcode.Sar,
+                    mach.mop_r64(target.REG_RAX),
+                    mach.mop_imm(shift as i64),
+                )
+                cg.mach.emit2(
+                    mach.MachOpcode.Mov,
+                    mach.mop_r32(target.REG_R10),
+                    mach.mop_r32(target.REG_RAX),
+                )
+                cg.mach.emit2(mach.MachOpcode.Shr, mach.mop_r32(target.REG_R10), mach.mop_imm(31))
+                cg.mach.emit2(
+                    mach.MachOpcode.Add,
+                    mach.mop_r32(target.REG_RAX),
+                    mach.mop_r32(target.REG_R10),
+                )
+                if inst.op == ir.IrOp.Mod {
+                    cg.mach.emit3(
+                        mach.MachOpcode.Imul,
+                        mach.mop_r32(target.REG_R10),
+                        mach.mop_r32(target.REG_RAX),
+                        mach.mop_imm(simm),
+                    )
+                    cg.mach.emit2(
+                        mach.MachOpcode.Sub,
+                        mach.mop_r32(target.REG_R11),
+                        mach.mop_r32(target.REG_R10),
+                    )
+                    cg.mach.emit2(
+                        mach.MachOpcode.Mov,
+                        mach.mop_r32(target.REG_RAX),
+                        mach.mop_r32(target.REG_R11),
+                    )
+                }
+                emit_store_reg_to_val(cg, target.REG_RAX, inst.result)
+                cg.stats.div_strength_reduced += 1
+                return
+            }
+        }
+    }
+
+    emit_load_val_to_reg(cg, inst.op0, target.REG_RAX)
+    emit_load_val_to_reg(cg, inst.op1, target.REG_R10)
+    if is_signed {
+        let bytes = target.type_scalar_bytes(cg.types, ity) as u8
+        let lbl = cg.edge_label_counter
+        cg.edge_label_counter += 1
+        let sym_dv = intern_fmt_2(cg.mach, ".Lf", cg.fn_idx, "_dv", lbl)
+        let sym_dd = intern_fmt_2(cg.mach, ".Lf", cg.fn_idx, "_dd", lbl)
+
+        cg.mach.emit2(mach.MachOpcode.Cmp, mach.mop_gpr(target.REG_R10, w), mach.mop_imm(-1))
+        cg.mach.emit_jcc(mach.MachCC.NE, sym_dv)
+        if inst.op == ir.IrOp.Div {
+            let trap = trap_site(cg, TrapKind.DivOverflow, inst.debug_line)
+            if bytes < 4 {
+                cg.mach.emit1(mach.MachOpcode.Neg, mach.mop_r32(target.REG_RAX))
+                emit_narrow_range_check(cg, bytes, true, trap)
+            } else {
+                cg.mach.emit1(mach.MachOpcode.Neg, mach.mop_gpr(target.REG_RAX, w))
+                let tsym = trap_sym(cg, trap)
+                cg.mach.emit_jcc(mach.MachCC.O, tsym)
+            }
+        } else {
+            cg.mach.emit2(
+                mach.MachOpcode.Xor,
+                mach.mop_r32(target.REG_RAX),
+                mach.mop_r32(target.REG_RAX),
+            )
+        }
+        emit_store_reg_to_val(cg, target.REG_RAX, inst.result)
+        cg.mach.emit1(mach.MachOpcode.Jmp, mach.mop_sym(sym_dd))
+        cg.mach.emit_label(sym_dv)
+        cg.mach.emit0(if w == 4 { mach.MachOpcode.Cdq } else { mach.MachOpcode.Cqo })
+        cg.mach.emit1(mach.MachOpcode.Idiv, mach.mop_gpr(target.REG_R10, w))
+        emit_store_reg_to_val(
+            cg,
+            if inst.op == ir.IrOp.Div { target.REG_RAX } else { target.REG_RDX },
+            inst.result,
+        )
+        cg.mach.emit_label(sym_dd)
+    } else {
+        cg.mach.emit2(
+            mach.MachOpcode.Xor,
+            mach.mop_r32(target.REG_RDX),
+            mach.mop_r32(target.REG_RDX),
+        )
+        cg.mach.emit1(mach.MachOpcode.Div, mach.mop_gpr(target.REG_R10, w))
+        emit_store_reg_to_val(
+            cg,
+            if inst.op == ir.IrOp.Div { target.REG_RAX } else { target.REG_RDX },
+            inst.result,
+        )
+    }
+}
+
+fn emit_bitwise(cg: *mut X64Ctx, f: *ir.IrFn, inst: *ir.IrInst) {
+    var w = target.type_scalar_bytes(cg.types, inst.ty) as u8
+    if w < 4 {
+        w = 4
+    }
+    let op = if inst.op == ir.IrOp.BitAnd {
+        mach.MachOpcode.And
+    } else if inst.op == ir.IrOp.BitOr {
+        mach.MachOpcode.Or
+    } else {
+        mach.MachOpcode.Xor
+    }
+    let dloc = cg.ra.val_locs.as_slice()[inst.result as usize]
+    let dst = if dloc.kind == regalloc.ValLocKind.Reg { dloc.reg } else { target.REG_RAX }
+    let ra = get_val_in_reg(cg, inst.op0, target.REG_RAX)
+    var imm: u64 = 0
+    if get_const_int(f, inst.op1, &mut imm) and imm <= (I32_MAX_64 as u64) {
+        emit_mov_rr(cg, dst, ra)
+        cg.mach.emit2(op, mach.mop_gpr(dst, w), mach.mop_imm(imm as i64))
+        if dloc.kind == regalloc.ValLocKind.Stack {
+            emit_store_reg_to_val(cg, dst, inst.result)
+        }
+        return
+    }
+    let rb = get_val_in_reg(cg, inst.op1, target.REG_R10)
+    let work = if dst == rb and dst != ra { target.REG_RAX } else { dst }
+    emit_mov_rr(cg, work, ra)
+    cg.mach.emit2(op, mach.mop_gpr(work, w), mach.mop_gpr(rb, w))
+    if work != dst {
+        emit_mov_rr(cg, dst, work)
+    }
+    if dloc.kind == regalloc.ValLocKind.Stack {
+        emit_store_reg_to_val(cg, dst, inst.result)
+    }
+}
+
+fn emit_shift(cg: *mut X64Ctx, f: *ir.IrFn, inst: *ir.IrInst) {
+    let ity = inst.ty orelse { return }
+    var w = target.type_scalar_bytes(cg.types, ity) as u8
+    if w < 4 {
+        w = 4
+    }
+    let op = if inst.op == ir.IrOp.Shl {
+        mach.MachOpcode.Shl
+    } else if ty.is_signed_int(ity) {
+        mach.MachOpcode.Sar
+    } else {
+        mach.MachOpcode.Shr
+    }
+    let dloc = cg.ra.val_locs.as_slice()[inst.result as usize]
+    let dst = if dloc.kind == regalloc.ValLocKind.Reg { dloc.reg } else { target.REG_RAX }
+    let bits = target.type_scalar_bytes(cg.types, ity) * 8
+    var imm: u64 = 0
+    let const_amount = get_const_int(f, inst.op1, &mut imm)
+    if const_amount and imm < (bits as u64) {
+        emit_load_val_to_reg(cg, inst.op0, dst)
+        cg.mach.emit2(op, mach.mop_gpr(dst, w), mach.mop_imm(imm as i64))
+    } else if const_amount {
+        let trap = trap_site(cg, TrapKind.Shift, inst.debug_line)
+        let tsym = trap_sym(cg, trap)
+        cg.mach.emit1(mach.MachOpcode.Jmp, mach.mop_sym(tsym))
+        return
+    } else {
+        let trap = trap_site(cg, TrapKind.Shift, inst.debug_line)
+        emit_load_val_to_reg(cg, inst.op0, target.REG_RAX)
+        emit_load_val_to_reg(cg, inst.op1, target.REG_RCX)
+        cg.mach.emit2(mach.MachOpcode.Cmp, mach.mop_r64(target.REG_RCX), mach.mop_imm(bits as i64))
+        let tsym = trap_sym(cg, trap)
+        cg.mach.emit_jcc(mach.MachCC.AE, tsym)
+        cg.mach.emit2(op, mach.mop_gpr(target.REG_RAX, w), mach.mop_r8(target.REG_RCX))
+        emit_mov_rr(cg, dst, target.REG_RAX)
+    }
+    if dloc.kind == regalloc.ValLocKind.Stack {
+        emit_store_reg_to_val(cg, dst, inst.result)
+    }
+}
+
+fn emit_cmp(cg: *mut X64Ctx, f: *ir.IrFn, inst: *ir.IrInst) {
+    let op_ty = f.values.as_slice()[inst.op0 as usize].ty
+    if ty.is_float(op_ty) {
+        if inst.op == ir.IrOp.CmpEq {
+            emit_float_cmp_flags(cg, inst.op0, inst.op1, op_ty)
+            cg.mach.emit_setcc(mach.MachCC.E, mach.mop_r8(target.REG_RAX))
+            cg.mach.emit2(
+                mach.MachOpcode.Movzx,
+                mach.mop_r32(target.REG_RAX),
+                mach.mop_r8(target.REG_RAX),
+            )
+            cg.mach.emit_setcc(mach.MachCC.NP, mach.mop_r8(target.REG_R10))
+            cg.mach.emit2(
+                mach.MachOpcode.Movzx,
+                mach.mop_r32(target.REG_R10),
+                mach.mop_r8(target.REG_R10),
+            )
+            cg.mach.emit2(
+                mach.MachOpcode.And,
+                mach.mop_r32(target.REG_RAX),
+                mach.mop_r32(target.REG_R10),
+            )
+        } else if inst.op == ir.IrOp.CmpNe {
+            emit_float_cmp_flags(cg, inst.op0, inst.op1, op_ty)
+            cg.mach.emit_setcc(mach.MachCC.NE, mach.mop_r8(target.REG_RAX))
+            cg.mach.emit2(
+                mach.MachOpcode.Movzx,
+                mach.mop_r32(target.REG_RAX),
+                mach.mop_r8(target.REG_RAX),
+            )
+            cg.mach.emit_setcc(mach.MachCC.P, mach.mop_r8(target.REG_R10))
+            cg.mach.emit2(
+                mach.MachOpcode.Movzx,
+                mach.mop_r32(target.REG_R10),
+                mach.mop_r8(target.REG_R10),
+            )
+            cg.mach.emit2(
+                mach.MachOpcode.Or,
+                mach.mop_r32(target.REG_RAX),
+                mach.mop_r32(target.REG_R10),
+            )
+        } else if inst.op == ir.IrOp.CmpLt or inst.op == ir.IrOp.CmpLe {
+            emit_float_cmp_flags(cg, inst.op1, inst.op0, op_ty)
+            cg.mach.emit_setcc(
+                if inst.op == ir.IrOp.CmpLt { mach.MachCC.A } else { mach.MachCC.AE },
+                mach.mop_r8(target.REG_RAX),
+            )
+            cg.mach.emit2(
+                mach.MachOpcode.Movzx,
+                mach.mop_r32(target.REG_RAX),
+                mach.mop_r8(target.REG_RAX),
+            )
+        } else {
+            emit_float_cmp_flags(cg, inst.op0, inst.op1, op_ty)
+            cg.mach.emit_setcc(
+                if inst.op == ir.IrOp.CmpGt { mach.MachCC.A } else { mach.MachCC.AE },
+                mach.mop_r8(target.REG_RAX),
+            )
+            cg.mach.emit2(
+                mach.MachOpcode.Movzx,
+                mach.mop_r32(target.REG_RAX),
+                mach.mop_r8(target.REG_RAX),
+            )
+        }
+    } else {
+        emit_int_cmp_flags(cg, f, inst.op0, inst.op1, op_ty)
+        cg.mach.emit_setcc(cmp_cc(inst.op, op_ty, false), mach.mop_r8(target.REG_RAX))
+        cg.mach.emit2(
+            mach.MachOpcode.Movzx,
+            mach.mop_r32(target.REG_RAX),
+            mach.mop_r8(target.REG_RAX),
+        )
+    }
+    emit_store_reg_to_val(cg, target.REG_RAX, inst.result)
+}
+
+fn emit_index_addr(cg: *mut X64Ctx, f: *ir.IrFn, inst: *ir.IrInst) {
+    var elem_ty = ty.TY_U8
+    if let ity = inst.ty {
+        match cg.types.get(ity).* {
+            ty.TypeKind.Ptr(p) => { elem_ty = p.elem }
+            ty.TypeKind.ManyPtr(p) => { elem_ty = p.elem }
+            _ => {}
+        }
+    }
+    var es: u64 = 1
+    if let lay = cg.types.layout(elem_ty) {
+        es = lay.size
+    }
+    if es == 0 {
+        es = 1
+    }
+
+    let dloc = cg.ra.val_locs.as_slice()[inst.result as usize]
+    let dst = if dloc.kind == regalloc.ValLocKind.Reg { dloc.reg } else { target.REG_RAX }
+    let base = get_val_in_reg(cg, inst.op0, target.REG_RAX)
+    var idx = get_val_in_reg(cg, inst.op1, target.REG_R10)
+
+    let idx_ty = f.values.as_slice()[inst.op1 as usize].ty
+    if target.type_scalar_bytes(cg.types, idx_ty) == 4 {
+        if ty.is_signed_int(idx_ty) {
+            cg.mach.emit2(mach.MachOpcode.Movsxd, mach.mop_r64(target.REG_R10), mach.mop_r32(idx))
+        } else {
+            cg.mach.emit2(mach.MachOpcode.Mov, mach.mop_r32(target.REG_R10), mach.mop_r32(idx))
+        }
+        idx = target.REG_R10
+    }
+
+    if es == 1 or es == 2 or es == 4 or es == 8 {
+        cg.mach.emit2(
+            mach.MachOpcode.Lea,
+            mach.mop_r64(dst),
+            mach.mop_mem_sib(0, base, idx, es as u8, 0),
+        )
+        cg.stats.lea_folded += 1
+    } else {
+        cg.mach.emit3(
+            mach.MachOpcode.Imul,
+            mach.mop_r64(target.REG_R10),
+            mach.mop_r64(idx),
+            mach.mop_imm(es as i64),
+        )
+        cg.mach.emit2(
+            mach.MachOpcode.Lea,
+            mach.mop_r64(dst),
+            mach.mop_mem_sib(0, base, target.REG_R10, 1, 0),
+        )
+    }
+    if dloc.kind == regalloc.ValLocKind.Stack {
+        emit_store_reg_to_val(cg, dst, inst.result)
+    }
+}
+
+fn emit_err_unwrap(cg: *mut X64Ctx, inst: *ir.IrInst) {
+    let eloc = cg.ra.val_locs.as_slice()[inst.op0 as usize]
+    let payload_sz: u32 = if inst.op == ir.IrOp.ErrUnwrapOk and eloc.size >= 16 {
+        eloc.size - 8
+    } else {
+        8
+    }
+    let src = regalloc.ValLoc {
+        kind: regalloc.ValLocKind.Stack,
+        reg: target.REG_NONE,
+        stack_off: eloc.stack_off,
+        size: payload_sz,
+    }
+    emit_single_loc_copy(cg, cg.ra.val_locs.as_slice()[inst.result as usize], src)
+}
+
+fn emit_inst(cg: *mut X64Ctx, f: *ir.IrFn, bid: u32, inst: *ir.IrInst, next_emit_bb: u32) {
+    if inst.is_dead {
+        return
+    }
+    if inst.result != ir.VAL_INVALID and cg.fused_cmp_val.as_slice()[inst.result as usize] {
+        return
+    }
+
+    match inst.op {
+        ir.IrOp.ConstInt => {
+            let loc = cg.ra.val_locs.as_slice()[inst.result as usize]
+            let dst = if loc.kind == regalloc.ValLocKind.Reg { loc.reg } else { target.REG_RAX }
+            var val = inst.imm_u64
+            if let ity = inst.ty {
+                if ty.is_signed_int(ity) {
+                    let sb = target.type_scalar_bytes(cg.types, ity)
+                    if sb == 1 {
+                        val = (((val as u8) as i8) as i64) as u64
+                    } else if sb == 2 {
+                        val = (((val as u16) as i16) as i64) as u64
+                    } else if sb == 4 {
+                        val = (((val as u32) as i32) as i64) as u64
+                    }
+                }
+            }
+            emit_load_imm64(cg, dst, val)
+            if loc.kind == regalloc.ValLocKind.Stack {
+                emit_store_reg_to_val(cg, dst, inst.result)
+            }
+        }
+
+        ir.IrOp.ConstBool => {
+            let loc = cg.ra.val_locs.as_slice()[inst.result as usize]
+            let dst = if loc.kind == regalloc.ValLocKind.Reg { loc.reg } else { target.REG_RAX }
+            emit_load_imm64(cg, dst, if inst.imm_bool { 1 } else { 0 })
+            if loc.kind == regalloc.ValLocKind.Stack {
+                emit_store_reg_to_val(cg, dst, inst.result)
+            }
+        }
+
+        ir.IrOp.ConstFloat => {
+            var is_f32 = false
+            if let ity = inst.ty {
+                is_f32 = ity.v == ty.TY_F32.v
+            }
+            let fid = intern_float_const(cg, inst.imm_f64, is_f32)
+            let flt_sym = intern_fmt_1(cg.mach, ".Lflt_", fid)
+            let loc = cg.ra.val_locs.as_slice()[inst.result as usize]
+            if is_f32 {
+                cg.mach.emit2(
+                    mach.MachOpcode.Movss,
+                    mach.mop_xmm(0),
+                    mach.mop_mem_rip(4, flt_sym, 0),
+                )
+                cg.mach.emit2(mach.MachOpcode.Movss, rbp_mem(4, loc.stack_off), mach.mop_xmm(0))
+            } else {
+                cg.mach.emit2(
+                    mach.MachOpcode.Movsd,
+                    mach.mop_xmm(0),
+                    mach.mop_mem_rip(8, flt_sym, 0),
+                )
+                cg.mach.emit2(mach.MachOpcode.Movsd, rbp_mem(8, loc.stack_off), mach.mop_xmm(0))
+            }
+        }
+
+        ir.IrOp.ConstNull => {
+            let vc = target.type_val_class(cg.types, inst.ty)
+            let loc = cg.ra.val_locs.as_slice()[inst.result as usize]
+            if vc == target.ValClass.Int {
+                let dst = if loc.kind == regalloc.ValLocKind.Reg { loc.reg } else { target.REG_RAX }
+                emit_load_imm64(cg, dst, 0)
+                if loc.kind == regalloc.ValLocKind.Stack {
+                    emit_store_reg_to_val(cg, dst, inst.result)
+                }
+            } else {
+                let sz: u32 = if loc.size >= 8 { loc.size } else { 16 }
+                var off: u32 = 0
+                while off < sz {
+                    cg.mach.emit2(
+                        mach.MachOpcode.Mov,
+                        rbp_mem(8, loc.stack_off - off),
+                        mach.mop_imm(0),
+                    )
+                    off += 8
+                }
+            }
+        }
+
+        ir.IrOp.ConstStr => {
+            var dlen: usize = 0
+            let sid = intern_string_lit(
+                &mut cg.str_bytes,
+                &mut cg.strings,
+                &mut cg.string_index,
+                cg.ir_mod.strings.get(inst.str_val),
+                &mut dlen,
+            )
+            let str_sym = intern_fmt_1(cg.mach, ".Lstr_", sid)
+            let loc = cg.ra.val_locs.as_slice()[inst.result as usize]
+            cg.mach.emit2(
+                mach.MachOpcode.Lea,
+                mach.mop_r64(target.REG_RAX),
+                mach.mop_mem_rip(0, str_sym, 0),
+            )
+            cg.mach.emit2(
+                mach.MachOpcode.Mov,
+                rbp_mem(8, loc.stack_off),
+                mach.mop_r64(target.REG_RAX),
+            )
+            emit_load_imm64(cg, target.REG_R10, dlen as u64)
+            cg.mach.emit2(
+                mach.MachOpcode.Mov,
+                rbp_mem(8, loc.stack_off - 8),
+                mach.mop_r64(target.REG_R10),
+            )
+        }
+
+        ir.IrOp.ConstFn => { emit_const_sym(cg, inst) }
+        ir.IrOp.GlobalAddr => { emit_const_sym(cg, inst) }
+
+        ir.IrOp.Copy => {
+            emit_single_loc_copy(
+                cg,
+                cg.ra.val_locs.as_slice()[inst.result as usize],
+                cg.ra.val_locs.as_slice()[inst.op0 as usize],
+            )
+        }
+
+        ir.IrOp.Add => { emit_add_sub_mul(cg, f, inst) }
+        ir.IrOp.WrapAdd => { emit_add_sub_mul(cg, f, inst) }
+        ir.IrOp.Sub => { emit_add_sub_mul(cg, f, inst) }
+        ir.IrOp.WrapSub => { emit_add_sub_mul(cg, f, inst) }
+        ir.IrOp.Mul => { emit_add_sub_mul(cg, f, inst) }
+        ir.IrOp.WrapMul => { emit_add_sub_mul(cg, f, inst) }
+
+        ir.IrOp.Div => { emit_div_mod(cg, f, inst) }
+        ir.IrOp.Mod => { emit_div_mod(cg, f, inst) }
+
+        ir.IrOp.Neg => {
+            let ity = inst.ty orelse { return }
+            if ty.is_float(ity) {
+                if ity.v == ty.TY_F32.v {
+                    cg.mach.emit2(
+                        mach.MachOpcode.Mov,
+                        mach.mop_r32(target.REG_RAX),
+                        rbp_mem(4, cg.ra.val_locs.as_slice()[inst.op0 as usize].stack_off),
+                    )
+                    emit_load_imm64(cg, target.REG_R10, 0x80000000)
+                    cg.mach.emit2(
+                        mach.MachOpcode.Xor,
+                        mach.mop_r32(target.REG_RAX),
+                        mach.mop_r32(target.REG_R10),
+                    )
+                    cg.mach.emit2(
+                        mach.MachOpcode.Mov,
+                        rbp_mem(4, cg.ra.val_locs.as_slice()[inst.result as usize].stack_off),
+                        mach.mop_r32(target.REG_RAX),
+                    )
+                } else {
+                    cg.mach.emit2(
+                        mach.MachOpcode.Mov,
+                        mach.mop_r64(target.REG_RAX),
+                        rbp_mem(8, cg.ra.val_locs.as_slice()[inst.op0 as usize].stack_off),
+                    )
+                    emit_load_imm64(cg, target.REG_R10, 0x8000000000000000)
+                    cg.mach.emit2(
+                        mach.MachOpcode.Xor,
+                        mach.mop_r64(target.REG_RAX),
+                        mach.mop_r64(target.REG_R10),
+                    )
+                    cg.mach.emit2(
+                        mach.MachOpcode.Mov,
+                        rbp_mem(8, cg.ra.val_locs.as_slice()[inst.result as usize].stack_off),
+                        mach.mop_r64(target.REG_RAX),
+                    )
+                }
+            } else {
+                let bytes = target.type_scalar_bytes(cg.types, ity) as u8
+                let sgn = ty.is_signed_int(ity)
+                let trap = trap_site(cg, TrapKind.Overflow, inst.debug_line)
+                emit_load_val_to_reg(cg, inst.op0, target.REG_RAX)
+                if not sgn {
+                    let tw: u8 = if bytes < 4 { 4 } else { bytes }
+                    cg.mach.emit2(
+                        mach.MachOpcode.Test,
+                        mach.mop_gpr(target.REG_RAX, tw),
+                        mach.mop_gpr(target.REG_RAX, tw),
+                    )
+                    let tsym = trap_sym(cg, trap)
+                    cg.mach.emit_jcc(mach.MachCC.NE, tsym)
+                } else if bytes < 4 {
+                    cg.mach.emit2(
+                        mach.MachOpcode.Movsx,
+                        mach.mop_r32(target.REG_RAX),
+                        mach.mop_gpr(target.REG_RAX, bytes),
+                    )
+                    cg.mach.emit1(mach.MachOpcode.Neg, mach.mop_r32(target.REG_RAX))
+                    emit_narrow_range_check(cg, bytes, true, trap)
+                } else {
+                    cg.mach.emit1(mach.MachOpcode.Neg, mach.mop_gpr(target.REG_RAX, bytes))
+                    let tsym = trap_sym(cg, trap)
+                    cg.mach.emit_jcc(mach.MachCC.O, tsym)
+                }
+                emit_store_reg_to_val(cg, target.REG_RAX, inst.result)
+            }
+        }
+
+        ir.IrOp.BitNot => {
+            var w = target.type_scalar_bytes(cg.types, inst.ty) as u8
+            if w < 4 {
+                w = 4
+            }
+            let dloc = cg.ra.val_locs.as_slice()[inst.result as usize]
+            let dst = if dloc.kind == regalloc.ValLocKind.Reg { dloc.reg } else { target.REG_RAX }
+            emit_load_val_to_reg(cg, inst.op0, dst)
+            cg.mach.emit1(mach.MachOpcode.Not, mach.mop_gpr(dst, w))
+            if dloc.kind == regalloc.ValLocKind.Stack {
+                emit_store_reg_to_val(cg, dst, inst.result)
+            }
+        }
+
+        ir.IrOp.LogNot => {
+            let dloc = cg.ra.val_locs.as_slice()[inst.result as usize]
+            let dst = if dloc.kind == regalloc.ValLocKind.Reg { dloc.reg } else { target.REG_RAX }
+            emit_load_val_to_reg(cg, inst.op0, dst)
+            cg.mach.emit2(mach.MachOpcode.Xor, mach.mop_r32(dst), mach.mop_imm(1))
+            if dloc.kind == regalloc.ValLocKind.Stack {
+                emit_store_reg_to_val(cg, dst, inst.result)
+            }
+        }
+
+        ir.IrOp.BitAnd => { emit_bitwise(cg, f, inst) }
+        ir.IrOp.BitOr => { emit_bitwise(cg, f, inst) }
+        ir.IrOp.BitXor => { emit_bitwise(cg, f, inst) }
+
+        ir.IrOp.Shl => { emit_shift(cg, f, inst) }
+        ir.IrOp.Shr => { emit_shift(cg, f, inst) }
+
+        ir.IrOp.CmpEq => { emit_cmp(cg, f, inst) }
+        ir.IrOp.CmpNe => { emit_cmp(cg, f, inst) }
+        ir.IrOp.CmpLt => { emit_cmp(cg, f, inst) }
+        ir.IrOp.CmpLe => { emit_cmp(cg, f, inst) }
+        ir.IrOp.CmpGt => { emit_cmp(cg, f, inst) }
+        ir.IrOp.CmpGe => { emit_cmp(cg, f, inst) }
+
+        ir.IrOp.Cast => {
+            let src_ty = f.values.as_slice()[inst.op0 as usize].ty
+            let dst_ty = inst.ty orelse { return }
+            let svc = target.type_val_class(cg.types, src_ty)
+            let dvc = target.type_val_class(cg.types, dst_ty)
+
+            var dst_is_err_union = false
+            match cg.types.get(dst_ty).* {
+                ty.TypeKind.ErrorUnion(_) => { dst_is_err_union = true }
+                _ => {}
+            }
+
+            if svc == target.ValClass.Int and dvc == target.ValClass.Int {
+                let dloc = cg.ra.val_locs.as_slice()[inst.result as usize]
+                let dst = if dloc.kind == regalloc.ValLocKind.Reg {
+                    dloc.reg
+                } else {
+                    target.REG_RAX
+                }
+                let sw = target.type_scalar_bytes(cg.types, src_ty) as u8
+                let dw = target.type_scalar_bytes(cg.types, dst_ty) as u8
+                emit_load_val_to_reg(cg, inst.op0, dst)
+                if dw > sw {
+                    if ty.is_signed_int(src_ty) {
+                        if sw == 1 or sw == 2 {
+                            cg.mach.emit2(
+                                mach.MachOpcode.Movsx,
+                                mach.mop_r64(dst),
+                                mach.mop_gpr(dst, sw),
+                            )
+                        } else if sw == 4 {
+                            cg.mach.emit2(
+                                mach.MachOpcode.Movsxd,
+                                mach.mop_r64(dst),
+                                mach.mop_r32(dst),
+                            )
+                        }
+                    } else {
+                        if sw == 1 or sw == 2 {
+                            cg.mach.emit2(
+                                mach.MachOpcode.Movzx,
+                                mach.mop_r32(dst),
+                                mach.mop_gpr(dst, sw),
+                            )
+                        } else if sw == 4 {
+                            cg.mach.emit2(mach.MachOpcode.Mov, mach.mop_r32(dst), mach.mop_r32(dst))
+                        }
+                    }
+                } else if dw < sw {
+                    if dw == 1 or dw == 2 {
+                        cg.mach.emit2(
+                            if ty.is_signed_int(dst_ty) {
+                                mach.MachOpcode.Movsx
+                            } else {
+                                mach.MachOpcode.Movzx
+                            },
+                            mach.mop_r32(dst),
+                            mach.mop_gpr(dst, dw),
+                        )
+                    }
+                }
+                if dloc.kind == regalloc.ValLocKind.Stack {
+                    emit_store_reg_to_val(cg, dst, inst.result)
+                }
+            } else if svc == target.ValClass.Int and dvc == target.ValClass.Float {
+                let sw = target.type_scalar_bytes(cg.types, src_ty) as u8
+                let is_signed = ty.is_signed_int(src_ty)
+                let to_f32 = dst_ty.v == ty.TY_F32.v
+                let cvt_op = if to_f32 {
+                    mach.MachOpcode.Cvtsi2ss
+                } else {
+                    mach.MachOpcode.Cvtsi2sd
+                }
+                let add_op = if to_f32 { mach.MachOpcode.Addss } else { mach.MachOpcode.Addsd }
+                let mov_op = if to_f32 { mach.MachOpcode.Movss } else { mach.MachOpcode.Movsd }
+                let fw: u8 = if to_f32 { 4 } else { 8 }
+
+                emit_load_val_to_reg(cg, inst.op0, target.REG_RAX)
+                if is_signed {
+                    if sw == 1 or sw == 2 {
+                        cg.mach.emit2(
+                            mach.MachOpcode.Movsx,
+                            mach.mop_r64(target.REG_RAX),
+                            mach.mop_gpr(target.REG_RAX, sw),
+                        )
+                    } else if sw == 4 {
+                        cg.mach.emit2(
+                            mach.MachOpcode.Movsxd,
+                            mach.mop_r64(target.REG_RAX),
+                            mach.mop_r32(target.REG_RAX),
+                        )
+                    }
+                    cg.mach.emit2(cvt_op, mach.mop_xmm(0), mach.mop_r64(target.REG_RAX))
+                } else if sw < 8 {
+                    if sw == 1 or sw == 2 {
+                        cg.mach.emit2(
+                            mach.MachOpcode.Movzx,
+                            mach.mop_r32(target.REG_RAX),
+                            mach.mop_gpr(target.REG_RAX, sw),
+                        )
+                    } else {
+                        cg.mach.emit2(
+                            mach.MachOpcode.Mov,
+                            mach.mop_r32(target.REG_RAX),
+                            mach.mop_r32(target.REG_RAX),
+                        )
+                    }
+                    cg.mach.emit2(cvt_op, mach.mop_xmm(0), mach.mop_r64(target.REG_RAX))
+                } else {
+                    let lid = cg.edge_label_counter
+                    cg.edge_label_counter += 1
+                    let sym_hi = intern_fmt_2(cg.mach, ".Lf", cg.fn_idx, "_u2f_hi_", lid)
+                    let sym_dn = intern_fmt_2(cg.mach, ".Lf", cg.fn_idx, "_u2f_dn_", lid)
+                    cg.mach.emit2(
+                        mach.MachOpcode.Test,
+                        mach.mop_r64(target.REG_RAX),
+                        mach.mop_r64(target.REG_RAX),
+                    )
+                    cg.mach.emit_jcc(mach.MachCC.S, sym_hi)
+                    cg.mach.emit2(cvt_op, mach.mop_xmm(0), mach.mop_r64(target.REG_RAX))
+                    cg.mach.emit1(mach.MachOpcode.Jmp, mach.mop_sym(sym_dn))
+                    cg.mach.emit_label(sym_hi)
+                    cg.mach.emit2(
+                        mach.MachOpcode.Mov,
+                        mach.mop_r64(target.REG_R10),
+                        mach.mop_r64(target.REG_RAX),
+                    )
+                    cg.mach.emit2(
+                        mach.MachOpcode.And,
+                        mach.mop_r32(target.REG_RAX),
+                        mach.mop_imm(1),
+                    )
+                    cg.mach.emit2(
+                        mach.MachOpcode.Shr,
+                        mach.mop_r64(target.REG_R10),
+                        mach.mop_imm(1),
+                    )
+                    cg.mach.emit2(
+                        mach.MachOpcode.Or,
+                        mach.mop_r64(target.REG_R10),
+                        mach.mop_r64(target.REG_RAX),
+                    )
+                    cg.mach.emit2(cvt_op, mach.mop_xmm(0), mach.mop_r64(target.REG_R10))
+                    cg.mach.emit2(add_op, mach.mop_xmm(0), mach.mop_xmm(0))
+                    cg.mach.emit_label(sym_dn)
+                }
+                cg.mach.emit2(
+                    mov_op,
+                    rbp_mem(fw, cg.ra.val_locs.as_slice()[inst.result as usize].stack_off),
+                    mach.mop_xmm(0),
+                )
+            } else if svc == target.ValClass.Float and dvc == target.ValClass.Int {
+                if src_ty.v == ty.TY_F32.v {
+                    cg.mach.emit2(
+                        mach.MachOpcode.Cvttss2si,
+                        mach.mop_r64(target.REG_RAX),
+                        rbp_mem(4, cg.ra.val_locs.as_slice()[inst.op0 as usize].stack_off),
+                    )
+                } else {
+                    cg.mach.emit2(
+                        mach.MachOpcode.Cvttsd2si,
+                        mach.mop_r64(target.REG_RAX),
+                        rbp_mem(8, cg.ra.val_locs.as_slice()[inst.op0 as usize].stack_off),
+                    )
+                }
+                emit_store_reg_to_val(cg, target.REG_RAX, inst.result)
+            } else if svc == target.ValClass.Float and dvc == target.ValClass.Float {
+                if src_ty.v == ty.TY_F32.v and dst_ty.v == ty.TY_F64.v {
+                    cg.mach.emit2(
+                        mach.MachOpcode.Cvtss2sd,
+                        mach.mop_xmm(0),
+                        rbp_mem(4, cg.ra.val_locs.as_slice()[inst.op0 as usize].stack_off),
+                    )
+                    cg.mach.emit2(
+                        mach.MachOpcode.Movsd,
+                        rbp_mem(8, cg.ra.val_locs.as_slice()[inst.result as usize].stack_off),
+                        mach.mop_xmm(0),
+                    )
+                } else if src_ty.v == ty.TY_F64.v and dst_ty.v == ty.TY_F32.v {
+                    cg.mach.emit2(
+                        mach.MachOpcode.Cvtsd2ss,
+                        mach.mop_xmm(0),
+                        rbp_mem(8, cg.ra.val_locs.as_slice()[inst.op0 as usize].stack_off),
+                    )
+                    cg.mach.emit2(
+                        mach.MachOpcode.Movss,
+                        rbp_mem(4, cg.ra.val_locs.as_slice()[inst.result as usize].stack_off),
+                        mach.mop_xmm(0),
+                    )
+                } else {
+                    emit_single_loc_copy(
+                        cg,
+                        cg.ra.val_locs.as_slice()[inst.result as usize],
+                        cg.ra.val_locs.as_slice()[inst.op0 as usize],
+                    )
+                }
+            } else if svc == target.ValClass.Int and
+                    (dvc == target.ValClass.Pair or dvc == target.ValClass.Aggregate) and
+                    dst_is_err_union {
+                let dloc = cg.ra.val_locs.as_slice()[inst.result as usize]
+                let payload_sz: u32 = if dloc.size >= 16 { dloc.size - 8 } else { 8 }
+                emit_load_val_to_reg(cg, inst.op0, target.REG_RAX)
+                cg.mach.emit2(
+                    mach.MachOpcode.Mov,
+                    rbp_mem(8, dloc.stack_off),
+                    mach.mop_r64(target.REG_RAX),
+                )
+                cg.mach.emit2(
+                    mach.MachOpcode.Mov,
+                    rbp_mem(8, dloc.stack_off - payload_sz),
+                    mach.mop_imm(1),
+                )
+            } else {
+                emit_single_loc_copy(
+                    cg,
+                    cg.ra.val_locs.as_slice()[inst.result as usize],
+                    cg.ra.val_locs.as_slice()[inst.op0 as usize],
+                )
+            }
+        }
+
+        ir.IrOp.SlotAddr => {
+            let soff = cg.ra.slot_offs.as_slice()[inst.slot as usize]
+            let dloc = cg.ra.val_locs.as_slice()[inst.result as usize]
+            let dst = if dloc.kind == regalloc.ValLocKind.Reg { dloc.reg } else { target.REG_RAX }
+            cg.mach.emit2(mach.MachOpcode.Lea, mach.mop_r64(dst), rbp_mem(0, soff))
+            if dloc.kind == regalloc.ValLocKind.Stack {
+                emit_store_reg_to_val(cg, dst, inst.result)
+            }
+        }
+
+        ir.IrOp.SlotLoad => {
+            let soff = cg.ra.slot_offs.as_slice()[inst.slot as usize]
+            let src = regalloc.ValLoc {
+                kind: regalloc.ValLocKind.Stack,
+                reg: target.REG_NONE,
+                stack_off: soff,
+                size: target.type_storage_size(cg.types, inst.ty) as u32,
+            }
+            emit_single_loc_copy(cg, cg.ra.val_locs.as_slice()[inst.result as usize], src)
+        }
+
+        ir.IrOp.SlotStore => {
+            let soff = cg.ra.slot_offs.as_slice()[inst.slot as usize]
+            let dst = regalloc.ValLoc {
+                kind: regalloc.ValLocKind.Stack,
+                reg: target.REG_NONE,
+                stack_off: soff,
+                size: target.type_storage_size(
+                    cg.types,
+                    f.slots.as_slice()[inst.slot as usize].ty,
+                ) as u32,
+            }
+            emit_single_loc_copy(cg, dst, cg.ra.val_locs.as_slice()[inst.op0 as usize])
+        }
+
+        ir.IrOp.FieldAddr => {
+            let dloc = cg.ra.val_locs.as_slice()[inst.result as usize]
+            let dst = if dloc.kind == regalloc.ValLocKind.Reg { dloc.reg } else { target.REG_RAX }
+            let base = get_val_in_reg(cg, inst.op0, target.REG_RAX)
+            if inst.imm_u64 == 0 {
+                emit_mov_rr(cg, dst, base)
+            } else {
+                cg.mach.emit2(
+                    mach.MachOpcode.Lea,
+                    mach.mop_r64(dst),
+                    mach.mop_mem(0, base, inst.imm_u64 as i32),
+                )
+                cg.stats.lea_folded += 1
+            }
+            if dloc.kind == regalloc.ValLocKind.Stack {
+                emit_store_reg_to_val(cg, dst, inst.result)
+            }
+        }
+
+        ir.IrOp.IndexAddr => { emit_index_addr(cg, f, inst) }
+        ir.IrOp.PtrAdd => { emit_index_addr(cg, f, inst) }
+
+        ir.IrOp.Load => {
+            let ptr = get_val_in_reg(cg, inst.op0, target.REG_R10)
+            let vc = target.type_val_class(cg.types, inst.ty)
+            let dloc = cg.ra.val_locs.as_slice()[inst.result as usize]
+
+            if vc == target.ValClass.Int {
+                let dst = if dloc.kind == regalloc.ValLocKind.Reg {
+                    dloc.reg
+                } else {
+                    target.REG_RAX
+                }
+                let w = target.type_scalar_bytes(cg.types, inst.ty) as u8
+                var is_s = false
+                if let ity = inst.ty {
+                    is_s = ty.is_signed_int(ity)
+                }
+                if w == 1 or w == 2 {
+                    cg.mach.emit2(
+                        if is_s { mach.MachOpcode.Movsx } else { mach.MachOpcode.Movzx },
+                        mach.mop_r32(dst),
+                        mach.mop_mem(w, ptr, 0),
+                    )
+                } else if w == 4 {
+                    cg.mach.emit2(mach.MachOpcode.Mov, mach.mop_r32(dst), mach.mop_mem(4, ptr, 0))
+                } else {
+                    cg.mach.emit2(mach.MachOpcode.Mov, mach.mop_r64(dst), mach.mop_mem(8, ptr, 0))
+                }
+                if dloc.kind == regalloc.ValLocKind.Stack {
+                    emit_store_reg_to_val(cg, dst, inst.result)
+                }
+            } else if vc == target.ValClass.Float {
+                var is_f32 = false
+                if let ity = inst.ty {
+                    is_f32 = ity.v == ty.TY_F32.v
+                }
+                if is_f32 {
+                    cg.mach.emit2(mach.MachOpcode.Movss, mach.mop_xmm(0), mach.mop_mem(4, ptr, 0))
+                    cg.mach.emit2(
+                        mach.MachOpcode.Movss,
+                        rbp_mem(4, dloc.stack_off),
+                        mach.mop_xmm(0),
+                    )
+                } else {
+                    cg.mach.emit2(mach.MachOpcode.Movsd, mach.mop_xmm(0), mach.mop_mem(8, ptr, 0))
+                    cg.mach.emit2(
+                        mach.MachOpcode.Movsd,
+                        rbp_mem(8, dloc.stack_off),
+                        mach.mop_xmm(0),
+                    )
+                }
+            } else {
+                let nb = mem_image_bytes(cg.types, inst.ty, dloc.size)
+                emit_mem_copy_exact(cg, target.REG_RBP, dloc.stack_off, ptr, 0, nb, true, false)
+            }
+        }
+
+        ir.IrOp.Store => {
+            let ptr = get_val_in_reg(cg, inst.op0, target.REG_R10)
+            let vt = f.values.as_slice()[inst.op1 as usize].ty
+            let vc = target.type_val_class(cg.types, vt)
+
+            if vc == target.ValClass.Int {
+                let val = get_val_in_reg(cg, inst.op1, target.REG_RAX)
+                let w = target.type_scalar_bytes(cg.types, vt) as u8
+                cg.mach.emit2(mach.MachOpcode.Mov, mach.mop_mem(w, ptr, 0), mach.mop_gpr(val, w))
+            } else if vc == target.ValClass.Float {
+                let vloc = cg.ra.val_locs.as_slice()[inst.op1 as usize]
+                if vt.v == ty.TY_F32.v {
+                    cg.mach.emit2(
+                        mach.MachOpcode.Movss,
+                        mach.mop_xmm(0),
+                        rbp_mem(4, vloc.stack_off),
+                    )
+                    cg.mach.emit2(mach.MachOpcode.Movss, mach.mop_mem(4, ptr, 0), mach.mop_xmm(0))
+                } else {
+                    cg.mach.emit2(
+                        mach.MachOpcode.Movsd,
+                        mach.mop_xmm(0),
+                        rbp_mem(8, vloc.stack_off),
+                    )
+                    cg.mach.emit2(mach.MachOpcode.Movsd, mach.mop_mem(8, ptr, 0), mach.mop_xmm(0))
+                }
+            } else {
+                let vloc = cg.ra.val_locs.as_slice()[inst.op1 as usize]
+                let nb = mem_image_bytes(cg.types, vt, vloc.size)
+                emit_mem_copy_exact(cg, ptr, 0, target.REG_RBP, vloc.stack_off, nb, false, true)
+            }
+        }
+
+        ir.IrOp.SlicePtr => {
+            let sloc = cg.ra.val_locs.as_slice()[inst.op0 as usize]
+            let dloc = cg.ra.val_locs.as_slice()[inst.result as usize]
+            let dst = if dloc.kind == regalloc.ValLocKind.Reg { dloc.reg } else { target.REG_RAX }
+            cg.mach.emit2(mach.MachOpcode.Mov, mach.mop_r64(dst), rbp_mem(8, sloc.stack_off))
+            if dloc.kind == regalloc.ValLocKind.Stack {
+                emit_store_reg_to_val(cg, dst, inst.result)
+            }
+        }
+
+        ir.IrOp.SliceLen => {
+            let sloc = cg.ra.val_locs.as_slice()[inst.op0 as usize]
+            let dloc = cg.ra.val_locs.as_slice()[inst.result as usize]
+            let dst = if dloc.kind == regalloc.ValLocKind.Reg { dloc.reg } else { target.REG_RAX }
+            cg.mach.emit2(mach.MachOpcode.Mov, mach.mop_r64(dst), rbp_mem(8, sloc.stack_off - 8))
+            if dloc.kind == regalloc.ValLocKind.Stack {
+                emit_store_reg_to_val(cg, dst, inst.result)
+            }
+        }
+
+        ir.IrOp.SliceMake => {
+            let dloc = cg.ra.val_locs.as_slice()[inst.result as usize]
+            let rptr = get_val_in_reg(cg, inst.op0, target.REG_RAX)
+            let rlen = get_val_in_reg(cg, inst.op1, target.REG_R10)
+            cg.mach.emit2(mach.MachOpcode.Mov, rbp_mem(8, dloc.stack_off), mach.mop_r64(rptr))
+            cg.mach.emit2(mach.MachOpcode.Mov, rbp_mem(8, dloc.stack_off - 8), mach.mop_r64(rlen))
+        }
+
+        ir.IrOp.OptSome => {
+            let vc = target.type_val_class(cg.types, inst.ty)
+            if vc == target.ValClass.Int {
+                emit_single_loc_copy(
+                    cg,
+                    cg.ra.val_locs.as_slice()[inst.result as usize],
+                    cg.ra.val_locs.as_slice()[inst.op0 as usize],
+                )
+            } else {
+                let dloc = cg.ra.val_locs.as_slice()[inst.result as usize]
+                let payload_sz: u32 = if dloc.size >= 16 { dloc.size - 8 } else { 8 }
+                let pdst = regalloc.ValLoc {
+                    kind: regalloc.ValLocKind.Stack,
+                    reg: target.REG_NONE,
+                    stack_off: dloc.stack_off,
+                    size: payload_sz,
+                }
+                emit_single_loc_copy(cg, pdst, cg.ra.val_locs.as_slice()[inst.op0 as usize])
+                cg.mach.emit2(
+                    mach.MachOpcode.Mov,
+                    rbp_mem(8, dloc.stack_off - payload_sz),
+                    mach.mop_imm(1),
+                )
+            }
+        }
+
+        ir.IrOp.OptIsSome => {
+            let ot = f.values.as_slice()[inst.op0 as usize].ty
+            if target.type_val_class(cg.types, ot) == target.ValClass.Int {
+                let r = get_val_in_reg(cg, inst.op0, target.REG_RAX)
+                cg.mach.emit2(mach.MachOpcode.Test, mach.mop_r64(r), mach.mop_r64(r))
+            } else {
+                let oloc = cg.ra.val_locs.as_slice()[inst.op0 as usize]
+                let payload_sz: u32 = if oloc.size >= 16 { oloc.size - 8 } else { 8 }
+                cg.mach.emit2(
+                    mach.MachOpcode.Cmp,
+                    rbp_mem(8, oloc.stack_off - payload_sz),
+                    mach.mop_imm(0),
+                )
+            }
+            cg.mach.emit_setcc(mach.MachCC.NE, mach.mop_r8(target.REG_RAX))
+            cg.mach.emit2(
+                mach.MachOpcode.Movzx,
+                mach.mop_r32(target.REG_RAX),
+                mach.mop_r8(target.REG_RAX),
+            )
+            emit_store_reg_to_val(cg, target.REG_RAX, inst.result)
+        }
+
+        ir.IrOp.OptUnwrap => {
+            let ot = f.values.as_slice()[inst.op0 as usize].ty
+            if target.type_val_class(cg.types, ot) == target.ValClass.Int {
+                emit_single_loc_copy(
+                    cg,
+                    cg.ra.val_locs.as_slice()[inst.result as usize],
+                    cg.ra.val_locs.as_slice()[inst.op0 as usize],
+                )
+            } else {
+                let oloc = cg.ra.val_locs.as_slice()[inst.op0 as usize]
+                let payload_sz: u32 = if oloc.size >= 16 { oloc.size - 8 } else { 8 }
+                let src = regalloc.ValLoc {
+                    kind: regalloc.ValLocKind.Stack,
+                    reg: target.REG_NONE,
+                    stack_off: oloc.stack_off,
+                    size: payload_sz,
+                }
+                emit_single_loc_copy(cg, cg.ra.val_locs.as_slice()[inst.result as usize], src)
+            }
+        }
+
+        ir.IrOp.ErrOk => {
+            let dloc = cg.ra.val_locs.as_slice()[inst.result as usize]
+            let payload_sz: u32 = if dloc.size >= 16 { dloc.size - 8 } else { 8 }
+            let pdst = regalloc.ValLoc {
+                kind: regalloc.ValLocKind.Stack,
+                reg: target.REG_NONE,
+                stack_off: dloc.stack_off,
+                size: payload_sz,
+            }
+            emit_single_loc_copy(cg, pdst, cg.ra.val_locs.as_slice()[inst.op0 as usize])
+            cg.mach.emit2(
+                mach.MachOpcode.Mov,
+                rbp_mem(8, dloc.stack_off - payload_sz),
+                mach.mop_imm(0),
+            )
+        }
+
+        ir.IrOp.ErrFail => {
+            let vc = target.type_val_class(cg.types, inst.ty)
+            if vc == target.ValClass.Int {
+                let dloc = cg.ra.val_locs.as_slice()[inst.result as usize]
+                let dst = if dloc.kind == regalloc.ValLocKind.Reg {
+                    dloc.reg
+                } else {
+                    target.REG_RAX
+                }
+                emit_load_imm64(cg, dst, inst.field_idx as u64)
+                if dloc.kind == regalloc.ValLocKind.Stack {
+                    emit_store_reg_to_val(cg, dst, inst.result)
+                }
+            } else {
+                let dloc = cg.ra.val_locs.as_slice()[inst.result as usize]
+                let payload_sz: u32 = if dloc.size >= 16 { dloc.size - 8 } else { 8 }
+                cg.mach.emit2(
+                    mach.MachOpcode.Mov,
+                    rbp_mem(8, dloc.stack_off),
+                    mach.mop_imm(inst.field_idx as i64),
+                )
+                cg.mach.emit2(
+                    mach.MachOpcode.Mov,
+                    rbp_mem(8, dloc.stack_off - payload_sz),
+                    mach.mop_imm(1),
+                )
+            }
+        }
+
+        ir.IrOp.ErrIsErr => {
+            let eloc = cg.ra.val_locs.as_slice()[inst.op0 as usize]
+            let payload_sz: u32 = if eloc.size >= 16 { eloc.size - 8 } else { 8 }
+            cg.mach.emit2(
+                mach.MachOpcode.Cmp,
+                rbp_mem(8, eloc.stack_off - payload_sz),
+                mach.mop_imm(0),
+            )
+            cg.mach.emit_setcc(mach.MachCC.NE, mach.mop_r8(target.REG_RAX))
+            cg.mach.emit2(
+                mach.MachOpcode.Movzx,
+                mach.mop_r32(target.REG_RAX),
+                mach.mop_r8(target.REG_RAX),
+            )
+            emit_store_reg_to_val(cg, target.REG_RAX, inst.result)
+        }
+
+        ir.IrOp.ErrUnwrapOk => { emit_err_unwrap(cg, inst) }
+        ir.IrOp.ErrUnwrapErr => { emit_err_unwrap(cg, inst) }
+
+        ir.IrOp.EnumMake => {
+            let vc = target.type_val_class(cg.types, inst.ty)
+            if vc == target.ValClass.Int {
+                let dloc = cg.ra.val_locs.as_slice()[inst.result as usize]
+                let dst = if dloc.kind == regalloc.ValLocKind.Reg {
+                    dloc.reg
+                } else {
+                    target.REG_RAX
+                }
+                emit_load_imm64(cg, dst, inst.field_idx as u64)
+                if dloc.kind == regalloc.ValLocKind.Stack {
+                    emit_store_reg_to_val(cg, dst, inst.result)
+                }
+            } else {
+                let dloc = cg.ra.val_locs.as_slice()[inst.result as usize]
+                cg.mach.emit2(
+                    mach.MachOpcode.Mov,
+                    rbp_mem(4, dloc.stack_off),
+                    mach.mop_imm(inst.field_idx as i64),
+                )
+                var byte_off: u32 = 8
+                let args = f.args_slice(inst.args)
+                for a in 0..args.len {
+                    let at = f.values.as_slice()[args[a] as usize].ty
+                    let asz64 = target.type_storage_size(cg.types, at)
+                    let asz: u32 = if asz64 < 8 { 8 } else { asz64 as u32 }
+                    let dst = regalloc.ValLoc {
+                        kind: regalloc.ValLocKind.Stack,
+                        reg: target.REG_NONE,
+                        stack_off: dloc.stack_off - byte_off,
+                        size: asz,
+                    }
+                    emit_single_loc_copy(cg, dst, cg.ra.val_locs.as_slice()[args[a] as usize])
+                    byte_off += asz
+                }
+            }
+        }
+
+        ir.IrOp.EnumTag => {
+            let et = f.values.as_slice()[inst.op0 as usize].ty
+            if target.type_val_class(cg.types, et) == target.ValClass.Int {
+                emit_single_loc_copy(
+                    cg,
+                    cg.ra.val_locs.as_slice()[inst.result as usize],
+                    cg.ra.val_locs.as_slice()[inst.op0 as usize],
+                )
+            } else {
+                let eloc = cg.ra.val_locs.as_slice()[inst.op0 as usize]
+                cg.mach.emit2(
+                    mach.MachOpcode.Mov,
+                    mach.mop_r32(target.REG_RAX),
+                    rbp_mem(4, eloc.stack_off),
+                )
+                emit_store_reg_to_val(cg, target.REG_RAX, inst.result)
+            }
+        }
+
+        ir.IrOp.EnumPayload => {
+            let eloc = cg.ra.val_locs.as_slice()[inst.op0 as usize]
+            let et = f.values.as_slice()[inst.op0 as usize].ty
+            var byte_off: u32 = 8
+            var matched_enum = false
+            match cg.types.get(et).* {
+                ty.TypeKind.Enum(eid) => {
+                    let ei = cg.types.enum_info(eid).*
+                    if inst.imm_u64 < (ei.variants.len as u64) {
+                        matched_enum = true
+                        let vi = cg.types.variants.get(ei.variants)[inst.imm_u64 as usize]
+                        let pc = vi.payload_types.len
+                        let limit = if inst.field_idx < pc { inst.field_idx } else { pc }
+                        for k in 0..(limit as usize) {
+                            let pt = cg.types.type_lists.get(vi.payload_types)[k]
+                            let ps = target.type_storage_size(cg.types, pt)
+                            byte_off += if ps < 8 { 8 } else { ps as u32 }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if not matched_enum {
+                byte_off = (inst.field_idx + 1) * 8
+            }
+            let rsz64 = target.type_storage_size(cg.types, inst.ty)
+            let rsz: u32 = if rsz64 < 8 { 8 } else { rsz64 as u32 }
+            let src = regalloc.ValLoc {
+                kind: regalloc.ValLocKind.Stack,
+                reg: target.REG_NONE,
+                stack_off: eloc.stack_off - byte_off,
+                size: rsz,
+            }
+            emit_single_loc_copy(cg, cg.ra.val_locs.as_slice()[inst.result as usize], src)
+        }
+
+        ir.IrOp.BoundsCheck => {
+            let trap = trap_site(cg, TrapKind.Bounds, inst.debug_line)
+            var ridx = get_val_in_reg(cg, inst.op0, target.REG_RAX)
+            let rlen = get_val_in_reg(cg, inst.op1, target.REG_R10)
+            let it = f.values.as_slice()[inst.op0 as usize].ty
+            if target.type_scalar_bytes(cg.types, it) == 4 {
+                if ty.is_signed_int(it) {
+                    cg.mach.emit2(
+                        mach.MachOpcode.Movsxd,
+                        mach.mop_r64(target.REG_RAX),
+                        mach.mop_r32(ridx),
+                    )
+                } else {
+                    cg.mach.emit2(
+                        mach.MachOpcode.Mov,
+                        mach.mop_r32(target.REG_RAX),
+                        mach.mop_r32(ridx),
+                    )
+                }
+                ridx = target.REG_RAX
+            }
+            cg.mach.emit2(mach.MachOpcode.Cmp, mach.mop_r64(ridx), mach.mop_r64(rlen))
+            let tsym = trap_sym(cg, trap)
+            cg.mach.emit_jcc(mach.MachCC.AE, tsym)
+        }
+
+        ir.IrOp.NullCheck => {
+            let trap = trap_site(cg, TrapKind.Null, inst.debug_line)
+            let ot = f.values.as_slice()[inst.op0 as usize].ty
+            if target.type_val_class(cg.types, ot) == target.ValClass.Int {
+                let r = get_val_in_reg(cg, inst.op0, target.REG_RAX)
+                cg.mach.emit2(mach.MachOpcode.Test, mach.mop_r64(r), mach.mop_r64(r))
+            } else {
+                let oloc = cg.ra.val_locs.as_slice()[inst.op0 as usize]
+                let payload_sz: u32 = if oloc.size >= 16 { oloc.size - 8 } else { 8 }
+                cg.mach.emit2(
+                    mach.MachOpcode.Cmp,
+                    rbp_mem(8, oloc.stack_off - payload_sz),
+                    mach.mop_imm(0),
+                )
+            }
+            let tsym = trap_sym(cg, trap)
+            cg.mach.emit_jcc(mach.MachCC.E, tsym)
+        }
+
+        ir.IrOp.DivZeroCheck => {
+            let trap = trap_site(cg, TrapKind.DivZero, inst.debug_line)
+            var w = target.type_scalar_bytes(
+                cg.types,
+                f.values.as_slice()[inst.op0 as usize].ty,
+            ) as u8
+            if w < 4 {
+                w = 4
+            }
+            let r = get_val_in_reg(cg, inst.op0, target.REG_RAX)
+            cg.mach.emit2(mach.MachOpcode.Test, mach.mop_gpr(r, w), mach.mop_gpr(r, w))
+            let tsym = trap_sym(cg, trap)
+            cg.mach.emit_jcc(mach.MachCC.E, tsym)
+        }
+
+        ir.IrOp.Call => { emit_call(cg, f, inst) }
+        ir.IrOp.CallIndirect => { emit_call(cg, f, inst) }
+
+        ir.IrOp.Br => {
+            emit_edge_copies(cg, f, &inst.br_true)
+            if inst.br_true.target != next_emit_bb {
+                let bsym = block_sym(cg, inst.br_true.target)
+                cg.mach.emit1(mach.MachOpcode.Jmp, mach.mop_sym(bsym))
+            }
+        }
+
+        ir.IrOp.BrCond => {
+            let has_t_copies = f.args_len(inst.br_true.args) > 0
+            let has_f_copies = f.args_len(inst.br_false.args) > 0
+
+            var cc_true = mach.MachCC.NE
+            var cc_false = mach.MachCC.E
+            var fused = false
+            if cg.fused_cmp_val.as_slice()[inst.op0 as usize] {
+                if let cdef = find_local_def(f, bid, inst.op0) {
+                    fused = true
+                    if ir.op_is_cmp(cdef.op) {
+                        let op_ty = f.values.as_slice()[cdef.op0 as usize].ty
+                        if ty.is_float(op_ty) {
+                            if cdef.op == ir.IrOp.CmpLt or cdef.op == ir.IrOp.CmpLe {
+                                emit_float_cmp_flags(cg, cdef.op1, cdef.op0, op_ty)
+                            } else {
+                                emit_float_cmp_flags(cg, cdef.op0, cdef.op1, op_ty)
+                            }
+                            if cdef.op == ir.IrOp.CmpLt or cdef.op == ir.IrOp.CmpGt {
+                                cc_true = mach.MachCC.A
+                                cc_false = mach.MachCC.BE
+                            } else {
+                                cc_true = mach.MachCC.AE
+                                cc_false = mach.MachCC.B
+                            }
+                        } else {
+                            emit_int_cmp_flags(cg, f, cdef.op0, cdef.op1, op_ty)
+                            cc_true = cmp_cc(cdef.op, op_ty, false)
+                            cc_false = cmp_cc(cdef.op, op_ty, true)
+                        }
+                    } else if cdef.op == ir.IrOp.OptIsSome {
+                        let ot = f.values.as_slice()[cdef.op0 as usize].ty
+                        if target.type_val_class(cg.types, ot) == target.ValClass.Int {
+                            let r = get_val_in_reg(cg, cdef.op0, target.REG_RAX)
+                            cg.mach.emit2(mach.MachOpcode.Test, mach.mop_r64(r), mach.mop_r64(r))
+                        } else {
+                            let oloc = cg.ra.val_locs.as_slice()[cdef.op0 as usize]
+                            let payload_sz: u32 = if oloc.size >= 16 { oloc.size - 8 } else { 8 }
+                            cg.mach.emit2(
+                                mach.MachOpcode.Cmp,
+                                rbp_mem(8, oloc.stack_off - payload_sz),
+                                mach.mop_imm(0),
+                            )
+                        }
+                        cc_true = mach.MachCC.NE
+                        cc_false = mach.MachCC.E
+                    }
+                    cg.stats.cmp_branch_fused += 1
+                }
+            }
+            if not fused {
+                let rc = get_val_in_reg(cg, inst.op0, target.REG_RAX)
+                cg.mach.emit2(mach.MachOpcode.Test, mach.mop_r32(rc), mach.mop_r32(rc))
+            }
+
+            if not has_t_copies and not has_f_copies {
+                if inst.br_true.target == next_emit_bb {
+                    let bsym = block_sym(cg, inst.br_false.target)
+                    cg.mach.emit_jcc(cc_false, bsym)
+                } else {
+                    let tsym = block_sym(cg, inst.br_true.target)
+                    cg.mach.emit_jcc(cc_true, tsym)
+                    if inst.br_false.target != next_emit_bb {
+                        let fsym = block_sym(cg, inst.br_false.target)
+                        cg.mach.emit1(mach.MachOpcode.Jmp, mach.mop_sym(fsym))
+                    }
+                }
+            } else {
+                let eid = cg.edge_label_counter
+                cg.edge_label_counter += 1
+                let ef_sym = intern_fmt_2_suf(cg.mach, ".Lf", cg.fn_idx, "_e", eid, "_f")
+                cg.mach.emit_jcc(cc_false, ef_sym)
+                emit_edge_copies(cg, f, &inst.br_true)
+                let tsym = block_sym(cg, inst.br_true.target)
+                cg.mach.emit1(mach.MachOpcode.Jmp, mach.mop_sym(tsym))
+                cg.mach.emit_label(ef_sym)
+                emit_edge_copies(cg, f, &inst.br_false)
+                if inst.br_false.target != next_emit_bb {
+                    let fsym = block_sym(cg, inst.br_false.target)
+                    cg.mach.emit1(mach.MachOpcode.Jmp, mach.mop_sym(fsym))
+                }
+            }
+        }
+
+        ir.IrOp.Ret => {
+            if inst.op0 != ir.VAL_INVALID {
+                let vc = target.type_val_class(cg.types, f.ret_type)
+                let loc = cg.ra.val_locs.as_slice()[inst.op0 as usize]
+                if vc == target.ValClass.Int {
+                    emit_load_val_to_reg(cg, inst.op0, target.REG_RAX)
+                } else if vc == target.ValClass.Float {
+                    if f.ret_type.v == ty.TY_F32.v {
+                        cg.mach.emit2(
+                            mach.MachOpcode.Movss,
+                            mach.mop_xmm(0),
+                            rbp_mem(4, loc.stack_off),
+                        )
+                    } else {
+                        cg.mach.emit2(
+                            mach.MachOpcode.Movsd,
+                            mach.mop_xmm(0),
+                            rbp_mem(8, loc.stack_off),
+                        )
+                    }
+                } else if vc == target.ValClass.Pair {
+                    cg.mach.emit2(
+                        mach.MachOpcode.Mov,
+                        mach.mop_r64(target.REG_RAX),
+                        rbp_mem(8, loc.stack_off),
+                    )
+                    cg.mach.emit2(
+                        mach.MachOpcode.Mov,
+                        mach.mop_r64(target.REG_RDX),
+                        rbp_mem(8, loc.stack_off - 8),
+                    )
+                } else if vc == target.ValClass.Aggregate {
+                    if loc.size <= 8 {
+                        cg.mach.emit2(
+                            mach.MachOpcode.Mov,
+                            mach.mop_r64(target.REG_RAX),
+                            rbp_mem(8, loc.stack_off),
+                        )
+                    } else if loc.size <= 16 {
+                        cg.mach.emit2(
+                            mach.MachOpcode.Mov,
+                            mach.mop_r64(target.REG_RAX),
+                            rbp_mem(8, loc.stack_off),
+                        )
+                        cg.mach.emit2(
+                            mach.MachOpcode.Mov,
+                            mach.mop_r64(target.REG_RDX),
+                            rbp_mem(8, loc.stack_off - 8),
+                        )
+                    } else if cg.ra.sret_save_off > 0 {
+                        cg.mach.emit2(
+                            mach.MachOpcode.Mov,
+                            mach.mop_r64(target.REG_R10),
+                            rbp_mem(8, cg.ra.sret_save_off),
+                        )
+                        emit_mem_copy_words(
+                            cg,
+                            target.REG_R10,
+                            0,
+                            target.REG_RBP,
+                            loc.stack_off,
+                            loc.size,
+                            false,
+                            true,
+                        )
+                        cg.mach.emit2(
+                            mach.MachOpcode.Mov,
+                            mach.mop_r64(target.REG_RAX),
+                            mach.mop_r64(target.REG_R10),
+                        )
+                    }
+                }
+            }
+            emit_epilogue(cg)
+        }
+
+        ir.IrOp.Unreachable => {
+            if inst.op0 != ir.VAL_INVALID {
+                emit_runtime_panic(cg, f, inst)
+            } else {
+                let trap = trap_site_msg(cg, TrapKind.Unreachable, inst.debug_line, inst.str_val)
+                let tsym = trap_sym(cg, trap)
+                cg.mach.emit1(mach.MachOpcode.Jmp, mach.mop_sym(tsym))
+            }
+        }
+    }
+
+    let needs_canon = match inst.op {
+        ir.IrOp.WrapAdd => true
+        ir.IrOp.WrapSub => true
+        ir.IrOp.WrapMul => true
+        ir.IrOp.BitNot => true
+        ir.IrOp.Shl => true
+        ir.IrOp.Call => true
+        ir.IrOp.CallIndirect => true
+        _ => false
+    }
+    if needs_canon {
+        emit_canonicalize_narrow(cg, inst.result, inst.ty)
+    }
+}
+
+// --- Function Emission ---
+
+fn detect_fusable_cmps(cg: *mut X64Ctx, f: *ir.IrFn) {
+    let nv = f.values.len()
+    cg.fused_cmp_val.clear()
+    let _ = cg.fused_cmp_val.reserve(nv)
+    var uses = vec.Vec[u32].with_capacity(nv)
+    for _ in 0..nv {
+        let _ = cg.fused_cmp_val.push(false)
+        let _ = uses.push(0)
+    }
+
+    let bo_len = cg.ra.block_order.len()
+    for r in 0..bo_len {
+        let blk = &f.blocks.as_slice()[cg.ra.block_order.as_slice()[r] as usize]
+        for i in 0..blk.insts.len() {
+            let inst = &blk.insts.as_slice()[i]
+            if inst.is_dead {
+                continue
+            }
+            if inst.op0 != ir.VAL_INVALID and (inst.op0 as usize) < nv {
+                uses.as_mut_slice()[inst.op0 as usize] += 1
+            }
+            if inst.op1 != ir.VAL_INVALID and (inst.op1 as usize) < nv {
+                uses.as_mut_slice()[inst.op1 as usize] += 1
+            }
+            let args = f.args_slice(inst.args)
+            for a in 0..args.len {
+                if (args[a] as usize) < nv {
+                    uses.as_mut_slice()[args[a] as usize] += 1
+                }
+            }
+            let bt = f.args_slice(inst.br_true.args)
+            for a in 0..bt.len {
+                if (bt[a] as usize) < nv {
+                    uses.as_mut_slice()[bt[a] as usize] += 1
+                }
+            }
+            let bf = f.args_slice(inst.br_false.args)
+            for a in 0..bf.len {
+                if (bf[a] as usize) < nv {
+                    uses.as_mut_slice()[bf[a] as usize] += 1
+                }
+            }
+        }
+    }
+
+    for r in 0..bo_len {
+        let bid = cg.ra.block_order.as_slice()[r]
+        let blk = &f.blocks.as_slice()[bid as usize]
+        if blk.insts.len() < 2 {
+            continue
+        }
+        let term = &blk.insts.as_slice()[blk.insts.len() - 1]
+        let prev = &blk.insts.as_slice()[blk.insts.len() - 2]
+        if term.op == ir.IrOp.BrCond and prev.result == term.op0 and (term.op0 as usize) < nv and
+                uses.as_slice()[term.op0 as usize] == 1 {
+            if ir.op_is_cmp(prev.op) or prev.op == ir.IrOp.OptIsSome {
+                let float_eq_ne = (prev.op == ir.IrOp.CmpEq or prev.op == ir.IrOp.CmpNe) and
+                    (prev.op0 as usize) < nv and
+                    ty.is_float(f.values.as_slice()[prev.op0 as usize].ty)
+                if not float_eq_ne {
+                    cg.fused_cmp_val.as_mut_slice()[term.op0 as usize] = true
+                }
+            }
+        }
+    }
+
+    uses.deinit()
+}
+
+fn emit_function(cg: *mut X64Ctx, f: *ir.IrFn, fn_idx: u32) {
+    if f.is_extern {
+        return
+    }
+
+    cg.fn_idx = fn_idx
+    cg.traps.clear()
+    cg.trap_index.clear()
+    cg.edge_label_counter = 0
+    cg.cur_debug_file = 1
+    cg.last_debug_line = 0
+    if cg.emit_debug_info {
+        if let sfid = f.source_file {
+            let k = sfid.v
+            if let hit = cg.debug_file_map.get(&k) {
+                cg.cur_debug_file = hit.*
+            }
+        }
+    }
+
+    mem.replace(&mut cg.ra, regalloc.run(f, cg.types, &cg.ti)).deinit()
+    detect_fusable_cmps(cg, f)
+
+    cg.stats.functions_emitted += 1
+    cg.stats.regs_assigned += cg.ra.regs_assigned
+    cg.stats.spills += cg.ra.spills
+    cg.stats.copies_coalesced += cg.ra.copies_coalesced
+
+    let fn_sym = cg.mach.intern_mangled_sym(cg.ir_mod.strings.get(f.name))
+    cg.mach.emit_globl(fn_sym)
+    if cg.ti.kind == target.Target.Sysv {
+        cg.mach.emit_type_func(fn_sym)
+    }
+    cg.mach.emit_label(fn_sym)
+
+    // Prologue
+    cg.mach.emit1(mach.MachOpcode.Push, mach.mop_r64(target.REG_RBP))
+    cg.mach.emit2(mach.MachOpcode.Mov, mach.mop_r64(target.REG_RBP), mach.mop_r64(target.REG_RSP))
+    if cg.ra.frame_size > 0 {
+        if cg.ti.kind == target.Target.Win64 and cg.ra.frame_size >= 4096 {
+            let sym_probe = intern_fmt_1_suf(cg.mach, ".Lf", cg.fn_idx, "_stkprobe")
+            let sym_done = intern_fmt_1_suf(cg.mach, ".Lf", cg.fn_idx, "_stkprobe_done")
+            cg.mach.emit2(
+                mach.MachOpcode.Mov,
+                mach.mop_r32(target.REG_RAX),
+                mach.mop_imm(cg.ra.frame_size as i64),
+            )
+            cg.mach.emit_label(sym_probe)
+            cg.mach.emit2(mach.MachOpcode.Cmp, mach.mop_r64(target.REG_RAX), mach.mop_imm(4096))
+            cg.mach.emit_jcc(mach.MachCC.LE, sym_done)
+            cg.mach.emit2(mach.MachOpcode.Sub, mach.mop_r64(target.REG_RSP), mach.mop_imm(4096))
+            cg.mach.emit2(mach.MachOpcode.Sub, mach.mop_r64(target.REG_RAX), mach.mop_imm(4096))
+            cg.mach.emit2(mach.MachOpcode.Mov, mach.mop_r64(target.REG_R10), rsp_mem(8, 0))
+            cg.mach.emit1(mach.MachOpcode.Jmp, mach.mop_sym(sym_probe))
+            cg.mach.emit_label(sym_done)
+            cg.mach.emit2(
+                mach.MachOpcode.Sub,
+                mach.mop_r64(target.REG_RSP),
+                mach.mop_r64(target.REG_RAX),
+            )
+            cg.mach.emit2(mach.MachOpcode.Mov, mach.mop_r64(target.REG_R10), rsp_mem(8, 0))
+        } else {
+            cg.mach.emit2(
+                mach.MachOpcode.Sub,
+                mach.mop_r64(target.REG_RSP),
+                mach.mop_imm(cg.ra.frame_size as i64),
+            )
+        }
+    }
+    for k in 0..cg.ra.used_callee_count {
+        let off = cg.ra.local_bytes + ((k + 1) as u32) * 8
+        cg.mach.emit2(mach.MachOpcode.Mov, rbp_mem(8, off), mach.mop_r64(cg.ra.used_callee_regs[k]))
+    }
+
+    // Unpack incoming ABI parameters
+    let ti = target.info(cg.ti.kind)
+    let entry = &f.blocks.as_slice()[0]
+    var entry_copies = vec.Vec[CopyOp].new()
+    var stack_unpacks = vec.Vec[StackUnpack].new()
+
+    var gpr_idx: u32 = 0
+    var xmm_idx: u32 = 0
+    var stack_slot: u32 = 0
+
+    if cg.ra.sret_save_off > 0 {
+        cg.mach.emit2(
+            mach.MachOpcode.Mov,
+            rbp_mem(8, cg.ra.sret_save_off),
+            mach.mop_r64(ti.arg_gprs[gpr_idx as usize]),
+        )
+        gpr_idx += 1
+    }
+
+    for p in 0..entry.params.len() {
+        let pv = entry.params.as_slice()[p]
+        let pt = f.values.as_slice()[pv as usize].ty
+        let vc = target.type_val_class(cg.types, pt)
+        let ploc = cg.ra.val_locs.as_slice()[pv as usize]
+
+        if vc == target.ValClass.Float {
+            let slot_idx: u32 = if ti.kind == target.Target.Win64 { gpr_idx } else { xmm_idx }
+            if (slot_idx as usize) < ti.arg_xmm_count {
+                if pt.v == ty.TY_F32.v {
+                    cg.mach.emit2(
+                        mach.MachOpcode.Movss,
+                        rbp_mem(4, ploc.stack_off),
+                        mach.mop_xmm(slot_idx as u8),
+                    )
+                } else {
+                    cg.mach.emit2(
+                        mach.MachOpcode.Movsd,
+                        rbp_mem(8, ploc.stack_off),
+                        mach.mop_xmm(slot_idx as u8),
+                    )
+                }
+                if ti.kind == target.Target.Win64 {
+                    gpr_idx += 1
+                }
+                xmm_idx += 1
+            } else {
+                let in_off = 16 + ti.shadow_space + stack_slot * 8
+                let _ = stack_unpacks.push(
+                    StackUnpack {
+                        pv: pv,
+                        in_off: in_off,
+                        dst_off: ploc.stack_off,
+                        agg_size: 0,
+                        kind: 1,
+                    },
+                )
+                stack_slot += 1
+            }
+        } else if vc == target.ValClass.Pair {
+            for w in 0..2 {
+                let dst_off = ploc.stack_off - ((w as u32) * 8)
+                if (gpr_idx as usize) < ti.arg_gpr_count {
+                    let d = regalloc.ValLoc {
+                        kind: regalloc.ValLocKind.Stack,
+                        reg: target.REG_NONE,
+                        stack_off: dst_off,
+                        size: 8,
+                    }
+                    let s = regalloc.ValLoc {
+                        kind: regalloc.ValLocKind.Reg,
+                        reg: ti.arg_gprs[gpr_idx as usize],
+                        stack_off: 0,
+                        size: 8,
+                    }
+                    let _ = entry_copies.push(CopyOp { dst: d, src: s, done: false })
+                    gpr_idx += 1
+                } else {
+                    let in_off = 16 + ti.shadow_space + stack_slot * 8
+                    let _ = stack_unpacks.push(
+                        StackUnpack {
+                            pv: pv,
+                            in_off: in_off,
+                            dst_off: dst_off,
+                            agg_size: 0,
+                            kind: 1,
+                        },
+                    )
+                    stack_slot += 1
+                }
+            }
+        } else if vc == target.ValClass.Aggregate and ploc.size > 8 {
+            if (gpr_idx as usize) < ti.arg_gpr_count {
+                let r = ti.arg_gprs[gpr_idx as usize]
+                gpr_idx += 1
+                emit_mem_copy_words(
+                    cg,
+                    target.REG_RBP,
+                    ploc.stack_off,
+                    r,
+                    0,
+                    ploc.size,
+                    true,
+                    false,
+                )
+            } else {
+                let in_off = 16 + ti.shadow_space + stack_slot * 8
+                let _ = stack_unpacks.push(
+                    StackUnpack {
+                        pv: pv,
+                        in_off: in_off,
+                        dst_off: ploc.stack_off,
+                        agg_size: ploc.size,
+                        kind: 2,
+                    },
+                )
+                stack_slot += 1
+            }
+        } else {
+            if (gpr_idx as usize) < ti.arg_gpr_count {
+                let s = regalloc.ValLoc {
+                    kind: regalloc.ValLocKind.Reg,
+                    reg: ti.arg_gprs[gpr_idx as usize],
+                    stack_off: 0,
+                    size: 8,
+                }
+                let _ = entry_copies.push(CopyOp { dst: ploc, src: s, done: false })
+                gpr_idx += 1
+            } else {
+                let in_off = 16 + ti.shadow_space + stack_slot * 8
+                let _ = stack_unpacks.push(
+                    StackUnpack {
+                        pv: pv,
+                        in_off: in_off,
+                        dst_off: ploc.stack_off,
+                        agg_size: 0,
+                        kind: 0,
+                    },
+                )
+                stack_slot += 1
+            }
+        }
+    }
+
+    emit_parallel_copies(cg, entry_copies.as_mut_slice())
+    entry_copies.deinit()
+
+    for i in 0..stack_unpacks.len() {
+        let su = stack_unpacks.as_slice()[i]
+        if su.kind == 0 {
+            cg.mach.emit2(
+                mach.MachOpcode.Mov,
+                mach.mop_r64(target.REG_RAX),
+                rbp_pos_mem(8, su.in_off),
+            )
+            emit_store_reg_to_val(cg, target.REG_RAX, su.pv)
+        } else if su.kind == 1 {
+            cg.mach.emit2(
+                mach.MachOpcode.Mov,
+                mach.mop_r64(target.REG_RAX),
+                rbp_pos_mem(8, su.in_off),
+            )
+            cg.mach.emit2(mach.MachOpcode.Mov, rbp_mem(8, su.dst_off), mach.mop_r64(target.REG_RAX))
+        } else {
+            cg.mach.emit2(
+                mach.MachOpcode.Mov,
+                mach.mop_r64(target.REG_R10),
+                rbp_pos_mem(8, su.in_off),
+            )
+            emit_mem_copy_words(
+                cg,
+                target.REG_RBP,
+                su.dst_off,
+                target.REG_R10,
+                0,
+                su.agg_size,
+                true,
+                false,
+            )
+        }
+    }
+    stack_unpacks.deinit()
+
+    // Emit basic blocks in RPO order
+    let bo_len = cg.ra.block_order.len()
+    for r in 0..bo_len {
+        let bid = cg.ra.block_order.as_slice()[r]
+        let next_bid: u32 = if r + 1 < bo_len {
+            cg.ra.block_order.as_slice()[r + 1]
+        } else {
+            ir.BLOCK_INVALID
+        }
+        let blk = &f.blocks.as_slice()[bid as usize]
+
+        if r > 0 {
+            let bsym = block_sym(cg, bid)
+            cg.mach.emit_label(bsym)
+        }
+        for i in 0..blk.insts.len() {
+            let inst = &blk.insts.as_slice()[i]
+            if cg.emit_debug_info and inst.debug_line > 0 and
+                    inst.debug_line != cg.last_debug_line {
+                cg.last_debug_line = inst.debug_line
+                cg.mach.emit_debug_loc(cg.cur_debug_file, cg.last_debug_line)
+            }
+            emit_inst(cg, f, bid, inst, next_bid)
+        }
+    }
+
+    emit_trap_stubs(cg, f)
+}
+
+// --- Static Data ---
+
+fn emit_image_bytes(m: *mut mach.MachModule, bytes: []u8, from: u64, to: u64) {
+    var pos = from
+    while pos < to {
+        var z = pos
+        while z < to and bytes[z as usize] == 0 {
+            z += 1
+        }
+        if z - pos >= 16 or z == to {
+            if z > pos {
+                m.emit_data_zero(z - pos)
+            }
+            pos = z
+            continue
+        }
+        var e = pos
+        while e < to {
+            if bytes[e as usize] != 0 {
+                e += 1
+                continue
+            }
+            var zz = e
+            while zz < to and bytes[zz as usize] == 0 {
+                zz += 1
+            }
+            if zz - e >= 16 {
+                break
+            }
+            e = zz
+        }
+        m.emit_data_bytes(bytes[(pos as usize)..(e as usize)], false)
+        pos = e
+    }
+}
+
+fn emit_globals(ir_mod: *ir.IrModule, m: *mut mach.MachModule) {
+    let gs = ir_mod.globals.as_slice()
+    for i in 0..gs.len {
+        let g = &gs[i]
+        let gbytes = g.bytes.as_slice()
+        var zero = g.relocs.len() == 0
+        var k: u64 = 0
+        while zero and k < g.size {
+            zero = gbytes[k as usize] == 0
+            k += 1
+        }
+        let sec = if g.is_mut {
+            if zero { mach.MachOpcode.SectionBss } else { mach.MachOpcode.SectionData }
+        } else {
+            if g.relocs.len() > 0 {
+                mach.MachOpcode.SectionRelro
+            } else {
+                mach.MachOpcode.SectionRodata
+            }
+        }
+        m.emit_section_op(sec)
+        m.emit_balign(if g.align > 8 { g.align } else { 8 })
+        let gsym = m.intern_mangled_sym(ir_mod.strings.get(g.name))
+        m.emit_label(gsym)
+        if g.size == 0 {
+            m.emit_data_zero(1)
+            continue
+        }
+        if sec == mach.MachOpcode.SectionBss {
+            m.emit_data_zero(g.size)
+            continue
+        }
+        var pos: u64 = 0
+        let rels = g.relocs.as_slice()
+        for r in 0..rels.len {
+            let rel = rels[r]
+            emit_image_bytes(m, gbytes, pos, rel.offset)
+            let rsym = m.intern_mangled_sym(ir_mod.strings.get(rel.sym))
+            m.emit_data_addr64(rsym, rel.addend)
+            pos = rel.offset + 8
+        }
+        emit_image_bytes(m, gbytes, pos, g.size)
+    }
+}
+
+fn emit_const_pool(cg: *mut X64Ctx) {
+    if cg.strings.len() == 0 and cg.floats.len() == 0 {
+        return
+    }
+    cg.mach.emit_section(true)
+
+    for i in 0..cg.strings.len() {
+        let e = cg.strings.as_slice()[i]
+        let ssym = intern_fmt_1(cg.mach, ".Lstr_", e.id)
+        cg.mach.emit_label(ssym)
+        var tmp = vec.ByteBuf.new()
+        if e.len > 0 {
+            let _ = tmp.push_bytes(cg.str_bytes.as_slice()[e.start..(e.start + e.len)])
+        }
+        cg.mach.emit_data_bytes(tmp.as_slice(), true)
+        tmp.deinit()
+    }
+
+    for i in 0..cg.floats.len() {
+        let e = cg.floats.as_slice()[i]
+        let fsym = intern_fmt_1(cg.mach, ".Lflt_", e.id)
+        cg.mach.emit_balign(if e.is_f32 { 4 } else { 8 })
+        cg.mach.emit_label(fsym)
+        if e.is_f32 {
+            cg.mach.emit_data_u32(e.bits as u32)
+        } else {
+            cg.mach.emit_data_u64(e.bits)
+        }
+    }
+}
+
+// --- Public Entry Points ---
+
+pub fn codegen_module(
+    ir_mod: *ir.IrModule,
+    types: *mut ty.TypeTable,
+    sources: ?*source.SourceMap,
+    target_kind: target.Target,
+    opts: CodegenOptions,
+    out_mach: *mut mach.MachModule,
+    out_stats: *mut CodegenStats,
+) {
+    {
+        var cg = X64Ctx {
+            ir_mod: ir_mod,
+            types: types,
+            sources: sources,
+            ti: target.info(target_kind),
+            mach: out_mach,
+            stats: out_stats,
+            emit_debug_info: opts.emit_debug_info,
+            last_debug_line: 0,
+            debug_file_map: map.HashMap[u32, u32].new(),
+            debug_file_count: 0,
+            cur_debug_file: 1,
+            str_bytes: vec.ByteBuf.new(),
+            strings: vec.Vec[StrPoolEntry].new(),
+            string_index: HashIndex.new(),
+            floats: vec.Vec[FloatPoolEntry].new(),
+            float_index: HashIndex.new(),
+            traps: vec.Vec[TrapSite].new(),
+            trap_index: HashIndex.new(),
+            used_panic: false,
+            used_eprint: false,
+            fn_idx: 0,
+            ra: regalloc.RegAllocResult.new(),
+            edge_label_counter: 0,
+            fused_cmp_val: vec.Vec[bool].new(),
+        }
+
+        if cg.emit_debug_info {
+            if let smap = sources {
+                let nfn = ir_mod.fns.len()
+                for i in 0..(nfn + 1) {
+                    let src_opt = if i < nfn {
+                        ir_mod.fns.as_slice()[i].source_file
+                    } else {
+                        ir_mod.source_file
+                    }
+                    if let fid = src_opt {
+                        if let sf = smap.get(fid) {
+                            let p = sf.path()
+                            if p.len > 0 {
+                                let k = fid.v
+                                if cg.debug_file_map.get(&k) == null {
+                                    cg.debug_file_count += 1
+                                    let dfid = cg.debug_file_count
+                                    let _ = cg.debug_file_map.insert(k, dfid)
+                                    cg.mach.emit_debug_file(dfid, p)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        cg.mach.emit_section(false)
+
+        for i in 0..ir_mod.fns.len() {
+            let f = &ir_mod.fns.as_slice()[i]
+            if f.is_extern {
+                let esym = cg.mach.intern_mangled_sym(ir_mod.strings.get(f.name))
+                cg.mach.emit_extern(esym)
+            }
+        }
+
+        for i in 0..ir_mod.fns.len() {
+            cg.last_debug_line = 0
+            emit_function(&mut cg, &ir_mod.fns.as_slice()[i], i as u32)
+        }
+        if cg.used_panic {
+            emit_panic_routine(&mut cg)
+        }
+        if cg.used_eprint {
+            emit_eprint_routine(&mut cg)
+        }
+
+        // Vtables: entry `i` is the 8-byte thunk at `label + 8*i`, which jumps to the method
+        let vts = ir_mod.vtables.as_slice()
+        for i in 0..vts.len {
+            let vt = &vts[i]
+            let vlabel = cg.mach.intern_mangled_sym(ir_mod.strings.get(vt.label))
+            cg.mach.emit_balign(8)
+            cg.mach.emit_label(vlabel)
+            let entries = vt.entries.as_slice()
+            for k in 0..entries.len {
+                let esym = cg.mach.intern_mangled_sym(ir_mod.strings.get(entries[k]))
+                cg.mach.emit1(mach.MachOpcode.Jmp, mach.mop_sym(esym))
+                cg.mach.emit_balign(8)
+            }
+        }
+
+        emit_globals(ir_mod, cg.mach)
+
+        // Read-only constant pool (strings & floats)
+        emit_const_pool(&mut cg)
+        cg.deinit()
+    }
+
+    if not opts.disable_peephole {
+        let pedits = peephole.optimize_mach(out_mach)
+        out_stats.peephole_edits += pedits
+    }
+}
+
+pub fn emit_module_ex(
+    ir_mod: *ir.IrModule,
+    types: *mut ty.TypeTable,
+    sources: ?*source.SourceMap,
+    target_kind: target.Target,
+    opts: CodegenOptions,
+    out_asm: *mut vec.ByteBuf,
+    out_stats: *mut CodegenStats,
+) {
+    var m = mach.MachModule.new(target_kind)
+    codegen_module(ir_mod, types, sources, target_kind, opts, &mut m, out_stats)
+    mach.format(&m, out_asm)
+    m.deinit()
+}
