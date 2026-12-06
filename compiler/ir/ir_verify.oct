@@ -1,0 +1,644 @@
+import std.vec
+import compiler.common.diag
+import compiler.common.source
+import compiler.common.strpool
+import compiler.common.text
+import compiler.ir.ir
+import compiler.sema.types as ty
+
+struct VerifyCtx {
+    m: *ir.IrModule,
+    f: *ir.IrFn,
+    types: *ty.TypeTable,
+    diags: ?*mut diag.DiagEngine,
+    ok: bool,
+
+    reachable: vec.Vec[bool],
+    rpo_num: vec.Vec[u32],
+    rpo_order: vec.Vec[u32],
+    idom: vec.Vec[u32],
+
+    fn deinit(take self) {
+        self.reachable.deinit()
+        self.rpo_num.deinit()
+        self.rpo_order.deinit()
+        self.idom.deinit()
+    }
+}
+
+fn verify_err(v: *mut VerifyCtx, msg: str) {
+    v.ok = false
+    if let d = v.diags {
+        var buf = vec.ByteBuf.new()
+        let _ = buf.push_str("IR verify error in @")
+        let _ = buf.push_str(v.m.strings.get(v.f.name))
+        let _ = buf.push_str(": ")
+        let _ = buf.push_str(msg)
+        d.report(diag.Severity.Error, null, source.span(0, 0), buf.as_str())
+        buf.deinit()
+    }
+}
+
+fn verify_err_buf(v: *mut VerifyCtx, msg: vec.ByteBuf) {
+    verify_err(v, msg.as_str())
+    msg.deinit()
+}
+
+fn dfs_postorder(f: *ir.IrFn, bid: u32, visited: []mut bool, post: *mut vec.Vec[u32]) {
+    let blks = f.blocks.as_slice()
+    if (bid as usize) >= blks.len or blks[bid as usize].removed or visited[bid as usize] {
+        return
+    }
+    visited[bid as usize] = true
+    let insts = blks[bid as usize].insts.as_slice()
+    if insts.len > 0 {
+        let term = &insts[insts.len - 1]
+        if term.op == ir.IrOp.Br {
+            dfs_postorder(f, term.br_true.target, visited, post)
+        } else if term.op == ir.IrOp.BrCond {
+            dfs_postorder(f, term.br_true.target, visited, post)
+            dfs_postorder(f, term.br_false.target, visited, post)
+        }
+    }
+    let _ = post.push(bid)
+}
+
+fn intersect_dom(v: *VerifyCtx, b1_in: u32, b2_in: u32) -> u32 {
+    var b1 = b1_in
+    var b2 = b2_in
+    let rpo_num = v.rpo_num.as_slice()
+    let idom = v.idom.as_slice()
+    while b1 != b2 {
+        while rpo_num[b1 as usize] > rpo_num[b2 as usize] {
+            b1 = idom[b1 as usize]
+        }
+        while rpo_num[b2 as usize] > rpo_num[b1 as usize] {
+            b2 = idom[b2 as usize]
+        }
+    }
+    return b1
+}
+
+fn compute_dominators(v: *mut VerifyCtx) {
+    let n = v.f.blocks.len()
+    for _ in 0..n {
+        let _ = v.reachable.push(false)
+        let _ = v.rpo_num.push(0xFFFFFFFF)
+        let _ = v.idom.push(ir.BLOCK_INVALID)
+    }
+
+    var post = vec.Vec[u32].with_capacity(n)
+    dfs_postorder(v.f, 0, v.reachable.as_mut_slice(), &mut post)
+
+    let post_count = post.len()
+    for i in 0..post_count {
+        let bid = post.as_slice()[post_count - 1 - i]
+        let _ = v.rpo_order.push(bid)
+        v.rpo_num.as_mut_slice()[bid as usize] = i as u32
+    }
+    post.deinit()
+
+    if post_count == 0 {
+        return
+    }
+
+    var pred_counts = vec.Vec[usize].with_capacity(n)
+    var pred_offsets = vec.Vec[usize].with_capacity(n + 1)
+    for _ in 0..n {
+        let _ = pred_counts.push(0)
+        let _ = pred_offsets.push(0)
+    }
+    let _ = pred_offsets.push(0)
+
+    {
+        let blks = v.f.blocks.as_slice()
+        let rpo = v.rpo_order.as_slice()
+        let reach = v.reachable.as_slice()
+        for i in 0..rpo.len {
+            let bid = rpo[i]
+            let insts = blks[bid as usize].insts.as_slice()
+            if insts.len == 0 {
+                continue
+            }
+            let term = &insts[insts.len - 1]
+            if term.op == ir.IrOp.Br {
+                let t = term.br_true.target as usize
+                if t < n and reach[t] {
+                    pred_counts.as_mut_slice()[t] += 1
+                }
+            } else if term.op == ir.IrOp.BrCond {
+                let t1 = term.br_true.target as usize
+                if t1 < n and reach[t1] {
+                    pred_counts.as_mut_slice()[t1] += 1
+                }
+                let t2 = term.br_false.target as usize
+                if t2 < n and reach[t2] {
+                    pred_counts.as_mut_slice()[t2] += 1
+                }
+            }
+        }
+    }
+
+    var total_edges: usize = 0
+    for i in 0..n {
+        pred_offsets.as_mut_slice()[i] = total_edges
+        total_edges += pred_counts.as_slice()[i]
+    }
+    pred_offsets.as_mut_slice()[n] = total_edges
+
+    var preds = vec.Vec[u32].with_capacity(if total_edges > 0 { total_edges } else { 1 })
+    for _ in 0..total_edges {
+        let _ = preds.push(0)
+    }
+    var cursor = vec.Vec[usize].with_capacity(n)
+    for i in 0..n {
+        let _ = cursor.push(pred_offsets.as_slice()[i])
+    }
+
+    {
+        let blks = v.f.blocks.as_slice()
+        let rpo = v.rpo_order.as_slice()
+        let reach = v.reachable.as_slice()
+        for i in 0..rpo.len {
+            let bid = rpo[i]
+            let insts = blks[bid as usize].insts.as_slice()
+            if insts.len == 0 {
+                continue
+            }
+            let term = &insts[insts.len - 1]
+            if term.op == ir.IrOp.Br {
+                let t = term.br_true.target as usize
+                if t < n and reach[t] {
+                    let c = cursor.as_slice()[t]
+                    preds.as_mut_slice()[c] = bid
+                    cursor.as_mut_slice()[t] = c + 1
+                }
+            } else if term.op == ir.IrOp.BrCond {
+                let t1 = term.br_true.target as usize
+                if t1 < n and reach[t1] {
+                    let c = cursor.as_slice()[t1]
+                    preds.as_mut_slice()[c] = bid
+                    cursor.as_mut_slice()[t1] = c + 1
+                }
+                let t2 = term.br_false.target as usize
+                if t2 < n and reach[t2] {
+                    let c = cursor.as_slice()[t2]
+                    preds.as_mut_slice()[c] = bid
+                    cursor.as_mut_slice()[t2] = c + 1
+                }
+            }
+        }
+    }
+
+    v.idom.as_mut_slice()[0] = 0
+    var changed = true
+    while changed {
+        changed = false
+        for i in 1..v.rpo_order.len() {
+            let b = v.rpo_order.as_slice()[i]
+            var new_idom = ir.BLOCK_INVALID
+            let e_start = pred_offsets.as_slice()[b as usize]
+            let e_end = pred_offsets.as_slice()[(b as usize) + 1]
+            for e in e_start..e_end {
+                let p = preds.as_slice()[e]
+                if v.idom.as_slice()[p as usize] == ir.BLOCK_INVALID {
+                    continue
+                }
+                if new_idom == ir.BLOCK_INVALID {
+                    new_idom = p
+                } else {
+                    new_idom = intersect_dom(v, p, new_idom)
+                }
+            }
+            if new_idom != ir.BLOCK_INVALID and v.idom.as_slice()[b as usize] != new_idom {
+                v.idom.as_mut_slice()[b as usize] = new_idom
+                changed = true
+            }
+        }
+    }
+
+    preds.deinit()
+    cursor.deinit()
+    pred_counts.deinit()
+    pred_offsets.deinit()
+}
+
+fn dominates(v: *VerifyCtx, dom_bb: u32, use_bb: u32) -> bool {
+    if dom_bb == use_bb {
+        return true
+    }
+    if not v.reachable.as_slice()[use_bb as usize] {
+        return true
+    }
+    var cur = use_bb
+    let idom = v.idom.as_slice()
+    while cur != ir.BLOCK_INVALID and cur != dom_bb {
+        let next = idom[cur as usize]
+        if next == cur {
+            break
+        }
+        cur = next
+    }
+    return cur == dom_bb
+}
+
+fn verify_use(v: *mut VerifyCtx, val: u32, use_bb: u32, use_idx: u32, role: str) {
+    let vals = v.f.values.as_slice()
+    if val == ir.VAL_INVALID or (val as usize) >= vals.len {
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push('b') and text.push_u64(&mut msg, use_bb as u64) and msg.push_str(" inst #")
+        let _ = text.push_u64(&mut msg, use_idx as u64) and msg.push_str(": invalid value id v")
+        let _ = text.push_u64(&mut msg, val as u64) and msg.push_str(" (") and
+            msg.push_str(role) and msg.push(')')
+        verify_err_buf(v, msg)
+        return
+    }
+    let def = vals[val as usize]
+    if def.is_dead {
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push('b') and text.push_u64(&mut msg, use_bb as u64) and msg.push_str(" inst #")
+        let _ = text.push_u64(&mut msg, use_idx as u64) and msg.push_str(": use of dead value v")
+        let _ = text.push_u64(&mut msg, val as u64) and msg.push_str(" (") and
+            msg.push_str(role) and msg.push(')')
+        verify_err_buf(v, msg)
+        return
+    }
+    let blks = v.f.blocks.as_slice()
+    if (def.def_block as usize) >= blks.len or blks[def.def_block as usize].removed {
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push('b') and text.push_u64(&mut msg, use_bb as u64) and msg.push_str(" inst #")
+        let _ = text.push_u64(&mut msg, use_idx as u64) and msg.push_str(": value v")
+        let _ = text.push_u64(&mut msg, val as u64) and msg.push_str(" defined in removed block b")
+        let _ = text.push_u64(&mut msg, def.def_block as u64)
+        verify_err_buf(v, msg)
+        return
+    }
+    if not v.reachable.as_slice()[use_bb as usize] {
+        return
+    }
+    if def.def_block == use_bb {
+        if def.def_kind == ir.ValDefKind.Inst and def.def_index >= use_idx {
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push('b') and text.push_u64(&mut msg, use_bb as u64) and
+                msg.push_str(" inst #")
+            let _ = text.push_u64(&mut msg, use_idx as u64) and msg.push_str(": value v")
+            let _ = text.push_u64(&mut msg, val as u64) and
+                msg.push_str(" used before definition (#")
+            let _ = text.push_u64(&mut msg, def.def_index as u64) and msg.push(')')
+            verify_err_buf(v, msg)
+        }
+    } else if not dominates(v, def.def_block, use_bb) {
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push('b') and text.push_u64(&mut msg, use_bb as u64) and msg.push_str(" inst #")
+        let _ = text.push_u64(&mut msg, use_idx as u64) and msg.push_str(": definition of v")
+        let _ = text.push_u64(&mut msg, val as u64) and msg.push_str(" in b")
+        let _ = text.push_u64(&mut msg, def.def_block as u64) and
+            msg.push_str(" does not dominate use")
+        verify_err_buf(v, msg)
+    }
+}
+
+fn verify_branch(v: *mut VerifyCtx, br: ir.IrBranch, from_bb: u32, inst_idx: u32) {
+    let blk_count = v.f.blocks.len()
+    if (br.target as usize) >= blk_count or v.f.blocks.as_slice()[br.target as usize].removed {
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push('b') and text.push_u64(&mut msg, from_bb as u64)
+        let _ = msg.push_str(": branch targets invalid or removed block b")
+        let _ = text.push_u64(&mut msg, br.target as u64)
+        verify_err_buf(v, msg)
+        return
+    }
+    let argc = v.f.args_len(br.args)
+    let paramc = v.f.blocks.as_slice()[br.target as usize].params.len()
+    if argc != paramc {
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push('b') and text.push_u64(&mut msg, from_bb as u64) and msg.push_str(" -> b")
+        let _ = text.push_u64(&mut msg, br.target as u64) and msg.push_str(": branch passes ")
+        let _ = text.push_u64(&mut msg, argc as u64) and
+            msg.push_str(" arg(s), but target expects ")
+        let _ = text.push_u64(&mut msg, paramc as u64) and msg.push_str(" block param(s)")
+        verify_err_buf(v, msg)
+        return
+    }
+    let val_count = v.f.values.len()
+    for i in 0..argc {
+        let arg_id = v.f.args_slice(br.args)[i]
+        let param_id = v.f.blocks.as_slice()[br.target as usize].params.as_slice()[i]
+        verify_use(v, arg_id, from_bb, inst_idx, "branch arg")
+        if (arg_id as usize) < val_count and (param_id as usize) < val_count {
+            let at = v.f.values.as_slice()[arg_id as usize].ty
+            let pt = v.f.values.as_slice()[param_id as usize].ty
+            if not v.types.type_eq(at, pt) {
+                var msg = vec.ByteBuf.new()
+                let _ = msg.push('b') and text.push_u64(&mut msg, from_bb as u64) and
+                    msg.push_str(" -> b")
+                let _ = text.push_u64(&mut msg, br.target as u64) and msg.push_str(": branch arg #")
+                let _ = text.push_u64(&mut msg, i as u64) and msg.push_str(" type mismatch")
+                verify_err_buf(v, msg)
+            }
+        }
+    }
+}
+
+pub fn verify_fn(
+    m: *ir.IrModule,
+    f: *ir.IrFn,
+    types: *ty.TypeTable,
+    diags: ?*mut diag.DiagEngine,
+) -> bool {
+    if f.is_extern {
+        return true
+    }
+
+    var v = VerifyCtx {
+        m: m,
+        f: f,
+        types: types,
+        diags: diags,
+        ok: true,
+        reachable: vec.Vec[bool].new(),
+        rpo_num: vec.Vec[u32].new(),
+        rpo_order: vec.Vec[u32].new(),
+        idom: vec.Vec[u32].new(),
+    }
+    defer v.deinit()
+
+    let blks = f.blocks.as_slice()
+    if blks.len == 0 or blks[0].removed {
+        verify_err(&mut v, "function has no live entry block b0")
+        return false
+    }
+
+    let pts = f.param_types.as_slice()
+    let b0_params = blks[0].params.as_slice()
+    let vals = f.values.as_slice()
+    if b0_params.len != pts.len {
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push_str("entry block b0 has ") and
+            text.push_u64(&mut msg, b0_params.len as u64)
+        let _ = msg.push_str(" param(s), expected ") and text.push_u64(&mut msg, pts.len as u64)
+        verify_err_buf(&mut v, msg)
+    } else {
+        for i in 0..pts.len {
+            let vid = b0_params[i]
+            if (vid as usize) >= vals.len or not types.type_eq(vals[vid as usize].ty, pts[i]) {
+                var msg = vec.ByteBuf.new()
+                let _ = msg.push_str("entry block b0 param #") and text.push_u64(&mut msg, i as u64)
+                let _ = msg.push_str(" does not match function signature")
+                verify_err_buf(&mut v, msg)
+            }
+        }
+    }
+
+    for b in 0..blks.len {
+        let blk = &blks[b]
+        if blk.removed {
+            continue
+        }
+        let insts = blk.insts.as_slice()
+        if insts.len == 0 {
+            var msg = vec.ByteBuf.new()
+            let _ = msg.push('b') and text.push_u64(&mut msg, blk.id as u64)
+            let _ = msg.push_str(" is empty (missing terminator)")
+            verify_err_buf(&mut v, msg)
+            continue
+        }
+        for i in 0..insts.len {
+            let inst = &insts[i]
+            if inst.is_dead {
+                var msg = vec.ByteBuf.new()
+                let _ = msg.push('b') and text.push_u64(&mut msg, blk.id as u64) and
+                    msg.push_str(" inst #")
+                let _ = text.push_u64(&mut msg, i as u64) and msg.push_str(" is still marked dead")
+                verify_err_buf(&mut v, msg)
+                continue
+            }
+            let is_term = ir.op_is_terminator(inst.op)
+            if i + 1 < insts.len and is_term {
+                var msg = vec.ByteBuf.new()
+                let _ = msg.push('b') and text.push_u64(&mut msg, blk.id as u64)
+                let _ = msg.push_str(" has terminator '") and msg.push_str(ir.op_name(inst.op))
+                let _ = msg.push_str("' before end of block")
+                verify_err_buf(&mut v, msg)
+            }
+            if i + 1 == insts.len and not is_term {
+                var msg = vec.ByteBuf.new()
+                let _ = msg.push('b') and text.push_u64(&mut msg, blk.id as u64)
+                let _ = msg.push_str(" does not end with a terminator (ends with '")
+                let _ = msg.push_str(ir.op_name(inst.op)) and msg.push_str("')")
+                verify_err_buf(&mut v, msg)
+            }
+        }
+    }
+
+    compute_dominators(&mut v)
+
+    let slots = f.slots.as_slice()
+    for b in 0..blks.len {
+        let blk = &blks[b]
+        if blk.removed {
+            continue
+        }
+        let params = blk.params.as_slice()
+        for p in 0..params.len {
+            let pid = params[p]
+            if (pid as usize) >= vals.len or
+                    vals[pid as usize].def_kind != ir.ValDefKind.BlockParam or
+                    vals[pid as usize].def_block != blk.id or
+                    vals[pid as usize].def_index != (p as u32) {
+                var msg = vec.ByteBuf.new()
+                let _ = msg.push('b') and text.push_u64(&mut msg, blk.id as u64) and
+                    msg.push_str(" param #")
+                let _ = text.push_u64(&mut msg, p as u64) and
+                    msg.push_str(" metadata is out of sync")
+                verify_err_buf(&mut v, msg)
+            }
+        }
+
+        let insts = blk.insts.as_slice()
+        for i in 0..insts.len {
+            let inst = &insts[i]
+            let idx = i as u32
+
+            if inst.result != ir.VAL_INVALID {
+                if (inst.result as usize) >= vals.len or
+                        vals[inst.result as usize].def_kind != ir.ValDefKind.Inst or
+                        vals[inst.result as usize].def_block != blk.id or
+                        vals[inst.result as usize].def_index != idx {
+                    var msg = vec.ByteBuf.new()
+                    let _ = msg.push('b') and text.push_u64(&mut msg, blk.id as u64) and
+                        msg.push_str(" inst #")
+                    let _ = text.push_u64(&mut msg, i as u64) and msg.push_str(" result v")
+                    let _ = text.push_u64(&mut msg, inst.result as u64) and
+                        msg.push_str(" def metadata out of sync")
+                    verify_err_buf(&mut v, msg)
+                }
+            }
+
+            match inst.op {
+                ir.IrOp.ConstInt => {}
+                ir.IrOp.ConstFloat => {}
+                ir.IrOp.ConstBool => {}
+                ir.IrOp.ConstNull => {}
+                ir.IrOp.ConstStr => {}
+                ir.IrOp.ConstFn => {}
+                ir.IrOp.GlobalAddr => {}
+                ir.IrOp.Unreachable => {}
+                ir.IrOp.ErrFail => {}
+
+                ir.IrOp.SlotAddr => {
+                    if (inst.slot as usize) >= slots.len or slots[inst.slot as usize].promoted {
+                        var msg = vec.ByteBuf.new()
+                        let _ = msg.push('b') and text.push_u64(&mut msg, blk.id as u64) and
+                            msg.push_str(" inst #")
+                        let _ = text.push_u64(&mut msg, i as u64) and
+                            msg.push_str(" references invalid/promoted slot s")
+                        let _ = text.push_u64(&mut msg, inst.slot as u64)
+                        verify_err_buf(&mut v, msg)
+                    }
+                }
+                ir.IrOp.SlotLoad => {
+                    if (inst.slot as usize) >= slots.len or slots[inst.slot as usize].promoted {
+                        var msg = vec.ByteBuf.new()
+                        let _ = msg.push('b') and text.push_u64(&mut msg, blk.id as u64) and
+                            msg.push_str(" inst #")
+                        let _ = text.push_u64(&mut msg, i as u64) and
+                            msg.push_str(" references invalid/promoted slot s")
+                        let _ = text.push_u64(&mut msg, inst.slot as u64)
+                        verify_err_buf(&mut v, msg)
+                    }
+                }
+                ir.IrOp.SlotStore => {
+                    if (inst.slot as usize) >= slots.len or slots[inst.slot as usize].promoted {
+                        var msg = vec.ByteBuf.new()
+                        let _ = msg.push('b') and text.push_u64(&mut msg, blk.id as u64) and
+                            msg.push_str(" inst #")
+                        let _ = text.push_u64(&mut msg, i as u64) and
+                            msg.push_str(" stores to invalid/promoted slot s")
+                        let _ = text.push_u64(&mut msg, inst.slot as u64)
+                        verify_err_buf(&mut v, msg)
+                    }
+                    verify_use(&mut v, inst.op0, blk.id, idx, "slot.store value")
+                }
+
+                ir.IrOp.Copy => { verify_use(&mut v, inst.op0, blk.id, idx, "op0") }
+                ir.IrOp.Neg => { verify_use(&mut v, inst.op0, blk.id, idx, "op0") }
+                ir.IrOp.BitNot => { verify_use(&mut v, inst.op0, blk.id, idx, "op0") }
+                ir.IrOp.LogNot => { verify_use(&mut v, inst.op0, blk.id, idx, "op0") }
+                ir.IrOp.Cast => { verify_use(&mut v, inst.op0, blk.id, idx, "op0") }
+                ir.IrOp.Load => { verify_use(&mut v, inst.op0, blk.id, idx, "op0") }
+                ir.IrOp.FieldAddr => { verify_use(&mut v, inst.op0, blk.id, idx, "op0") }
+                ir.IrOp.SliceLen => { verify_use(&mut v, inst.op0, blk.id, idx, "op0") }
+                ir.IrOp.SlicePtr => { verify_use(&mut v, inst.op0, blk.id, idx, "op0") }
+                ir.IrOp.OptSome => { verify_use(&mut v, inst.op0, blk.id, idx, "op0") }
+                ir.IrOp.OptIsSome => { verify_use(&mut v, inst.op0, blk.id, idx, "op0") }
+                ir.IrOp.OptUnwrap => { verify_use(&mut v, inst.op0, blk.id, idx, "op0") }
+                ir.IrOp.ErrOk => { verify_use(&mut v, inst.op0, blk.id, idx, "op0") }
+                ir.IrOp.ErrIsErr => { verify_use(&mut v, inst.op0, blk.id, idx, "op0") }
+                ir.IrOp.ErrUnwrapOk => { verify_use(&mut v, inst.op0, blk.id, idx, "op0") }
+                ir.IrOp.ErrUnwrapErr => { verify_use(&mut v, inst.op0, blk.id, idx, "op0") }
+                ir.IrOp.EnumTag => { verify_use(&mut v, inst.op0, blk.id, idx, "op0") }
+                ir.IrOp.EnumPayload => { verify_use(&mut v, inst.op0, blk.id, idx, "op0") }
+                ir.IrOp.NullCheck => { verify_use(&mut v, inst.op0, blk.id, idx, "op0") }
+                ir.IrOp.DivZeroCheck => { verify_use(&mut v, inst.op0, blk.id, idx, "op0") }
+
+                ir.IrOp.EnumMake => {
+                    for a in f.args_slice(inst.args) {
+                        verify_use(&mut v, a, blk.id, idx, "call/enum arg")
+                    }
+                }
+                ir.IrOp.Call => {
+                    for a in f.args_slice(inst.args) {
+                        verify_use(&mut v, a, blk.id, idx, "call/enum arg")
+                    }
+                }
+                ir.IrOp.CallIndirect => {
+                    verify_use(&mut v, inst.op0, blk.id, idx, "callee")
+                    for a in f.args_slice(inst.args) {
+                        verify_use(&mut v, a, blk.id, idx, "call arg")
+                    }
+                }
+                ir.IrOp.Br => { verify_branch(&mut v, inst.br_true, blk.id, idx) }
+                ir.IrOp.BrCond => {
+                    verify_use(&mut v, inst.op0, blk.id, idx, "br_cond condition")
+                    if (inst.op0 as usize) < vals.len and
+                            vals[inst.op0 as usize].ty.v != ty.TY_BOOL.v {
+                        var msg = vec.ByteBuf.new()
+                        let _ = msg.push('b') and text.push_u64(&mut msg, blk.id as u64) and
+                            msg.push_str(" inst #")
+                        let _ = text.push_u64(&mut msg, i as u64) and
+                            msg.push_str(" br_cond condition must be 'bool'")
+                        verify_err_buf(&mut v, msg)
+                    }
+                    verify_branch(&mut v, inst.br_true, blk.id, idx)
+                    verify_branch(&mut v, inst.br_false, blk.id, idx)
+                }
+                ir.IrOp.Ret => {
+                    if inst.op0 != ir.VAL_INVALID {
+                        verify_use(&mut v, inst.op0, blk.id, idx, "ret value")
+                        if (inst.op0 as usize) < vals.len and
+                                not types.type_eq(vals[inst.op0 as usize].ty, f.ret_type) {
+                            var msg = vec.ByteBuf.new()
+                            let _ = msg.push('b') and text.push_u64(&mut msg, blk.id as u64) and
+                                msg.push_str(" inst #")
+                            let _ = text.push_u64(&mut msg, i as u64) and
+                                msg.push_str(" ret value type mismatch")
+                            verify_err_buf(&mut v, msg)
+                        }
+                    } else if f.ret_type.v != ty.TY_VOID.v and f.ret_type.v != ty.TY_NORETURN.v {
+                        var msg = vec.ByteBuf.new()
+                        let _ = msg.push('b') and text.push_u64(&mut msg, blk.id as u64) and
+                            msg.push_str(" inst #")
+                        let _ = text.push_u64(&mut msg, i as u64) and
+                            msg.push_str(" bare 'ret' in non-void function")
+                        verify_err_buf(&mut v, msg)
+                    }
+                }
+                _ => {
+                    // Two-operand instructions (arith, bitwise, shift, cmp, store, index/ptr_add, slice_make, bounds_check)
+                    verify_use(&mut v, inst.op0, blk.id, idx, "op0")
+                    verify_use(&mut v, inst.op1, blk.id, idx, "op1")
+                    if ir.op_is_cmp(inst.op) {
+                        var is_bool = false
+                        if let t = inst.ty {
+                            is_bool = t.v == ty.TY_BOOL.v
+                        }
+                        if not is_bool {
+                            var msg = vec.ByteBuf.new()
+                            let _ = msg.push('b') and text.push_u64(&mut msg, blk.id as u64) and
+                                msg.push_str(" inst #")
+                            let _ = text.push_u64(&mut msg, i as u64) and
+                                msg.push_str(" comparison result must be 'bool'")
+                            verify_err_buf(&mut v, msg)
+                        }
+                    }
+                    if inst.op == ir.IrOp.BoundsCheck and (inst.op0 as usize) < vals.len and
+                            (inst.op1 as usize) < vals.len {
+                        if not ty.is_int(vals[inst.op0 as usize].ty) or
+                                not ty.is_int(vals[inst.op1 as usize].ty) {
+                            var msg = vec.ByteBuf.new()
+                            let _ = msg.push('b') and text.push_u64(&mut msg, blk.id as u64) and
+                                msg.push_str(" inst #")
+                            let _ = text.push_u64(&mut msg, i as u64) and
+                                msg.push_str(" bounds_check requires integer operands")
+                            verify_err_buf(&mut v, msg)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    return v.ok
+}
+
+pub fn verify_module(m: *ir.IrModule, types: *ty.TypeTable, diags: ?*mut diag.DiagEngine) -> bool {
+    var all_ok = true
+    let fs = m.fns.as_slice()
+    for i in 0..fs.len {
+        if not verify_fn(m, &fs[i], types, diags) {
+            all_ok = false
+        }
+    }
+    return all_ok
+}

@@ -1,0 +1,200 @@
+import std.fs
+import std.testing as t
+import std.vec
+import compiler.common.diag
+import compiler.common.source
+import compiler.common.strpool
+import compiler.frontend.loader
+import compiler.ir.ir
+import compiler.ir.ir_lower
+import compiler.ir.ir_opt
+import compiler.ir.ir_verify
+import compiler.sema.result as sres
+import compiler.sema.sema
+import compiler.sema.types as ty
+
+fn write_oct(path: str, content: str) {
+    fs.write_file(path, content as []u8) catch |_| { t.fail("write_file") }
+}
+
+fn rm_oct(path: str) {
+    fs.remove_file(path) catch |_| {}
+}
+
+fn contains(haystack: str, needle: str) -> bool {
+    if needle.len == 0 {
+        return true
+    }
+    if needle.len > haystack.len {
+        return false
+    }
+    for i in 0..haystack.len - needle.len + 1 {
+        if haystack[i..i + needle.len] == needle {
+            return true
+        }
+    }
+    return false
+}
+
+fn lower_and_opt(
+    filename: str,
+    src: str,
+    level: ir_opt.OptLevel,
+    ir_out: *mut vec.ByteBuf,
+    stats_out: *mut ir_opt.OptStats,
+) -> bool {
+    write_oct(filename, src)
+    var sources = source.SourceMap.new()
+    defer sources.deinit()
+    var diags = diag.DiagEngine.new()
+    defer diags.deinit()
+    var prog = loader.Program.new()
+    defer prog.deinit()
+
+    let empty_paths: []str = []
+    let loaded = loader.load(
+        filename,
+        loader.LoadOptions { search_paths: empty_paths },
+        &mut sources,
+        &mut diags,
+        &mut prog,
+    )
+    rm_oct(filename)
+    if not loaded or diags.has_errors() {
+        return false
+    }
+
+    var sem = sres.SemaResult.new(prog.len() as u32)
+    defer sem.deinit()
+    let _ = sema.analyze_program(&prog, &mut sources, &mut diags, &mut sem)
+    if diags.has_errors() {
+        return false
+    }
+
+    var ir_mod = ir.IrModule.new(null)
+    defer ir_mod.deinit()
+    if not ir_lower.lower_program(&prog, &sources, &mut sem, &mut diags, &mut ir_mod) {
+        return false
+    }
+    if not ir_opt.optimize_module(&mut ir_mod, &sem.types, level, stats_out, &mut diags) {
+        return false
+    }
+    ir.format_module(&ir_mod, &sem.types, &sem.strings, ir_out)
+    return not diags.has_errors()
+}
+
+fn test_ir_builder_and_verify() {
+    var types = ty.TypeTable.new()
+    defer types.deinit()
+    var diags = diag.DiagEngine.new()
+    defer diags.deinit()
+    var m = ir.IrModule.new(null)
+    defer m.deinit()
+
+    let pts: [2]ty.TypeId = [ty.TY_I32, ty.TY_I32]
+    let fidx = m.fn_new("add", &pts, ty.TY_I32, false, "")
+    let entry_lbl = m.strings.intern("entry")
+    {
+        let f = &mut m.fns.as_mut_slice()[fidx]
+        let b0 = f.block_new(entry_lbl)
+        let p0 = f.block_add_param(b0, ty.TY_I32)
+        let p1 = f.block_add_param(b0, ty.TY_I32)
+        let sum = f.emit_binary(b0, ir.IrOp.Add, ty.TY_I32, p0, p1)
+        f.emit_ret(b0, sum)
+    }
+    t.expect_true(ir_verify.verify_module(&m, &types, &mut diags))
+    t.expect_eq(diags.error_count, 0 as usize)
+
+    var empty_strings = strpool.StrPool.new()
+    defer empty_strings.deinit()
+    var dump = vec.ByteBuf.new()
+    defer dump.deinit()
+    ir.format_module(&m, &types, &empty_strings, &mut dump)
+    t.expect_true(contains(dump.as_str(), "fn @add(v0: i32, v1: i32) -> i32"))
+    t.expect_true(contains(dump.as_str(), "v2: i32 = add v0, v1"))
+    t.expect_true(contains(dump.as_str(), "ret v2"))
+}
+
+fn test_ir_verify_rejects_unterminated_block() {
+    var types = ty.TypeTable.new()
+    defer types.deinit()
+    var diags = diag.DiagEngine.new()
+    defer diags.deinit()
+    var m = ir.IrModule.new(null)
+    defer m.deinit()
+
+    let pts: []ty.TypeId = []
+    let fidx = m.fn_new("bad", pts, ty.TY_VOID, false, "")
+    let entry_lbl = m.strings.intern("entry")
+    let _ = m.fns.as_mut_slice()[fidx].block_new(entry_lbl)
+
+    t.expect_false(ir_verify.verify_module(&m, &types, &mut diags))
+    t.expect_true(diags.has_errors())
+}
+
+fn test_lower_and_o1_optimization() {
+    let src = "fn calc(x: i32) -> i32 {\n    var acc: i32 = 0\n    for i in 0..4 {\n        acc = acc +% (x *% 4) +% (10 + 5)\n    }\n    return acc\n}\nfn main() -> i32 { return calc(3) }\n"
+    var ir0 = vec.ByteBuf.new()
+    defer ir0.deinit()
+    var stats0 = ir_opt.empty_stats()
+    t.expect_true(lower_and_opt("oc_ir_t_opt0.oct", src, ir_opt.OptLevel.O0, &mut ir0, &mut stats0))
+    t.expect_true(contains(ir0.as_str(), "slot s0 : i32"))
+    t.expect_true(contains(ir0.as_str(), "wmul "))
+
+    var ir1 = vec.ByteBuf.new()
+    defer ir1.deinit()
+    var stats1 = ir_opt.empty_stats()
+    t.expect_true(lower_and_opt("oc_ir_t_opt1.oct", src, ir_opt.OptLevel.O1, &mut ir1, &mut stats1))
+    // mem2reg promoted slots, constant-folded 10+5=15, strength-reduced *% 4 to shl 2
+    t.expect_true(stats1.slots_promoted > 0)
+    t.expect_true(stats1.constants_folded > 0)
+    t.expect_true(stats1.algebraic_simplified > 0)
+    t.expect_false(contains(ir1.as_str(), "slot s"))
+    t.expect_true(contains(ir1.as_str(), "shl "))
+    t.expect_true(contains(ir1.as_str(), "const.int 15"))
+}
+
+fn test_static_globals_and_vtables() {
+    let src = "struct Pair { a: i32, b: str }\nconst TABLE: [2]Pair = [Pair { a: 1, b: \"hi\" }, Pair { a: 2, b: \"hi\" }]\nvar COUNT: i32 = 7\ninterface Tag { fn tag(self) -> i32 }\nimpl Tag for Pair { fn tag(self) -> i32 { return self.a } }\nfn get_tag(t: *dyn Tag) -> i32 { return t.tag() }\nfn main() -> i32 {\n    let p = TABLE[0]\n    COUNT += 1\n    return get_tag(&p) + COUNT\n}\n"
+    write_oct("oc_ir_t_static.oct", src)
+    var sources = source.SourceMap.new()
+    defer sources.deinit()
+    var diags = diag.DiagEngine.new()
+    defer diags.deinit()
+    var prog = loader.Program.new()
+    defer prog.deinit()
+
+    let empty_paths: []str = []
+    t.expect_true(
+        loader.load(
+            "oc_ir_t_static.oct",
+            loader.LoadOptions { search_paths: empty_paths },
+            &mut sources,
+            &mut diags,
+            &mut prog,
+        ),
+    )
+    rm_oct("oc_ir_t_static.oct")
+
+    var sem = sres.SemaResult.new(prog.len() as u32)
+    defer sem.deinit()
+    t.expect_true(sema.analyze_program(&prog, &mut sources, &mut diags, &mut sem))
+
+    var ir_mod = ir.IrModule.new(null)
+    defer ir_mod.deinit()
+    t.expect_true(ir_lower.lower_program(&prog, &sources, &mut sem, &mut diags, &mut ir_mod))
+    t.expect_true(ir_mod.has_main())
+    // Globals: TABLE, shared "hi" string, COUNT -> 3 globals total (string deduplicated!)
+    t.expect_eq(ir_mod.globals.len(), 3 as usize)
+    // Vtable for Pair as dyn Tag
+    t.expect_eq(ir_mod.vtables.len(), 1 as usize)
+
+    let tbl_name = ir_mod.strings.intern("TABLE")
+    let tbl_idx = ir_mod.find_global(tbl_name) orelse { t.fail("missing TABLE global") }
+    t.expect_false(ir_mod.globals.as_slice()[tbl_idx].is_mut)
+    t.expect_eq(ir_mod.globals.as_slice()[tbl_idx].relocs.len(), 2 as usize)
+
+    let cnt_name = ir_mod.strings.intern("COUNT")
+    let cnt_idx = ir_mod.find_global(cnt_name) orelse { t.fail("missing COUNT global") }
+    t.expect_true(ir_mod.globals.as_slice()[cnt_idx].is_mut)
+}

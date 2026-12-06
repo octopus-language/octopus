@@ -56,3 +56,11 @@ x.oct --dump-ast y.oct
 --dump-types -I . examples/hello.oct
 --dump-types nope.oct
 --audit-unsafe -I . examples/hello.oct
+
+# --dump-ir and --check
+--dump-ir -I . examples/hello.oct
+--dump-ir -O1 -I . examples/hello.oct
+--dump-ir nope.oct
+--check -I . examples/hello.oct
+--check -O1 -I . examples/hello.oct
+--check nope.oct

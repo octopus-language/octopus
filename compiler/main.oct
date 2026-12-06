@@ -6,12 +6,16 @@ import std.vec
 import compiler.cli
 import compiler.common.diag
 import compiler.common.source
+import compiler.common.text
 import compiler.frontend.ast
 import compiler.frontend.ast_dump
 import compiler.frontend.lexer
 import compiler.frontend.loader
 import compiler.frontend.parser
 import compiler.frontend.token
+import compiler.ir.ir
+import compiler.ir.ir_lower
+import compiler.ir.ir_opt
 import compiler.sema.result as sema_res
 import compiler.sema.sema
 import compiler.sema.sema_diag
@@ -158,7 +162,7 @@ fn main(args: []str) -> i32 {
         return if d.has_errors() { 1 } else { 0 }
     }
 
-    if opts.dump_types or opts.audit_unsafe {
+    if opts.dump_types or opts.audit_unsafe or opts.dump_ir or opts.check_only {
         var prog = loader.Program.new()
         defer prog.deinit()
         let load_opts = loader.LoadOptions { search_paths: opts.search_paths.as_slice() }
@@ -170,17 +174,59 @@ fn main(args: []str) -> i32 {
             let _ = sema.analyze_program(&prog, &mut map, &mut d, &mut sres)
             ran_sema = true
         }
-        print_diags(&d, &map)
-        if ran_sema {
-            var out = vec.ByteBuf.new()
-            if opts.dump_types {
-                sema_dump.dump_types(&prog, &map, &sres, &mut out)
-            } else {
-                sema_diag.format_unsafe_audit(&sres, &map, &mut out)
+        var ir_mod = ir.IrModule.new(null)
+        defer ir_mod.deinit()
+        var ran_ir = false
+        if ran_sema and not d.has_errors() and not opts.dump_types {
+            if ir_lower.lower_program(&prog, &map, &mut sres, &mut d, &mut ir_mod) {
+                let _ = ir_opt.optimize_module(
+                    &mut ir_mod,
+                    &sres.types,
+                    opts.opt_level,
+                    null,
+                    &mut d,
+                )
             }
+            ran_ir = true
+        }
+        print_diags(&d, &map)
+        if opts.dump_types {
+            if ran_sema {
+                var out = vec.ByteBuf.new()
+                sema_dump.dump_types(&prog, &map, &sres, &mut out)
+                io.print(out.as_str())
+                io.flush()
+                out.deinit()
+            }
+        } else if opts.audit_unsafe and ran_sema {
+            var out = vec.ByteBuf.new()
+            sema_diag.format_unsafe_audit(&sres, &map, &mut out)
             io.print(out.as_str())
             io.flush()
             out.deinit()
+        } else if opts.dump_ir and ran_ir and not d.has_errors() {
+            var out = vec.ByteBuf.new()
+            ir.format_module(&ir_mod, &sres.types, &sres.strings, &mut out)
+            io.print(out.as_str())
+            io.flush()
+            out.deinit()
+        } else if opts.check_only {
+            if not d.has_errors() {
+                var out = vec.ByteBuf.new()
+                let mcount = prog.len()
+                let fcount: usize = if ran_ir { ir_mod.fns.len() } else { 0 }
+                let _ = out.push_str("oc: checked '") and out.push_str(input) and
+                    out.push_str("' (")
+                let _ = text.push_u64(&mut out, mcount as u64)
+                let _ = out.push_str(if mcount == 1 { " module, " } else { " modules, " })
+                let _ = text.push_u64(&mut out, fcount as u64)
+                let _ = out.push_str(" functions, -O")
+                let _ = text.push_u64(&mut out, ir_opt.level_number(opts.opt_level))
+                let _ = out.push_str(")\n")
+                io.print(out.as_str())
+                io.flush()
+                out.deinit()
+            }
         }
         return if d.has_errors() { 1 } else { 0 }
     }

@@ -1,0 +1,1439 @@
+import std.map
+import std.vec
+import compiler.common.diag
+import compiler.common.source
+import compiler.common.strpool
+import compiler.common.text
+import compiler.frontend.ast
+import compiler.frontend.loader
+import compiler.ir.ir
+import compiler.sema.result as sres
+import compiler.sema.sema_const as sconst
+import compiler.sema.symtab
+import compiler.sema.types as ty
+
+struct StImage {
+    bytes: vec.Vec[u8],
+    relocs: vec.Vec[ir.IrDataReloc],
+
+    pub fn new(size: u64) -> StImage {
+        let cap: usize = if size > 0 { size as usize } else { 1 }
+        var bytes = vec.Vec[u8].with_capacity(cap)
+        for _ in 0..cap {
+            let _ = bytes.push(0)
+        }
+        return StImage { bytes: bytes, relocs: vec.Vec[ir.IrDataReloc].new() }
+    }
+
+    pub fn deinit(take self) {
+        self.bytes.deinit()
+        self.relocs.deinit()
+    }
+}
+
+struct StGlobal {
+    name: strpool.StrId,
+    ty: ?ty.TypeId,
+    is_mut: bool,
+    size: u64,
+    align: u32,
+    img: StImage,
+
+    pub fn deinit(take self) {
+        self.img.deinit()
+    }
+}
+
+struct Loc {
+    is_temp: bool,
+    idx: usize,
+    off: u64,
+}
+
+fn loc_at(l: Loc, delta: u64) -> Loc {
+    return Loc { is_temp: l.is_temp, idx: l.idx, off: l.off + delta }
+}
+
+pub struct StaticEnv {
+    pub ir_mod: *mut ir.IrModule,
+    pub prog: *loader.Program,
+    pub sources: *source.SourceMap,
+    pub sema: *mut sres.SemaResult,
+    pub diags: *mut diag.DiagEngine,
+
+    globals: vec.Vec[StGlobal],
+    temps: vec.Vec[StImage],
+    sym_globals: map.HashMap[u32, usize],
+    str_globals: map.HashMap[u32, usize],
+    anon_count: usize,
+
+    pub fn new(
+        ir_mod: *mut ir.IrModule,
+        prog: *loader.Program,
+        sources: *source.SourceMap,
+        sema: *mut sres.SemaResult,
+        diags: *mut diag.DiagEngine,
+    ) -> StaticEnv {
+        return StaticEnv {
+            ir_mod: ir_mod,
+            prog: prog,
+            sources: sources,
+            sema: sema,
+            diags: diags,
+            globals: vec.Vec[StGlobal].new(),
+            temps: vec.Vec[StImage].new(),
+            sym_globals: map.HashMap[u32, usize].new(),
+            str_globals: map.HashMap[u32, usize].new(),
+            anon_count: 0,
+        }
+    }
+
+    pub fn deinit(take self) {
+        self.globals.deinit()
+        self.temps.deinit()
+        self.sym_globals.deinit()
+        self.str_globals.deinit()
+    }
+}
+
+fn img_mut(env: *mut StaticEnv, l: Loc) -> *mut StImage {
+    if l.is_temp {
+        return &mut env.temps.as_mut_slice()[l.idx]
+    }
+    return &mut env.globals.as_mut_slice()[l.idx].img
+}
+
+fn img_ref(env: *StaticEnv, l: Loc) -> *StImage {
+    if l.is_temp {
+        return &env.temps.as_slice()[l.idx]
+    }
+    return &env.globals.as_slice()[l.idx].img
+}
+
+fn alloc_temp(env: *mut StaticEnv, size: u64) -> Loc {
+    let idx = env.temps.len()
+    let sz: u64 = if size > 0 { size } else { 8 }
+    let _ = env.temps.push(StImage.new(sz))
+    return Loc { is_temp: true, idx: idx, off: 0 }
+}
+
+fn rel_push(env: *mut StaticEnv, d: Loc, off: u64, sym: strpool.StrId, addend: i64) {
+    let _ = img_mut(env, d).relocs.push(ir.IrDataReloc { offset: off, sym: sym, addend: addend })
+}
+
+fn ty_size(env: *mut StaticEnv, t: ?ty.TypeId) -> u64 {
+    let tid = t orelse { return 0 }
+    if let lay = env.sema.types.layout(tid) {
+        return lay.size
+    }
+    return 0
+}
+
+fn ty_align(env: *mut StaticEnv, t: ?ty.TypeId) -> u32 {
+    let tid = t orelse { return 8 }
+    if let lay = env.sema.types.layout(tid) {
+        return if lay.align < 1 { 1 } else { lay.align as u32 }
+    }
+    return 8
+}
+
+fn word_padded(size: u64) -> u64 {
+    let w = (size + 7) & (~(7 as u64))
+    return if w < 8 { 8 } else { w }
+}
+
+fn put_u64(env: *mut StaticEnv, d: Loc, v: u64) {
+    let buf = img_mut(env, d).bytes.as_mut_slice()
+    let base = d.off as usize
+    for k in 0 as usize..8 as usize {
+        buf[base + k] = ((v >> ((8 * k) as u64)) & 0xFF) as u8
+    }
+}
+
+fn copy_range(env: *mut StaticEnv, dst: Loc, src: Loc, n: u64) {
+    if n == 0 {
+        return
+    }
+    let nu = n as usize
+    var tmp_bytes = vec.Vec[u8].with_capacity(nu)
+    var tmp_relocs = vec.Vec[ir.IrDataReloc].new()
+    {
+        let simg = img_ref(env, src)
+        let sbuf = simg.bytes.as_slice()
+        let sbase = src.off as usize
+        for i in 0..nu {
+            let _ = tmp_bytes.push(sbuf[sbase + i])
+        }
+        let srels = simg.relocs.as_slice()
+        for r in srels {
+            if r.offset >= src.off and r.offset < src.off + n {
+                let _ = tmp_relocs.push(
+                    ir.IrDataReloc {
+                        offset: dst.off + (r.offset - src.off),
+                        sym: r.sym,
+                        addend: r.addend,
+                    },
+                )
+            }
+        }
+    }
+    {
+        let dimg = img_mut(env, dst)
+        let dbuf = dimg.bytes.as_mut_slice()
+        let dbase = dst.off as usize
+        let tb = tmp_bytes.as_slice()
+        for i in 0..nu {
+            dbuf[dbase + i] = tb[i]
+        }
+        for r in tmp_relocs.as_slice() {
+            let _ = dimg.relocs.push(r)
+        }
+    }
+    tmp_bytes.deinit()
+    tmp_relocs.deinit()
+}
+
+fn sort_relocs(rels: []mut ir.IrDataReloc) {
+    // Insertion sort: O(n) on already-sorted relocs and preserves tie order
+    for i in 1..rels.len {
+        let key = rels[i]
+        var j = i
+        while j > 0 and rels[j - 1].offset > key.offset {
+            rels[j] = rels[j - 1]
+            j -= 1
+        }
+        rels[j] = key
+    }
+}
+
+pub fn finish(env: *mut StaticEnv) {
+    let n = env.globals.len()
+    for i in 0..n {
+        let g = &mut env.globals.as_mut_slice()[i]
+        {
+            let rslice = g.img.relocs.as_mut_slice()
+            if rslice.len > 1 {
+                sort_relocs(rslice)
+            }
+        }
+        var bytes = vec.ByteBuf.with_capacity(g.img.bytes.len())
+        let _ = bytes.push_bytes(g.img.bytes.as_slice())
+        var relocs = vec.Vec[ir.IrDataReloc].with_capacity(g.img.relocs.len())
+        for r in g.img.relocs.as_slice() {
+            let _ = relocs.push(r)
+        }
+        let _ = env.ir_mod.global_add(
+            ir.IrGlobal {
+                name: g.name,
+                ty: g.ty,
+                is_mut: g.is_mut,
+                bytes: bytes,
+                size: g.size,
+                align: g.align,
+                relocs: relocs,
+            },
+        )
+    }
+}
+
+fn new_global(
+    env: *mut StaticEnv,
+    name: strpool.StrId,
+    t: ?ty.TypeId,
+    is_mut: bool,
+    size: u64,
+    align: u32,
+) -> usize {
+    let idx = env.globals.len()
+    let al: u32 = if align < 1 { 1 } else { align }
+    let _ = env.globals.push(
+        StGlobal {
+            name: name,
+            ty: t,
+            is_mut: is_mut,
+            size: size,
+            align: al,
+            img: StImage.new(size),
+        },
+    )
+    return idx
+}
+
+fn anon_name(env: *mut StaticEnv, kind: str) -> strpool.StrId {
+    var b = vec.ByteBuf.new()
+    let _ = b.push_str("__oc_") and b.push_str(kind) and b.push('.')
+    let _ = text.push_u64(&mut b, env.anon_count as u64)
+    env.anon_count += 1
+    let id = env.ir_mod.strings.intern(b.as_str())
+    b.deinit()
+    return id
+}
+
+fn global_loc(idx: usize) -> Loc {
+    return Loc { is_temp: false, idx: idx, off: 0 }
+}
+
+pub fn static_string(env: *mut StaticEnv, bytes: str) -> strpool.StrId {
+    let key_id = env.ir_mod.strings.intern(bytes)
+    let k = key_id.v
+    if let hit = env.str_globals.get(&k) {
+        return env.globals.as_slice()[hit.*].name
+    }
+    let name = anon_name(env, "str")
+    let gidx = new_global(env, name, null, false, (bytes.len as u64) + 1, 1)
+    if bytes.len > 0 {
+        let dst = env.globals.as_mut_slice()[gidx].img.bytes.as_mut_slice()
+        for i in 0..bytes.len {
+            dst[i] = bytes[i]
+        }
+    }
+    let _ = env.str_globals.insert(k, gidx)
+    return name
+}
+
+pub fn add_table(
+    env: *mut StaticEnv,
+    name_hint: str,
+    t: ?ty.TypeId,
+    bytes: []u8,
+    size: u64,
+    align: u32,
+    relocs: []ir.IrDataReloc,
+) -> strpool.StrId {
+    let name = env.ir_mod.strings.intern(name_hint)
+    let gidx = new_global(env, name, t, false, size, align)
+    if size > 0 and bytes.len > 0 {
+        let dst = env.globals.as_mut_slice()[gidx].img.bytes.as_mut_slice()
+        let copy_n = if (size as usize) < bytes.len { size as usize } else { bytes.len }
+        for i in 0..copy_n {
+            dst[i] = bytes[i]
+        }
+    }
+    for r in relocs {
+        let _ = env.globals.as_mut_slice()[gidx].img.relocs.push(r)
+    }
+    return name
+}
+
+pub fn is_data_const(sema: *sres.SemaResult, prog: *loader.Program, sid: symtab.SymId) -> bool {
+    let sym = sema.symtab.sym(sid).*
+    if sym.kind != symtab.SymbolKind.Const or sym.const_val.kind != ty.ConstKind.None {
+        return false
+    }
+    let iref = sym.item_decl orelse { return false }
+    let sty = sym.ty orelse { return false }
+    if ty.is_error(sty) {
+        return false
+    }
+    match sema.ast_mod(prog, iref.mod_id).item(iref.item).kind {
+        ast.ItemKind.Const(cd) => { return cd.value != null }
+        _ => { return false }
+    }
+}
+
+pub fn is_global_var(sema: *sres.SemaResult, prog: *loader.Program, sid: symtab.SymId) -> bool {
+    let sym = sema.symtab.sym(sid).*
+    let sty = sym.ty orelse { return false }
+    if sym.kind != symtab.SymbolKind.Var or ty.is_error(sty) {
+        return false
+    }
+    let iref = sym.item_decl orelse { return false }
+    match sema.ast_mod(prog, iref.mod_id).item(iref.item).kind {
+        ast.ItemKind.Var(_) => { return true }
+        _ => { return false }
+    }
+}
+
+// --- Scalars ---
+
+struct Scalar {
+    is_float: bool,
+    bits: u64,
+    f: f64,
+}
+
+fn sc_int(bits: u64) -> Scalar {
+    return Scalar { is_float: false, bits: bits, f: 0.0 }
+}
+
+fn sc_float(f: f64) -> Scalar {
+    return Scalar { is_float: true, bits: 0, f: f }
+}
+
+fn is_scalar_ty(tt: *ty.TypeTable, t: ?ty.TypeId) -> bool {
+    let tid = t orelse { return false }
+    if ty.is_int(tid) or ty.is_float(tid) {
+        return true
+    }
+    return match tt.get(tid).* {
+        ty.TypeKind.Bool => true
+        ty.TypeKind.UntypedInt => true
+        ty.TypeKind.UntypedFloat => true
+        ty.TypeKind.ErrorSet(_) => true
+        ty.TypeKind.AnyError => true
+        ty.TypeKind.Enum(eid) => not tt.enum_info(eid).has_payloads
+        _ => false
+    }
+}
+
+fn ty_is_signed(tt: *ty.TypeTable, t: ?ty.TypeId) -> bool {
+    let tid = t orelse { return false }
+    match tt.get(tid).* {
+        ty.TypeKind.Enum(eid) => {
+            if let bt = tt.enum_info(eid).backing_type {
+                return ty.is_signed_int(bt)
+            }
+        }
+        _ => {}
+    }
+    return ty.is_signed_int(tid) or tid.v == ty.TY_UNTYPED_INT.v
+}
+
+fn normalize_int(env: *mut StaticEnv, bits: u64, t: ?ty.TypeId) -> u64 {
+    let tid = t orelse { return bits }
+    let n = ty_size(env, tid)
+    if tid.v == ty.TY_UNTYPED_INT.v or n == 0 or n >= 8 {
+        return bits
+    }
+    let sh: u64 = 64 - 8 * n
+    if ty_is_signed(&env.sema.types, tid) {
+        return (((bits << sh) as i64) >> (sh as i64)) as u64
+    }
+    return (bits << sh) >> sh
+}
+
+fn sc_as_double(tt: *ty.TypeTable, s: Scalar, from: ?ty.TypeId) -> f64 {
+    if s.is_float {
+        return s.f
+    }
+    if ty_is_signed(tt, from) {
+        return (s.bits as i64) as f64
+    }
+    return s.bits as f64
+}
+
+fn sc_convert(env: *mut StaticEnv, s: Scalar, from: ?ty.TypeId, to: ?ty.TypeId) -> Scalar {
+    if let to_id = to {
+        if ty.is_float(to_id) or to_id.v == ty.TY_UNTYPED_FLOAT.v {
+            var d = sc_as_double(&env.sema.types, s, from)
+            if to_id.v == ty.TY_F32.v {
+                d = (d as f32) as f64
+            }
+            return sc_float(d)
+        }
+        if to_id.v == ty.TY_BOOL.v {
+            let nz = if s.is_float { s.f != 0.0 } else { s.bits != 0 }
+            return sc_int(if nz { 1 } else { 0 })
+        }
+    }
+    var bits = s.bits
+    if s.is_float {
+        let t = s.f
+        if t == t and t > -9223372036854775808.0 and t < 9223372036854775808.0 {
+            bits = (t as i64) as u64
+        } else {
+            bits = 0x8000000000000000
+        }
+    }
+    return sc_int(normalize_int(env, bits, to))
+}
+
+fn read_scalar(env: *mut StaticEnv, loc: Loc, t: ?ty.TypeId) -> Scalar {
+    let base = loc.off as usize
+    if let tid = t {
+        if tid.v == ty.TY_F32.v {
+            let buf = img_ref(env, loc).bytes.as_slice()
+            var u: u32 = 0
+            for k in 0 as usize..4 as usize {
+                u = u | ((buf[base + k] as u32) << ((8 * k) as u32))
+            }
+            let f: f32 = @bit_cast(f32, u)
+            return sc_float(f as f64)
+        }
+        if tid.v == ty.TY_F64.v {
+            let buf = img_ref(env, loc).bytes.as_slice()
+            var u: u64 = 0
+            for k in 0 as usize..8 as usize {
+                u = u | ((buf[base + k] as u64) << ((8 * k) as u64))
+            }
+            let d: f64 = @bit_cast(f64, u)
+            return sc_float(d)
+        }
+    }
+    var n = ty_size(env, t)
+    if n == 0 or n > 8 {
+        n = 8
+    }
+    var u: u64 = 0
+    {
+        let buf = img_ref(env, loc).bytes.as_slice()
+        for k in 0..(n as usize) {
+            u = u | ((buf[base + k] as u64) << ((8 * k) as u64))
+        }
+    }
+    return sc_int(normalize_int(env, u, t))
+}
+
+fn write_scalar(env: *mut StaticEnv, d: Loc, t: ?ty.TypeId, s: Scalar) {
+    if let tid = t {
+        if ty.is_float(tid) {
+            let v: f64 = if s.is_float { s.f } else { (s.bits as i64) as f64 }
+            if tid.v == ty.TY_F32.v {
+                let f: f32 = v as f32
+                let u: u32 = @bit_cast(u32, f)
+                let buf = img_mut(env, d).bytes.as_mut_slice()
+                let base = d.off as usize
+                for k in 0 as usize..4 as usize {
+                    buf[base + k] = ((u >> ((8 * k) as u32)) & 0xFF) as u8
+                }
+            } else {
+                let u: u64 = @bit_cast(u64, v)
+                put_u64(env, d, u)
+            }
+            return
+        }
+    }
+    let bits: u64 = if s.is_float { (s.f as i64) as u64 } else { s.bits }
+    var n = ty_size(env, t)
+    if n == 0 or n > 8 {
+        n = 8
+    }
+    let buf = img_mut(env, d).bytes.as_mut_slice()
+    let base = d.off as usize
+    for k in 0..(n as usize) {
+        buf[base + k] = ((bits >> ((8 * k) as u64)) & 0xFF) as u8
+    }
+}
+
+// --- Evaluation ---
+
+struct Ev {
+    env: *mut StaticEnv,
+    cur_file: ?source.FileId,
+    failed: bool,
+}
+
+fn mod_file(ev: *Ev, mid: ty.AstModId) -> ?source.FileId {
+    if mid.v < ev.env.sema.prog_mod_count {
+        return ev.env.prog.module(loader.ModuleId { v: mid.v }).file
+    }
+    if mid.v == ev.env.sema.inst_mod_id.v {
+        return ev.cur_file
+    }
+    let gen_idx = (mid.v - ev.env.sema.prog_mod_count - 1) as usize
+    return ev.env.sema.gen_modules.as_slice()[gen_idx].file
+}
+
+fn src_text_for(ev: *Ev, mid: ty.AstModId) -> str {
+    if let fid = mod_file(ev, mid) {
+        if let f = ev.env.sources.get(fid) {
+            return f.text()
+        }
+    }
+    return ""
+}
+
+fn span_text(ev: *Ev, mid: ty.AstModId, sp: source.Span) -> str {
+    let txt = src_text_for(ev, mid)
+    let st = sp.start as usize
+    let en = sp.end as usize
+    if st <= en and en <= txt.len {
+        return txt[st..en]
+    }
+    return ""
+}
+
+fn name_text(ev: *Ev, mid: ty.AstModId, n: ast.Name) -> str {
+    return ev.env.sema.ast_mod(ev.env.prog, mid).text(n, src_text_for(ev, mid))
+}
+
+fn ev_fail(ev: *mut Ev, eref: ?ty.ExprRef, what: str) {
+    if not ev.failed {
+        var sp = source.span(0, 0)
+        if let er = eref {
+            sp = ev.env.sema.ast_mod(ev.env.prog, er.mod_id).expr(er.expr).span
+        }
+        var msg = vec.ByteBuf.new()
+        let _ = msg.push_str("cannot evaluate this constant initializer at compile time (")
+        let _ = msg.push_str(what) and msg.push(')')
+        ev.env.diags.report(diag.Severity.Error, null, sp, msg.as_str())
+        msg.deinit()
+    }
+    ev.failed = true
+}
+
+fn ev_type(ev: *Ev, eref: ty.ExprRef) -> ?ty.TypeId {
+    return ev.env.sema.expr_type(eref)
+}
+
+fn const_val_scalar(cv: ty.ConstVal) -> Scalar {
+    if cv.kind == ty.ConstKind.Bool {
+        return sc_int(if cv.bool_val { 1 } else { 0 })
+    }
+    let bits: u64 = if cv.is_negative { 0 -% cv.u64_val } else { cv.u64_val }
+    return sc_int(bits)
+}
+
+fn fn_symbol_name(ev: *mut Ev, sid: symtab.SymId) -> strpool.StrId {
+    let sym = ev.env.sema.symtab.sym(sid).*
+    var b = vec.ByteBuf.new()
+    if sym.is_extern or sym.is_export or sym.module_prefix == strpool.EMPTY {
+        let _ = b.push_str(ev.env.sema.strings.get(sym.name))
+    } else {
+        let _ = b.push_str(ev.env.sema.strings.get(sym.module_prefix))
+        let _ = b.push_str(ev.env.sema.strings.get(sym.name))
+    }
+    let id = ev.env.ir_mod.strings.intern(b.as_str())
+    b.deinit()
+    return id
+}
+
+fn type_member_owner(ev: *Ev, eref: ty.ExprRef) -> ?symtab.SymId {
+    let m = ev.env.sema.ast_mod(ev.env.prog, eref.mod_id)
+    match m.expr(eref.expr).kind {
+        ast.ExprKind.Field(tgt, _) => {
+            if let ts = ev.env.sema.expr_symbol(ty.ExprRef { mod_id: eref.mod_id, expr: tgt }) {
+                if ev.env.sema.symtab.sym(ts).kind == symtab.SymbolKind.Type {
+                    return ts
+                }
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+fn eval_binary(ev: *mut Ev, eref: ty.ExprRef) -> Scalar {
+    let mid = eref.mod_id
+    let parts = match ev.env.sema.ast_mod(ev.env.prog, mid).expr(eref.expr).kind {
+        ast.ExprKind.Binary(op, lhs, rhs_opt) => (op, lhs, rhs_opt)
+        _ => {
+            ev_fail(ev, eref, "binary")
+            return sc_int(0)
+        }
+    }
+    let op = parts.0
+    let lhs_ref = ty.ExprRef { mod_id: mid, expr: parts.1 }
+    let rhs_id = parts.2 orelse {
+        ev_fail(ev, eref, "binary rhs")
+        return sc_int(0)
+    }
+    let rhs_ref = ty.ExprRef { mod_id: mid, expr: rhs_id }
+    let lt = ev_type(ev, lhs_ref)
+    let et = ev_type(ev, eref)
+
+    if op == ast.BinaryOp.LogAnd or op == ast.BinaryOp.LogOr {
+        let l = eval_scalar(ev, lhs_ref)
+        if (op == ast.BinaryOp.LogAnd) == (l.bits == 0) {
+            return sc_int(if l.bits != 0 { 1 } else { 0 })
+        }
+        let r = eval_scalar(ev, rhs_ref)
+        return sc_int(if r.bits != 0 { 1 } else { 0 })
+    }
+
+    let l = eval_scalar(ev, lhs_ref)
+    let r = eval_scalar(ev, rhs_ref)
+    var lt_is_float = false
+    var lt_is_f32 = false
+    if let ltid = lt {
+        lt_is_float = ty.is_float(ltid)
+        lt_is_f32 = ltid.v == ty.TY_F32.v
+    }
+    if l.is_float or r.is_float or lt_is_float {
+        let a = sc_as_double(&ev.env.sema.types, l, lt)
+        let b = sc_as_double(&ev.env.sema.types, r, lt)
+        match op {
+            ast.BinaryOp.Add => {
+                let v = a + b
+                return sc_float(if lt_is_f32 { (v as f32) as f64 } else { v })
+            }
+            ast.BinaryOp.Sub => {
+                let v = a - b
+                return sc_float(if lt_is_f32 { (v as f32) as f64 } else { v })
+            }
+            ast.BinaryOp.Mul => {
+                let v = a * b
+                return sc_float(if lt_is_f32 { (v as f32) as f64 } else { v })
+            }
+            ast.BinaryOp.Div => {
+                let v = a / b
+                return sc_float(if lt_is_f32 { (v as f32) as f64 } else { v })
+            }
+            ast.BinaryOp.Eq => { return sc_int(if a == b { 1 } else { 0 }) }
+            ast.BinaryOp.Neq => { return sc_int(if a != b { 1 } else { 0 }) }
+            ast.BinaryOp.Lt => { return sc_int(if a < b { 1 } else { 0 }) }
+            ast.BinaryOp.Le => { return sc_int(if a <= b { 1 } else { 0 }) }
+            ast.BinaryOp.Gt => { return sc_int(if a > b { 1 } else { 0 }) }
+            ast.BinaryOp.Ge => { return sc_int(if a >= b { 1 } else { 0 }) }
+            _ => {}
+        }
+        ev_fail(ev, eref, "float operator")
+        return sc_int(0)
+    }
+
+    let sgn = ty_is_signed(&ev.env.sema.types, lt)
+    match op {
+        ast.BinaryOp.Add => { return sc_int(normalize_int(ev.env, l.bits +% r.bits, et)) }
+        ast.BinaryOp.WrapAdd => { return sc_int(normalize_int(ev.env, l.bits +% r.bits, et)) }
+        ast.BinaryOp.Sub => { return sc_int(normalize_int(ev.env, l.bits -% r.bits, et)) }
+        ast.BinaryOp.WrapSub => { return sc_int(normalize_int(ev.env, l.bits -% r.bits, et)) }
+        ast.BinaryOp.Mul => { return sc_int(normalize_int(ev.env, l.bits *% r.bits, et)) }
+        ast.BinaryOp.WrapMul => { return sc_int(normalize_int(ev.env, l.bits *% r.bits, et)) }
+        ast.BinaryOp.BitAnd => { return sc_int(l.bits & r.bits) }
+        ast.BinaryOp.BitOr => { return sc_int(l.bits | r.bits) }
+        ast.BinaryOp.BitXor => { return sc_int(normalize_int(ev.env, l.bits ^ r.bits, et)) }
+        ast.BinaryOp.Eq => { return sc_int(if l.bits == r.bits { 1 } else { 0 }) }
+        ast.BinaryOp.Neq => { return sc_int(if l.bits != r.bits { 1 } else { 0 }) }
+        ast.BinaryOp.Lt => {
+            let c = if sgn { (l.bits as i64) < (r.bits as i64) } else { l.bits < r.bits }
+            return sc_int(if c { 1 } else { 0 })
+        }
+        ast.BinaryOp.Le => {
+            let c = if sgn { (l.bits as i64) <= (r.bits as i64) } else { l.bits <= r.bits }
+            return sc_int(if c { 1 } else { 0 })
+        }
+        ast.BinaryOp.Gt => {
+            let c = if sgn { (l.bits as i64) > (r.bits as i64) } else { l.bits > r.bits }
+            return sc_int(if c { 1 } else { 0 })
+        }
+        ast.BinaryOp.Ge => {
+            let c = if sgn { (l.bits as i64) >= (r.bits as i64) } else { l.bits >= r.bits }
+            return sc_int(if c { 1 } else { 0 })
+        }
+        _ => {}
+    }
+    ev_fail(ev, eref, "integer operator")
+    return sc_int(0)
+}
+
+fn eval_orelse_into(ev: *mut Ev, eref: ty.ExprRef, dst_ty: ty.TypeId, d: Loc) -> bool {
+    let mid = eref.mod_id
+    let parts = match ev.env.sema.ast_mod(ev.env.prog, mid).expr(eref.expr).kind {
+        ast.ExprKind.OrElse(lhs, fb) => (lhs, fb)
+        _ => {
+            ev_fail(ev, eref, "orelse operand")
+            return false
+        }
+    }
+    let lhs_ref = ty.ExprRef { mod_id: mid, expr: parts.0 }
+    let ot = ev_type(ev, lhs_ref) orelse {
+        ev_fail(ev, eref, "orelse operand")
+        return false
+    }
+    let inner = match ev.env.sema.types.get(ot).* {
+        ty.TypeKind.Optional(in_t) => in_t
+        _ => {
+            ev_fail(ev, eref, "orelse operand")
+            return false
+        }
+    }
+    let osz = ty_size(ev.env, ot)
+    let tloc = alloc_temp(ev.env, osz)
+    eval_into(ev, lhs_ref, ot, tloc)
+
+    var inner_is_ptr = false
+    match ev.env.sema.types.get(inner).* {
+        ty.TypeKind.Ptr(_) => { inner_is_ptr = true }
+        ty.TypeKind.ManyPtr(_) => { inner_is_ptr = true }
+        _ => {}
+    }
+    var present = false
+    if inner_is_ptr {
+        let timg = img_ref(ev.env, tloc)
+        present = timg.relocs.len() > 0
+        if not present {
+            let tb = timg.bytes.as_slice()
+            for k in 0..8 {
+                if tb[k] != 0 {
+                    present = true
+                    break
+                }
+            }
+        }
+    } else {
+        let flag_off = word_padded(ty_size(ev.env, inner)) as usize
+        present = img_ref(ev.env, tloc).bytes.as_slice()[flag_off] != 0
+    }
+
+    if present {
+        if is_scalar_ty(&ev.env.sema.types, dst_ty) {
+            let sc = read_scalar(ev.env, tloc, inner)
+            write_scalar(ev.env, d, dst_ty, sc_convert(ev.env, sc, inner, dst_ty))
+        } else {
+            let isz = ty_size(ev.env, inner)
+            copy_range(ev.env, d, tloc, isz)
+        }
+    } else {
+        if let fb = parts.1 {
+            eval_into(ev, ty.ExprRef { mod_id: mid, expr: fb }, dst_ty, d)
+        }
+    }
+    return true
+}
+
+fn eval_scalar(ev: *mut Ev, eref: ty.ExprRef) -> Scalar {
+    if ev.failed {
+        return sc_int(0)
+    }
+    let et = ev_type(ev, eref)
+    if let er = ev.env.sema.expr_res_get(eref) {
+        if er.is_folded and er.const_val.kind != ty.ConstKind.Str {
+            let s = const_val_scalar(er.const_val)
+            if let tid = et {
+                if ty.is_float(tid) {
+                    return sc_float((s.bits as i64) as f64)
+                }
+            }
+            return sc_int(normalize_int(ev.env, s.bits, et))
+        }
+        if er.has_const_u64 {
+            return sc_int(normalize_int(ev.env, er.const_u64, et))
+        }
+    }
+
+    let mid = eref.mod_id
+    let enode = ev.env.sema.ast_mod(ev.env.prog, mid).expr(eref.expr).*
+    match enode.kind {
+        ast.ExprKind.Group(inner_opt) => {
+            if let inner = inner_opt {
+                return eval_scalar(ev, ty.ExprRef { mod_id: mid, expr: inner })
+            }
+            return sc_int(0)
+        }
+        ast.ExprKind.Comptime(inner_opt) => {
+            if let inner = inner_opt {
+                return eval_scalar(ev, ty.ExprRef { mod_id: mid, expr: inner })
+            }
+            return sc_int(0)
+        }
+        ast.ExprKind.IntLit => {
+            let lex = span_text(ev, mid, enode.span)
+            let v = sconst.parse_int_literal(lex) orelse 0
+            if let tid = et {
+                if ty.is_float(tid) {
+                    return sc_float(v as f64)
+                }
+            }
+            return sc_int(normalize_int(ev.env, v, et))
+        }
+        ast.ExprKind.FloatLit => {
+            let lex = span_text(ev, mid, enode.span)
+            var v = ir.parse_f64_lit(lex)
+            if let tid = et {
+                if tid.v == ty.TY_F32.v {
+                    v = (v as f32) as f64
+                }
+            }
+            return sc_float(v)
+        }
+        ast.ExprKind.CharLit => {
+            let lex = span_text(ev, mid, enode.span)
+            let cp = sconst.parse_char_literal(lex) orelse 0
+            return sc_int(normalize_int(ev.env, cp as u64, et))
+        }
+        ast.ExprKind.BoolLit(bv) => { return sc_int(if bv { 1 } else { 0 }) }
+        ast.ExprKind.Cast(inner, _) => {
+            let inner_ref = ty.ExprRef { mod_id: mid, expr: inner }
+            let from = ev_type(ev, inner_ref)
+            let s = eval_scalar(ev, inner_ref)
+            return sc_convert(ev.env, s, from, et)
+        }
+        ast.ExprKind.Unary(op, opnd_opt) => {
+            let opnd = opnd_opt orelse { return sc_int(0) }
+            let s = eval_scalar(ev, ty.ExprRef { mod_id: mid, expr: opnd })
+            match op {
+                ast.UnaryOp.Pos => { return s }
+                ast.UnaryOp.Neg => {
+                    if s.is_float {
+                        return sc_float(-s.f)
+                    }
+                    return sc_int(normalize_int(ev.env, 0 -% s.bits, et))
+                }
+                ast.UnaryOp.BitNot => { return sc_int(normalize_int(ev.env, ~s.bits, et)) }
+                ast.UnaryOp.LogNot => { return sc_int(if s.bits == 0 { 1 } else { 0 }) }
+                _ => {}
+            }
+            ev_fail(ev, eref, "unary operator")
+            return sc_int(0)
+        }
+        ast.ExprKind.Binary(_, _, _) => { return eval_binary(ev, eref) }
+        ast.ExprKind.OrElse(_, _) => {
+            let dst_ty = et orelse ty.TY_I64
+            let d = alloc_temp(ev.env, 16)
+            let _ = eval_orelse_into(ev, eref, dst_ty, d)
+            return read_scalar(ev.env, d, et)
+        }
+        _ => {}
+    }
+
+    // Enum / error-set variant: its tag or program-wide code
+    if type_member_owner(ev, eref) != null {
+        if let tid = et {
+            match enode.kind {
+                ast.ExprKind.Field(_, fld) => {
+                    var vname_id = strpool.EMPTY
+                    {
+                        let vs = name_text(ev, mid, fld.name)
+                        vname_id = ev.env.sema.strings.intern(vs)
+                    }
+                    match ev.env.sema.types.get(tid).* {
+                        ty.TypeKind.Enum(eid) => {
+                            var tv: u64 = 0
+                            if let v = ev.env.sema.types.enum_find_variant(eid, vname_id) {
+                                tv = v.tag_value as u64
+                            }
+                            return sc_int(normalize_int(ev.env, tv, tid))
+                        }
+                        ty.TypeKind.ErrorSet(esid) => {
+                            return sc_int(ev.env.sema.types.error_code(esid, vname_id) as u64)
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // A scalar stored in static data: float constant, or field/element of a constant
+    if let loc = static_loc(ev, eref) {
+        return read_scalar(ev.env, loc, et)
+    }
+    ev_fail(ev, eref, "expression")
+    return sc_int(0)
+}
+
+fn static_loc(ev: *mut Ev, eref: ty.ExprRef) -> ?Loc {
+    if ev.failed {
+        return null
+    }
+    let mid = eref.mod_id
+    let enode = ev.env.sema.ast_mod(ev.env.prog, mid).expr(eref.expr).*
+    match enode.kind {
+        ast.ExprKind.Group(inner_opt) => {
+            if let inner = inner_opt {
+                return static_loc(ev, ty.ExprRef { mod_id: mid, expr: inner })
+            }
+            return null
+        }
+        ast.ExprKind.Ident(_) => {
+            if let sid = ev.env.sema.expr_symbol(eref) {
+                if is_data_const(ev.env.sema, ev.env.prog, sid) {
+                    let gidx = ensure_global(ev.env, sid)
+                    return global_loc(gidx)
+                }
+            }
+        }
+        ast.ExprKind.Field(tgt, fld) => {
+            let sym_opt = ev.env.sema.expr_symbol(eref)
+            if let sid = sym_opt {
+                if is_data_const(ev.env.sema, ev.env.prog, sid) {
+                    let gidx = ensure_global(ev.env, sid)
+                    return global_loc(gidx)
+                }
+            }
+            if type_member_owner(ev, eref) == null and sym_opt == null {
+                let tgt_ref = ty.ExprRef { mod_id: mid, expr: tgt }
+                if let tt = ev_type(ev, tgt_ref) {
+                    var fname_id = strpool.EMPTY
+                    var is_len = false
+                    {
+                        let fs = name_text(ev, mid, fld.name)
+                        is_len = fs == "len"
+                        fname_id = ev.env.sema.strings.intern(fs)
+                    }
+                    match ev.env.sema.types.get(tt).* {
+                        ty.TypeKind.Struct(sid) => {
+                            if let fidx = ev.env.sema.types.struct_find_field_idx(sid, fname_id) {
+                                let off = ev.env.sema.types.fields.get(
+                                    ev.env.sema.types.struct_info(sid).fields,
+                                )[fidx].offset
+                                let base = static_loc(ev, tgt_ref) orelse { return null }
+                                return loc_at(base, off)
+                            }
+                        }
+                        ty.TypeKind.Str => {
+                            let base = static_loc(ev, tgt_ref) orelse { return null }
+                            return loc_at(base, if is_len { 8 } else { 0 })
+                        }
+                        ty.TypeKind.Slice(_) => {
+                            let base = static_loc(ev, tgt_ref) orelse { return null }
+                            return loc_at(base, if is_len { 8 } else { 0 })
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        ast.ExprKind.Index(tgt, idx_opt) => {
+            let tgt_ref = ty.ExprRef { mod_id: mid, expr: tgt }
+            if let tt = ev_type(ev, tgt_ref) {
+                match ev.env.sema.types.get(tt).* {
+                    ty.TypeKind.Array(arr) => {
+                        if let idx_e = idx_opt {
+                            let idx = eval_scalar(ev, ty.ExprRef { mod_id: mid, expr: idx_e })
+                            let base = static_loc(ev, tgt_ref) orelse { return null }
+                            let esz = ty_size(ev.env, arr.elem)
+                            return loc_at(base, idx.bits * esz)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+
+    // Evaluate into a temporary image
+    let et = ev_type(ev, eref) orelse { return null }
+    let sz = ty_size(ev.env, et)
+    let tloc = alloc_temp(ev.env, sz)
+    eval_into(ev, eref, et, tloc)
+    if ev.failed {
+        return null
+    }
+    return tloc
+}
+
+fn static_addr(ev: *mut Ev, eref: ty.ExprRef, arr_ty: ty.TypeId) -> (strpool.StrId, i64) {
+    let mid = eref.mod_id
+    var cur = eref.expr
+    loop {
+        match ev.env.sema.ast_mod(ev.env.prog, mid).expr(cur).kind {
+            ast.ExprKind.Group(inner_opt) => {
+                if let inner = inner_opt { cur = inner } else { break }
+            }
+            _ => { break }
+        }
+    }
+    var named = false
+    match ev.env.sema.ast_mod(ev.env.prog, mid).expr(cur).kind {
+        ast.ExprKind.Ident(_) => { named = true }
+        ast.ExprKind.Field(_, _) => { named = true }
+        ast.ExprKind.Index(_, _) => { named = true }
+        _ => {}
+    }
+    if named {
+        if let l = static_loc(ev, eref) {
+            if not l.is_temp {
+                let gname = ev.env.globals.as_slice()[l.idx].name
+                return (gname, l.off as i64)
+            }
+        }
+    }
+    let name = anon_name(ev.env, "arr")
+    let sz = ty_size(ev.env, arr_ty)
+    let al = ty_align(ev.env, arr_ty)
+    let gidx = new_global(ev.env, name, arr_ty, false, sz, al)
+    eval_into(ev, eref, arr_ty, global_loc(gidx))
+    return (name, 0)
+}
+
+fn write_string(ev: *mut Ev, d: Loc, bytes: str) {
+    let sym = static_string(ev.env, bytes)
+    rel_push(ev.env, d, d.off, sym, 0)
+    put_u64(ev.env, loc_at(d, 8), bytes.len as u64)
+}
+
+fn eval_into(ev: *mut Ev, eref: ty.ExprRef, dst_ty: ty.TypeId, d: Loc) {
+    if ev.failed {
+        return
+    }
+    if is_scalar_ty(&ev.env.sema.types, dst_ty) {
+        let st = ev_type(ev, eref)
+        var s = eval_scalar(ev, eref)
+        if st != null and ty.is_float(dst_ty) and not s.is_float {
+            s = sc_float(sc_as_double(&ev.env.sema.types, s, st))
+        }
+        write_scalar(ev.env, d, dst_ty, s)
+        return
+    }
+
+    let st_opt = ev_type(ev, eref)
+
+    // Implicit conversions
+    match ev.env.sema.types.get(dst_ty).* {
+        ty.TypeKind.Optional(inner) => {
+            if let st = st_opt {
+                var st_is_opt = false
+                match ev.env.sema.types.get(st).* {
+                    ty.TypeKind.Optional(_) => { st_is_opt = true }
+                    _ => {}
+                }
+                if not st_is_opt {
+                    if st.v == ty.TY_NULL.v {
+                        return // all zero
+                    }
+                    eval_into(ev, eref, inner, d)
+                    var inner_is_ptr = false
+                    match ev.env.sema.types.get(inner).* {
+                        ty.TypeKind.Ptr(_) => { inner_is_ptr = true }
+                        ty.TypeKind.ManyPtr(_) => { inner_is_ptr = true }
+                        _ => {}
+                    }
+                    if not inner_is_ptr {
+                        let pad = word_padded(ty_size(ev.env, inner))
+                        put_u64(ev.env, loc_at(d, pad), 1)
+                    }
+                    return
+                }
+            }
+        }
+        ty.TypeKind.ErrorUnion(eu) => {
+            if let st = st_opt {
+                var st_is_eu = false
+                var st_is_err = false
+                match ev.env.sema.types.get(st).* {
+                    ty.TypeKind.ErrorUnion(_) => { st_is_eu = true }
+                    ty.TypeKind.ErrorSet(_) => { st_is_err = true }
+                    ty.TypeKind.AnyError => { st_is_err = true }
+                    _ => {}
+                }
+                if not st_is_eu {
+                    let pay = word_padded(ty_size(ev.env, eu.ok_type))
+                    if st_is_err {
+                        let bits = eval_scalar(ev, eref).bits
+                        put_u64(ev.env, d, bits)
+                        put_u64(ev.env, loc_at(d, pay), 1)
+                    } else if eu.ok_type.v != ty.TY_VOID.v {
+                        eval_into(ev, eref, eu.ok_type, d)
+                    }
+                    return
+                }
+            }
+        }
+        ty.TypeKind.Slice(_) => {
+            if let st = st_opt {
+                match ev.env.sema.types.get(st).* {
+                    ty.TypeKind.Array(arr) => {
+                        let sa = static_addr(ev, eref, st)
+                        rel_push(ev.env, d, d.off, sa.0, sa.1)
+                        put_u64(ev.env, loc_at(d, 8), arr.len)
+                        return
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+
+    if let er = ev.env.sema.expr_res_get(eref) {
+        if er.is_folded and er.const_val.kind == ty.ConstKind.Str {
+            var tmp = vec.ByteBuf.new()
+            let _ = tmp.push_str(ev.env.sema.strings.get(er.const_val.str_val))
+            write_string(ev, d, tmp.as_str())
+            tmp.deinit()
+            return
+        }
+        if er.has_const_str {
+            var tmp = vec.ByteBuf.new()
+            let _ = tmp.push_str(ev.env.sema.strings.get(er.const_str))
+            write_string(ev, d, tmp.as_str())
+            tmp.deinit()
+            return
+        }
+    }
+
+    let mid = eref.mod_id
+    let enode = ev.env.sema.ast_mod(ev.env.prog, mid).expr(eref.expr).*
+    match enode.kind {
+        ast.ExprKind.Group(inner_opt) => {
+            if let inner = inner_opt {
+                eval_into(ev, ty.ExprRef { mod_id: mid, expr: inner }, dst_ty, d)
+            }
+            return
+        }
+        ast.ExprKind.Comptime(inner_opt) => {
+            if let inner = inner_opt {
+                eval_into(ev, ty.ExprRef { mod_id: mid, expr: inner }, dst_ty, d)
+            }
+            return
+        }
+        ast.ExprKind.StringLit => {
+            var dec = vec.ByteBuf.new()
+            {
+                let lex = span_text(ev, mid, enode.span)
+                let sid = sconst.decode_str_lit(&mut ev.env.ir_mod.strings, lex)
+                let _ = dec.push_str(ev.env.ir_mod.strings.get(sid))
+            }
+            write_string(ev, d, dec.as_str())
+            dec.deinit()
+            return
+        }
+        ast.ExprKind.NullLit => { return }
+        ast.ExprKind.Cast(inner, _) => {
+            let inner_ref = ty.ExprRef { mod_id: mid, expr: inner }
+            if let it = ev_type(ev, inner_ref) {
+                eval_into(ev, inner_ref, it, d)
+            }
+            return
+        }
+        ast.ExprKind.OrElse(_, _) => {
+            let _ = eval_orelse_into(ev, eref, dst_ty, d)
+            return
+        }
+        ast.ExprKind.ArrayLit(elems) => {
+            match ev.env.sema.types.get(dst_ty).* {
+                ty.TypeKind.Array(arr) => {
+                    let es = ty_size(ev.env, arr.elem)
+                    let ec = elems.len as usize
+                    for i in 0..ec {
+                        let el = ev.env.sema.ast_mod(ev.env.prog, mid).expr_lists.get(elems)[i]
+                        eval_into(
+                            ev,
+                            ty.ExprRef { mod_id: mid, expr: el },
+                            arr.elem,
+                            loc_at(d, es * (i as u64)),
+                        )
+                    }
+                    return
+                }
+                _ => {}
+            }
+        }
+        ast.ExprKind.ArrayRepeat(val_e, _) => {
+            match ev.env.sema.types.get(dst_ty).* {
+                ty.TypeKind.Array(arr) => {
+                    let es = ty_size(ev.env, arr.elem)
+                    eval_into(ev, ty.ExprRef { mod_id: mid, expr: val_e }, arr.elem, d)
+                    var i: u64 = 1
+                    while i < arr.len {
+                        copy_range(ev.env, loc_at(d, es * i), d, es)
+                        i += 1
+                    }
+                    return
+                }
+                _ => {}
+            }
+        }
+        ast.ExprKind.Tuple(elems) => {
+            match ev.env.sema.types.get(dst_ty).* {
+                ty.TypeKind.Struct(sid) => {
+                    let si = ev.env.sema.types.struct_info(sid).*
+                    if si.is_tuple {
+                        let ec = elems.len as usize
+                        let fc = si.fields.len as usize
+                        let n = if ec < fc { ec } else { fc }
+                        for i in 0..n {
+                            let el = ev.env.sema.ast_mod(ev.env.prog, mid).expr_lists.get(elems)[i]
+                            let fi = ev.env.sema.types.fields.get(si.fields)[i]
+                            eval_into(
+                                ev,
+                                ty.ExprRef { mod_id: mid, expr: el },
+                                fi.ty,
+                                loc_at(d, fi.offset),
+                            )
+                        }
+                        return
+                    }
+                }
+                _ => {}
+            }
+        }
+        ast.ExprKind.StructLit(_, fields_list) => {
+            match ev.env.sema.types.get(dst_ty).* {
+                ty.TypeKind.Struct(sid) => {
+                    let si = ev.env.sema.types.struct_info(sid).*
+                    let fc = si.fields.len as usize
+                    let init_c = fields_list.len as usize
+                    for f in 0..fc {
+                        let fi = ev.env.sema.types.fields.get(si.fields)[f]
+                        var init_opt: ?ty.ExprRef = if si.is_union {
+                            null
+                        } else {
+                            fi.default_value
+                        }
+                        var used_default = init_opt != null
+                        for i in 0..init_c {
+                            let finit = ev.env.sema.ast_mod(ev.env.prog, mid).field_inits.get(
+                                fields_list,
+                            )[i]
+                            var matches = false
+                            {
+                                matches = name_text(ev, mid, finit.name.name) ==
+                                    ev.env.sema.strings.get(fi.name)
+                            }
+                            if matches {
+                                used_default = false
+                                if let v = finit.value {
+                                    init_opt = ty.ExprRef { mod_id: mid, expr: v }
+                                } else {
+                                    init_opt = null
+                                }
+                                break
+                            }
+                        }
+                        if let init_ref = init_opt {
+                            let saved_file = ev.cur_file
+                            if used_default and si.def_file != null {
+                                ev.cur_file = si.def_file
+                            }
+                            eval_into(ev, init_ref, fi.ty, loc_at(d, fi.offset))
+                            ev.cur_file = saved_file
+                        }
+                    }
+                    return
+                }
+                _ => {}
+            }
+        }
+        ast.ExprKind.Call(callee, args_list) => {
+            let callee_ref = ty.ExprRef { mod_id: mid, expr: callee }
+            if type_member_owner(ev, callee_ref) != null {
+                match ev.env.sema.types.get(dst_ty).* {
+                    ty.TypeKind.Enum(eid) => {
+                        match ev.env.sema.ast_mod(ev.env.prog, mid).expr(callee).kind {
+                            ast.ExprKind.Field(_, fld) => {
+                                var vname_id = strpool.EMPTY
+                                {
+                                    let vs = name_text(ev, mid, fld.name)
+                                    vname_id = ev.env.sema.strings.intern(vs)
+                                }
+                                if let vidx = ev.env.sema.types.enum_find_variant_idx(
+                                    eid,
+                                    vname_id,
+                                ) {
+                                    let v = ev.env.sema.types.variants.get(
+                                        ev.env.sema.types.enum_info(eid).variants,
+                                    )[vidx]
+                                    write_scalar(ev.env, d, ty.TY_U32, sc_int(v.tag_value as u64))
+                                    var off: u64 = 8
+                                    let ac = args_list.len as usize
+                                    let pc = v.payload_types.len as usize
+                                    let n = if ac < pc { ac } else { pc }
+                                    for i in 0..n {
+                                        let a = ev.env.sema.ast_mod(
+                                            ev.env.prog,
+                                            mid,
+                                        ).expr_lists.get(
+                                            args_list,
+                                        )[i]
+                                        let pt = ev.env.sema.types.type_lists.get(v.payload_types)[i]
+                                        eval_into(
+                                            ev,
+                                            ty.ExprRef { mod_id: mid, expr: a },
+                                            pt,
+                                            loc_at(d, off),
+                                        )
+                                        off += word_padded(ty_size(ev.env, pt))
+                                    }
+                                    return
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        ast.ExprKind.Ident(_) => {
+            if let sid = ev.env.sema.expr_symbol(eref) {
+                let sym = ev.env.sema.symtab.sym(sid).*
+                if sym.kind == symtab.SymbolKind.Fn {
+                    let fname = fn_symbol_name(ev, sid)
+                    rel_push(ev.env, d, d.off, fname, 0)
+                    return
+                }
+                if sym.kind == symtab.SymbolKind.Const and sym.const_val.kind == ty.ConstKind.Str {
+                    var tmp = vec.ByteBuf.new()
+                    let _ = tmp.push_str(ev.env.sema.strings.get(sym.const_val.str_val))
+                    write_string(ev, d, tmp.as_str())
+                    tmp.deinit()
+                    return
+                }
+            }
+        }
+        ast.ExprKind.Field(_, fld) => {
+            if let sid = ev.env.sema.expr_symbol(eref) {
+                let sym = ev.env.sema.symtab.sym(sid).*
+                if sym.kind == symtab.SymbolKind.Fn {
+                    let fname = fn_symbol_name(ev, sid)
+                    rel_push(ev.env, d, d.off, fname, 0)
+                    return
+                }
+                if sym.kind == symtab.SymbolKind.Const and sym.const_val.kind == ty.ConstKind.Str {
+                    var tmp = vec.ByteBuf.new()
+                    let _ = tmp.push_str(ev.env.sema.strings.get(sym.const_val.str_val))
+                    write_string(ev, d, tmp.as_str())
+                    tmp.deinit()
+                    return
+                }
+            }
+            if type_member_owner(ev, eref) != null {
+                match ev.env.sema.types.get(dst_ty).* {
+                    ty.TypeKind.Enum(eid) => {
+                        var vname_id = strpool.EMPTY
+                        {
+                            let vs = name_text(ev, mid, fld.name)
+                            vname_id = ev.env.sema.strings.intern(vs)
+                        }
+                        var tv: u64 = 0
+                        if let v = ev.env.sema.types.enum_find_variant(eid, vname_id) {
+                            tv = v.tag_value as u64
+                        }
+                        write_scalar(ev.env, d, dst_ty, sc_int(tv))
+                        return
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+
+    // (Part of) a data constant: copy its image
+    if let src = static_loc(ev, eref) {
+        let dsz = ty_size(ev.env, dst_ty)
+        copy_range(ev.env, d, src, dsz)
+        return
+    }
+    ev_fail(ev, eref, "expression")
+}
+
+fn ensure_global(env: *mut StaticEnv, sid: symtab.SymId) -> usize {
+    let k = sid.v
+    if let hit = env.sym_globals.get(&k) {
+        return hit.*
+    }
+
+    let is_var = is_global_var(env.sema, env.prog, sid)
+    let sym = env.sema.symtab.sym(sid).*
+    var b = vec.ByteBuf.new()
+    let _ = b.push_str(env.sema.strings.get(sym.module_prefix))
+    let _ = b.push_str(env.sema.strings.get(sym.name))
+    let name = env.ir_mod.strings.intern(b.as_str())
+    b.deinit()
+
+    let sz = ty_size(env, sym.ty)
+    let al = ty_align(env, sym.ty)
+    let gidx = new_global(env, name, sym.ty, is_var, sz, al)
+    let _ = env.sym_globals.insert(k, gidx)
+
+    if let iref = sym.item_decl {
+        var init_opt: ?ast.ExprId = null
+        match env.sema.ast_mod(env.prog, iref.mod_id).item(iref.item).kind {
+            ast.ItemKind.Const(cd) => { init_opt = cd.value }
+            ast.ItemKind.Var(vd) => { init_opt = vd.value }
+            _ => {}
+        }
+        if let init_e = init_opt {
+            if let sty = sym.ty {
+                var ev = Ev { env: env, cur_file: null, failed: false }
+                eval_into(
+                    &mut ev,
+                    ty.ExprRef { mod_id: iref.mod_id, expr: init_e },
+                    sty,
+                    global_loc(gidx),
+                )
+            }
+        }
+    }
+    return gidx
+}
+
+pub fn global_of(env: *mut StaticEnv, sid: symtab.SymId) -> strpool.StrId {
+    let gidx = ensure_global(env, sid)
+    return env.globals.as_slice()[gidx].name
+}

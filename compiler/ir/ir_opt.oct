@@ -1,5 +1,11 @@
-// IR optimization. The passes come with the rest of the IR; for now this holds the level.
+import std.vec
+import compiler.common.diag
+import compiler.common.strpool
+import compiler.ir.ir
+import compiler.ir.ir_verify as iverify
+import compiler.sema.types as ty
 
+@derive(Eq)
 pub enum OptLevel: u8 {
     O0, // unoptimized IR
     O1, // the -O1 pass pipeline
@@ -11,4 +17,2123 @@ pub fn level_number(level: OptLevel) -> u64 {
         OptLevel.O0 => 0
         OptLevel.O1 => 1
     }
+}
+
+pub struct OptStats {
+    pub slots_promoted: usize,
+    pub constants_folded: usize,
+    pub algebraic_simplified: usize,
+    pub dead_insts_removed: usize,
+    pub dead_params_removed: usize,
+    pub blocks_removed: usize,
+    pub blocks_merged: usize,
+    pub jumps_threaded: usize,
+}
+
+pub fn empty_stats() -> OptStats {
+    return OptStats {
+        slots_promoted: 0,
+        constants_folded: 0,
+        algebraic_simplified: 0,
+        dead_insts_removed: 0,
+        dead_params_removed: 0,
+        blocks_removed: 0,
+        blocks_merged: 0,
+        jumps_threaded: 0,
+    }
+}
+
+// --- Shared Integer Constant Helpers ---
+
+pub fn mask_int(t_opt: ?ty.TypeId, raw: u64) -> u64 {
+    let t = t_opt orelse { return raw }
+    if t.v == ty.TY_I8.v or t.v == ty.TY_U8.v {
+        return raw & 0xFF
+    }
+    if t.v == ty.TY_I16.v or t.v == ty.TY_U16.v {
+        return raw & 0xFFFF
+    }
+    if t.v == ty.TY_I32.v or t.v == ty.TY_U32.v {
+        return raw & 0xFFFFFFFF
+    }
+    return raw
+}
+
+pub fn sext_int(t_opt: ?ty.TypeId, raw: u64) -> i64 {
+    let t = t_opt orelse { return raw as i64 }
+    if t.v == ty.TY_I8.v {
+        return ((raw & 0xFF) as i8) as i64
+    }
+    if t.v == ty.TY_I16.v {
+        return ((raw & 0xFFFF) as i16) as i64
+    }
+    if t.v == ty.TY_I32.v {
+        return ((raw & 0xFFFFFFFF) as i32) as i64
+    }
+    return raw as i64
+}
+
+// --- Shared Rewrite, Compaction & Entry Materialization Helpers ---
+
+fn resolve_repl(repl: []u32, v_in: u32) -> u32 {
+    let vc = repl.len
+    var v = v_in
+    if v == ir.VAL_INVALID or (v as usize) >= vc {
+        return v
+    }
+    var hops: usize = 0
+    while (v as usize) < vc and repl[v as usize] != v and repl[v as usize] != ir.VAL_INVALID and
+            hops < vc {
+        v = repl[v as usize]
+        hops += 1
+    }
+    return v
+}
+
+pub fn rewrite_uses(f: *mut ir.IrFn, repl: []u32) {
+    let bc = f.blocks.len()
+    for b in 0..bc {
+        if f.blocks.as_slice()[b].removed {
+            continue
+        }
+        let ic = f.blocks.as_slice()[b].insts.len()
+        for i in 0..ic {
+            let inst_snap = f.blocks.as_slice()[b].insts.as_slice()[i]
+            if inst_snap.is_dead {
+                continue
+            }
+            if inst_snap.op0 != ir.VAL_INVALID {
+                f.blocks.as_mut_slice()[b].insts.as_mut_slice()[i].op0 = resolve_repl(
+                    repl,
+                    inst_snap.op0,
+                )
+            }
+            if inst_snap.op1 != ir.VAL_INVALID {
+                f.blocks.as_mut_slice()[b].insts.as_mut_slice()[i].op1 = resolve_repl(
+                    repl,
+                    inst_snap.op1,
+                )
+            }
+            if inst_snap.args != ir.LIST_NONE {
+                let al = f.arg_lists.as_mut_slice()[inst_snap.args as usize].as_mut_slice()
+                for a in 0..al.len {
+                    al[a] = resolve_repl(repl, al[a])
+                }
+            }
+            if inst_snap.br_true.args != ir.LIST_NONE {
+                let al = f.arg_lists.as_mut_slice()[inst_snap.br_true.args as usize].as_mut_slice()
+                for a in 0..al.len {
+                    al[a] = resolve_repl(repl, al[a])
+                }
+            }
+            if inst_snap.br_false.args != ir.LIST_NONE {
+                let al = f.arg_lists.as_mut_slice()[inst_snap.br_false.args as usize].as_mut_slice()
+                for a in 0..al.len {
+                    al[a] = resolve_repl(repl, al[a])
+                }
+            }
+        }
+    }
+}
+
+pub fn compact_dead(f: *mut ir.IrFn) {
+    let bc = f.blocks.len()
+    for b in 0..bc {
+        let blk = &mut f.blocks.as_mut_slice()[b]
+        if blk.removed {
+            continue
+        }
+        let ic = blk.insts.len()
+        var dst: usize = 0
+        for i in 0..ic {
+            let inst = blk.insts.as_slice()[i]
+            if inst.is_dead {
+                continue
+            }
+            if dst != i {
+                blk.insts.as_mut_slice()[dst] = inst
+            }
+            dst += 1
+        }
+        while blk.insts.len() > dst {
+            let _ = blk.insts.pop()
+        }
+    }
+    f.reindex_defs()
+}
+
+fn insert_at_entry_start(f: *mut ir.IrFn, inst: ir.IrInst) -> u32 {
+    {
+        let entry = &mut f.blocks.as_mut_slice()[0]
+        let n = entry.insts.len()
+        let _ = entry.insts.push(inst)
+        var k = n
+        while k > 0 {
+            let prev = entry.insts.as_slice()[k - 1]
+            entry.insts.as_mut_slice()[k] = prev
+            k -= 1
+        }
+        entry.insts.as_mut_slice()[0] = inst
+    }
+    let ic = f.blocks.as_slice()[0].insts.len()
+    let vc = f.values.len()
+    for idx in 0..ic {
+        let cur = f.blocks.as_slice()[0].insts.as_slice()[idx]
+        let r = cur.result
+        if r != ir.VAL_INVALID and (r as usize) < vc {
+            let v = &mut f.values.as_mut_slice()[r as usize]
+            v.def_kind = ir.ValDefKind.Inst
+            v.def_block = 0
+            v.def_index = idx as u32
+            v.is_dead = cur.is_dead
+        }
+    }
+    return inst.result
+}
+
+pub fn insert_entry_const_int(f: *mut ir.IrFn, t: ty.TypeId, val: u64) -> u32 {
+    let id = f.val_new(t, ir.ValDefKind.Inst, 0, 0)
+    var inst = ir.make_base_inst(ir.IrOp.ConstInt, id, t)
+    inst.imm_u64 = mask_int(t, val)
+    return insert_at_entry_start(f, inst)
+}
+
+pub fn insert_entry_const_bool(f: *mut ir.IrFn, bool_ty: ty.TypeId, val: bool) -> u32 {
+    let id = f.val_new(bool_ty, ir.ValDefKind.Inst, 0, 0)
+    var inst = ir.make_base_inst(ir.IrOp.ConstBool, id, bool_ty)
+    inst.imm_bool = val
+    return insert_at_entry_start(f, inst)
+}
+
+fn insert_entry_default_val(
+    f: *mut ir.IrFn,
+    types: *ty.TypeTable,
+    empty_str_lit: strpool.StrId,
+    t: ty.TypeId,
+) -> u32 {
+    var int_like = ty.is_int(t) or types.is_pointer_like(t) or t.v == ty.TY_ANY_ERROR.v
+    if not int_like {
+        match types.get(t).* {
+            ty.TypeKind.Fn(_) => { int_like = true }
+            ty.TypeKind.ErrorSet(_) => { int_like = true }
+            ty.TypeKind.Enum(eid) => { int_like = not types.enum_info(eid).has_payloads }
+            _ => {}
+        }
+    }
+    if int_like {
+        return insert_entry_const_int(f, t, 0)
+    }
+    if t.v == ty.TY_BOOL.v {
+        return insert_entry_const_bool(f, t, false)
+    }
+    let id = f.val_new(t, ir.ValDefKind.Inst, 0, 0)
+    var inst = ir.make_base_inst(ir.IrOp.ConstStr, id, t)
+    if ty.is_float(t) {
+        inst.op = ir.IrOp.ConstFloat
+        inst.imm_f64 = 0.0
+    } else {
+        var is_opt = false
+        match types.get(t).* {
+            ty.TypeKind.Optional(_) => { is_opt = true }
+            _ => {}
+        }
+        if is_opt {
+            inst.op = ir.IrOp.ConstNull
+        } else {
+            inst.op = ir.IrOp.ConstStr
+            inst.str_val = empty_str_lit
+        }
+    }
+    return insert_at_entry_start(f, inst)
+}
+
+// --- CFG & Dominator Helper ---
+
+struct CfgDom {
+    n: usize,
+    reachable: vec.Vec[bool],
+    rpo_num: vec.Vec[u32],
+    rpo_order: vec.Vec[u32],
+    idom: vec.Vec[u32],
+    preds: vec.Vec[u32],
+    pred_off: vec.Vec[usize],
+    dom_children: vec.Vec[u32],
+    dom_child_off: vec.Vec[usize],
+
+    fn new() -> CfgDom {
+        return CfgDom {
+            n: 0,
+            reachable: vec.Vec[bool].new(),
+            rpo_num: vec.Vec[u32].new(),
+            rpo_order: vec.Vec[u32].new(),
+            idom: vec.Vec[u32].new(),
+            preds: vec.Vec[u32].new(),
+            pred_off: vec.Vec[usize].new(),
+            dom_children: vec.Vec[u32].new(),
+            dom_child_off: vec.Vec[usize].new(),
+        }
+    }
+
+    fn deinit(take self) {
+        self.reachable.deinit()
+        self.rpo_num.deinit()
+        self.rpo_order.deinit()
+        self.idom.deinit()
+        self.preds.deinit()
+        self.pred_off.deinit()
+        self.dom_children.deinit()
+        self.dom_child_off.deinit()
+    }
+}
+
+fn cfg_dfs(f: *ir.IrFn, b: u32, vis: []mut bool, post: *mut vec.Vec[u32]) {
+    let blks = f.blocks.as_slice()
+    if (b as usize) >= blks.len or blks[b as usize].removed or vis[b as usize] {
+        return
+    }
+    vis[b as usize] = true
+    let insts = blks[b as usize].insts.as_slice()
+    if insts.len > 0 {
+        let t = &insts[insts.len - 1]
+        if t.op == ir.IrOp.Br {
+            cfg_dfs(f, t.br_true.target, vis, post)
+        } else if t.op == ir.IrOp.BrCond {
+            cfg_dfs(f, t.br_true.target, vis, post)
+            cfg_dfs(f, t.br_false.target, vis, post)
+        }
+    }
+    let _ = post.push(b)
+}
+
+fn cfg_intersect(cd: *CfgDom, a_in: u32, b_in: u32) -> u32 {
+    var a = a_in
+    var b = b_in
+    let rpo_num = cd.rpo_num.as_slice()
+    let idom = cd.idom.as_slice()
+    while a != b {
+        while rpo_num[a as usize] > rpo_num[b as usize] {
+            a = idom[a as usize]
+        }
+        while rpo_num[b as usize] > rpo_num[a as usize] {
+            b = idom[b as usize]
+        }
+    }
+    return a
+}
+
+fn cfg_dom_build(f: *ir.IrFn) -> CfgDom {
+    var cd = CfgDom.new()
+    let n = f.blocks.len()
+    cd.n = n
+    if n == 0 {
+        return cd
+    }
+
+    for _ in 0..n {
+        let _ = cd.reachable.push(false)
+        let _ = cd.rpo_num.push(0xFFFFFFFF)
+        let _ = cd.idom.push(ir.BLOCK_INVALID)
+    }
+
+    var post = vec.Vec[u32].with_capacity(n)
+    cfg_dfs(f, 0, cd.reachable.as_mut_slice(), &mut post)
+    let pc = post.len()
+    for i in 0..pc {
+        let bid = post.as_slice()[pc - 1 - i]
+        let _ = cd.rpo_order.push(bid)
+        cd.rpo_num.as_mut_slice()[bid as usize] = i as u32
+    }
+    post.deinit()
+
+    var pcount = vec.Vec[usize].with_capacity(n)
+    for _ in 0..n {
+        let _ = pcount.push(0)
+        let _ = cd.pred_off.push(0)
+    }
+    let _ = cd.pred_off.push(0)
+
+    let blks = f.blocks.as_slice()
+    {
+        let rpo = cd.rpo_order.as_slice()
+        let reach = cd.reachable.as_slice()
+        for i in 0..rpo.len {
+            let b = rpo[i]
+            let insts = blks[b as usize].insts.as_slice()
+            if insts.len == 0 {
+                continue
+            }
+            let t = &insts[insts.len - 1]
+            if t.op == ir.IrOp.Br {
+                let tt = t.br_true.target as usize
+                if tt < n and reach[tt] {
+                    pcount.as_mut_slice()[tt] += 1
+                }
+            } else if t.op == ir.IrOp.BrCond {
+                let t1 = t.br_true.target as usize
+                if t1 < n and reach[t1] {
+                    pcount.as_mut_slice()[t1] += 1
+                }
+                let t2 = t.br_false.target as usize
+                if t2 < n and reach[t2] {
+                    pcount.as_mut_slice()[t2] += 1
+                }
+            }
+        }
+    }
+
+    var total_p: usize = 0
+    for i in 0..n {
+        cd.pred_off.as_mut_slice()[i] = total_p
+        total_p += pcount.as_slice()[i]
+    }
+    cd.pred_off.as_mut_slice()[n] = total_p
+    for _ in 0..total_p {
+        let _ = cd.preds.push(0)
+    }
+    var cur = vec.Vec[usize].with_capacity(n)
+    for i in 0..n {
+        let _ = cur.push(cd.pred_off.as_slice()[i])
+    }
+
+    {
+        let rpo = cd.rpo_order.as_slice()
+        let reach = cd.reachable.as_slice()
+        for i in 0..rpo.len {
+            let b = rpo[i]
+            let insts = blks[b as usize].insts.as_slice()
+            if insts.len == 0 {
+                continue
+            }
+            let t = &insts[insts.len - 1]
+            if t.op == ir.IrOp.Br {
+                let tt = t.br_true.target as usize
+                if tt < n and reach[tt] {
+                    let c = cur.as_slice()[tt]
+                    cd.preds.as_mut_slice()[c] = b
+                    cur.as_mut_slice()[tt] = c + 1
+                }
+            } else if t.op == ir.IrOp.BrCond {
+                let t1 = t.br_true.target as usize
+                if t1 < n and reach[t1] {
+                    let c = cur.as_slice()[t1]
+                    cd.preds.as_mut_slice()[c] = b
+                    cur.as_mut_slice()[t1] = c + 1
+                }
+                let t2 = t.br_false.target as usize
+                if t2 < n and reach[t2] {
+                    let c = cur.as_slice()[t2]
+                    cd.preds.as_mut_slice()[c] = b
+                    cur.as_mut_slice()[t2] = c + 1
+                }
+            }
+        }
+    }
+    pcount.deinit()
+
+    // Cooper-Harvey-Kennedy dominators
+    if cd.rpo_order.len() > 0 {
+        cd.idom.as_mut_slice()[0] = 0
+        var changed = true
+        while changed {
+            changed = false
+            let rc = cd.rpo_order.len()
+            for i in 1..rc {
+                let b = cd.rpo_order.as_slice()[i]
+                var new_idom = ir.BLOCK_INVALID
+                let e0 = cd.pred_off.as_slice()[b as usize]
+                let e1 = cd.pred_off.as_slice()[(b as usize) + 1]
+                for e in e0..e1 {
+                    let p = cd.preds.as_slice()[e]
+                    if cd.idom.as_slice()[p as usize] == ir.BLOCK_INVALID {
+                        continue
+                    }
+                    if new_idom == ir.BLOCK_INVALID {
+                        new_idom = p
+                    } else {
+                        new_idom = cfg_intersect(&cd, p, new_idom)
+                    }
+                }
+                if new_idom != ir.BLOCK_INVALID and cd.idom.as_slice()[b as usize] != new_idom {
+                    cd.idom.as_mut_slice()[b as usize] = new_idom
+                    changed = true
+                }
+            }
+        }
+    }
+
+    // Build dominator-tree children CSR
+    var ccount = vec.Vec[usize].with_capacity(n)
+    for _ in 0..n {
+        let _ = ccount.push(0)
+        let _ = cd.dom_child_off.push(0)
+    }
+    let _ = cd.dom_child_off.push(0)
+
+    let rc = cd.rpo_order.len()
+    for i in 1..rc {
+        let b = cd.rpo_order.as_slice()[i]
+        let id = cd.idom.as_slice()[b as usize]
+        if id != ir.BLOCK_INVALID and id != b {
+            ccount.as_mut_slice()[id as usize] += 1
+        }
+    }
+    var total_c: usize = 0
+    for i in 0..n {
+        cd.dom_child_off.as_mut_slice()[i] = total_c
+        total_c += ccount.as_slice()[i]
+    }
+    cd.dom_child_off.as_mut_slice()[n] = total_c
+    for _ in 0..total_c {
+        let _ = cd.dom_children.push(0)
+    }
+    for i in 0..n {
+        cur.as_mut_slice()[i] = cd.dom_child_off.as_slice()[i]
+    }
+    for i in 1..rc {
+        let b = cd.rpo_order.as_slice()[i]
+        let id = cd.idom.as_slice()[b as usize]
+        if id != ir.BLOCK_INVALID and id != b {
+            let c = cur.as_slice()[id as usize]
+            cd.dom_children.as_mut_slice()[c] = b
+            cur.as_mut_slice()[id as usize] = c + 1
+        }
+    }
+    ccount.deinit()
+    cur.deinit()
+    return cd
+}
+
+// =========================================================================
+// Pass 1: mem2reg (SSA Promotion using Iterated Dominance Frontiers)
+// =========================================================================
+
+struct BlockSlotParam {
+    slot: u32,
+    param_val: u32,
+}
+
+fn slot_is_promotable(types: *ty.TypeTable, s: ir.IrSlot) -> bool {
+    if s.promoted or s.addr_taken {
+        return false
+    }
+    return match types.get(s.ty).* {
+        ty.TypeKind.Struct(_) => false
+        ty.TypeKind.Array(_) => false
+        ty.TypeKind.Void => false
+        ty.TypeKind.Noreturn => false
+        _ => true
+    }
+}
+
+struct Mem2RegCtx {
+    f: *mut ir.IrFn,
+    types: *ty.TypeTable,
+    empty_str_lit: strpool.StrId,
+    cd: *CfgDom,
+    promotable: vec.Vec[bool],
+    block_params: vec.Vec[vec.Vec[BlockSlotParam]],
+    stacks: vec.Vec[vec.Vec[u32]],
+    repl: vec.Vec[u32],
+    defaults: vec.Vec[u32],
+
+    fn deinit(take self) {
+        self.promotable.deinit()
+        self.block_params.deinit()
+        self.stacks.deinit()
+        self.repl.deinit()
+        self.defaults.deinit()
+    }
+}
+
+fn m2r_current_val(m: *mut Mem2RegCtx, s: u32) -> u32 {
+    let slen = m.stacks.as_slice()[s as usize].len()
+    if slen > 0 {
+        return m.stacks.as_slice()[s as usize].as_slice()[slen - 1]
+    }
+    if m.defaults.as_slice()[s as usize] == ir.VAL_INVALID {
+        let sty = m.f.slots.as_slice()[s as usize].ty
+        let dv = insert_entry_default_val(m.f, m.types, m.empty_str_lit, sty)
+        m.defaults.as_mut_slice()[s as usize] = dv
+    }
+    return m.defaults.as_slice()[s as usize]
+}
+
+fn m2r_set_repl(m: *mut Mem2RegCtx, old_v: u32, new_v: u32) {
+    while m.repl.len() <= (old_v as usize) {
+        let idx = m.repl.len() as u32
+        let _ = m.repl.push(idx)
+    }
+    m.repl.as_mut_slice()[old_v as usize] = new_v
+}
+
+fn m2r_append_succ_args(m: *mut Mem2RegCtx, src_bb: u32, is_false_edge: bool) {
+    let ic = m.f.blocks.as_slice()[src_bb as usize].insts.len()
+    if ic == 0 {
+        return
+    }
+    let term = m.f.blocks.as_slice()[src_bb as usize].insts.as_slice()[ic - 1]
+    let target = if is_false_edge { term.br_false.target } else { term.br_true.target }
+    if (target as usize) >= m.f.blocks.len() or m.f.blocks.as_slice()[target as usize].removed {
+        return
+    }
+    let bpl_len = m.block_params.as_slice()[target as usize].len()
+    for i in 0..bpl_len {
+        let slot = m.block_params.as_slice()[target as usize].as_slice()[i].slot
+        let v = m2r_current_val(m, slot)
+        let cur_ic = m.f.blocks.as_slice()[src_bb as usize].insts.len()
+        let cur_term = m.f.blocks.as_slice()[src_bb as usize].insts.as_slice()[cur_ic - 1]
+        if is_false_edge {
+            let new_list = m.f.args_push(cur_term.br_false.args, v)
+            m.f.blocks.as_mut_slice()[src_bb as usize].insts.as_mut_slice()[cur_ic -
+                1].br_false.args = new_list
+        } else {
+            let new_list = m.f.args_push(cur_term.br_true.args, v)
+            m.f.blocks.as_mut_slice()[src_bb as usize].insts.as_mut_slice()[cur_ic -
+                1].br_true.args = new_list
+        }
+    }
+}
+
+fn m2r_rename(m: *mut Mem2RegCtx, b: u32) {
+    let sc = m.f.slots.len()
+    var saved_depths = vec.Vec[usize].with_capacity(sc)
+    for s in 0..sc {
+        let _ = saved_depths.push(m.stacks.as_slice()[s].len())
+    }
+
+    let bpl_len = m.block_params.as_slice()[b as usize].len()
+    for i in 0..bpl_len {
+        let bp = m.block_params.as_slice()[b as usize].as_slice()[i]
+        let _ = m.stacks.as_mut_slice()[bp.slot as usize].push(bp.param_val)
+    }
+
+    var i: usize = 0
+    while i < m.f.blocks.as_slice()[b as usize].insts.len() {
+        let inst = m.f.blocks.as_slice()[b as usize].insts.as_slice()[i]
+        if inst.is_dead {
+            i += 1
+            continue
+        }
+        if inst.op == ir.IrOp.SlotLoad and m.promotable.as_slice()[inst.slot as usize] {
+            let res_v = inst.result
+            let slot_v = inst.slot
+            let before = m.f.blocks.as_slice()[b as usize].insts.len()
+            let cur = m2r_current_val(m, slot_v)
+            let after = m.f.blocks.as_slice()[b as usize].insts.len()
+            if b == 0 and after > before {
+                i += after - before
+            }
+            m2r_set_repl(m, res_v, cur)
+            m.f.blocks.as_mut_slice()[b as usize].insts.as_mut_slice()[i].is_dead = true
+        } else if inst.op == ir.IrOp.SlotStore and m.promotable.as_slice()[inst.slot as usize] {
+            let val = resolve_repl(m.repl.as_slice(), inst.op0)
+            let _ = m.stacks.as_mut_slice()[inst.slot as usize].push(val)
+            m.f.blocks.as_mut_slice()[b as usize].insts.as_mut_slice()[i].is_dead = true
+        }
+        i += 1
+    }
+
+    let ic = m.f.blocks.as_slice()[b as usize].insts.len()
+    if ic > 0 {
+        let term_op = m.f.blocks.as_slice()[b as usize].insts.as_slice()[ic - 1].op
+        if term_op == ir.IrOp.Br {
+            m2r_append_succ_args(m, b, false)
+        } else if term_op == ir.IrOp.BrCond {
+            m2r_append_succ_args(m, b, false)
+            m2r_append_succ_args(m, b, true)
+        }
+    }
+
+    let c0 = m.cd.dom_child_off.as_slice()[b as usize]
+    let c1 = m.cd.dom_child_off.as_slice()[(b as usize) + 1]
+    for c in c0..c1 {
+        let child = m.cd.dom_children.as_slice()[c]
+        m2r_rename(m, child)
+    }
+
+    for s in 0..sc {
+        let target_depth = saved_depths.as_slice()[s]
+        let st = &mut m.stacks.as_mut_slice()[s]
+        while st.len() > target_depth {
+            let _ = st.pop()
+        }
+    }
+    saved_depths.deinit()
+}
+
+pub fn pass_mem2reg(
+    f: *mut ir.IrFn,
+    types: *ty.TypeTable,
+    empty_str_lit: strpool.StrId,
+    stats: ?*mut OptStats,
+) -> bool {
+    if f.is_extern or f.blocks.len() == 0 or f.slots.len() == 0 {
+        return false
+    }
+
+    var cd = cfg_dom_build(f)
+    defer cd.deinit()
+
+    let nb = f.blocks.len()
+    for b in 0..nb {
+        if not f.blocks.as_slice()[b].removed and not cd.reachable.as_slice()[b] {
+            f.blocks.as_mut_slice()[b].removed = true
+            if let st = stats {
+                st.blocks_removed += 1
+            }
+        }
+    }
+
+    let sc = f.slots.len()
+    var promotable = vec.Vec[bool].with_capacity(sc)
+    var promo_count: usize = 0
+    for s in 0..sc {
+        let ok = slot_is_promotable(types, f.slots.as_slice()[s])
+        let _ = promotable.push(ok)
+        if ok {
+            promo_count += 1
+        }
+    }
+    if promo_count == 0 {
+        promotable.deinit()
+        return false
+    }
+
+    // Compute dominance frontiers DF[b]
+    var df_matrix = vec.Vec[bool].with_capacity(nb * nb)
+    for _ in 0..(nb * nb) {
+        let _ = df_matrix.push(false)
+    }
+    let rc = cd.rpo_order.len()
+    for i in 0..rc {
+        let b = cd.rpo_order.as_slice()[i]
+        let p_begin = cd.pred_off.as_slice()[b as usize]
+        let p_end = cd.pred_off.as_slice()[(b as usize) + 1]
+        if p_end - p_begin < 2 {
+            continue
+        }
+        for e in p_begin..p_end {
+            var runner = cd.preds.as_slice()[e]
+            while runner != ir.BLOCK_INVALID and runner != cd.idom.as_slice()[b as usize] {
+                df_matrix.as_mut_slice()[(runner as usize) * nb + (b as usize)] = true
+                let next_r = cd.idom.as_slice()[runner as usize]
+                if runner == next_r {
+                    break
+                }
+                runner = next_r
+            }
+        }
+    }
+
+    var block_params = vec.Vec[vec.Vec[BlockSlotParam]].with_capacity(nb)
+    for _ in 0..nb {
+        let _ = block_params.push(vec.Vec[BlockSlotParam].new())
+    }
+    var has_param = vec.Vec[bool].with_capacity(nb)
+    var in_work = vec.Vec[bool].with_capacity(nb)
+    var worklist = vec.Vec[u32].with_capacity(nb)
+    for _ in 0..nb {
+        let _ = has_param.push(false)
+        let _ = in_work.push(false)
+    }
+
+    for s in 0..sc {
+        if not promotable.as_slice()[s] {
+            continue
+        }
+        for j in 0..nb {
+            has_param.as_mut_slice()[j] = false
+            in_work.as_mut_slice()[j] = false
+        }
+        worklist.clear()
+
+        for i in 0..rc {
+            let b = cd.rpo_order.as_slice()[i]
+            let insts = f.blocks.as_slice()[b as usize].insts.as_slice()
+            for k in 0..insts.len {
+                if not insts[k].is_dead and insts[k].op == ir.IrOp.SlotStore and
+                        insts[k].slot == (s as u32) {
+                    if not in_work.as_slice()[b as usize] {
+                        in_work.as_mut_slice()[b as usize] = true
+                        let _ = worklist.push(b)
+                    }
+                    break
+                }
+            }
+        }
+
+        var head: usize = 0
+        while head < worklist.len() {
+            let x = worklist.as_slice()[head]
+            head += 1
+            for y in 0..nb {
+                if not df_matrix.as_slice()[(x as usize) * nb + y] {
+                    continue
+                }
+                if has_param.as_slice()[y] {
+                    continue
+                }
+                has_param.as_mut_slice()[y] = true
+                let sty = f.slots.as_slice()[s].ty
+                let pval = f.block_add_param(y as u32, sty)
+                let _ = block_params.as_mut_slice()[y].push(
+                    BlockSlotParam { slot: s as u32, param_val: pval },
+                )
+                if not in_work.as_slice()[y] {
+                    in_work.as_mut_slice()[y] = true
+                    let _ = worklist.push(y as u32)
+                }
+            }
+        }
+    }
+
+    df_matrix.deinit()
+    has_param.deinit()
+    in_work.deinit()
+    worklist.deinit()
+
+    var stacks = vec.Vec[vec.Vec[u32]].with_capacity(sc)
+    var defaults = vec.Vec[u32].with_capacity(sc)
+    for _ in 0..sc {
+        let _ = stacks.push(vec.Vec[u32].new())
+        let _ = defaults.push(ir.VAL_INVALID)
+    }
+    let init_repl_cap = f.values.len() + 16
+    var repl = vec.Vec[u32].with_capacity(init_repl_cap)
+    for v in 0..init_repl_cap {
+        let _ = repl.push(v as u32)
+    }
+
+    var m = Mem2RegCtx {
+        f: f,
+        types: types,
+        empty_str_lit: empty_str_lit,
+        cd: &cd,
+        promotable: promotable,
+        block_params: block_params,
+        stacks: stacks,
+        repl: repl,
+        defaults: defaults,
+    }
+
+    m2r_rename(&mut m, 0)
+
+    while m.repl.len() < m.f.values.len() {
+        let idx = m.repl.len() as u32
+        let _ = m.repl.push(idx)
+    }
+
+    var repl_out = vec.Vec[u32].with_capacity(m.repl.len())
+    for rv in m.repl.as_slice() {
+        let _ = repl_out.push(rv)
+    }
+    var promo_out = vec.Vec[bool].with_capacity(sc)
+    for pv in m.promotable.as_slice() {
+        let _ = promo_out.push(pv)
+    }
+    m.deinit()
+
+    rewrite_uses(f, repl_out.as_slice())
+    repl_out.deinit()
+    compact_dead(f)
+
+    for s in 0..sc {
+        if promo_out.as_slice()[s] {
+            f.slots.as_mut_slice()[s].promoted = true
+            if let st = stats {
+                st.slots_promoted += 1
+            }
+        }
+    }
+    promo_out.deinit()
+    return true
+}
+
+// =========================================================================
+// Pass 2: Constant Folding & Algebraic Simplification
+// =========================================================================
+
+fn get_def_inst(f: *ir.IrFn, v: u32) -> ?ir.IrInst {
+    if v == ir.VAL_INVALID or (v as usize) >= f.values.len() {
+        return null
+    }
+    let val = f.values.as_slice()[v as usize]
+    if val.is_dead or val.def_kind != ir.ValDefKind.Inst {
+        return null
+    }
+    if (val.def_block as usize) >= f.blocks.len() or
+            f.blocks.as_slice()[val.def_block as usize].removed {
+        return null
+    }
+    let insts = f.blocks.as_slice()[val.def_block as usize].insts.as_slice()
+    if (val.def_index as usize) >= insts.len {
+        return null
+    }
+    let inst = insts[val.def_index as usize]
+    if inst.is_dead {
+        return null
+    }
+    return inst
+}
+
+fn is_const_int(f: *ir.IrFn, v: u32) -> ?u64 {
+    let d = get_def_inst(f, v) orelse { return null }
+    if d.op == ir.IrOp.ConstInt {
+        return d.imm_u64
+    }
+    return null
+}
+
+fn is_const_bool(f: *ir.IrFn, v: u32) -> ?bool {
+    let d = get_def_inst(f, v) orelse { return null }
+    if d.op == ir.IrOp.ConstBool {
+        return d.imm_bool
+    }
+    return null
+}
+
+fn is_pow2_u64(x: u64) -> ?u64 {
+    if x == 0 or (x & (x - 1)) != 0 {
+        return null
+    }
+    var s: u64 = 0
+    while (x >> s) > 1 {
+        s += 1
+    }
+    return s
+}
+
+fn make_const_int_inplace(inst: *mut ir.IrInst, val: u64) {
+    inst.op = ir.IrOp.ConstInt
+    inst.op0 = ir.VAL_INVALID
+    inst.op1 = ir.VAL_INVALID
+    inst.imm_u64 = mask_int(inst.ty, val)
+}
+
+fn make_const_bool_inplace(inst: *mut ir.IrInst, val: bool) {
+    inst.op = ir.IrOp.ConstBool
+    inst.ty = ty.TY_BOOL
+    inst.op0 = ir.VAL_INVALID
+    inst.op1 = ir.VAL_INVALID
+    inst.imm_bool = val
+}
+
+pub fn pass_const_fold_and_simplify(
+    f: *mut ir.IrFn,
+    types: *ty.TypeTable,
+    stats: ?*mut OptStats,
+) -> bool {
+    if f.is_extern or f.blocks.len() == 0 {
+        return false
+    }
+
+    var any_changed = false
+    var cd = cfg_dom_build(f)
+    defer cd.deinit()
+
+    let init_cap = f.values.len() + 32
+    var repl = vec.Vec[u32].with_capacity(init_cap)
+    defer repl.deinit()
+    for i in 0..init_cap {
+        let _ = repl.push(i as u32)
+    }
+
+    let rc = cd.rpo_order.len()
+    for r in 0..rc {
+        let b = cd.rpo_order.as_slice()[r]
+        if f.blocks.as_slice()[b as usize].removed {
+            continue
+        }
+
+        var i: usize = 0
+        while i < f.blocks.as_slice()[b as usize].insts.len() {
+            var inst = f.blocks.as_slice()[b as usize].insts.as_slice()[i]
+            if inst.is_dead {
+                i += 1
+                continue
+            }
+
+            if inst.op0 != ir.VAL_INVALID {
+                inst.op0 = resolve_repl(repl.as_slice(), inst.op0)
+                f.blocks.as_mut_slice()[b as usize].insts.as_mut_slice()[i].op0 = inst.op0
+            }
+            if inst.op1 != ir.VAL_INVALID {
+                inst.op1 = resolve_repl(repl.as_slice(), inst.op1)
+                f.blocks.as_mut_slice()[b as usize].insts.as_mut_slice()[i].op1 = inst.op1
+            }
+            if inst.args != ir.LIST_NONE {
+                let al = f.arg_lists.as_mut_slice()[inst.args as usize].as_mut_slice()
+                for a in 0..al.len {
+                    al[a] = resolve_repl(repl.as_slice(), al[a])
+                }
+            }
+            if inst.br_true.args != ir.LIST_NONE {
+                let al = f.arg_lists.as_mut_slice()[inst.br_true.args as usize].as_mut_slice()
+                for a in 0..al.len {
+                    al[a] = resolve_repl(repl.as_slice(), al[a])
+                }
+            }
+            if inst.br_false.args != ir.LIST_NONE {
+                let al = f.arg_lists.as_mut_slice()[inst.br_false.args as usize].as_mut_slice()
+                for a in 0..al.len {
+                    al[a] = resolve_repl(repl.as_slice(), al[a])
+                }
+            }
+
+            // Fold COPY
+            if inst.op == ir.IrOp.Copy {
+                repl.as_mut_slice()[inst.result as usize] = inst.op0
+                f.blocks.as_mut_slice()[b as usize].insts.as_mut_slice()[i].is_dead = true
+                any_changed = true
+                i += 1
+                continue
+            }
+
+            // Fold BR_COND on constant bool
+            if inst.op == ir.IrOp.BrCond {
+                if let cb = is_const_bool(f, inst.op0) {
+                    let ip = &mut f.blocks.as_mut_slice()[b as usize].insts.as_mut_slice()[i]
+                    ip.op = ir.IrOp.Br
+                    ip.op0 = ir.VAL_INVALID
+                    if not cb {
+                        ip.br_true = ip.br_false
+                        ip.br_false = ir.branch_none()
+                    } else {
+                        ip.br_false = ir.branch_none()
+                    }
+                    any_changed = true
+                    if let st = stats {
+                        st.constants_folded += 1
+                    }
+                }
+                i += 1
+                continue
+            }
+
+            // Unary folding
+            if inst.op == ir.IrOp.LogNot {
+                if let b0 = is_const_bool(f, inst.op0) {
+                    make_const_bool_inplace(
+                        &mut f.blocks.as_mut_slice()[b as usize].insts.as_mut_slice()[i],
+                        not b0,
+                    )
+                    any_changed = true
+                    if let st = stats {
+                        st.constants_folded += 1
+                    }
+                    i += 1
+                    continue
+                }
+                if let d0 = get_def_inst(f, inst.op0) {
+                    if d0.op == ir.IrOp.LogNot {
+                        repl.as_mut_slice()[inst.result as usize] = d0.op0
+                        f.blocks.as_mut_slice()[b as usize].insts.as_mut_slice()[i].is_dead = true
+                        any_changed = true
+                        if let st = stats {
+                            st.algebraic_simplified += 1
+                        }
+                        i += 1
+                        continue
+                    }
+                }
+            }
+
+            if inst.op == ir.IrOp.Neg {
+                if let it = inst.ty {
+                    if ty.is_int(it) {
+                        if let c0 = is_const_int(f, inst.op0) {
+                            let ev = ty.int_eval(it, ty.IntOp.Sub, 0, c0)
+                            if ev.status == ty.IntEvalStatus.Ok {
+                                make_const_int_inplace(
+                                    &mut f.blocks.as_mut_slice()[b as usize].insts.as_mut_slice()[i],
+                                    ev.value,
+                                )
+                                any_changed = true
+                                if let st = stats {
+                                    st.constants_folded += 1
+                                }
+                                i += 1
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+
+            if inst.op == ir.IrOp.BitNot {
+                if let it = inst.ty {
+                    if ty.is_int(it) {
+                        if let c0 = is_const_int(f, inst.op0) {
+                            make_const_int_inplace(
+                                &mut f.blocks.as_mut_slice()[b as usize].insts.as_mut_slice()[i],
+                                ~c0,
+                            )
+                            any_changed = true
+                            if let st = stats {
+                                st.constants_folded += 1
+                            }
+                            i += 1
+                            continue
+                        }
+                    }
+                }
+            }
+
+            if inst.op == ir.IrOp.Cast {
+                if let it = inst.ty {
+                    if (inst.op0 as usize) < f.values.len() and
+                            types.type_eq(f.values.as_slice()[inst.op0 as usize].ty, it) {
+                        repl.as_mut_slice()[inst.result as usize] = inst.op0
+                        f.blocks.as_mut_slice()[b as usize].insts.as_mut_slice()[i].is_dead = true
+                        any_changed = true
+                        if let st = stats {
+                            st.algebraic_simplified += 1
+                        }
+                        i += 1
+                        continue
+                    }
+                    if ty.is_int(it) {
+                        if let c0 = is_const_int(f, inst.op0) {
+                            let src_ty = f.values.as_slice()[inst.op0 as usize].ty
+                            let v: u64 = if ty.is_signed_int(src_ty) {
+                                sext_int(src_ty, c0) as u64
+                            } else {
+                                mask_int(src_ty, c0)
+                            }
+                            make_const_int_inplace(
+                                &mut f.blocks.as_mut_slice()[b as usize].insts.as_mut_slice()[i],
+                                v,
+                            )
+                            any_changed = true
+                            if let st = stats {
+                                st.constants_folded += 1
+                            }
+                            i += 1
+                            continue
+                        }
+                    }
+                }
+            }
+
+            // Optional & slice structural simplifications
+            if inst.op == ir.IrOp.OptIsSome {
+                if let d0 = get_def_inst(f, inst.op0) {
+                    if d0.op == ir.IrOp.OptSome {
+                        make_const_bool_inplace(
+                            &mut f.blocks.as_mut_slice()[b as usize].insts.as_mut_slice()[i],
+                            true,
+                        )
+                        any_changed = true
+                        if let st = stats {
+                            st.constants_folded += 1
+                        }
+                        i += 1
+                        continue
+                    }
+                    if d0.op == ir.IrOp.ConstNull {
+                        make_const_bool_inplace(
+                            &mut f.blocks.as_mut_slice()[b as usize].insts.as_mut_slice()[i],
+                            false,
+                        )
+                        any_changed = true
+                        if let st = stats {
+                            st.constants_folded += 1
+                        }
+                        i += 1
+                        continue
+                    }
+                }
+            }
+            if inst.op == ir.IrOp.OptUnwrap {
+                if let d0 = get_def_inst(f, inst.op0) {
+                    if d0.op == ir.IrOp.OptSome {
+                        repl.as_mut_slice()[inst.result as usize] = d0.op0
+                        f.blocks.as_mut_slice()[b as usize].insts.as_mut_slice()[i].is_dead = true
+                        any_changed = true
+                        if let st = stats {
+                            st.algebraic_simplified += 1
+                        }
+                        i += 1
+                        continue
+                    }
+                }
+            }
+            if inst.op == ir.IrOp.SliceLen {
+                if let d0 = get_def_inst(f, inst.op0) {
+                    if d0.op == ir.IrOp.SliceMake {
+                        repl.as_mut_slice()[inst.result as usize] = d0.op1
+                        f.blocks.as_mut_slice()[b as usize].insts.as_mut_slice()[i].is_dead = true
+                        any_changed = true
+                        if let st = stats {
+                            st.algebraic_simplified += 1
+                        }
+                        i += 1
+                        continue
+                    }
+                }
+            }
+            if inst.op == ir.IrOp.SlicePtr {
+                if let d0 = get_def_inst(f, inst.op0) {
+                    if d0.op == ir.IrOp.SliceMake {
+                        repl.as_mut_slice()[inst.result as usize] = d0.op0
+                        f.blocks.as_mut_slice()[b as usize].insts.as_mut_slice()[i].is_dead = true
+                        any_changed = true
+                        if let st = stats {
+                            st.algebraic_simplified += 1
+                        }
+                        i += 1
+                        continue
+                    }
+                }
+            }
+
+            // Binary integer constant folding & algebraic simplification
+            let c0_opt = is_const_int(f, inst.op0)
+            let c1_opt = is_const_int(f, inst.op1)
+            let k0 = c0_opt != null
+            let k1 = c1_opt != null
+            let c0 = c0_opt orelse 0
+            var c1 = c1_opt orelse 0
+
+            if ir.op_is_cmp(inst.op) {
+                var op_ty_opt: ?ty.TypeId = null
+                if (inst.op0 as usize) < f.values.len() {
+                    op_ty_opt = f.values.as_slice()[inst.op0 as usize].ty
+                }
+                if k0 and k1 {
+                    if let op_ty = op_ty_opt {
+                        var res = false
+                        if ty.is_signed_int(op_ty) {
+                            let a = sext_int(op_ty, c0)
+                            let bv = sext_int(op_ty, c1)
+                            res = match inst.op {
+                                ir.IrOp.CmpEq => a == bv
+                                ir.IrOp.CmpNe => a != bv
+                                ir.IrOp.CmpLt => a < bv
+                                ir.IrOp.CmpLe => a <= bv
+                                ir.IrOp.CmpGt => a > bv
+                                ir.IrOp.CmpGe => a >= bv
+                                _ => false
+                            }
+                        } else {
+                            let a = mask_int(op_ty, c0)
+                            let bv = mask_int(op_ty, c1)
+                            res = match inst.op {
+                                ir.IrOp.CmpEq => a == bv
+                                ir.IrOp.CmpNe => a != bv
+                                ir.IrOp.CmpLt => a < bv
+                                ir.IrOp.CmpLe => a <= bv
+                                ir.IrOp.CmpGt => a > bv
+                                ir.IrOp.CmpGe => a >= bv
+                                _ => false
+                            }
+                        }
+                        make_const_bool_inplace(
+                            &mut f.blocks.as_mut_slice()[b as usize].insts.as_mut_slice()[i],
+                            res,
+                        )
+                        any_changed = true
+                        if let st = stats {
+                            st.constants_folded += 1
+                        }
+                        i += 1
+                        continue
+                    }
+                }
+                if inst.op0 == inst.op1 {
+                    if let op_ty = op_ty_opt {
+                        if ty.is_int(op_ty) or op_ty.v == ty.TY_BOOL.v {
+                            let res = inst.op == ir.IrOp.CmpEq or inst.op == ir.IrOp.CmpLe or
+                                inst.op == ir.IrOp.CmpGe
+                            make_const_bool_inplace(
+                                &mut f.blocks.as_mut_slice()[b as usize].insts.as_mut_slice()[i],
+                                res,
+                            )
+                            any_changed = true
+                            if let st = stats {
+                                st.algebraic_simplified += 1
+                            }
+                            i += 1
+                            continue
+                        }
+                    }
+                }
+                i += 1
+                continue
+            }
+
+            let ity = inst.ty orelse {
+                i += 1
+                continue
+            }
+            if not ty.is_int(ity) {
+                i += 1
+                continue
+            }
+
+            if k0 and k1 {
+                var foldable = true
+                let iop: ty.IntOp = match inst.op {
+                    ir.IrOp.Add => ty.IntOp.Add
+                    ir.IrOp.Sub => ty.IntOp.Sub
+                    ir.IrOp.Mul => ty.IntOp.Mul
+                    ir.IrOp.WrapAdd => ty.IntOp.WrapAdd
+                    ir.IrOp.WrapSub => ty.IntOp.WrapSub
+                    ir.IrOp.WrapMul => ty.IntOp.WrapMul
+                    ir.IrOp.Div => ty.IntOp.Div
+                    ir.IrOp.Mod => ty.IntOp.Mod
+                    ir.IrOp.BitAnd => ty.IntOp.And
+                    ir.IrOp.BitOr => ty.IntOp.Or
+                    ir.IrOp.BitXor => ty.IntOp.Xor
+                    ir.IrOp.Shl => ty.IntOp.Shl
+                    ir.IrOp.Shr => ty.IntOp.Shr
+                    _ => {
+                        foldable = false
+                        ty.IntOp.Add
+                    }
+                }
+                if iop == ty.IntOp.Shl or iop == ty.IntOp.Shr {
+                    c1 = ty.int_canonical(f.values.as_slice()[inst.op1 as usize].ty, c1)
+                }
+                if foldable {
+                    let ev = ty.int_eval(ity, iop, c0, c1)
+                    if ev.status == ty.IntEvalStatus.Ok {
+                        make_const_int_inplace(
+                            &mut f.blocks.as_mut_slice()[b as usize].insts.as_mut_slice()[i],
+                            ev.value,
+                        )
+                        any_changed = true
+                        if let st = stats {
+                            st.constants_folded += 1
+                        }
+                        i += 1
+                        continue
+                    }
+                }
+            }
+
+            // Algebraic identities & strength reduction
+            match inst.op {
+                ir.IrOp.Add => {
+                    if k1 and c1 == 0 {
+                        repl.as_mut_slice()[inst.result as usize] = inst.op0
+                        f.blocks.as_mut_slice()[b as usize].insts.as_mut_slice()[i].is_dead = true
+                        any_changed = true
+                        if let st = stats {
+                            st.algebraic_simplified += 1
+                        }
+                    } else if k0 and c0 == 0 {
+                        repl.as_mut_slice()[inst.result as usize] = inst.op1
+                        f.blocks.as_mut_slice()[b as usize].insts.as_mut_slice()[i].is_dead = true
+                        any_changed = true
+                        if let st = stats {
+                            st.algebraic_simplified += 1
+                        }
+                    }
+                }
+                ir.IrOp.WrapAdd => {
+                    if k1 and c1 == 0 {
+                        repl.as_mut_slice()[inst.result as usize] = inst.op0
+                        f.blocks.as_mut_slice()[b as usize].insts.as_mut_slice()[i].is_dead = true
+                        any_changed = true
+                        if let st = stats {
+                            st.algebraic_simplified += 1
+                        }
+                    } else if k0 and c0 == 0 {
+                        repl.as_mut_slice()[inst.result as usize] = inst.op1
+                        f.blocks.as_mut_slice()[b as usize].insts.as_mut_slice()[i].is_dead = true
+                        any_changed = true
+                        if let st = stats {
+                            st.algebraic_simplified += 1
+                        }
+                    }
+                }
+                ir.IrOp.Sub => {
+                    if k1 and c1 == 0 {
+                        repl.as_mut_slice()[inst.result as usize] = inst.op0
+                        f.blocks.as_mut_slice()[b as usize].insts.as_mut_slice()[i].is_dead = true
+                        any_changed = true
+                        if let st = stats {
+                            st.algebraic_simplified += 1
+                        }
+                    } else if inst.op0 == inst.op1 {
+                        make_const_int_inplace(
+                            &mut f.blocks.as_mut_slice()[b as usize].insts.as_mut_slice()[i],
+                            0,
+                        )
+                        any_changed = true
+                        if let st = stats {
+                            st.algebraic_simplified += 1
+                        }
+                    }
+                }
+                ir.IrOp.WrapSub => {
+                    if k1 and c1 == 0 {
+                        repl.as_mut_slice()[inst.result as usize] = inst.op0
+                        f.blocks.as_mut_slice()[b as usize].insts.as_mut_slice()[i].is_dead = true
+                        any_changed = true
+                        if let st = stats {
+                            st.algebraic_simplified += 1
+                        }
+                    } else if inst.op0 == inst.op1 {
+                        make_const_int_inplace(
+                            &mut f.blocks.as_mut_slice()[b as usize].insts.as_mut_slice()[i],
+                            0,
+                        )
+                        any_changed = true
+                        if let st = stats {
+                            st.algebraic_simplified += 1
+                        }
+                    }
+                }
+                ir.IrOp.Mul => {
+                    if (k1 and c1 == 0) or (k0 and c0 == 0) {
+                        make_const_int_inplace(
+                            &mut f.blocks.as_mut_slice()[b as usize].insts.as_mut_slice()[i],
+                            0,
+                        )
+                        any_changed = true
+                        if let st = stats {
+                            st.algebraic_simplified += 1
+                        }
+                    } else if k1 and c1 == 1 {
+                        repl.as_mut_slice()[inst.result as usize] = inst.op0
+                        f.blocks.as_mut_slice()[b as usize].insts.as_mut_slice()[i].is_dead = true
+                        any_changed = true
+                        if let st = stats {
+                            st.algebraic_simplified += 1
+                        }
+                    } else if k0 and c0 == 1 {
+                        repl.as_mut_slice()[inst.result as usize] = inst.op1
+                        f.blocks.as_mut_slice()[b as usize].insts.as_mut_slice()[i].is_dead = true
+                        any_changed = true
+                        if let st = stats {
+                            st.algebraic_simplified += 1
+                        }
+                    }
+                }
+                ir.IrOp.WrapMul => {
+                    if (k1 and c1 == 0) or (k0 and c0 == 0) {
+                        make_const_int_inplace(
+                            &mut f.blocks.as_mut_slice()[b as usize].insts.as_mut_slice()[i],
+                            0,
+                        )
+                        any_changed = true
+                        if let st = stats {
+                            st.algebraic_simplified += 1
+                        }
+                    } else if k1 and c1 == 1 {
+                        repl.as_mut_slice()[inst.result as usize] = inst.op0
+                        f.blocks.as_mut_slice()[b as usize].insts.as_mut_slice()[i].is_dead = true
+                        any_changed = true
+                        if let st = stats {
+                            st.algebraic_simplified += 1
+                        }
+                    } else if k0 and c0 == 1 {
+                        repl.as_mut_slice()[inst.result as usize] = inst.op1
+                        f.blocks.as_mut_slice()[b as usize].insts.as_mut_slice()[i].is_dead = true
+                        any_changed = true
+                        if let st = stats {
+                            st.algebraic_simplified += 1
+                        }
+                    } else if k1 or k0 {
+                        let factor = if k1 { c1 } else { c0 }
+                        let other = if k1 { inst.op0 } else { inst.op1 }
+                        if factor > 1 {
+                            if let shift = is_pow2_u64(factor) {
+                                if shift < 63 {
+                                    let before = f.blocks.as_slice()[b as usize].insts.len()
+                                    let sh_val = insert_entry_const_int(f, ity, shift)
+                                    let after = f.blocks.as_slice()[b as usize].insts.len()
+                                    if b == 0 and after > before {
+                                        i += after - before
+                                    }
+                                    let ip = &mut f.blocks.as_mut_slice()[b as usize].insts.as_mut_slice()[i]
+                                    ip.op = ir.IrOp.Shl
+                                    ip.op0 = other
+                                    ip.op1 = sh_val
+                                    any_changed = true
+                                    if let st = stats {
+                                        st.algebraic_simplified += 1
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                ir.IrOp.Div => {
+                    if k1 and c1 == 1 {
+                        repl.as_mut_slice()[inst.result as usize] = inst.op0
+                        f.blocks.as_mut_slice()[b as usize].insts.as_mut_slice()[i].is_dead = true
+                        any_changed = true
+                        if let st = stats {
+                            st.algebraic_simplified += 1
+                        }
+                    } else if k1 and ty.is_unsigned_int(ity) and c1 > 1 {
+                        if let shift = is_pow2_u64(c1) {
+                            if shift < 64 {
+                                let before = f.blocks.as_slice()[b as usize].insts.len()
+                                let sh_val = insert_entry_const_int(f, ity, shift)
+                                let after = f.blocks.as_slice()[b as usize].insts.len()
+                                if b == 0 and after > before {
+                                    i += after - before
+                                }
+                                let ip = &mut f.blocks.as_mut_slice()[b as usize].insts.as_mut_slice()[i]
+                                ip.op = ir.IrOp.Shr
+                                ip.op1 = sh_val
+                                any_changed = true
+                                if let st = stats {
+                                    st.algebraic_simplified += 1
+                                }
+                            }
+                        }
+                    }
+                }
+                ir.IrOp.Mod => {
+                    if k1 and c1 == 1 {
+                        make_const_int_inplace(
+                            &mut f.blocks.as_mut_slice()[b as usize].insts.as_mut_slice()[i],
+                            0,
+                        )
+                        any_changed = true
+                        if let st = stats {
+                            st.algebraic_simplified += 1
+                        }
+                    } else if k1 and ty.is_unsigned_int(ity) and c1 > 1 {
+                        if is_pow2_u64(c1) != null {
+                            let before = f.blocks.as_slice()[b as usize].insts.len()
+                            let mask_val = insert_entry_const_int(f, ity, c1 - 1)
+                            let after = f.blocks.as_slice()[b as usize].insts.len()
+                            if b == 0 and after > before {
+                                i += after - before
+                            }
+                            let ip = &mut f.blocks.as_mut_slice()[b as usize].insts.as_mut_slice()[i]
+                            ip.op = ir.IrOp.BitAnd
+                            ip.op1 = mask_val
+                            any_changed = true
+                            if let st = stats {
+                                st.algebraic_simplified += 1
+                            }
+                        }
+                    }
+                }
+                ir.IrOp.BitAnd => {
+                    if (k1 and c1 == 0) or (k0 and c0 == 0) {
+                        make_const_int_inplace(
+                            &mut f.blocks.as_mut_slice()[b as usize].insts.as_mut_slice()[i],
+                            0,
+                        )
+                        any_changed = true
+                        if let st = stats {
+                            st.algebraic_simplified += 1
+                        }
+                    } else if inst.op0 == inst.op1 {
+                        repl.as_mut_slice()[inst.result as usize] = inst.op0
+                        f.blocks.as_mut_slice()[b as usize].insts.as_mut_slice()[i].is_dead = true
+                        any_changed = true
+                        if let st = stats {
+                            st.algebraic_simplified += 1
+                        }
+                    }
+                }
+                ir.IrOp.BitOr => {
+                    if k1 and c1 == 0 {
+                        repl.as_mut_slice()[inst.result as usize] = inst.op0
+                        f.blocks.as_mut_slice()[b as usize].insts.as_mut_slice()[i].is_dead = true
+                        any_changed = true
+                        if let st = stats {
+                            st.algebraic_simplified += 1
+                        }
+                    } else if k0 and c0 == 0 {
+                        repl.as_mut_slice()[inst.result as usize] = inst.op1
+                        f.blocks.as_mut_slice()[b as usize].insts.as_mut_slice()[i].is_dead = true
+                        any_changed = true
+                        if let st = stats {
+                            st.algebraic_simplified += 1
+                        }
+                    } else if inst.op0 == inst.op1 {
+                        repl.as_mut_slice()[inst.result as usize] = inst.op0
+                        f.blocks.as_mut_slice()[b as usize].insts.as_mut_slice()[i].is_dead = true
+                        any_changed = true
+                        if let st = stats {
+                            st.algebraic_simplified += 1
+                        }
+                    }
+                }
+                ir.IrOp.BitXor => {
+                    if k1 and c1 == 0 {
+                        repl.as_mut_slice()[inst.result as usize] = inst.op0
+                        f.blocks.as_mut_slice()[b as usize].insts.as_mut_slice()[i].is_dead = true
+                        any_changed = true
+                        if let st = stats {
+                            st.algebraic_simplified += 1
+                        }
+                    } else if k0 and c0 == 0 {
+                        repl.as_mut_slice()[inst.result as usize] = inst.op1
+                        f.blocks.as_mut_slice()[b as usize].insts.as_mut_slice()[i].is_dead = true
+                        any_changed = true
+                        if let st = stats {
+                            st.algebraic_simplified += 1
+                        }
+                    } else if inst.op0 == inst.op1 {
+                        make_const_int_inplace(
+                            &mut f.blocks.as_mut_slice()[b as usize].insts.as_mut_slice()[i],
+                            0,
+                        )
+                        any_changed = true
+                        if let st = stats {
+                            st.algebraic_simplified += 1
+                        }
+                    }
+                }
+                ir.IrOp.Shl => {
+                    if k1 and c1 == 0 {
+                        repl.as_mut_slice()[inst.result as usize] = inst.op0
+                        f.blocks.as_mut_slice()[b as usize].insts.as_mut_slice()[i].is_dead = true
+                        any_changed = true
+                        if let st = stats {
+                            st.algebraic_simplified += 1
+                        }
+                    }
+                }
+                ir.IrOp.Shr => {
+                    if k1 and c1 == 0 {
+                        repl.as_mut_slice()[inst.result as usize] = inst.op0
+                        f.blocks.as_mut_slice()[b as usize].insts.as_mut_slice()[i].is_dead = true
+                        any_changed = true
+                        if let st = stats {
+                            st.algebraic_simplified += 1
+                        }
+                    }
+                }
+                _ => {}
+            }
+
+            i += 1
+        }
+    }
+
+    if any_changed {
+        while repl.len() < f.values.len() {
+            let idx = repl.len() as u32
+            let _ = repl.push(idx)
+        }
+        rewrite_uses(f, repl.as_slice())
+        compact_dead(f)
+    }
+    return any_changed
+}
+
+// =========================================================================
+// Pass 3: Dead Code Elimination (DCE + Unused Block Parameter Removal)
+// =========================================================================
+
+fn count_uses(f: *ir.IrFn, uses: []mut u32) {
+    let vc = uses.len
+    for i in 0..vc {
+        uses[i] = 0
+    }
+    let blks = f.blocks.as_slice()
+    for b in 0..blks.len {
+        if blks[b].removed {
+            continue
+        }
+        let insts = blks[b].insts.as_slice()
+        for i in 0..insts.len {
+            let inst = &insts[i]
+            if inst.is_dead {
+                continue
+            }
+            if inst.op0 != ir.VAL_INVALID and (inst.op0 as usize) < vc {
+                uses[inst.op0 as usize] += 1
+            }
+            if inst.op1 != ir.VAL_INVALID and (inst.op1 as usize) < vc {
+                uses[inst.op1 as usize] += 1
+            }
+            for a in f.args_slice(inst.args) {
+                if (a as usize) < vc {
+                    uses[a as usize] += 1
+                }
+            }
+            for a in f.args_slice(inst.br_true.args) {
+                if (a as usize) < vc {
+                    uses[a as usize] += 1
+                }
+            }
+            for a in f.args_slice(inst.br_false.args) {
+                if (a as usize) < vc {
+                    uses[a as usize] += 1
+                }
+            }
+        }
+    }
+}
+
+fn strip_branch_arg_at(f: *mut ir.IrFn, list_id: u32, idx: usize) {
+    if list_id == ir.LIST_NONE {
+        return
+    }
+    let v = &mut f.arg_lists.as_mut_slice()[list_id as usize]
+    let n = v.len()
+    if idx >= n {
+        return
+    }
+    for i in idx..(n - 1) {
+        let next = v.as_slice()[i + 1]
+        v.as_mut_slice()[i] = next
+    }
+    let _ = v.pop()
+}
+
+fn inst_may_trap(f: *ir.IrFn, inst: *ir.IrInst) -> bool {
+    let it = inst.ty orelse { return false }
+    if not ty.is_int(it) {
+        return false
+    }
+    match inst.op {
+        ir.IrOp.Add => { return true }
+        ir.IrOp.Sub => { return true }
+        ir.IrOp.Mul => { return true }
+        ir.IrOp.Neg => { return true }
+        ir.IrOp.Div => {
+            if not ty.is_signed_int(it) {
+                return false
+            }
+            if let c = is_const_int(f, inst.op1) {
+                if sext_int(it, c) != -1 {
+                    return false
+                }
+            }
+            return true
+        }
+        ir.IrOp.Shl => {
+            if let c = is_const_int(f, inst.op1) {
+                let canon = ty.int_canonical(f.values.as_slice()[inst.op1 as usize].ty, c)
+                if ty.int_eval(it, ty.IntOp.Shl, 0, canon).status == ty.IntEvalStatus.Ok {
+                    return false
+                }
+            }
+            return true
+        }
+        ir.IrOp.Shr => {
+            if let c = is_const_int(f, inst.op1) {
+                let canon = ty.int_canonical(f.values.as_slice()[inst.op1 as usize].ty, c)
+                if ty.int_eval(it, ty.IntOp.Shl, 0, canon).status == ty.IntEvalStatus.Ok {
+                    return false
+                }
+            }
+            return true
+        }
+        _ => { return false }
+    }
+}
+
+pub fn pass_dce(f: *mut ir.IrFn, stats: ?*mut OptStats) -> bool {
+    if f.is_extern or f.blocks.len() == 0 or f.values.len() == 0 {
+        return false
+    }
+
+    let vc = f.values.len()
+    var uses = vec.Vec[u32].with_capacity(vc)
+    defer uses.deinit()
+    for _ in 0..vc {
+        let _ = uses.push(0)
+    }
+
+    var any_changed = false
+    var changed = true
+    while changed {
+        changed = false
+        count_uses(f, uses.as_mut_slice())
+
+        // 1. Remove pure dead instructions
+        let bc = f.blocks.len()
+        for b in 0..bc {
+            if f.blocks.as_slice()[b].removed {
+                continue
+            }
+            let ic = f.blocks.as_slice()[b].insts.len()
+            for i in 0..ic {
+                let inst = f.blocks.as_slice()[b].insts.as_slice()[i]
+                if inst.is_dead or ir.op_has_side_effects(inst.op) or inst_may_trap(f, &inst) {
+                    continue
+                }
+                if inst.result != ir.VAL_INVALID and uses.as_slice()[inst.result as usize] == 0 {
+                    f.blocks.as_mut_slice()[b].insts.as_mut_slice()[i].is_dead = true
+                    changed = true
+                    any_changed = true
+                    if let st = stats {
+                        st.dead_insts_removed += 1
+                    }
+                }
+            }
+        }
+
+        // 2. Remove unused block parameters on non-entry blocks
+        for b in 1..bc {
+            if f.blocks.as_slice()[b].removed {
+                continue
+            }
+            let pc = f.blocks.as_slice()[b].params.len()
+            if pc == 0 {
+                continue
+            }
+            var p = pc
+            while p > 0 {
+                p -= 1
+                let pval = f.blocks.as_slice()[b].params.as_slice()[p]
+                if uses.as_slice()[pval as usize] > 0 {
+                    continue
+                }
+                {
+                    let bp = &mut f.blocks.as_mut_slice()[b].params
+                    let cur_pc = bp.len()
+                    for k in p..(cur_pc - 1) {
+                        let next = bp.as_slice()[k + 1]
+                        bp.as_mut_slice()[k] = next
+                    }
+                    let _ = bp.pop()
+                }
+                for pb in 0..bc {
+                    if f.blocks.as_slice()[pb].removed {
+                        continue
+                    }
+                    let pic = f.blocks.as_slice()[pb].insts.len()
+                    if pic == 0 {
+                        continue
+                    }
+                    let term = f.blocks.as_slice()[pb].insts.as_slice()[pic - 1]
+                    if term.op == ir.IrOp.Br and term.br_true.target == (b as u32) {
+                        strip_branch_arg_at(f, term.br_true.args, p)
+                    } else if term.op == ir.IrOp.BrCond {
+                        if term.br_true.target == (b as u32) {
+                            strip_branch_arg_at(f, term.br_true.args, p)
+                        }
+                        if term.br_false.target == (b as u32) {
+                            strip_branch_arg_at(f, term.br_false.args, p)
+                        }
+                    }
+                }
+                changed = true
+                any_changed = true
+                if let st = stats {
+                    st.dead_params_removed += 1
+                }
+            }
+        }
+    }
+
+    if any_changed {
+        compact_dead(f)
+    }
+    return any_changed
+}
+
+// =========================================================================
+// Pass 4: CFG Simplification
+// =========================================================================
+
+fn branches_equal(f: *ir.IrFn, a: ir.IrBranch, b: ir.IrBranch) -> bool {
+    if a.target != b.target {
+        return false
+    }
+    let as_sl = f.args_slice(a.args)
+    let bs_sl = f.args_slice(b.args)
+    if as_sl.len != bs_sl.len {
+        return false
+    }
+    for i in 0..as_sl.len {
+        if as_sl[i] != bs_sl[i] {
+            return false
+        }
+    }
+    return true
+}
+
+fn can_thread_trampoline(f: *ir.IrFn, b: u32) -> bool {
+    let blks = f.blocks.as_slice()
+    if b == 0 or (b as usize) >= blks.len {
+        return false
+    }
+    let blk = &blks[b as usize]
+    if blk.removed or blk.params.len() > 0 or blk.insts.len() != 1 {
+        return false
+    }
+    let term = blk.insts.as_slice()[0]
+    if term.op != ir.IrOp.Br {
+        return false
+    }
+    if term.br_true.target == b {
+        return false
+    }
+    let vals = f.values.as_slice()
+    for v in f.args_slice(term.br_true.args) {
+        if (v as usize) >= vals.len or vals[v as usize].def_block != 0 {
+            return false
+        }
+    }
+    return true
+}
+
+fn thread_branch_edge(f: *mut ir.IrFn, src_bb: usize, is_false_edge: bool) -> bool {
+    let ic = f.blocks.as_slice()[src_bb].insts.len()
+    let term = f.blocks.as_slice()[src_bb].insts.as_slice()[ic - 1]
+    let edge = if is_false_edge { term.br_false } else { term.br_true }
+    let mid = edge.target
+    if not can_thread_trampoline(f, mid) {
+        return false
+    }
+    let mid_br = f.blocks.as_slice()[mid as usize].insts.as_slice()[0].br_true
+    let new_argc = f.args_len(mid_br.args)
+    var new_args = vec.Vec[u32].with_capacity(new_argc)
+    for i in 0..new_argc {
+        let v = f.args_slice(mid_br.args)[i]
+        let def = f.values.as_slice()[v as usize]
+        if def.def_kind == ir.ValDefKind.BlockParam and def.def_block == mid {
+            let _ = new_args.push(f.args_slice(edge.args)[def.def_index as usize])
+        } else {
+            let _ = new_args.push(v)
+        }
+    }
+    let new_list = if new_argc > 0 {
+        f.args_set(edge.args, new_args.as_slice())
+    } else {
+        ir.LIST_NONE
+    }
+    new_args.deinit()
+    let tp = &mut f.blocks.as_mut_slice()[src_bb].insts.as_mut_slice()[ic - 1]
+    if is_false_edge {
+        tp.br_false.target = mid_br.target
+        tp.br_false.args = new_list
+    } else {
+        tp.br_true.target = mid_br.target
+        tp.br_true.args = new_list
+    }
+    return true
+}
+
+pub fn pass_cfg_simplify(f: *mut ir.IrFn, stats: ?*mut OptStats) -> bool {
+    if f.is_extern or f.blocks.len() == 0 {
+        return false
+    }
+
+    var any_changed = false
+    var changed = true
+
+    while changed {
+        changed = false
+        let bc = f.blocks.len()
+
+        // 1. Fold `br_cond c, B(args), B(args)` into `br B(args)`
+        for b in 0..bc {
+            if f.blocks.as_slice()[b].removed {
+                continue
+            }
+            let ic = f.blocks.as_slice()[b].insts.len()
+            if ic == 0 {
+                continue
+            }
+            let term = f.blocks.as_slice()[b].insts.as_slice()[ic - 1]
+            if term.op == ir.IrOp.BrCond and branches_equal(f, term.br_true, term.br_false) {
+                let tp = &mut f.blocks.as_mut_slice()[b].insts.as_mut_slice()[ic - 1]
+                tp.op = ir.IrOp.Br
+                tp.op0 = ir.VAL_INVALID
+                tp.br_false = ir.branch_none()
+                changed = true
+                any_changed = true
+            }
+        }
+
+        // 2. Jump threading through empty trampoline blocks
+        for b in 0..bc {
+            if f.blocks.as_slice()[b].removed {
+                continue
+            }
+            let ic = f.blocks.as_slice()[b].insts.len()
+            if ic == 0 {
+                continue
+            }
+            let top = f.blocks.as_slice()[b].insts.as_slice()[ic - 1].op
+            if top == ir.IrOp.Br {
+                if thread_branch_edge(f, b, false) {
+                    changed = true
+                    any_changed = true
+                    if let st = stats {
+                        st.jumps_threaded += 1
+                    }
+                }
+            } else if top == ir.IrOp.BrCond {
+                if thread_branch_edge(f, b, false) {
+                    changed = true
+                    any_changed = true
+                    if let st = stats {
+                        st.jumps_threaded += 1
+                    }
+                }
+                if thread_branch_edge(f, b, true) {
+                    changed = true
+                    any_changed = true
+                    if let st = stats {
+                        st.jumps_threaded += 1
+                    }
+                }
+            }
+        }
+
+        // 3. Unreachable block removal
+        var cd = cfg_dom_build(f)
+        for b in 0..bc {
+            if not f.blocks.as_slice()[b].removed and not cd.reachable.as_slice()[b] {
+                f.blocks.as_mut_slice()[b].removed = true
+                changed = true
+                any_changed = true
+                if let st = stats {
+                    st.blocks_removed += 1
+                }
+            }
+        }
+
+        // 4. Single-predecessor block merging
+        let rc = cd.rpo_order.len()
+        for i in 0..rc {
+            let a = cd.rpo_order.as_slice()[i]
+            if f.blocks.as_slice()[a as usize].removed {
+                continue
+            }
+            let a_ic = f.blocks.as_slice()[a as usize].insts.len()
+            if a_ic == 0 {
+                continue
+            }
+            let term_a = f.blocks.as_slice()[a as usize].insts.as_slice()[a_ic - 1]
+            if term_a.op != ir.IrOp.Br {
+                continue
+            }
+
+            let b = term_a.br_true.target
+            if b == 0 or b == a or f.blocks.as_slice()[b as usize].removed {
+                continue
+            }
+            let b_preds = cd.pred_off.as_slice()[(b as usize) + 1] -
+                cd.pred_off.as_slice()[b as usize]
+            if b_preds != 1 {
+                continue
+            }
+
+            // Substitute B's block parameters with arguments passed from A
+            let b_pc = f.blocks.as_slice()[b as usize].params.len()
+            if b_pc > 0 {
+                let vc = f.values.len()
+                var repl = vec.Vec[u32].with_capacity(vc)
+                for v in 0..vc {
+                    let _ = repl.push(v as u32)
+                }
+                for p in 0..b_pc {
+                    let param_v = f.blocks.as_slice()[b as usize].params.as_slice()[p]
+                    let arg_v = f.args_slice(term_a.br_true.args)[p]
+                    repl.as_mut_slice()[param_v as usize] = arg_v
+                }
+                rewrite_uses(f, repl.as_slice())
+                repl.deinit()
+            }
+
+            // Copy B's insts, drop A's BR terminator, append B's insts into A
+            let b_ic = f.blocks.as_slice()[b as usize].insts.len()
+            var b_insts = vec.Vec[ir.IrInst].with_capacity(b_ic)
+            for k in 0..b_ic {
+                let _ = b_insts.push(f.blocks.as_slice()[b as usize].insts.as_slice()[k])
+            }
+            let _ = f.blocks.as_mut_slice()[a as usize].insts.pop()
+            for k in 0..b_ic {
+                let _ = f.block_append(a, b_insts.as_slice()[k])
+            }
+            b_insts.deinit()
+
+            {
+                let blk_b = &mut f.blocks.as_mut_slice()[b as usize]
+                blk_b.insts.clear()
+                blk_b.params.clear()
+                blk_b.removed = true
+            }
+            f.reindex_defs()
+
+            changed = true
+            any_changed = true
+            if let st = stats {
+                st.blocks_merged += 1
+            }
+            break
+        }
+
+        cd.deinit()
+    }
+
+    if any_changed {
+        f.reindex_defs()
+    }
+    return any_changed
+}
+
+// =========================================================================
+// Optimization Pipeline Drivers
+// =========================================================================
+
+fn run_tier1_cleanup(f: *mut ir.IrFn, types: *ty.TypeTable, stats: ?*mut OptStats) -> bool {
+    var any = false
+    for _ in 0..4 {
+        let c1 = pass_const_fold_and_simplify(f, types, stats)
+        let c2 = pass_dce(f, stats)
+        let c3 = pass_cfg_simplify(f, stats)
+        if not c1 and not c2 and not c3 {
+            break
+        }
+        any = true
+    }
+    return any
+}
+
+pub fn optimize_fn(
+    m: *mut ir.IrModule,
+    fn_idx: usize,
+    types: *ty.TypeTable,
+    level: OptLevel,
+    stats: ?*mut OptStats,
+    verify_diag: ?*mut diag.DiagEngine,
+) -> bool {
+    if m.fns.as_slice()[fn_idx].is_extern or level == OptLevel.O0 {
+        return true
+    }
+
+    let empty_str_lit = m.strings.intern("\"\"")
+    let _ = pass_mem2reg(&mut m.fns.as_mut_slice()[fn_idx], types, empty_str_lit, stats)
+    if let vd = verify_diag {
+        if not iverify.verify_fn(m, &m.fns.as_slice()[fn_idx], types, vd) {
+            return false
+        }
+    }
+
+    let _ = run_tier1_cleanup(&mut m.fns.as_mut_slice()[fn_idx], types, stats)
+    if let vd = verify_diag {
+        if not iverify.verify_fn(m, &m.fns.as_slice()[fn_idx], types, vd) {
+            return false
+        }
+    }
+
+    return true
+}
+
+pub fn optimize_module(
+    m: *mut ir.IrModule,
+    types: *ty.TypeTable,
+    level: OptLevel,
+    stats: ?*mut OptStats,
+    verify_diag: ?*mut diag.DiagEngine,
+) -> bool {
+    var ok = true
+    let fc = m.fns.len()
+    for i in 0..fc {
+        if not optimize_fn(m, i, types, level, stats, verify_diag) {
+            ok = false
+        }
+    }
+    return ok
 }

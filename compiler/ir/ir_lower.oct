@@ -1,0 +1,4685 @@
+import std.vec
+import compiler.common.diag
+import compiler.common.source
+import compiler.common.strpool
+import compiler.common.text
+import compiler.frontend.ast
+import compiler.frontend.loader
+import compiler.ir.ir
+import compiler.ir.ir_static as istatic
+import compiler.ir.ir_verify as iverify
+import compiler.sema.result as sres
+import compiler.sema.sema_builtin as sbuiltin
+import compiler.sema.sema_const as sconst
+import compiler.sema.symtab
+import compiler.sema.types as ty
+
+struct LowerVar {
+    name: strpool.StrId, // interned in ir_mod.strings
+    slot: u32,
+    ty: ty.TypeId,
+    scope_depth: u32,
+}
+
+struct DeferEntry {
+    stmt: ?ast.StmtId,
+    is_errdefer: bool,
+    is_resource_deinit: bool,
+    resource_slot: u32,
+    deinit_fn_name: strpool.StrId, // interned in ir_mod.strings
+    resource_type: ty.TypeId,
+    scope_depth: u32,
+}
+
+struct LowerYield {
+    slot: u32, // SLOT_INVALID when void or noreturn
+    ty: ?ty.TypeId,
+}
+
+struct LoopTarget {
+    break_bb: u32,
+    continue_bb: u32,
+    scope_depth: u32,
+    label: strpool.StrId, // interned in ir_mod.strings (EMPTY if none)
+    result_slot: u32,
+    result_ty: ?ty.TypeId,
+}
+
+struct LowerCtx {
+    statics: istatic.StaticEnv,
+    cur_mod_id: ty.AstModId,
+    cur_module_scope: ?ty.ScopeId,
+    cur_module_prefix: strpool.StrId, // interned in ir_mod.strings
+    cur_file: ?source.FileId,
+
+    fn_idx: usize,
+    cur_bb: u32,
+    cur_struct: ?ty.StructId,
+    cur_self_slot: u32,
+    cur_self_type: ?ty.TypeId,
+    cur_self_is_ptr: bool,
+
+    scope_depth: u32,
+    vars: vec.Vec[LowerVar],
+    defers: vec.Vec[DeferEntry],
+    loops: vec.Vec[LoopTarget],
+
+    error_names_sym: strpool.StrId, // interned in ir_mod.strings
+    next_call_variadic: bool,
+    os_scope: ?ty.ScopeId,
+    os_prefix: strpool.StrId, // interned in ir_mod.strings
+    lowering_root: bool,
+
+    pub fn deinit(take self) {
+        self.statics.deinit()
+        self.vars.deinit()
+        self.defers.deinit()
+        self.loops.deinit()
+    }
+}
+
+// --- Accessor & String Helpers ---
+
+fn fn_ref(c: *LowerCtx) -> *ir.IrFn {
+    return &c.statics.ir_mod.fns.as_slice()[c.fn_idx]
+}
+
+fn fn_mut(c: *mut LowerCtx) -> *mut ir.IrFn {
+    return &mut c.statics.ir_mod.fns.as_mut_slice()[c.fn_idx]
+}
+
+fn ast_mod(c: *LowerCtx) -> *ast.Module {
+    return c.statics.sema.ast_mod(c.statics.prog, c.cur_mod_id)
+}
+
+fn src_text(c: *LowerCtx) -> str {
+    if let fid = c.cur_file {
+        if let f = c.statics.sources.get(fid) {
+            return f.text()
+        }
+    }
+    return ""
+}
+
+fn name_text(c: *LowerCtx, n: ast.Name) -> str {
+    return ast_mod(c).text(n, src_text(c))
+}
+
+fn span_text(c: *LowerCtx, sp: source.Span) -> str {
+    let txt = src_text(c)
+    let st = sp.start as usize
+    let en = sp.end as usize
+    if st <= en and en <= txt.len {
+        return txt[st..en]
+    }
+    return ""
+}
+
+fn intern_ir(c: *mut LowerCtx, s: str) -> strpool.StrId {
+    return c.statics.ir_mod.strings.intern(s)
+}
+
+fn intern_ast_name_ir(c: *mut LowerCtx, n: ast.Name) -> strpool.StrId {
+    var tmp = vec.ByteBuf.new()
+    let _ = tmp.push_str(name_text(c, n))
+    let id = c.statics.ir_mod.strings.intern(tmp.as_str())
+    tmp.deinit()
+    return id
+}
+
+fn intern_ast_name_sema(c: *mut LowerCtx, n: ast.Name) -> strpool.StrId {
+    var tmp = vec.ByteBuf.new()
+    let _ = tmp.push_str(name_text(c, n))
+    let id = c.statics.sema.strings.intern(tmp.as_str())
+    tmp.deinit()
+    return id
+}
+
+fn copy_sema_str_to_ir(c: *mut LowerCtx, sid: strpool.StrId) -> strpool.StrId {
+    var tmp = vec.ByteBuf.new()
+    let _ = tmp.push_str(c.statics.sema.strings.get(sid))
+    let id = c.statics.ir_mod.strings.intern(tmp.as_str())
+    tmp.deinit()
+    return id
+}
+
+fn eref(c: *LowerCtx, e: ast.ExprId) -> ty.ExprRef {
+    return ty.ExprRef { mod_id: c.cur_mod_id, expr: e }
+}
+
+fn sref(c: *LowerCtx, s: ast.StmtId) -> ty.StmtRef {
+    return ty.StmtRef { mod_id: c.cur_mod_id, stmt: s }
+}
+
+fn iref(c: *LowerCtx, it: ast.ItemId) -> ty.ItemRef {
+    return ty.ItemRef { mod_id: c.cur_mod_id, item: it }
+}
+
+fn block_new(c: *mut LowerCtx, label: str) -> u32 {
+    let lid = intern_ir(c, label)
+    return fn_mut(c).block_new(lid)
+}
+
+fn slot_new_str(c: *mut LowerCtx, name: str, t: ty.TypeId) -> u32 {
+    let nid = intern_ir(c, name)
+    return fn_mut(c).slot_new(nid, t)
+}
+
+fn slot_new_id(c: *mut LowerCtx, nid: strpool.StrId, t: ty.TypeId) -> u32 {
+    return fn_mut(c).slot_new(nid, t)
+}
+
+fn emit_br0(c: *mut LowerCtx, bid: u32, target: u32) {
+    let empty: []u32 = []
+    fn_mut(c).emit_br(bid, target, empty)
+}
+
+fn emit_br_cond0(c: *mut LowerCtx, bid: u32, cond: u32, then_bb: u32, else_bb: u32) {
+    let empty: []u32 = []
+    fn_mut(c).emit_br_cond(bid, cond, then_bb, empty, else_bb, empty)
+}
+
+// --- Scope & Variable Table ---
+
+fn lower_push_var(c: *mut LowerCtx, name: strpool.StrId, slot: u32, t: ty.TypeId) {
+    let _ = c.vars.push(LowerVar { name: name, slot: slot, ty: t, scope_depth: c.scope_depth })
+}
+
+fn lower_find_var(c: *LowerCtx, name: strpool.StrId) -> ?LowerVar {
+    let vs = c.vars.as_slice()
+    var i = vs.len
+    while i > 0 {
+        i -= 1
+        if vs[i].name == name {
+            return vs[i]
+        }
+    }
+    return null
+}
+
+fn lower_find_var_ast(c: *mut LowerCtx, n: ast.Name) -> ?LowerVar {
+    let nid = intern_ast_name_ir(c, n)
+    return lower_find_var(c, nid)
+}
+
+fn lower_push_defer(c: *mut LowerCtx, stmt: ?ast.StmtId, is_errdefer: bool) {
+    let _ = c.defers.push(
+        DeferEntry {
+            stmt: stmt,
+            is_errdefer: is_errdefer,
+            is_resource_deinit: false,
+            resource_slot: ir.SLOT_INVALID,
+            deinit_fn_name: strpool.EMPTY,
+            resource_type: ty.TY_VOID,
+            scope_depth: c.scope_depth,
+        },
+    )
+}
+
+fn lower_push_resource_deinit(
+    c: *mut LowerCtx,
+    slot: u32,
+    deinit_fn: strpool.StrId,
+    res_ty: ty.TypeId,
+) {
+    let _ = c.defers.push(
+        DeferEntry {
+            stmt: null,
+            is_errdefer: false,
+            is_resource_deinit: true,
+            resource_slot: slot,
+            deinit_fn_name: deinit_fn,
+            resource_type: res_ty,
+            scope_depth: c.scope_depth,
+        },
+    )
+}
+
+fn lower_push_loop(
+    c: *mut LowerCtx,
+    break_bb: u32,
+    continue_bb: u32,
+    label: strpool.StrId,
+    y_opt: ?LowerYield,
+) {
+    var rslot = ir.SLOT_INVALID
+    var rty: ?ty.TypeId = null
+    if let y = y_opt {
+        rslot = y.slot
+        rty = y.ty
+    }
+    let _ = c.loops.push(
+        LoopTarget {
+            break_bb: break_bb,
+            continue_bb: continue_bb,
+            scope_depth: c.scope_depth,
+            label: label,
+            result_slot: rslot,
+            result_ty: rty,
+        },
+    )
+}
+
+fn find_loop_target(c: *LowerCtx, label: strpool.StrId) -> ?LoopTarget {
+    let ls = c.loops.as_slice()
+    if ls.len == 0 {
+        return null
+    }
+    if label == strpool.EMPTY {
+        return ls[ls.len - 1]
+    }
+    var i = ls.len
+    while i > 0 {
+        i -= 1
+        if ls[i].label == label {
+            return ls[i]
+        }
+    }
+    return null
+}
+
+fn lower_pop_loop(c: *mut LowerCtx) {
+    let _ = c.loops.pop()
+}
+
+fn emit_defers_down_to(c: *mut LowerCtx, min_depth: u32, include_errdefer: bool) {
+    var i = c.defers.len()
+    while i > 0 {
+        i -= 1
+        let d = c.defers.as_slice()[i]
+        if d.scope_depth < min_depth {
+            break
+        }
+        if d.is_errdefer and not include_errdefer {
+            continue
+        }
+        if not fn_ref(c).block_is_terminated(c.cur_bb) {
+            if d.is_resource_deinit {
+                let val = fn_mut(c).emit_slot_load(c.cur_bb, d.resource_type, d.resource_slot)
+                let args: [1]u32 = [val]
+                let _ = emit_call_inst(c, d.deinit_fn_name, ty.TY_VOID, &args)
+            } else if let st = d.stmt {
+                lower_stmt(c, st)
+            }
+        }
+    }
+}
+
+fn pop_scope(c: *mut LowerCtx, emit_defers: bool) {
+    if emit_defers and not fn_ref(c).block_is_terminated(c.cur_bb) {
+        emit_defers_down_to(c, c.scope_depth, false)
+    }
+    while c.defers.len() > 0 and
+            c.defers.as_slice()[c.defers.len() - 1].scope_depth >= c.scope_depth {
+        let _ = c.defers.pop()
+    }
+    while c.vars.len() > 0 and c.vars.as_slice()[c.vars.len() - 1].scope_depth >= c.scope_depth {
+        let _ = c.vars.pop()
+    }
+    c.scope_depth -= 1
+}
+
+// --- Type & Constant Helpers ---
+
+fn expr_type(c: *LowerCtx, e: ast.ExprId) -> ty.TypeId {
+    let t = c.statics.sema.expr_type(eref(c, e)) orelse { return ty.TY_I32 }
+    if t.v == ty.TY_UNTYPED_INT.v {
+        return ty.TY_I32
+    }
+    if t.v == ty.TY_UNTYPED_FLOAT.v {
+        return ty.TY_F64
+    }
+    return t
+}
+
+fn emit_zero_value(c: *mut LowerCtx, t: ty.TypeId) -> u32 {
+    if t.v == ty.TY_VOID.v or t.v == ty.TY_NORETURN.v {
+        return ir.VAL_INVALID
+    }
+    if ty.is_int(t) {
+        return fn_mut(c).emit_const_int(c.cur_bb, t, 0)
+    }
+    if ty.is_float(t) {
+        return fn_mut(c).emit_const_float(c.cur_bb, t, 0.0)
+    }
+    if t.v == ty.TY_BOOL.v {
+        return fn_mut(c).emit_const_bool(c.cur_bb, ty.TY_BOOL, false)
+    }
+    match c.statics.sema.types.get(t).* {
+        ty.TypeKind.Optional(_) => { return fn_mut(c).emit_const_null(c.cur_bb, t) }
+        ty.TypeKind.Str => {
+            let empty_q = intern_ir(c, "\"\"")
+            return fn_mut(c).emit_const_str(c.cur_bb, ty.TY_STR, empty_q)
+        }
+        _ => {}
+    }
+    let tmp = slot_new_str(c, ".zero", t)
+    return fn_mut(c).emit_slot_load(c.cur_bb, t, tmp)
+}
+
+fn emit_cast_if_needed(c: *mut LowerCtx, val: u32, dst_opt: ?ty.TypeId) -> u32 {
+    if val == ir.VAL_INVALID {
+        return val
+    }
+    let dst = dst_opt orelse { return val }
+    if dst.v == ty.TY_VOID.v or dst.v == ty.TY_NORETURN.v {
+        return val
+    }
+    let src = fn_ref(c).values.as_slice()[val as usize].ty
+    if c.statics.sema.types.type_eq(src, dst) {
+        return val
+    }
+
+    // Enum with backing type converts through it so signed tags sign-extend
+    match c.statics.sema.types.get(src).* {
+        ty.TypeKind.Enum(eid) => {
+            if let bt = c.statics.sema.types.enum_info(eid).backing_type {
+                if ty.is_int(dst) and not c.statics.sema.types.type_eq(dst, bt) {
+                    let as_back = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.Cast, bt, val)
+                    return fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.Cast, dst, as_back)
+                }
+            }
+        }
+        _ => {}
+    }
+
+    let dk = c.statics.sema.types.get(dst).*
+    let sk = c.statics.sema.types.get(src).*
+
+    // T -> ?T
+    match dk {
+        ty.TypeKind.Optional(inner_ty) => {
+            if src.v == ty.TY_NULL.v {
+                return fn_mut(c).emit_const_null(c.cur_bb, dst)
+            }
+            let inner = emit_cast_if_needed(c, val, inner_ty)
+            return fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.OptSome, dst, inner)
+        }
+        ty.TypeKind.ErrorUnion(eu) => {
+            var is_err_src = src.v == ty.TY_ANY_ERROR.v
+            match sk {
+                ty.TypeKind.ErrorSet(_) => { is_err_src = true }
+                ty.TypeKind.ErrorUnion(_) => { is_err_src = true }
+                _ => {}
+            }
+            if is_err_src {
+                return fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.Cast, dst, val)
+            }
+            if eu.ok_type.v == ty.TY_VOID.v {
+                let z = fn_mut(c).emit_const_int(c.cur_bb, ty.TY_U8, 0)
+                return fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.ErrOk, dst, z)
+            }
+            let ok_v = emit_cast_if_needed(c, val, eu.ok_type)
+            return fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.ErrOk, dst, ok_v)
+        }
+        ty.TypeKind.Slice(sl_info) => {
+            // [N]T -> []T / []mut T
+            match sk {
+                ty.TypeKind.Array(arr) => {
+                    let tmp = slot_new_str(c, ".arr_slice", src)
+                    fn_mut(c).emit_slot_store(c.cur_bb, tmp, val)
+                    let many_ty = c.statics.sema.types.many_ptr(sl_info.elem, sl_info.is_mut)
+                    let ptr = fn_mut(c).emit_slot_addr(c.cur_bb, many_ty, tmp)
+                    let len = fn_mut(c).emit_const_int(c.cur_bb, ty.TY_USIZE, arr.len)
+                    return fn_mut(c).emit_binary(c.cur_bb, ir.IrOp.SliceMake, dst, ptr, len)
+                }
+                ty.TypeKind.Ptr(pinfo) => {
+                    // *[N]T -> []T / *mut [N]T -> []mut T
+                    match c.statics.sema.types.get(pinfo.elem).* {
+                        ty.TypeKind.Array(arr) => {
+                            let many_ty = c.statics.sema.types.many_ptr(
+                                sl_info.elem,
+                                sl_info.is_mut,
+                            )
+                            let ptr = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.Cast, many_ty, val)
+                            let len = fn_mut(c).emit_const_int(c.cur_bb, ty.TY_USIZE, arr.len)
+                            return fn_mut(c).emit_binary(c.cur_bb, ir.IrOp.SliceMake, dst, ptr, len)
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+
+    return fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.Cast, dst, val)
+}
+
+fn lower_expr_as(c: *mut LowerCtx, expr_id: ast.ExprId, dst_opt: ?ty.TypeId) -> u32 {
+    if let dst = dst_opt {
+        var dyn_vt_opt: ?sres.VtableId = null
+        if let er = c.statics.sema.expr_res_get(eref(c, expr_id)) {
+            dyn_vt_opt = er.dyn_vtable
+        }
+        if let vtid = dyn_vt_opt {
+            var dyn_ty = dst
+            match c.statics.sema.types.get(dst).* {
+                ty.TypeKind.Optional(in_t) => { dyn_ty = in_t }
+                _ => {}
+            }
+            let data = lower_expr(c, expr_id)
+            let lbl_sema = c.statics.sema.vtables.get(vtid).label
+            let lbl = copy_sema_str_to_ir(c, lbl_sema)
+            let vt = fn_mut(c).emit_const_fn(c.cur_bb, ty.TY_USIZE, lbl)
+            let fat = fn_mut(c).emit_binary(c.cur_bb, ir.IrOp.SliceMake, dyn_ty, data, vt)
+            return emit_cast_if_needed(c, fat, dst)
+        }
+        match c.statics.sema.types.get(dst).* {
+            ty.TypeKind.Slice(sl_info) => {
+                let et = expr_type(c, expr_id)
+                match c.statics.sema.types.get(et).* {
+                    ty.TypeKind.Array(arr) => {
+                        if let csym = static_data_sym(c, expr_id) {
+                            let many_ty = c.statics.sema.types.many_ptr(
+                                sl_info.elem,
+                                sl_info.is_mut,
+                            )
+                            let saddr = static_addr(c, csym)
+                            let ptr = emit_cast_if_needed(c, saddr, many_ty)
+                            let len = fn_mut(c).emit_const_int(c.cur_bb, ty.TY_USIZE, arr.len)
+                            return fn_mut(c).emit_binary(c.cur_bb, ir.IrOp.SliceMake, dst, ptr, len)
+                        }
+                        match ast_mod(c).expr(expr_id).kind {
+                            ast.ExprKind.Ident(id) => {
+                                if let v = lower_find_var_ast(c, id.name) {
+                                    let many_ty = c.statics.sema.types.many_ptr(
+                                        sl_info.elem,
+                                        sl_info.is_mut,
+                                    )
+                                    let ptr = fn_mut(c).emit_slot_addr(c.cur_bb, many_ty, v.slot)
+                                    let len = fn_mut(c).emit_const_int(
+                                        c.cur_bb,
+                                        ty.TY_USIZE,
+                                        arr.len,
+                                    )
+                                    return fn_mut(c).emit_binary(
+                                        c.cur_bb,
+                                        ir.IrOp.SliceMake,
+                                        dst,
+                                        ptr,
+                                        len,
+                                    )
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    let v = lower_expr(c, expr_id)
+    return emit_cast_if_needed(c, v, dst_opt)
+}
+
+// --- Static Data ---
+
+fn static_data_sym(c: *mut LowerCtx, expr_id: ast.ExprId) -> ?symtab.SymId {
+    match ast_mod(c).expr(expr_id).kind {
+        ast.ExprKind.Ident(id) => {
+            if lower_find_var_ast(c, id.name) != null {
+                return null
+            }
+        }
+        ast.ExprKind.Field(_, _) => {}
+        _ => { return null }
+    }
+    let sid = c.statics.sema.expr_symbol(eref(c, expr_id)) orelse { return null }
+    if istatic.is_data_const(c.statics.sema, c.statics.prog, sid) or
+            istatic.is_global_var(c.statics.sema, c.statics.prog, sid) {
+        return sid
+    }
+    return null
+}
+
+fn static_addr(c: *mut LowerCtx, sid: symtab.SymId) -> u32 {
+    let name = istatic.global_of(&mut c.statics, sid)
+    let is_mut = istatic.is_global_var(c.statics.sema, c.statics.prog, sid)
+    let sty = c.statics.sema.symtab.sym(sid).ty orelse ty.TY_I32
+    let pty = c.statics.sema.types.ptr(sty, is_mut)
+    return fn_mut(c).emit_global_addr(c.cur_bb, pty, name)
+}
+
+fn load_static(c: *mut LowerCtx, sid: symtab.SymId) -> u32 {
+    let addr = static_addr(c, sid)
+    let sty = c.statics.sema.symtab.sym(sid).ty orelse ty.TY_I32
+    return fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.Load, sty, addr)
+}
+
+// --- Error Names ---
+
+fn error_names_table(c: *mut LowerCtx) -> (strpool.StrId, ty.TypeId) {
+    let n: u64 = (c.statics.sema.error_code_count as u64) + 1
+    let tty = c.statics.sema.types.array(ty.TY_STR, n)
+    if c.error_names_sym != strpool.EMPTY {
+        return (c.error_names_sym, tty)
+    }
+    let nu = n as usize
+    var bytes = vec.Vec[u8].with_capacity(nu * 16)
+    for _ in 0..(nu * 16) {
+        let _ = bytes.push(0)
+    }
+    let empty_str = istatic.static_string(&mut c.statics, "")
+    var relocs = vec.Vec[ir.IrDataReloc].with_capacity(nu)
+    for k in 0..nu {
+        let _ = relocs.push(ir.IrDataReloc { offset: (16 * k) as u64, sym: empty_str, addend: 0 })
+    }
+    let es_count = c.statics.sema.error_sets.len()
+    for s in 0..es_count {
+        let esid = c.statics.sema.error_sets.as_slice()[s]
+        let ei = c.statics.sema.types.error_set_info(esid).*
+        let vc = ei.variants.len as usize
+        for v in 0..vc {
+            let code = (ei.first_code as u64) + (v as u64)
+            if code >= n {
+                continue
+            }
+            let nm_id = c.statics.sema.types.error_variants.get(ei.variants)[v].name
+            var nm_buf = vec.ByteBuf.new()
+            let _ = nm_buf.push_str(c.statics.sema.strings.get(nm_id))
+            let nm_len = nm_buf.len() as u64
+            let sym_id = istatic.static_string(&mut c.statics, nm_buf.as_str())
+            nm_buf.deinit()
+            relocs.as_mut_slice()[code as usize].sym = sym_id
+            let base = ((code as usize) * 16) + 8
+            for b in 0 as usize..8 as usize {
+                bytes.as_mut_slice()[base + b] = ((nm_len >> ((8 * b) as u64)) & 0xFF) as u8
+            }
+        }
+    }
+    c.error_names_sym = istatic.add_table(
+        &mut c.statics,
+        "__oc_error_names",
+        tty,
+        bytes.as_slice(),
+        16 * n,
+        8,
+        relocs.as_slice(),
+    )
+    bytes.deinit()
+    relocs.deinit()
+    return (c.error_names_sym, tty)
+}
+
+fn emit_error_name(c: *mut LowerCtx, err: u32) -> u32 {
+    let tbl_pair = error_names_table(c)
+    let tbl = tbl_pair.0
+    let tty = tbl_pair.1
+    let tbl_len: u64 = match c.statics.sema.types.get(tty).* {
+        ty.TypeKind.Array(a) => a.len
+        _ => 0
+    }
+    let many = c.statics.sema.types.many_ptr(ty.TY_STR, false)
+    let pty = c.statics.sema.types.ptr(tty, false)
+    let base = fn_mut(c).emit_global_addr(c.cur_bb, pty, tbl)
+    let mp = emit_cast_if_needed(c, base, many)
+    let idx = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.Cast, ty.TY_USIZE, err)
+    let cnt = fn_mut(c).emit_const_int(c.cur_bb, ty.TY_USIZE, tbl_len)
+    let ok = fn_mut(c).emit_binary(c.cur_bb, ir.IrOp.CmpLt, ty.TY_BOOL, idx, cnt)
+    let zero = fn_mut(c).emit_const_int(c.cur_bb, ty.TY_USIZE, 0)
+    let in_bb = block_new(c, "errname.in")
+    let out_bb = block_new(c, "errname.out")
+    let end_bb = block_new(c, "errname.end")
+    let sel = fn_mut(c).block_add_param(end_bb, ty.TY_USIZE)
+    emit_br_cond0(c, c.cur_bb, ok, in_bb, out_bb)
+    c.cur_bb = in_bb
+    let arg_in: [1]u32 = [idx]
+    fn_mut(c).emit_br(c.cur_bb, end_bb, &arg_in)
+    c.cur_bb = out_bb
+    let arg_out: [1]u32 = [zero]
+    fn_mut(c).emit_br(c.cur_bb, end_bb, &arg_out)
+    c.cur_bb = end_bb
+    let eptr = c.statics.sema.types.ptr(ty.TY_STR, false)
+    let ea = fn_mut(c).emit_binary(c.cur_bb, ir.IrOp.IndexAddr, eptr, mp, sel)
+    return fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.Load, ty.TY_STR, ea)
+}
+
+fn emit_error_code(c: *mut LowerCtx, t: ty.TypeId, code: u32) -> u32 {
+    let res = fn_mut(c).val_new(t, ir.ValDefKind.Inst, c.cur_bb, 0)
+    var inst = ir.make_base_inst(ir.IrOp.ErrFail, res, t)
+    inst.field_idx = code
+    let _ = fn_mut(c).block_append(c.cur_bb, inst)
+    return res
+}
+
+fn emit_error_value(c: *mut LowerCtx, set_ty: ty.TypeId, variant: strpool.StrId) -> u32 {
+    let tag: u32 = match c.statics.sema.types.get(set_ty).* {
+        ty.TypeKind.ErrorSet(esid) => c.statics.sema.types.error_code(esid, variant)
+        _ => 0
+    }
+    return emit_error_code(c, set_ty, tag)
+}
+
+// --- Lvalue Address Lowering ---
+
+fn lower_lvalue_addr(c: *mut LowerCtx, expr_id: ast.ExprId) -> (u32, ?ty.TypeId) {
+    let ek = ast_mod(c).expr(expr_id).kind
+    match ek {
+        ast.ExprKind.Group(inner_opt) => {
+            if let inner = inner_opt {
+                return lower_lvalue_addr(c, inner)
+            }
+            return (ir.VAL_INVALID, null)
+        }
+        ast.ExprKind.SelfValue => {
+            let st = c.cur_self_type orelse ty.TY_I32
+            if c.cur_self_is_ptr {
+                let p = fn_mut(c).emit_slot_load(c.cur_bb, st, c.cur_self_slot)
+                var elem = st
+                match c.statics.sema.types.get(st).* {
+                    ty.TypeKind.Ptr(pi) => { elem = pi.elem }
+                    _ => {}
+                }
+                return (p, elem)
+            }
+            let pty = c.statics.sema.types.ptr(st, false)
+            let a = fn_mut(c).emit_slot_addr(c.cur_bb, pty, c.cur_self_slot)
+            return (a, st)
+        }
+        _ => {}
+    }
+
+    if let csym = static_data_sym(c, expr_id) {
+        let sty = c.statics.sema.symtab.sym(csym).ty
+        return (static_addr(c, csym), sty)
+    }
+
+    match ek {
+        ast.ExprKind.Ident(id) => {
+            if let v = lower_find_var_ast(c, id.name) {
+                let ety = expr_type(c, expr_id)
+                var target_ty = v.ty
+                match c.statics.sema.types.get(v.ty).* {
+                    ty.TypeKind.Optional(in_t) => {
+                        if not c.statics.sema.types.type_eq(v.ty, ety) and
+                                c.statics.sema.types.type_eq(in_t, ety) {
+                            let loaded = fn_mut(c).emit_slot_load(c.cur_bb, v.ty, v.slot)
+                            fn_mut(c).emit_null_check(c.cur_bb, loaded)
+                            target_ty = ety
+                        }
+                    }
+                    _ => {}
+                }
+                let pty = c.statics.sema.types.ptr(target_ty, true)
+                let a = fn_mut(c).emit_slot_addr(c.cur_bb, pty, v.slot)
+                return (a, target_ty)
+            }
+        }
+        ast.ExprKind.Deref(tgt) => {
+            let ptr = lower_expr(c, tgt)
+            let pt = fn_ref(c).values.as_slice()[ptr as usize].ty
+            var elem = expr_type(c, expr_id)
+            match c.statics.sema.types.get(pt).* {
+                ty.TypeKind.Ptr(pi) => { elem = pi.elem }
+                ty.TypeKind.ManyPtr(pi) => { elem = pi.elem }
+                ty.TypeKind.Slice(pi) => { elem = pi.elem }
+                _ => {}
+            }
+            return (ptr, elem)
+        }
+        ast.ExprKind.Field(tgt, fld) => {
+            let t_ty = expr_type(c, tgt)
+            var base_ptr = ir.VAL_INVALID
+            var struct_ty = t_ty
+            match c.statics.sema.types.get(t_ty).* {
+                ty.TypeKind.Ptr(pi) => {
+                    base_ptr = lower_expr(c, tgt)
+                    struct_ty = pi.elem
+                }
+                _ => {
+                    let lr = lower_lvalue_addr(c, tgt)
+                    base_ptr = lr.0
+                    if let et = lr.1 {
+                        struct_ty = et
+                    }
+                }
+            }
+            match c.statics.sema.types.get(struct_ty).* {
+                ty.TypeKind.Struct(sid) => {
+                    let fname_s = intern_ast_name_sema(c, fld.name)
+                    var fidx: u32 = 0
+                    var foff: u64 = 0
+                    var fty = expr_type(c, expr_id)
+                    if let idx = c.statics.sema.types.struct_find_field_idx(sid, fname_s) {
+                        let fi = c.statics.sema.types.fields.get(
+                            c.statics.sema.types.struct_info(sid).fields,
+                        )[idx]
+                        fidx = idx as u32
+                        foff = fi.offset
+                        fty = fi.ty
+                    }
+                    let fpty = c.statics.sema.types.ptr(fty, true)
+                    let res = fn_mut(c).val_new(fpty, ir.ValDefKind.Inst, c.cur_bb, 0)
+                    var inst = ir.make_base_inst(ir.IrOp.FieldAddr, res, fpty)
+                    inst.op0 = base_ptr
+                    inst.field_idx = fidx
+                    inst.imm_u64 = foff
+                    let _ = fn_mut(c).block_append(c.cur_bb, inst)
+                    return (res, fty)
+                }
+                _ => {}
+            }
+        }
+        ast.ExprKind.Index(tgt, idx_opt) => {
+            let t_ty = expr_type(c, tgt)
+            let idx = if let ie = idx_opt { lower_expr(c, ie) } else { ir.VAL_INVALID }
+            var base_ptr = ir.VAL_INVALID
+            var elem_ty = expr_type(c, expr_id)
+
+            match c.statics.sema.types.get(t_ty).* {
+                ty.TypeKind.Slice(pi) => {
+                    let sl = lower_expr(c, tgt)
+                    let len = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.SliceLen, ty.TY_USIZE, sl)
+                    fn_mut(c).emit_bounds_check(c.cur_bb, idx, len)
+                    let mpty = c.statics.sema.types.many_ptr(pi.elem, pi.is_mut)
+                    base_ptr = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.SlicePtr, mpty, sl)
+                    elem_ty = pi.elem
+                }
+                ty.TypeKind.Array(arr) => {
+                    let lr = lower_lvalue_addr(c, tgt)
+                    base_ptr = lr.0
+                    let len = fn_mut(c).emit_const_int(c.cur_bb, ty.TY_USIZE, arr.len)
+                    fn_mut(c).emit_bounds_check(c.cur_bb, idx, len)
+                    elem_ty = arr.elem
+                }
+                ty.TypeKind.ManyPtr(pi) => {
+                    base_ptr = lower_expr(c, tgt)
+                    elem_ty = pi.elem
+                }
+                _ => {}
+            }
+
+            let epty = c.statics.sema.types.ptr(elem_ty, true)
+            let res = fn_mut(c).emit_binary(c.cur_bb, ir.IrOp.IndexAddr, epty, base_ptr, idx)
+            return (res, elem_ty)
+        }
+        _ => {}
+    }
+
+    // Fallback: materialize rvalue into temp slot and take its address
+    let val = lower_expr(c, expr_id)
+    let vt = if val != ir.VAL_INVALID {
+        fn_ref(c).values.as_slice()[val as usize].ty
+    } else {
+        ty.TY_I32
+    }
+    let tmp = slot_new_str(c, ".tmp", vt)
+    if val != ir.VAL_INVALID {
+        fn_mut(c).emit_slot_store(c.cur_bb, tmp, val)
+    }
+    let pty = c.statics.sema.types.ptr(vt, true)
+    let a = fn_mut(c).emit_slot_addr(c.cur_bb, pty, tmp)
+    return (a, vt)
+}
+
+// --- Expression Lowering Helpers ---
+
+fn binop_to_ir(op: ast.BinaryOp) -> ir.IrOp {
+    return match op {
+        ast.BinaryOp.Add => ir.IrOp.Add
+        ast.BinaryOp.Sub => ir.IrOp.Sub
+        ast.BinaryOp.Mul => ir.IrOp.Mul
+        ast.BinaryOp.Div => ir.IrOp.Div
+        ast.BinaryOp.Mod => ir.IrOp.Mod
+        ast.BinaryOp.WrapAdd => ir.IrOp.WrapAdd
+        ast.BinaryOp.WrapSub => ir.IrOp.WrapSub
+        ast.BinaryOp.WrapMul => ir.IrOp.WrapMul
+        ast.BinaryOp.Shl => ir.IrOp.Shl
+        ast.BinaryOp.Shr => ir.IrOp.Shr
+        ast.BinaryOp.BitAnd => ir.IrOp.BitAnd
+        ast.BinaryOp.BitXor => ir.IrOp.BitXor
+        ast.BinaryOp.BitOr => ir.IrOp.BitOr
+        ast.BinaryOp.Eq => ir.IrOp.CmpEq
+        ast.BinaryOp.Neq => ir.IrOp.CmpNe
+        ast.BinaryOp.Lt => ir.IrOp.CmpLt
+        ast.BinaryOp.Le => ir.IrOp.CmpLe
+        ast.BinaryOp.Gt => ir.IrOp.CmpGt
+        ast.BinaryOp.Ge => ir.IrOp.CmpGe
+        _ => ir.IrOp.Add
+    }
+}
+
+fn lower_str_compare(c: *mut LowerCtx, op: ir.IrOp, a: u32, b: u32) -> u32 {
+    let bytes_ty = c.statics.sema.types.many_ptr(ty.TY_U8, false)
+    let byte_ptr = c.statics.sema.types.ptr(ty.TY_U8, false)
+
+    let la = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.SliceLen, ty.TY_USIZE, a)
+    let lb = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.SliceLen, ty.TY_USIZE, b)
+    let pa = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.SlicePtr, bytes_ty, a)
+    let pb = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.SlicePtr, bytes_ty, b)
+
+    let use_a = block_new(c, "strcmp.min_a")
+    let use_b = block_new(c, "strcmp.min_b")
+    let loop_bb = block_new(c, "strcmp.loop")
+    let body_bb = block_new(c, "strcmp.body")
+    let next_bb = block_new(c, "strcmp.next")
+    let diff_bb = block_new(c, "strcmp.diff")
+    let tail_bb = block_new(c, "strcmp.tail")
+    let tail2_bb = block_new(c, "strcmp.tail_eq")
+    let less_bb = block_new(c, "strcmp.less")
+    let greater_bb = block_new(c, "strcmp.greater")
+    let equal_bb = block_new(c, "strcmp.equal")
+    let merge_bb = block_new(c, "strcmp.end")
+    let n = fn_mut(c).block_add_param(loop_bb, ty.TY_USIZE)
+    let i = fn_mut(c).block_add_param(loop_bb, ty.TY_USIZE)
+    let order = fn_mut(c).block_add_param(merge_bb, ty.TY_I32)
+
+    let a_shorter = fn_mut(c).emit_binary(c.cur_bb, ir.IrOp.CmpLt, ty.TY_BOOL, la, lb)
+    emit_br_cond0(c, c.cur_bb, a_shorter, use_a, use_b)
+
+    let z_a = fn_mut(c).emit_const_int(use_a, ty.TY_USIZE, 0)
+    let args_a: [2]u32 = [la, z_a]
+    fn_mut(c).emit_br(use_a, loop_bb, &args_a)
+    let z_b = fn_mut(c).emit_const_int(use_b, ty.TY_USIZE, 0)
+    let args_b: [2]u32 = [lb, z_b]
+    fn_mut(c).emit_br(use_b, loop_bb, &args_b)
+
+    let more = fn_mut(c).emit_binary(loop_bb, ir.IrOp.CmpLt, ty.TY_BOOL, i, n)
+    emit_br_cond0(c, loop_bb, more, body_bb, tail_bb)
+
+    let ea = fn_mut(c).emit_binary(body_bb, ir.IrOp.IndexAddr, byte_ptr, pa, i)
+    let eb = fn_mut(c).emit_binary(body_bb, ir.IrOp.IndexAddr, byte_ptr, pb, i)
+    let ca = fn_mut(c).emit_unary(body_bb, ir.IrOp.Load, ty.TY_U8, ea)
+    let cb = fn_mut(c).emit_unary(body_bb, ir.IrOp.Load, ty.TY_U8, eb)
+    let same = fn_mut(c).emit_binary(body_bb, ir.IrOp.CmpEq, ty.TY_BOOL, ca, cb)
+    emit_br_cond0(c, body_bb, same, next_bb, diff_bb)
+
+    let one_n = fn_mut(c).emit_const_int(next_bb, ty.TY_USIZE, 1)
+    let ni = fn_mut(c).emit_binary(next_bb, ir.IrOp.WrapAdd, ty.TY_USIZE, i, one_n)
+    let args_n: [2]u32 = [n, ni]
+    fn_mut(c).emit_br(next_bb, loop_bb, &args_n)
+
+    let byte_less = fn_mut(c).emit_binary(diff_bb, ir.IrOp.CmpLt, ty.TY_BOOL, ca, cb)
+    emit_br_cond0(c, diff_bb, byte_less, less_bb, greater_bb)
+
+    let len_less = fn_mut(c).emit_binary(tail_bb, ir.IrOp.CmpLt, ty.TY_BOOL, la, lb)
+    emit_br_cond0(c, tail_bb, len_less, less_bb, tail2_bb)
+    let len_eq = fn_mut(c).emit_binary(tail2_bb, ir.IrOp.CmpEq, ty.TY_BOOL, la, lb)
+    emit_br_cond0(c, tail2_bb, len_eq, equal_bb, greater_bb)
+
+    let v_less = fn_mut(c).emit_const_int(less_bb, ty.TY_I32, (-1 as i64) as u64)
+    let al: [1]u32 = [v_less]
+    fn_mut(c).emit_br(less_bb, merge_bb, &al)
+    let v_gt = fn_mut(c).emit_const_int(greater_bb, ty.TY_I32, 1)
+    let ag: [1]u32 = [v_gt]
+    fn_mut(c).emit_br(greater_bb, merge_bb, &ag)
+    let v_eq = fn_mut(c).emit_const_int(equal_bb, ty.TY_I32, 0)
+    let ae: [1]u32 = [v_eq]
+    fn_mut(c).emit_br(equal_bb, merge_bb, &ae)
+
+    c.cur_bb = merge_bb
+    let zero = fn_mut(c).emit_const_int(merge_bb, ty.TY_I32, 0)
+    return fn_mut(c).emit_binary(merge_bb, op, ty.TY_BOOL, order, zero)
+}
+
+fn emit_compare(c: *mut LowerCtx, op: ir.IrOp, a: u32, b: u32) -> u32 {
+    let t = fn_ref(c).values.as_slice()[a as usize].ty
+    if t.v == ty.TY_STR.v {
+        return lower_str_compare(c, op, a, b)
+    }
+    return fn_mut(c).emit_binary(c.cur_bb, op, ty.TY_BOOL, a, b)
+}
+
+fn lower_short_circuit(
+    c: *mut LowerCtx,
+    op: ast.BinaryOp,
+    lhs_e: ast.ExprId,
+    rhs_e: ast.ExprId,
+) -> u32 {
+    let is_and = op == ast.BinaryOp.LogAnd
+    let lhs = lower_expr(c, lhs_e)
+
+    let rhs_bb = block_new(c, if is_and { "and.rhs" } else { "or.rhs" })
+    let merge_bb = block_new(c, if is_and { "and.end" } else { "or.end" })
+    let result = fn_mut(c).block_add_param(merge_bb, ty.TY_BOOL)
+
+    let short_val = fn_mut(c).emit_const_bool(c.cur_bb, ty.TY_BOOL, not is_and)
+    let empty: []u32 = []
+    let sv: [1]u32 = [short_val]
+    if is_and {
+        fn_mut(c).emit_br_cond(c.cur_bb, lhs, rhs_bb, empty, merge_bb, &sv)
+    } else {
+        fn_mut(c).emit_br_cond(c.cur_bb, lhs, merge_bb, &sv, rhs_bb, empty)
+    }
+
+    c.cur_bb = rhs_bb
+    let rhs = lower_expr(c, rhs_e)
+    if not fn_ref(c).block_is_terminated(c.cur_bb) {
+        emit_br_merge_value(c, merge_bb, rhs)
+    }
+
+    c.cur_bb = merge_bb
+    return result
+}
+
+fn emit_call_inst(
+    c: *mut LowerCtx,
+    callee_name: strpool.StrId,
+    ret_ty: ty.TypeId,
+    args: []u32,
+) -> u32 {
+    let has_res = ret_ty.v != ty.TY_VOID.v and ret_ty.v != ty.TY_NORETURN.v
+    let res = if has_res {
+        fn_mut(c).val_new(ret_ty, ir.ValDefKind.Inst, c.cur_bb, 0)
+    } else {
+        ir.VAL_INVALID
+    }
+    var inst = ir.make_base_inst(ir.IrOp.Call, res, ret_ty)
+    inst.imm_bool = c.next_call_variadic
+    c.next_call_variadic = false
+    inst.str_val = callee_name
+    inst.args = fn_mut(c).new_arg_list(args)
+    let _ = fn_mut(c).block_append(c.cur_bb, inst)
+    if ret_ty.v == ty.TY_NORETURN.v {
+        fn_mut(c).emit_unreachable(c.cur_bb)
+    }
+    return res
+}
+
+fn make_prefixed_symbol_name(c: *mut LowerCtx, prefix: str, name: str) -> strpool.StrId {
+    if prefix.len == 0 {
+        return intern_ir(c, name)
+    }
+    var buf = vec.ByteBuf.new()
+    let _ = buf.push_str(prefix) and buf.push_str(name)
+    let id = intern_ir(c, buf.as_str())
+    buf.deinit()
+    return id
+}
+
+fn make_prefixed_sema_sym(
+    c: *mut LowerCtx,
+    prefix_id: strpool.StrId,
+    name_id: strpool.StrId,
+) -> strpool.StrId {
+    var buf = vec.ByteBuf.new()
+    let _ = buf.push_str(c.statics.sema.strings.get(prefix_id))
+    let _ = buf.push_str(c.statics.sema.strings.get(name_id))
+    let id = intern_ir(c, buf.as_str())
+    buf.deinit()
+    return id
+}
+
+fn make_method_symbol_name(
+    c: *mut LowerCtx,
+    mod_prefix_sema: strpool.StrId,
+    struct_name_sema: strpool.StrId,
+    method_name: str,
+) -> strpool.StrId {
+    var buf = vec.ByteBuf.new()
+    let _ = buf.push_str(c.statics.sema.strings.get(mod_prefix_sema))
+    let _ = buf.push_str(c.statics.sema.strings.get(struct_name_sema))
+    let _ = buf.push('.')
+    let _ = buf.push_str(method_name)
+    let id = intern_ir(c, buf.as_str())
+    buf.deinit()
+    return id
+}
+
+fn make_method_symbol_name_sema(
+    c: *mut LowerCtx,
+    mod_prefix_sema: strpool.StrId,
+    struct_name_sema: strpool.StrId,
+    method_name_sema: strpool.StrId,
+) -> strpool.StrId {
+    var buf = vec.ByteBuf.new()
+    let _ = buf.push_str(c.statics.sema.strings.get(mod_prefix_sema))
+    let _ = buf.push_str(c.statics.sema.strings.get(struct_name_sema))
+    let _ = buf.push('.')
+    let _ = buf.push_str(c.statics.sema.strings.get(method_name_sema))
+    let id = intern_ir(c, buf.as_str())
+    buf.deinit()
+    return id
+}
+
+fn struct_mangled_name(si: *ty.StructInfo) -> strpool.StrId {
+    if si.mangled_name != strpool.EMPTY {
+        return si.mangled_name
+    }
+    return si.name
+}
+
+fn emit_call_indirect(c: *mut LowerCtx, fn_val: u32, ret_ty: ty.TypeId, args: []u32) -> u32 {
+    let has_res = ret_ty.v != ty.TY_VOID.v and ret_ty.v != ty.TY_NORETURN.v
+    let res = if has_res {
+        fn_mut(c).val_new(ret_ty, ir.ValDefKind.Inst, c.cur_bb, 0)
+    } else {
+        ir.VAL_INVALID
+    }
+    var inst = ir.make_base_inst(ir.IrOp.CallIndirect, res, ret_ty)
+    inst.imm_bool = c.next_call_variadic
+    c.next_call_variadic = false
+    inst.op0 = fn_val
+    inst.args = fn_mut(c).new_arg_list(args)
+    let _ = fn_mut(c).block_append(c.cur_bb, inst)
+    if ret_ty.v == ty.TY_NORETURN.v {
+        fn_mut(c).emit_unreachable(c.cur_bb)
+    }
+    return res
+}
+
+fn lower_receiver_arg(
+    c: *mut LowerCtx,
+    recv: ast.ExprId,
+    recv_ty: ty.TypeId,
+    self_kind: ast.SelfKind,
+    self_type: ty.TypeId,
+) -> u32 {
+    var recv_is_ptr = false
+    match c.statics.sema.types.get(recv_ty).* {
+        ty.TypeKind.Ptr(_) => { recv_is_ptr = true }
+        _ => {}
+    }
+    if self_kind == ast.SelfKind.Ref or self_kind == ast.SelfKind.MutRef {
+        if recv_is_ptr {
+            return lower_expr(c, recv)
+        }
+        return lower_lvalue_addr(c, recv).0
+    }
+    if recv_is_ptr {
+        let p = lower_expr(c, recv)
+        return fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.Load, self_type, p)
+    }
+    return lower_expr(c, recv)
+}
+
+fn fn_param_type_at(c: *LowerCtx, fty: ?ty.TypeId, i: usize) -> ?ty.TypeId {
+    let ft = fty orelse { return null }
+    match c.statics.sema.types.get(ft).* {
+        ty.TypeKind.Fn(fi) => {
+            if i < (fi.params.len as usize) {
+                return c.statics.sema.types.type_lists.get(fi.params)[i]
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+fn lower_iface_call(
+    c: *mut LowerCtx,
+    expr_id: ast.ExprId,
+    callee: ast.ExprId,
+    args_list: ast.List,
+    mc: sres.MethodCall,
+) -> u32 {
+    let argc = args_list.len as usize
+    let ret_ty = expr_type(c, expr_id)
+    let has_self = mc.self_kind != ast.SelfKind.NotSelf
+    let total = argc + (if has_self { 1 } else { 0 })
+    var args = vec.Vec[u32].with_capacity(total)
+
+    var fn_ptr = ir.VAL_INVALID
+    if has_self {
+        let recv_opt: ?ast.ExprId = match ast_mod(c).expr(callee).kind {
+            ast.ExprKind.Field(r, _) => r
+            _ => null
+        }
+        let recv = recv_opt orelse callee
+        let recv_ty = expr_type(c, recv)
+        if mc.kind == sres.MethodCallKind.Dyn {
+            let fat = lower_expr(c, recv)
+            var is_mut = false
+            match c.statics.sema.types.get(recv_ty).* {
+                ty.TypeKind.DynPtr(dp) => { is_mut = dp.is_mut }
+                ty.TypeKind.Ptr(pi) => { is_mut = pi.is_mut }
+                _ => {}
+            }
+            let bytes_ty = c.statics.sema.types.ptr(ty.TY_U8, is_mut)
+            let dptr = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.SlicePtr, bytes_ty, fat)
+            let _ = args.push(dptr)
+            let vt = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.SliceLen, ty.TY_USIZE, fat)
+            let off = fn_mut(c).emit_const_int(c.cur_bb, ty.TY_USIZE, (mc.vtable_index as u64) * 8)
+            let slot = fn_mut(c).emit_binary(c.cur_bb, ir.IrOp.Add, ty.TY_USIZE, vt, off)
+            fn_ptr = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.Cast, mc.fn_type, slot)
+        } else {
+            let r = lower_receiver_arg(c, recv, recv_ty, mc.self_kind, mc.self_type)
+            let _ = args.push(r)
+        }
+    }
+    for i in 0..argc {
+        let a = ast_mod(c).expr_lists.get(args_list)[i]
+        let pt = fn_param_type_at(c, mc.fn_type, i)
+        let av = lower_expr_as(c, a, pt)
+        let _ = args.push(av)
+    }
+    var r = ir.VAL_INVALID
+    if mc.kind == sres.MethodCallKind.Dyn {
+        r = emit_call_indirect(c, fn_ptr, ret_ty, args.as_slice())
+    } else {
+        let sym = copy_sema_str_to_ir(c, mc.symbol)
+        r = emit_call_inst(c, sym, ret_ty, args.as_slice())
+    }
+    args.deinit()
+    return r
+}
+
+fn lower_op_call(
+    c: *mut LowerCtx,
+    op: ast.BinaryOp,
+    lhs: ast.ExprId,
+    rhs: ast.ExprId,
+    opc: sres.OpCall,
+) -> u32 {
+    let a0 = lower_lvalue_addr(c, lhs).0
+    let a1 = lower_lvalue_addr(c, rhs).0
+    let args: [2]u32 = [a0, a1]
+    let sym = copy_sema_str_to_ir(c, opc.call.symbol)
+    if not opc.is_cmp {
+        let r = emit_call_inst(c, sym, ty.TY_BOOL, &args)
+        if op == ast.BinaryOp.Neq {
+            return fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.LogNot, ty.TY_BOOL, r)
+        }
+        return r
+    }
+    let ord = emit_call_inst(c, sym, opc.ordering, &args)
+    let eid = match c.statics.sema.types.get(opc.ordering).* {
+        ty.TypeKind.Enum(e) => e
+        _ => { @panic("Ordering must be enum") }
+    }
+    let less_id = c.statics.sema.strings.intern("Less")
+    let greater_id = c.statics.sema.strings.intern("Greater")
+    let v_less = c.statics.sema.types.enum_find_variant(eid, less_id) orelse {
+        @panic("Ordering.Less")
+    }
+    let v_greater = c.statics.sema.types.enum_find_variant(eid, greater_id) orelse {
+        @panic("Ordering.Greater")
+    }
+    let want_less = op == ast.BinaryOp.Lt or op == ast.BinaryOp.Ge
+    let negate = op == ast.BinaryOp.Le or op == ast.BinaryOp.Ge
+    var tag_v: u32 = if want_less { v_less.tag_value as u32 } else { v_greater.tag_value as u32 }
+    if op == ast.BinaryOp.Le {
+        tag_v = v_greater.tag_value as u32
+    }
+    let tag = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.EnumTag, ty.TY_U32, ord)
+    let want = fn_mut(c).emit_const_int(c.cur_bb, ty.TY_U32, tag_v as u64)
+    return fn_mut(c).emit_binary(
+        c.cur_bb,
+        if negate { ir.IrOp.CmpNe } else { ir.IrOp.CmpEq },
+        ty.TY_BOOL,
+        tag,
+        want,
+    )
+}
+
+fn lower_call_arg(c: *mut LowerCtx, fty_opt: ?ty.TypeId, i: usize, arg: ast.ExprId) -> u32 {
+    var is_fn = false
+    var is_variadic = false
+    if let fty = fty_opt {
+        match c.statics.sema.types.get(fty).* {
+            ty.TypeKind.Fn(fi) => {
+                is_fn = true
+                is_variadic = fi.is_variadic
+                if i < (fi.params.len as usize) {
+                    let pt = c.statics.sema.types.type_lists.get(fi.params)[i]
+                    return lower_expr_as(c, arg, pt)
+                }
+            }
+            _ => {}
+        }
+    }
+    let v = lower_expr_as(c, arg, null)
+    if not is_fn or not is_variadic or v == ir.VAL_INVALID {
+        return v
+    }
+    let t = fn_ref(c).values.as_slice()[v as usize].ty
+    var promoted: ?ty.TypeId = null
+    if t.v == ty.TY_F32.v {
+        promoted = ty.TY_F64
+    } else if t.v == ty.TY_BOOL.v or t.v == ty.TY_I8.v or t.v == ty.TY_I16.v {
+        promoted = ty.TY_I32
+    } else if t.v == ty.TY_U8.v or t.v == ty.TY_U16.v {
+        promoted = ty.TY_U32
+    }
+    if let p = promoted {
+        return fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.Cast, p, v)
+    }
+    return v
+}
+
+fn lower_call_expr(
+    c: *mut LowerCtx,
+    expr_id: ast.ExprId,
+    callee: ast.ExprId,
+    args_list: ast.List,
+) -> u32 {
+    let argc = args_list.len as usize
+    let ret_ty = expr_type(c, expr_id)
+
+    var mcid_opt: ?sres.MethodCallId = null
+    if let er = c.statics.sema.expr_res_get(eref(c, expr_id)) {
+        mcid_opt = er.method_call
+    }
+    if let mcid = mcid_opt {
+        let mc = c.statics.sema.method_calls.get(mcid).*
+        return lower_iface_call(c, expr_id, callee, args_list, mc)
+    }
+
+    // Explicit generic method call: `recv.method[T](...)` or `S.make[T](...)`
+    let ck = ast_mod(c).expr(callee).kind
+    var inst_tgt_opt: ?ast.ExprId = null
+    match ck {
+        ast.ExprKind.Index(t, _) => { inst_tgt_opt = t }
+        ast.ExprKind.GenericInst(t, _) => { inst_tgt_opt = t }
+        _ => {}
+    }
+    if let inst_tgt = inst_tgt_opt {
+        if let inst_msym_id = c.statics.sema.expr_symbol(eref(c, callee)) {
+            let inst_msym = c.statics.sema.symtab.sym(inst_msym_id).*
+            if inst_msym.kind == symtab.SymbolKind.Fn {
+                match ast_mod(c).expr(inst_tgt).kind {
+                    ast.ExprKind.Field(recv, _) => {
+                        let tsym_opt = c.statics.sema.expr_symbol(eref(c, recv))
+                        let tty = expr_type(c, recv)
+                        var is_type_sym = false
+                        if let tsid = tsym_opt {
+                            is_type_sym = c.statics.sema.symtab.sym(tsid).kind ==
+                                symtab.SymbolKind.Type
+                        }
+                        if is_type_sym {
+                            match c.statics.sema.types.get(tty).* {
+                                ty.TypeKind.Struct(sid) => {
+                                    let si = c.statics.sema.types.struct_info(sid).*
+                                    var args = vec.Vec[u32].with_capacity(argc)
+                                    for i in 0..argc {
+                                        let a = ast_mod(c).expr_lists.get(args_list)[i]
+                                        let pt = fn_param_type_at(c, inst_msym.ty, i)
+                                        let _ = args.push(lower_expr_as(c, a, pt))
+                                    }
+                                    let qname = make_method_symbol_name_sema(
+                                        c,
+                                        si.module_prefix,
+                                        struct_mangled_name(&si),
+                                        inst_msym.name,
+                                    )
+                                    let r = emit_call_inst(c, qname, ret_ty, args.as_slice())
+                                    args.deinit()
+                                    return r
+                                }
+                                _ => {}
+                            }
+                        }
+
+                        var struct_ty = tty
+                        var tty_is_ptr = false
+                        match c.statics.sema.types.get(tty).* {
+                            ty.TypeKind.Ptr(pi) => {
+                                struct_ty = pi.elem
+                                tty_is_ptr = true
+                            }
+                            _ => {}
+                        }
+                        if inst_msym.is_self {
+                            match c.statics.sema.types.get(struct_ty).* {
+                                ty.TypeKind.Struct(sid) => {
+                                    let si = c.statics.sema.types.struct_info(sid).*
+                                    var args = vec.Vec[u32].with_capacity(argc + 1)
+                                    if inst_msym.self_kind == ast.SelfKind.Ref or
+                                            inst_msym.self_kind == ast.SelfKind.MutRef {
+                                        if tty_is_ptr {
+                                            let _ = args.push(lower_expr(c, recv))
+                                        } else {
+                                            let _ = args.push(lower_lvalue_addr(c, recv).0)
+                                        }
+                                    } else {
+                                        if tty_is_ptr {
+                                            let p = lower_expr(c, recv)
+                                            let _ = args.push(
+                                                fn_mut(c).emit_unary(
+                                                    c.cur_bb,
+                                                    ir.IrOp.Load,
+                                                    struct_ty,
+                                                    p,
+                                                ),
+                                            )
+                                        } else {
+                                            let _ = args.push(lower_expr(c, recv))
+                                        }
+                                    }
+                                    for i in 0..argc {
+                                        let a = ast_mod(c).expr_lists.get(args_list)[i]
+                                        let pt = fn_param_type_at(c, inst_msym.ty, i)
+                                        let _ = args.push(lower_expr_as(c, a, pt))
+                                    }
+                                    let qname = make_method_symbol_name_sema(
+                                        c,
+                                        si.module_prefix,
+                                        struct_mangled_name(&si),
+                                        inst_msym.name,
+                                    )
+                                    let r = emit_call_inst(c, qname, ret_ty, args.as_slice())
+                                    args.deinit()
+                                    return r
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // Method call, static method call, imported fn call, or enum variant constructor
+    match ck {
+        ast.ExprKind.Field(ftgt, mfld) => {
+            let tsym_opt = c.statics.sema.expr_symbol(eref(c, ftgt))
+            let tty = expr_type(c, ftgt)
+            let mname_s = intern_ast_name_sema(c, mfld.name)
+
+            var tsym_kind_is_type = false
+            var tsym_kind_is_import = false
+            if let tsid = tsym_opt {
+                let k = c.statics.sema.symtab.sym(tsid).kind
+                tsym_kind_is_type = k == symtab.SymbolKind.Type
+                tsym_kind_is_import = k == symtab.SymbolKind.Import
+            }
+
+            if tsym_kind_is_type {
+                match c.statics.sema.types.get(tty).* {
+                    ty.TypeKind.Enum(eid) => {
+                        let v_idx_opt = c.statics.sema.types.enum_find_variant_idx(eid, mname_s)
+                        var tag: u32 = 0
+                        var pl_list = ast.empty_list()
+                        if let vidx = v_idx_opt {
+                            let v = c.statics.sema.types.variants.get(
+                                c.statics.sema.types.enum_info(eid).variants,
+                            )[vidx]
+                            tag = v.tag_value as u32
+                            pl_list = v.payload_types
+                        }
+                        var pargs = vec.Vec[u32].with_capacity(argc)
+                        for i in 0..argc {
+                            let a = ast_mod(c).expr_lists.get(args_list)[i]
+                            var pt: ?ty.TypeId = null
+                            if i < (pl_list.len as usize) {
+                                pt = c.statics.sema.types.type_lists.get(pl_list)[i]
+                            }
+                            let _ = pargs.push(lower_expr_as(c, a, pt))
+                        }
+                        let res = fn_mut(c).val_new(tty, ir.ValDefKind.Inst, c.cur_bb, 0)
+                        var inst = ir.make_base_inst(ir.IrOp.EnumMake, res, tty)
+                        inst.field_idx = tag
+                        inst.args = fn_mut(c).new_arg_list(pargs.as_slice())
+                        let _ = fn_mut(c).block_append(c.cur_bb, inst)
+                        pargs.deinit()
+                        return res
+                    }
+                    ty.TypeKind.Struct(sid) => {
+                        let si = c.statics.sema.types.struct_info(sid).*
+                        let inst_msym_opt = c.statics.sema.expr_symbol(eref(c, callee))
+                        let m_opt = c.statics.sema.types.struct_find_method(sid, mname_s)
+                        var fty: ?ty.TypeId = null
+                        var eff_mname = mname_s
+                        if let mid = inst_msym_opt {
+                            let ms = c.statics.sema.symtab.sym(mid).*
+                            if ms.ty != null {
+                                fty = ms.ty
+                            }
+                            if ms.kind == symtab.SymbolKind.Fn {
+                                eff_mname = ms.name
+                            }
+                        }
+                        if fty == null {
+                            if let mp = m_opt {
+                                fty = mp.fn_type
+                            }
+                        }
+                        var args = vec.Vec[u32].with_capacity(argc)
+                        for i in 0..argc {
+                            let a = ast_mod(c).expr_lists.get(args_list)[i]
+                            let pt = fn_param_type_at(c, fty, i)
+                            let _ = args.push(lower_expr_as(c, a, pt))
+                        }
+                        let qname = make_method_symbol_name_sema(
+                            c,
+                            si.module_prefix,
+                            struct_mangled_name(&si),
+                            eff_mname,
+                        )
+                        let r = emit_call_inst(c, qname, ret_ty, args.as_slice())
+                        args.deinit()
+                        return r
+                    }
+                    _ => {}
+                }
+            }
+
+            // Imported module function call: `mod.fn(...)`
+            if tsym_kind_is_import {
+                let msym_opt = c.statics.sema.expr_symbol(eref(c, callee))
+                let mty = expr_type(c, callee)
+                var args = vec.Vec[u32].with_capacity(argc)
+                for i in 0..argc {
+                    let a = ast_mod(c).expr_lists.get(args_list)[i]
+                    let _ = args.push(lower_call_arg(c, mty, i, a))
+                }
+                var cname = copy_sema_str_to_ir(c, mname_s)
+                if let msid = msym_opt {
+                    let msym = c.statics.sema.symtab.sym(msid).*
+                    if not msym.is_extern and not msym.is_export {
+                        cname = make_prefixed_sema_sym(c, msym.module_prefix, msym.name)
+                    } else {
+                        cname = copy_sema_str_to_ir(c, msym.name)
+                    }
+                }
+                var is_var = false
+                match c.statics.sema.types.get(mty).* {
+                    ty.TypeKind.Fn(fi) => { is_var = fi.is_variadic }
+                    _ => {}
+                }
+                c.next_call_variadic = is_var
+                let r = emit_call_inst(c, cname, ret_ty, args.as_slice())
+                args.deinit()
+                return r
+            }
+
+            // Instance method call
+            var struct_ty = tty
+            var tty_is_ptr = false
+            match c.statics.sema.types.get(tty).* {
+                ty.TypeKind.Ptr(pi) => {
+                    struct_ty = pi.elem
+                    tty_is_ptr = true
+                }
+                _ => {}
+            }
+            match c.statics.sema.types.get(struct_ty).* {
+                ty.TypeKind.Struct(sid) => {
+                    var found_m = false
+                    var m_sk = ast.SelfKind.NotSelf
+                    var m_fty = ty.TY_ERROR
+                    if let mp = c.statics.sema.types.struct_find_method(sid, mname_s) {
+                        found_m = true
+                        m_sk = mp.self_kind
+                        m_fty = mp.fn_type
+                    }
+                    if found_m {
+                        let si = c.statics.sema.types.struct_info(sid).*
+                        let inst_msym_opt = c.statics.sema.expr_symbol(eref(c, callee))
+                        var fty: ?ty.TypeId = m_fty
+                        var eff_mname = mname_s
+                        if let mid = inst_msym_opt {
+                            let ms = c.statics.sema.symtab.sym(mid).*
+                            if ms.ty != null {
+                                fty = ms.ty
+                            }
+                            if ms.kind == symtab.SymbolKind.Fn {
+                                eff_mname = ms.name
+                            }
+                        }
+                        var args = vec.Vec[u32].with_capacity(argc + 1)
+                        if m_sk == ast.SelfKind.Ref or m_sk == ast.SelfKind.MutRef {
+                            if tty_is_ptr {
+                                let _ = args.push(lower_expr(c, ftgt))
+                            } else {
+                                let _ = args.push(lower_lvalue_addr(c, ftgt).0)
+                            }
+                        } else {
+                            if tty_is_ptr {
+                                let p = lower_expr(c, ftgt)
+                                let _ = args.push(
+                                    fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.Load, struct_ty, p),
+                                )
+                            } else {
+                                let _ = args.push(lower_expr(c, ftgt))
+                            }
+                        }
+                        for i in 0..argc {
+                            let a = ast_mod(c).expr_lists.get(args_list)[i]
+                            let pt = fn_param_type_at(c, fty, i)
+                            let _ = args.push(lower_expr_as(c, a, pt))
+                        }
+                        let qname = make_method_symbol_name_sema(
+                            c,
+                            si.module_prefix,
+                            struct_mangled_name(&si),
+                            eff_mname,
+                        )
+                        let r = emit_call_inst(c, qname, ret_ty, args.as_slice())
+                        args.deinit()
+                        return r
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+
+    // Direct named function call or indirect call
+    let csym_opt = c.statics.sema.expr_symbol(eref(c, callee))
+    let cty = expr_type(c, callee)
+    var args = vec.Vec[u32].with_capacity(argc)
+    for i in 0..argc {
+        let a = ast_mod(c).expr_lists.get(args_list)[i]
+        let _ = args.push(lower_call_arg(c, cty, i, a))
+    }
+    var variadic = false
+    match c.statics.sema.types.get(cty).* {
+        ty.TypeKind.Fn(fi) => { variadic = fi.is_variadic }
+        _ => {}
+    }
+
+    if let csid = csym_opt {
+        let csym = c.statics.sema.symtab.sym(csid).*
+        if csym.kind == symtab.SymbolKind.Fn {
+            let cname = if csym.is_extern or csym.is_export {
+                copy_sema_str_to_ir(c, csym.name)
+            } else {
+                make_prefixed_sema_sym(c, csym.module_prefix, csym.name)
+            }
+            c.next_call_variadic = variadic
+            let r = emit_call_inst(c, cname, ret_ty, args.as_slice())
+            args.deinit()
+            return r
+        }
+    }
+
+    let fn_val = lower_expr(c, callee)
+    c.next_call_variadic = variadic
+    let r = emit_call_indirect(c, fn_val, ret_ty, args.as_slice())
+    args.deinit()
+    return r
+}
+
+fn quote_str_for_ir(c: *mut LowerCtx, raw: str) -> strpool.StrId {
+    var sb = vec.ByteBuf.new()
+    let _ = sb.push('"')
+    for i in 0..raw.len {
+        let ch = raw[i]
+        if ch == '\\' {
+            let _ = sb.push_str("\\\\")
+        } else if ch == '"' {
+            let _ = sb.push_str("\\\"")
+        } else if ch == '\n' {
+            let _ = sb.push_str("\\n")
+        } else if ch == '\r' {
+            let _ = sb.push_str("\\r")
+        } else if ch == '\t' {
+            let _ = sb.push_str("\\t")
+        } else if ch == 0 {
+            let _ = sb.push_str("\\0")
+        } else {
+            let _ = sb.push(ch)
+        }
+    }
+    let _ = sb.push('"')
+    let id = intern_ir(c, sb.as_str())
+    sb.deinit()
+    return id
+}
+
+fn emit_panic(c: *mut LowerCtx, reason: str) {
+    var sb = vec.ByteBuf.new()
+    for i in 0..reason.len {
+        let ch = reason[i]
+        if ch == '\\' {
+            let _ = sb.push_str("\\\\")
+        } else if ch == '"' {
+            let _ = sb.push_str("\\\"")
+        } else if ch == '\n' {
+            let _ = sb.push_str("\\n")
+        } else if ch == '\r' {
+            let _ = sb.push_str("\\r")
+        } else if ch == '\t' {
+            let _ = sb.push_str("\\t")
+        } else if ch == 0 {
+            let _ = sb.push_str("\\0")
+        } else {
+            let _ = sb.push(ch)
+        }
+    }
+    let id = intern_ir(c, sb.as_str())
+    sb.deinit()
+    fn_mut(c).emit_panic(c.cur_bb, id)
+}
+
+fn start_dead_block(c: *mut LowerCtx) {
+    c.cur_bb = block_new(c, "dead")
+}
+
+fn emit_br_merge_value(c: *mut LowerCtx, merge_bb: u32, v: u32) {
+    if v == ir.VAL_INVALID {
+        fn_mut(c).emit_panic(c.cur_bb, strpool.EMPTY)
+        return
+    }
+    let args: [1]u32 = [v]
+    fn_mut(c).emit_br(c.cur_bb, merge_bb, &args)
+}
+
+fn emit_store_at(c: *mut LowerCtx, addr: u32, val: u32, t: ty.TypeId) {
+    var st = ir.make_base_inst(ir.IrOp.Store, ir.VAL_INVALID, t)
+    st.op0 = addr
+    st.op1 = val
+    let _ = fn_mut(c).block_append(c.cur_bb, st)
+}
+
+fn store_struct_field(c: *mut LowerCtx, base: u32, fidx: u32, foff: u64, fty: ty.TypeId, fv: u32) {
+    let fpty = c.statics.sema.types.ptr(fty, true)
+    let fa = fn_mut(c).val_new(fpty, ir.ValDefKind.Inst, c.cur_bb, 0)
+    var fa_inst = ir.make_base_inst(ir.IrOp.FieldAddr, fa, fpty)
+    fa_inst.op0 = base
+    fa_inst.field_idx = fidx
+    fa_inst.imm_u64 = foff
+    let _ = fn_mut(c).block_append(c.cur_bb, fa_inst)
+    emit_store_at(c, fa, fv, fty)
+}
+
+fn store_yield(c: *mut LowerCtx, y: LowerYield, e: ast.ExprId) {
+    if fn_ref(c).block_is_terminated(c.cur_bb) {
+        return
+    }
+    if y.slot == ir.SLOT_INVALID {
+        let _ = lower_expr(c, e)
+        return
+    }
+    let v = lower_expr_as(c, e, y.ty)
+    if v != ir.VAL_INVALID and not fn_ref(c).block_is_terminated(c.cur_bb) {
+        fn_mut(c).emit_slot_store(c.cur_bb, y.slot, v)
+    }
+}
+
+// --- Expression Lowering ---
+
+fn lower_expr(c: *mut LowerCtx, expr_id: ast.ExprId) -> u32 {
+    let t = expr_type(c, expr_id)
+    let enode = ast_mod(c).expr(expr_id).*
+
+    match enode.kind {
+        ast.ExprKind.Group(inner_opt) => {
+            if let inner = inner_opt {
+                return lower_expr(c, inner)
+            }
+            return ir.VAL_INVALID
+        }
+
+        ast.ExprKind.IntLit => {
+            var val: u64 = 0
+            {
+                let lex = span_text(c, enode.span)
+                val = sconst.parse_int_literal(lex) orelse 0
+            }
+            return fn_mut(c).emit_const_int(c.cur_bb, t, val)
+        }
+
+        ast.ExprKind.FloatLit => {
+            var fv: f64 = 0.0
+            {
+                let lex = span_text(c, enode.span)
+                fv = ir.parse_f64_lit(lex)
+            }
+            return fn_mut(c).emit_const_float(c.cur_bb, t, fv)
+        }
+
+        ast.ExprKind.CharLit => {
+            var cp: u32 = 0
+            {
+                let lex = span_text(c, enode.span)
+                cp = sconst.parse_char_literal(lex) orelse 0
+            }
+            return fn_mut(c).emit_const_int(c.cur_bb, t, cp as u64)
+        }
+
+        ast.ExprKind.StringLit => {
+            var tmp = vec.ByteBuf.new()
+            let _ = tmp.push_str(span_text(c, enode.span))
+            let sid = intern_ir(c, tmp.as_str())
+            tmp.deinit()
+            return fn_mut(c).emit_const_str(c.cur_bb, ty.TY_STR, sid)
+        }
+
+        ast.ExprKind.BoolLit(bv) => { return fn_mut(c).emit_const_bool(c.cur_bb, ty.TY_BOOL, bv) }
+
+        ast.ExprKind.NullLit => { return fn_mut(c).emit_const_null(c.cur_bb, t) }
+
+        ast.ExprKind.SelfValue => {
+            let st = c.cur_self_type orelse t
+            let v = fn_mut(c).emit_slot_load(c.cur_bb, st, c.cur_self_slot)
+            var t_is_ptr = false
+            match c.statics.sema.types.get(t).* {
+                ty.TypeKind.Ptr(_) => { t_is_ptr = true }
+                _ => {}
+            }
+            if c.cur_self_is_ptr and not t_is_ptr {
+                return fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.Load, t, v)
+            }
+            return v
+        }
+
+        ast.ExprKind.Ident(id) => {
+            if let csym = static_data_sym(c, expr_id) {
+                return load_static(c, csym)
+            }
+            if let lv = lower_find_var_ast(c, id.name) {
+                let loaded = fn_mut(c).emit_slot_load(c.cur_bb, lv.ty, lv.slot)
+                match c.statics.sema.types.get(lv.ty).* {
+                    ty.TypeKind.Optional(in_t) => {
+                        if not c.statics.sema.types.type_eq(lv.ty, t) and
+                                c.statics.sema.types.type_eq(in_t, t) {
+                            fn_mut(c).emit_null_check(c.cur_bb, loaded)
+                            return fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.OptUnwrap, t, loaded)
+                        }
+                    }
+                    _ => {}
+                }
+                return loaded
+            }
+            if let sid = c.statics.sema.expr_symbol(eref(c, expr_id)) {
+                let sym = c.statics.sema.symtab.sym(sid).*
+                if sym.kind == symtab.SymbolKind.Const and sym.const_val.kind == ty.ConstKind.Int {
+                    let v: u64 = if sym.const_val.is_negative {
+                        0 -% sym.const_val.u64_val
+                    } else {
+                        sym.const_val.u64_val
+                    }
+                    return fn_mut(c).emit_const_int(c.cur_bb, t, v)
+                }
+                if sym.kind == symtab.SymbolKind.Const and sym.const_val.kind == ty.ConstKind.Bool {
+                    return fn_mut(c).emit_const_bool(c.cur_bb, ty.TY_BOOL, sym.const_val.bool_val)
+                }
+                if sym.kind == symtab.SymbolKind.Const and sym.const_val.kind == ty.ConstKind.Str {
+                    var raw = vec.ByteBuf.new()
+                    let _ = raw.push_str(c.statics.sema.strings.get(sym.const_val.str_val))
+                    let q = quote_str_for_ir(c, raw.as_str())
+                    raw.deinit()
+                    return fn_mut(c).emit_const_str(c.cur_bb, ty.TY_STR, q)
+                }
+                if sym.kind == symtab.SymbolKind.Fn {
+                    let cname = if sym.is_extern or sym.is_export {
+                        copy_sema_str_to_ir(c, sym.name)
+                    } else {
+                        make_prefixed_sema_sym(c, sym.module_prefix, sym.name)
+                    }
+                    return fn_mut(c).emit_const_fn(c.cur_bb, t, cname)
+                }
+            }
+            return emit_zero_value(c, t)
+        }
+
+        ast.ExprKind.Unary(op, opnd_opt) => {
+            let opnd = opnd_opt orelse { return ir.VAL_INVALID }
+            if op == ast.UnaryOp.Neg {
+                let onode = ast_mod(c).expr(opnd).*
+                match onode.kind {
+                    ast.ExprKind.IntLit => {
+                        var mag: u64 = 0
+                        {
+                            let lex = span_text(c, onode.span)
+                            mag = sconst.parse_int_literal(lex) orelse 0
+                        }
+                        let neg_bits: u64 = 0 -% mag
+                        return fn_mut(c).emit_const_int(c.cur_bb, t, neg_bits)
+                    }
+                    _ => {}
+                }
+            }
+            if op == ast.UnaryOp.Addr or op == ast.UnaryOp.AddrMut {
+                let addr = lower_lvalue_addr(c, opnd).0
+                return emit_cast_if_needed(c, addr, t)
+            }
+            if op == ast.UnaryOp.Try {
+                let eu = lower_expr(c, opnd)
+                let is_err = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.ErrIsErr, ty.TY_BOOL, eu)
+                let err_bb = block_new(c, "try.err")
+                let ok_bb = block_new(c, "try.ok")
+                emit_br_cond0(c, c.cur_bb, is_err, err_bb, ok_bb)
+
+                c.cur_bb = err_bb
+                emit_defers_down_to(c, 1, true)
+                if not fn_ref(c).block_is_terminated(c.cur_bb) {
+                    let eu_ty = fn_ref(c).values.as_slice()[eu as usize].ty
+                    let fn_ret = fn_ref(c).ret_type
+                    if c.statics.sema.types.type_eq(eu_ty, fn_ret) {
+                        fn_mut(c).emit_ret(c.cur_bb, eu)
+                    } else {
+                        var err_ty = ty.TY_ANY_ERROR
+                        match c.statics.sema.types.get(eu_ty).* {
+                            ty.TypeKind.ErrorUnion(eui) => {
+                                if let et = eui.err_type {
+                                    err_ty = et
+                                }
+                            }
+                            _ => {}
+                        }
+                        let err_val = fn_mut(c).emit_unary(
+                            c.cur_bb,
+                            ir.IrOp.ErrUnwrapErr,
+                            err_ty,
+                            eu,
+                        )
+                        let ret_eu = emit_cast_if_needed(c, err_val, fn_ret)
+                        fn_mut(c).emit_ret(c.cur_bb, ret_eu)
+                    }
+                }
+
+                c.cur_bb = ok_bb
+                if t.v == ty.TY_VOID.v {
+                    return ir.VAL_INVALID
+                }
+                return fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.ErrUnwrapOk, t, eu)
+            }
+            let operand = lower_expr(c, opnd)
+            if op == ast.UnaryOp.Pos {
+                return operand
+            }
+            let irop: ir.IrOp = if op == ast.UnaryOp.Neg {
+                ir.IrOp.Neg
+            } else if op == ast.UnaryOp.BitNot {
+                ir.IrOp.BitNot
+            } else {
+                ir.IrOp.LogNot
+            }
+            return fn_mut(c).emit_unary(c.cur_bb, irop, t, operand)
+        }
+
+        ast.ExprKind.Binary(op, lhs_e, rhs_opt) => {
+            let rhs_e = rhs_opt orelse { return ir.VAL_INVALID }
+            if op == ast.BinaryOp.LogAnd or op == ast.BinaryOp.LogOr {
+                return lower_short_circuit(c, op, lhs_e, rhs_e)
+            }
+            var opcid_opt: ?sres.OpCallId = null
+            if let er = c.statics.sema.expr_res_get(eref(c, expr_id)) {
+                opcid_opt = er.op_call
+            }
+            if let opcid = opcid_opt {
+                let opc = c.statics.sema.op_calls.get(opcid).*
+                return lower_op_call(c, op, lhs_e, rhs_e, opc)
+            }
+
+            // Optional == null / != null -> opt.is_some
+            if op == ast.BinaryOp.Eq or op == ast.BinaryOp.Neq {
+                var le = lhs_e
+                var re = rhs_e
+                loop {
+                    match ast_mod(c).expr(le).kind {
+                        ast.ExprKind.Group(in_opt) => {
+                            if let inn = in_opt { le = inn } else { break }
+                        }
+                        _ => { break }
+                    }
+                }
+                loop {
+                    match ast_mod(c).expr(re).kind {
+                        ast.ExprKind.Group(in_opt) => {
+                            if let inn = in_opt { re = inn } else { break }
+                        }
+                        _ => { break }
+                    }
+                }
+                var le_is_null = false
+                var re_is_null = false
+                match ast_mod(c).expr(le).kind {
+                    ast.ExprKind.NullLit => { le_is_null = true }
+                    _ => {}
+                }
+                match ast_mod(c).expr(re).kind {
+                    ast.ExprKind.NullLit => { re_is_null = true }
+                    _ => {}
+                }
+                var opt_side: ?ast.ExprId = null
+                if re_is_null {
+                    match c.statics.sema.types.get(expr_type(c, le)).* {
+                        ty.TypeKind.Optional(_) => { opt_side = le }
+                        _ => {}
+                    }
+                } else if le_is_null {
+                    match c.statics.sema.types.get(expr_type(c, re)).* {
+                        ty.TypeKind.Optional(_) => { opt_side = re }
+                        _ => {}
+                    }
+                }
+                if let os = opt_side {
+                    let ov = lower_expr(c, os)
+                    let is_some = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.OptIsSome, ty.TY_BOOL, ov)
+                    if op == ast.BinaryOp.Eq {
+                        return fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.LogNot, ty.TY_BOOL, is_some)
+                    }
+                    return is_some
+                }
+            }
+
+            let lt = expr_type(c, lhs_e)
+            let rt = expr_type(c, rhs_e)
+
+            // Raw pointer arithmetic
+            if op == ast.BinaryOp.Add or op == ast.BinaryOp.Sub {
+                match c.statics.sema.types.get(lt).* {
+                    ty.TypeKind.ManyPtr(_) => {
+                        let p = lower_expr(c, lhs_e)
+                        var off = lower_expr(c, rhs_e)
+                        if op == ast.BinaryOp.Sub {
+                            let ot = fn_ref(c).values.as_slice()[off as usize].ty
+                            off = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.Neg, ot, off)
+                        }
+                        return fn_mut(c).emit_binary(c.cur_bb, ir.IrOp.PtrAdd, t, p, off)
+                    }
+                    _ => {}
+                }
+            }
+
+            var lv = lower_expr(c, lhs_e)
+            var rv = lower_expr(c, rhs_e)
+
+            let op_u = op as u8
+            let is_cmp = op_u >= (ast.BinaryOp.Eq as u8) and op_u <= (ast.BinaryOp.Ge as u8)
+            if is_cmp {
+                let lvt = fn_ref(c).values.as_slice()[lv as usize].ty
+                let rvt = fn_ref(c).values.as_slice()[rv as usize].ty
+                if not c.statics.sema.types.type_eq(lvt, rvt) {
+                    var lt_opt = false
+                    var rt_opt = false
+                    match c.statics.sema.types.get(lt).* {
+                        ty.TypeKind.Optional(_) => { lt_opt = true }
+                        _ => {}
+                    }
+                    match c.statics.sema.types.get(rt).* {
+                        ty.TypeKind.Optional(_) => { rt_opt = true }
+                        _ => {}
+                    }
+                    if lt_opt {
+                        rv = emit_cast_if_needed(c, rv, lt)
+                    } else if rt_opt {
+                        lv = emit_cast_if_needed(c, lv, rt)
+                    } else {
+                        rv = emit_cast_if_needed(c, rv, lvt)
+                    }
+                }
+            } else if op != ast.BinaryOp.Shl and op != ast.BinaryOp.Shr {
+                lv = emit_cast_if_needed(c, lv, t)
+                rv = emit_cast_if_needed(c, rv, t)
+            }
+
+            if (op == ast.BinaryOp.Div or op == ast.BinaryOp.Mod) and ty.is_int(t) {
+                fn_mut(c).emit_div_zero_check(c.cur_bb, rv)
+            }
+
+            if is_cmp {
+                return emit_compare(c, binop_to_ir(op), lv, rv)
+            }
+            return fn_mut(c).emit_binary(c.cur_bb, binop_to_ir(op), t, lv, rv)
+        }
+
+        ast.ExprKind.Cast(inner, _) => {
+            let src = lower_expr(c, inner)
+            return emit_cast_if_needed(c, src, t)
+        }
+
+        ast.ExprKind.Call(callee, args_list) => {
+            return lower_call_expr(c, expr_id, callee, args_list)
+        }
+
+        ast.ExprKind.Field(tgt, fld) => {
+            let tsym_opt = c.statics.sema.expr_symbol(eref(c, tgt))
+            let tty = expr_type(c, tgt)
+            let fname_s = intern_ast_name_sema(c, fld.name)
+
+            var is_import = false
+            var is_type = false
+            if let tsid = tsym_opt {
+                let k = c.statics.sema.symtab.sym(tsid).kind
+                is_import = k == symtab.SymbolKind.Import
+                is_type = k == symtab.SymbolKind.Type
+            }
+
+            if is_import {
+                if let csym = static_data_sym(c, expr_id) {
+                    return load_static(c, csym)
+                }
+                if let msid = c.statics.sema.expr_symbol(eref(c, expr_id)) {
+                    let msym = c.statics.sema.symtab.sym(msid).*
+                    if msym.kind == symtab.SymbolKind.Const and
+                            msym.const_val.kind == ty.ConstKind.Int {
+                        let v: u64 = if msym.const_val.is_negative {
+                            0 -% msym.const_val.u64_val
+                        } else {
+                            msym.const_val.u64_val
+                        }
+                        return fn_mut(c).emit_const_int(c.cur_bb, t, v)
+                    }
+                    if msym.kind == symtab.SymbolKind.Const and
+                            msym.const_val.kind == ty.ConstKind.Bool {
+                        return fn_mut(c).emit_const_bool(
+                            c.cur_bb,
+                            ty.TY_BOOL,
+                            msym.const_val.bool_val,
+                        )
+                    }
+                    if msym.kind == symtab.SymbolKind.Const and
+                            msym.const_val.kind == ty.ConstKind.Str {
+                        var raw = vec.ByteBuf.new()
+                        let _ = raw.push_str(c.statics.sema.strings.get(msym.const_val.str_val))
+                        let q = quote_str_for_ir(c, raw.as_str())
+                        raw.deinit()
+                        return fn_mut(c).emit_const_str(c.cur_bb, ty.TY_STR, q)
+                    }
+                    if msym.kind == symtab.SymbolKind.Fn {
+                        let cname = if msym.is_extern or msym.is_export {
+                            copy_sema_str_to_ir(c, msym.name)
+                        } else {
+                            make_prefixed_sema_sym(c, msym.module_prefix, msym.name)
+                        }
+                        return fn_mut(c).emit_const_fn(c.cur_bb, t, cname)
+                    }
+                }
+                return emit_zero_value(c, t)
+            }
+
+            if is_type {
+                match c.statics.sema.types.get(tty).* {
+                    ty.TypeKind.Enum(eid) => {
+                        var tv: u32 = 0
+                        if let v = c.statics.sema.types.enum_find_variant(eid, fname_s) {
+                            tv = v.tag_value as u32
+                        }
+                        let res = fn_mut(c).val_new(tty, ir.ValDefKind.Inst, c.cur_bb, 0)
+                        var inst = ir.make_base_inst(ir.IrOp.EnumMake, res, tty)
+                        inst.field_idx = tv
+                        let _ = fn_mut(c).block_append(c.cur_bb, inst)
+                        return res
+                    }
+                    ty.TypeKind.ErrorSet(_) => { return emit_error_value(c, tty, fname_s) }
+                    _ => {}
+                }
+            }
+
+            let is_len = name_text(c, fld.name) == "len"
+            match c.statics.sema.types.get(tty).* {
+                ty.TypeKind.Slice(_) => {
+                    let sv = lower_expr(c, tgt)
+                    if is_len {
+                        return fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.SliceLen, ty.TY_USIZE, sv)
+                    }
+                    return fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.SlicePtr, t, sv)
+                }
+                ty.TypeKind.Str => {
+                    let sv = lower_expr(c, tgt)
+                    if is_len {
+                        return fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.SliceLen, ty.TY_USIZE, sv)
+                    }
+                    return fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.SlicePtr, t, sv)
+                }
+                ty.TypeKind.Array(arr) => {
+                    if is_len {
+                        return fn_mut(c).emit_const_int(c.cur_bb, ty.TY_USIZE, arr.len)
+                    }
+                }
+                _ => {}
+            }
+
+            let faddr = lower_lvalue_addr(c, expr_id).0
+            return fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.Load, t, faddr)
+        }
+
+        ast.ExprKind.GenericInst(_, _) => {
+            if let sid = c.statics.sema.expr_symbol(eref(c, expr_id)) {
+                let sym = c.statics.sema.symtab.sym(sid).*
+                if sym.kind == symtab.SymbolKind.Fn {
+                    let cname = if sym.is_extern or sym.is_export {
+                        copy_sema_str_to_ir(c, sym.name)
+                    } else {
+                        make_prefixed_sema_sym(c, sym.module_prefix, sym.name)
+                    }
+                    return fn_mut(c).emit_const_fn(c.cur_bb, t, cname)
+                }
+            }
+            return emit_zero_value(c, t)
+        }
+
+        ast.ExprKind.Index(tgt, idx_opt) => {
+            if let inst_sid = c.statics.sema.expr_symbol(eref(c, expr_id)) {
+                let inst_sym = c.statics.sema.symtab.sym(inst_sid).*
+                if inst_sym.kind == symtab.SymbolKind.Fn {
+                    let cname = if inst_sym.is_extern {
+                        copy_sema_str_to_ir(c, inst_sym.name)
+                    } else {
+                        make_prefixed_sema_sym(c, inst_sym.module_prefix, inst_sym.name)
+                    }
+                    return fn_mut(c).emit_const_fn(c.cur_bb, t, cname)
+                }
+            }
+            let tty = expr_type(c, tgt)
+            if let idx_e = idx_opt {
+                match ast_mod(c).expr(idx_e).kind {
+                    ast.ExprKind.Range(rs_opt, re_opt, _) => {
+                        let start_v = if let rs = rs_opt {
+                            lower_expr_as(c, rs, ty.TY_USIZE)
+                        } else {
+                            fn_mut(c).emit_const_int(c.cur_bb, ty.TY_USIZE, 0)
+                        }
+                        var end_v = if let re = re_opt {
+                            lower_expr_as(c, re, ty.TY_USIZE)
+                        } else {
+                            ir.VAL_INVALID
+                        }
+                        var base_ptr = ir.VAL_INVALID
+                        var elem_ty = ty.TY_U8
+                        var is_mut = false
+
+                        match c.statics.sema.types.get(tty).* {
+                            ty.TypeKind.ManyPtr(pi) => {
+                                base_ptr = lower_expr(c, tgt)
+                                elem_ty = pi.elem
+                                is_mut = pi.is_mut
+                            }
+                            ty.TypeKind.Slice(pi) => {
+                                let sv = lower_expr(c, tgt)
+                                elem_ty = pi.elem
+                                is_mut = pi.is_mut
+                                let slen = fn_mut(c).emit_unary(
+                                    c.cur_bb,
+                                    ir.IrOp.SliceLen,
+                                    ty.TY_USIZE,
+                                    sv,
+                                )
+                                if end_v == ir.VAL_INVALID {
+                                    end_v = slen
+                                }
+                                let one = fn_mut(c).emit_const_int(c.cur_bb, ty.TY_USIZE, 1)
+                                let slen_p1 = fn_mut(c).emit_binary(
+                                    c.cur_bb,
+                                    ir.IrOp.Add,
+                                    ty.TY_USIZE,
+                                    slen,
+                                    one,
+                                )
+                                fn_mut(c).emit_bounds_check(c.cur_bb, end_v, slen_p1)
+                                let end_p1 = fn_mut(c).emit_binary(
+                                    c.cur_bb,
+                                    ir.IrOp.Add,
+                                    ty.TY_USIZE,
+                                    end_v,
+                                    one,
+                                )
+                                fn_mut(c).emit_bounds_check(c.cur_bb, start_v, end_p1)
+                                let mpty = c.statics.sema.types.many_ptr(elem_ty, is_mut)
+                                base_ptr = fn_mut(c).emit_unary(
+                                    c.cur_bb,
+                                    ir.IrOp.SlicePtr,
+                                    mpty,
+                                    sv,
+                                )
+                            }
+                            ty.TypeKind.Str => {
+                                let sv = lower_expr(c, tgt)
+                                elem_ty = ty.TY_U8
+                                is_mut = false
+                                let slen = fn_mut(c).emit_unary(
+                                    c.cur_bb,
+                                    ir.IrOp.SliceLen,
+                                    ty.TY_USIZE,
+                                    sv,
+                                )
+                                if end_v == ir.VAL_INVALID {
+                                    end_v = slen
+                                }
+                                let one = fn_mut(c).emit_const_int(c.cur_bb, ty.TY_USIZE, 1)
+                                let slen_p1 = fn_mut(c).emit_binary(
+                                    c.cur_bb,
+                                    ir.IrOp.Add,
+                                    ty.TY_USIZE,
+                                    slen,
+                                    one,
+                                )
+                                fn_mut(c).emit_bounds_check(c.cur_bb, end_v, slen_p1)
+                                let end_p1 = fn_mut(c).emit_binary(
+                                    c.cur_bb,
+                                    ir.IrOp.Add,
+                                    ty.TY_USIZE,
+                                    end_v,
+                                    one,
+                                )
+                                fn_mut(c).emit_bounds_check(c.cur_bb, start_v, end_p1)
+                                let mpty = c.statics.sema.types.many_ptr(elem_ty, is_mut)
+                                base_ptr = fn_mut(c).emit_unary(
+                                    c.cur_bb,
+                                    ir.IrOp.SlicePtr,
+                                    mpty,
+                                    sv,
+                                )
+                            }
+                            ty.TypeKind.Array(arr) => {
+                                elem_ty = arr.elem
+                                match c.statics.sema.types.get(t).* {
+                                    ty.TypeKind.Slice(pi) => { is_mut = pi.is_mut }
+                                    _ => {}
+                                }
+                                base_ptr = lower_lvalue_addr(c, tgt).0
+                                if end_v == ir.VAL_INVALID {
+                                    end_v = fn_mut(c).emit_const_int(c.cur_bb, ty.TY_USIZE, arr.len)
+                                }
+                                let alen_p1 = fn_mut(c).emit_const_int(
+                                    c.cur_bb,
+                                    ty.TY_USIZE,
+                                    arr.len + 1,
+                                )
+                                fn_mut(c).emit_bounds_check(c.cur_bb, end_v, alen_p1)
+                            }
+                            _ => {}
+                        }
+
+                        let mpty = c.statics.sema.types.many_ptr(elem_ty, is_mut)
+                        let sub_ptr = fn_mut(c).emit_binary(
+                            c.cur_bb,
+                            ir.IrOp.IndexAddr,
+                            mpty,
+                            base_ptr,
+                            start_v,
+                        )
+                        let sub_len = fn_mut(c).emit_binary(
+                            c.cur_bb,
+                            ir.IrOp.Sub,
+                            ty.TY_USIZE,
+                            end_v,
+                            start_v,
+                        )
+                        return fn_mut(c).emit_binary(
+                            c.cur_bb,
+                            ir.IrOp.SliceMake,
+                            t,
+                            sub_ptr,
+                            sub_len,
+                        )
+                    }
+                    _ => {}
+                }
+
+                if tty.v == ty.TY_STR.v {
+                    let sv = lower_expr(c, tgt)
+                    let idx = lower_expr(c, idx_e)
+                    let len = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.SliceLen, ty.TY_USIZE, sv)
+                    fn_mut(c).emit_bounds_check(c.cur_bb, idx, len)
+                    let u8p = c.statics.sema.types.many_ptr(ty.TY_U8, false)
+                    let ptr = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.SlicePtr, u8p, sv)
+                    let ep = c.statics.sema.types.ptr(ty.TY_U8, false)
+                    let eaddr = fn_mut(c).emit_binary(c.cur_bb, ir.IrOp.IndexAddr, ep, ptr, idx)
+                    return fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.Load, ty.TY_U8, eaddr)
+                }
+            }
+            let addr = lower_lvalue_addr(c, expr_id).0
+            return fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.Load, t, addr)
+        }
+
+        ast.ExprKind.Deref(tgt) => {
+            let ptr = lower_expr(c, tgt)
+            return fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.Load, t, ptr)
+        }
+
+        ast.ExprKind.ArrayLit(elems) => {
+            match c.statics.sema.types.get(t).* {
+                ty.TypeKind.Slice(pi) => {
+                    let many_ty = c.statics.sema.types.many_ptr(pi.elem, pi.is_mut)
+                    let zero = fn_mut(c).emit_const_int(c.cur_bb, ty.TY_USIZE, 0)
+                    let ptr = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.Cast, many_ty, zero)
+                    let len = fn_mut(c).emit_const_int(c.cur_bb, ty.TY_USIZE, 0)
+                    return fn_mut(c).emit_binary(c.cur_bb, ir.IrOp.SliceMake, t, ptr, len)
+                }
+                _ => {}
+            }
+            let tmp = slot_new_str(c, ".arr", t)
+            var et = ty.TY_I32
+            match c.statics.sema.types.get(t).* {
+                ty.TypeKind.Array(arr) => { et = arr.elem }
+                _ => {}
+            }
+            let base_pty = c.statics.sema.types.many_ptr(et, true)
+            let elem_pty = c.statics.sema.types.ptr(et, true)
+            let base = fn_mut(c).emit_slot_addr(c.cur_bb, base_pty, tmp)
+            let ec = elems.len as usize
+            for i in 0..ec {
+                let el = ast_mod(c).expr_lists.get(elems)[i]
+                let ev = lower_expr_as(c, el, et)
+                let idx = fn_mut(c).emit_const_int(c.cur_bb, ty.TY_USIZE, i as u64)
+                let ea = fn_mut(c).emit_binary(c.cur_bb, ir.IrOp.IndexAddr, elem_pty, base, idx)
+                emit_store_at(c, ea, ev, et)
+            }
+            return fn_mut(c).emit_slot_load(c.cur_bb, t, tmp)
+        }
+
+        ast.ExprKind.Tuple(elems) => {
+            let tmp = slot_new_str(c, ".tuple", t)
+            let tpty = c.statics.sema.types.ptr(t, true)
+            let base = fn_mut(c).emit_slot_addr(c.cur_bb, tpty, tmp)
+            match c.statics.sema.types.get(t).* {
+                ty.TypeKind.Struct(sid) => {
+                    let flist = c.statics.sema.types.struct_info(sid).fields
+                    let ec = elems.len as usize
+                    let fc = flist.len as usize
+                    let n = if ec < fc { ec } else { fc }
+                    for i in 0..n {
+                        let fi = c.statics.sema.types.fields.get(flist)[i]
+                        let el = ast_mod(c).expr_lists.get(elems)[i]
+                        let fv = lower_expr_as(c, el, fi.ty)
+                        if fn_ref(c).block_is_terminated(c.cur_bb) {
+                            start_dead_block(c)
+                            return ir.VAL_INVALID
+                        }
+                        store_struct_field(c, base, i as u32, fi.offset, fi.ty, fv)
+                    }
+                }
+                _ => {}
+            }
+            return fn_mut(c).emit_slot_load(c.cur_bb, t, tmp)
+        }
+
+        ast.ExprKind.StructLit(_, fields_list) => {
+            let tmp = slot_new_str(c, ".struct", t)
+            let spty = c.statics.sema.types.ptr(t, true)
+            let base = fn_mut(c).emit_slot_addr(c.cur_bb, spty, tmp)
+            var sid_opt: ?ty.StructId = null
+            match c.statics.sema.types.get(t).* {
+                ty.TypeKind.Struct(s) => { sid_opt = s }
+                _ => {}
+            }
+            let init_c = fields_list.len as usize
+            for i in 0..init_c {
+                let fi_ast = ast_mod(c).field_inits.get(fields_list)[i]
+                var fidx = i as u32
+                var foff: u64 = 0
+                var fty_opt: ?ty.TypeId = null
+                if let sid = sid_opt {
+                    let fname_s = intern_ast_name_sema(c, fi_ast.name.name)
+                    if let idx = c.statics.sema.types.struct_find_field_idx(sid, fname_s) {
+                        let f = c.statics.sema.types.fields.get(
+                            c.statics.sema.types.struct_info(sid).fields,
+                        )[idx]
+                        fidx = idx as u32
+                        foff = f.offset
+                        fty_opt = f.ty
+                    }
+                }
+                var fv = ir.VAL_INVALID
+                if let val_e = fi_ast.value {
+                    fv = lower_expr_as(c, val_e, fty_opt)
+                }
+                var eff_fty = ty.TY_I32
+                if let ft = fty_opt {
+                    eff_fty = ft
+                } else if fv != ir.VAL_INVALID {
+                    eff_fty = fn_ref(c).values.as_slice()[fv as usize].ty
+                }
+                store_struct_field(c, base, fidx, foff, eff_fty, fv)
+            }
+            if let sid = sid_opt {
+                let si = c.statics.sema.types.struct_info(sid).*
+                if not si.is_union {
+                    let fc = si.fields.len as usize
+                    for f in 0..fc {
+                        let finfo = c.statics.sema.types.fields.get(si.fields)[f]
+                        let dref = finfo.default_value orelse { continue }
+                        var given = false
+                        for i in 0..init_c {
+                            let fi_ast = ast_mod(c).field_inits.get(fields_list)[i]
+                            if name_text(c, fi_ast.name.name) ==
+                                    c.statics.sema.strings.get(finfo.name) {
+                                given = true
+                                break
+                            }
+                        }
+                        if given {
+                            continue
+                        }
+                        // Hide locals and switch into the default expression's defining module/file
+                        var saved_vars = vec.Vec[LowerVar].new()
+                        for v in c.vars.as_slice() {
+                            let _ = saved_vars.push(v)
+                        }
+                        c.vars.clear()
+                        let saved_mod = c.cur_mod_id
+                        let saved_file = c.cur_file
+                        c.cur_mod_id = dref.mod_id
+                        if dref.mod_id.v < c.statics.sema.prog_mod_count {
+                            c.cur_file = c.statics.prog.module(
+                                loader.ModuleId { v: dref.mod_id.v },
+                            ).file
+                        } else if dref.mod_id.v == c.statics.sema.inst_mod_id.v {
+                            if si.def_file != null {
+                                c.cur_file = si.def_file
+                            }
+                        } else {
+                            let gi = (dref.mod_id.v - c.statics.sema.prog_mod_count - 1) as usize
+                            c.cur_file = c.statics.sema.gen_modules.as_slice()[gi].file
+                        }
+                        let dv = lower_expr_as(c, dref.expr, finfo.ty)
+                        c.cur_mod_id = saved_mod
+                        c.cur_file = saved_file
+                        for v in saved_vars.as_slice() {
+                            let _ = c.vars.push(v)
+                        }
+                        saved_vars.deinit()
+                        store_struct_field(c, base, f as u32, finfo.offset, finfo.ty, dv)
+                    }
+                }
+            }
+            return fn_mut(c).emit_slot_load(c.cur_bb, t, tmp)
+        }
+
+        ast.ExprKind.OrElse(lhs_e, fb_opt) => {
+            let opt = lower_expr(c, lhs_e)
+            let is_some = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.OptIsSome, ty.TY_BOOL, opt)
+            let some_bb = block_new(c, "orelse.some")
+            let none_bb = block_new(c, "orelse.none")
+            let merge_bb = block_new(c, "orelse.end")
+            let res = fn_mut(c).block_add_param(merge_bb, t)
+
+            emit_br_cond0(c, c.cur_bb, is_some, some_bb, none_bb)
+
+            c.cur_bb = some_bb
+            let unwrapped = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.OptUnwrap, t, opt)
+            emit_br_merge_value(c, merge_bb, unwrapped)
+
+            c.cur_bb = none_bb
+            var fb = ir.VAL_INVALID
+            if let fbe = fb_opt {
+                fb = lower_expr_as(c, fbe, t)
+            }
+            if not fn_ref(c).block_is_terminated(c.cur_bb) {
+                emit_br_merge_value(c, merge_bb, fb)
+            }
+
+            c.cur_bb = merge_bb
+            return res
+        }
+
+        ast.ExprKind.Catch(ce) => {
+            let eu = lower_expr(c, ce.lhs)
+            let eu_ty = fn_ref(c).values.as_slice()[eu as usize].ty
+            var err_ty = ty.TY_ANY_ERROR
+            match c.statics.sema.types.get(eu_ty).* {
+                ty.TypeKind.ErrorUnion(eui) => {
+                    if let et = eui.err_type {
+                        err_ty = et
+                    }
+                }
+                _ => {}
+            }
+            let is_err = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.ErrIsErr, ty.TY_BOOL, eu)
+            let err_bb = block_new(c, "catch.err")
+            let ok_bb = block_new(c, "catch.ok")
+            let merge_bb = block_new(c, "catch.end")
+            let has_val = t.v != ty.TY_VOID.v
+            let res = if has_val { fn_mut(c).block_add_param(merge_bb, t) } else { ir.VAL_INVALID }
+
+            emit_br_cond0(c, c.cur_bb, is_err, err_bb, ok_bb)
+
+            c.cur_bb = ok_bb
+            if has_val {
+                let okv = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.ErrUnwrapOk, t, eu)
+                emit_br_merge_value(c, merge_bb, okv)
+            } else {
+                emit_br0(c, c.cur_bb, merge_bb)
+            }
+
+            c.cur_bb = err_bb
+            c.scope_depth += 1
+            if let bind = ce.binding {
+                if name_text(c, bind.name) != "_" {
+                    let ev = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.ErrUnwrapErr, err_ty, eu)
+                    let bname = intern_ast_name_ir(c, bind.name)
+                    let es = slot_new_id(c, bname, err_ty)
+                    fn_mut(c).emit_slot_store(c.cur_bb, es, ev)
+                    lower_push_var(c, bname, es, err_ty)
+                }
+            }
+            if let hb = ce.handler_block {
+                var hy = LowerYield { slot: ir.SLOT_INVALID, ty: t }
+                if has_val {
+                    hy.slot = slot_new_str(c, ".catch", t)
+                }
+                lower_block_body_y(c, hb, if has_val { hy } else { null })
+                pop_scope(c, true)
+                if not fn_ref(c).block_is_terminated(c.cur_bb) {
+                    if has_val {
+                        let hv = fn_mut(c).emit_slot_load(c.cur_bb, t, hy.slot)
+                        emit_br_merge_value(c, merge_bb, hv)
+                    } else {
+                        emit_br0(c, c.cur_bb, merge_bb)
+                    }
+                }
+            } else if let he = ce.handler_expr {
+                let hv = lower_expr_as(c, he, t)
+                pop_scope(c, true)
+                if not fn_ref(c).block_is_terminated(c.cur_bb) {
+                    if has_val {
+                        emit_br_merge_value(c, merge_bb, hv)
+                    } else {
+                        emit_br0(c, c.cur_bb, merge_bb)
+                    }
+                }
+            } else {
+                pop_scope(c, true)
+            }
+
+            c.cur_bb = merge_bb
+            return res
+        }
+
+        ast.ExprKind.Comptime(_) => { return lower_comptime_or_builtin_const(c, expr_id, t) }
+
+        ast.ExprKind.Builtin(bident, _, args_list) => {
+            var bname = vec.ByteBuf.new()
+            let _ = bname.push_str(name_text(c, bident.name))
+            let is_rt = sbuiltin.is_runtime_builtin(bname.as_str())
+            let is_panic = bname.as_str() == "panic"
+            bname.deinit()
+            if is_rt {
+                return lower_runtime_builtin(c, expr_id, bident.name, args_list, t)
+            }
+            if is_panic {
+                var has_cstr = false
+                var cstr_id = strpool.EMPTY
+                if args_list.len == 1 {
+                    let a0 = ast_mod(c).expr_lists.get(args_list)[0]
+                    if let er = c.statics.sema.expr_res_get(eref(c, a0)) {
+                        if er.has_const_str {
+                            has_cstr = true
+                            cstr_id = er.const_str
+                        }
+                    }
+                    if not has_cstr {
+                        let mv = lower_expr_as(c, a0, ty.TY_STR)
+                        if not fn_ref(c).block_is_terminated(c.cur_bb) {
+                            fn_mut(c).emit_panic_value(c.cur_bb, mv)
+                        }
+                        start_dead_block(c)
+                        return ir.VAL_INVALID
+                    }
+                }
+                var msg = vec.ByteBuf.new()
+                if has_cstr {
+                    let _ = msg.push_str(c.statics.sema.strings.get(cstr_id))
+                }
+                emit_panic(c, msg.as_str())
+                msg.deinit()
+                start_dead_block(c)
+                return ir.VAL_INVALID
+            }
+            return lower_comptime_or_builtin_const(c, expr_id, t)
+        }
+
+        ast.ExprKind.SizeOf(_) => {
+            var val: u64 = 0
+            if let er = c.statics.sema.expr_res_get(eref(c, expr_id)) {
+                if er.has_const_u64 {
+                    val = er.const_u64
+                }
+            }
+            return fn_mut(c).emit_const_int(c.cur_bb, ty.TY_USIZE, val)
+        }
+
+        ast.ExprKind.AlignOf(_) => {
+            var val: u64 = 0
+            if let er = c.statics.sema.expr_res_get(eref(c, expr_id)) {
+                if er.has_const_u64 {
+                    val = er.const_u64
+                }
+            }
+            return fn_mut(c).emit_const_int(c.cur_bb, ty.TY_USIZE, val)
+        }
+
+        ast.ExprKind.Range(_, _, _) => { return ir.VAL_INVALID }
+
+        ast.ExprKind.Stmt(st) => {
+            let has_val = t.v != ty.TY_VOID.v and t.v != ty.TY_NORETURN.v
+            var y = LowerYield { slot: ir.SLOT_INVALID, ty: t }
+            if has_val {
+                y.slot = slot_new_str(c, ".val", t)
+            }
+            lower_stmt_y(c, st, y)
+            if fn_ref(c).block_is_terminated(c.cur_bb) {
+                start_dead_block(c)
+                return ir.VAL_INVALID
+            }
+            if has_val {
+                return fn_mut(c).emit_slot_load(c.cur_bb, t, y.slot)
+            }
+            return ir.VAL_INVALID
+        }
+
+        ast.ExprKind.Unreachable => {
+            fn_mut(c).emit_unreachable(c.cur_bb)
+            start_dead_block(c)
+            return ir.VAL_INVALID
+        }
+
+        ast.ExprKind.ArrayRepeat(val_e, _) => {
+            var et = ty.TY_I32
+            var n: u64 = 0
+            match c.statics.sema.types.get(t).* {
+                ty.TypeKind.Array(arr) => {
+                    et = arr.elem
+                    n = arr.len
+                }
+                _ => {}
+            }
+            let tmp = slot_new_str(c, ".arr", t)
+            let ev = lower_expr_as(c, val_e, et)
+            if n == 0 or ev == ir.VAL_INVALID or fn_ref(c).block_is_terminated(c.cur_bb) {
+                return fn_mut(c).emit_slot_load(c.cur_bb, t, tmp)
+            }
+            let base_pty = c.statics.sema.types.many_ptr(et, true)
+            let elem_pty = c.statics.sema.types.ptr(et, true)
+            let base = fn_mut(c).emit_slot_addr(c.cur_bb, base_pty, tmp)
+            if n <= 8 {
+                var i: u64 = 0
+                while i < n {
+                    let idx = fn_mut(c).emit_const_int(c.cur_bb, ty.TY_USIZE, i)
+                    let ea = fn_mut(c).emit_binary(c.cur_bb, ir.IrOp.IndexAddr, elem_pty, base, idx)
+                    emit_store_at(c, ea, ev, et)
+                    i += 1
+                }
+                return fn_mut(c).emit_slot_load(c.cur_bb, t, tmp)
+            }
+            let i_slot = slot_new_str(c, ".rep_i", ty.TY_USIZE)
+            let z0 = fn_mut(c).emit_const_int(c.cur_bb, ty.TY_USIZE, 0)
+            fn_mut(c).emit_slot_store(c.cur_bb, i_slot, z0)
+            let n_v = fn_mut(c).emit_const_int(c.cur_bb, ty.TY_USIZE, n)
+            let one = fn_mut(c).emit_const_int(c.cur_bb, ty.TY_USIZE, 1)
+            let cond_bb = block_new(c, "rep.cond")
+            let body_bb = block_new(c, "rep.body")
+            let exit_bb = block_new(c, "rep.exit")
+            emit_br0(c, c.cur_bb, cond_bb)
+            c.cur_bb = cond_bb
+            let cur_i = fn_mut(c).emit_slot_load(c.cur_bb, ty.TY_USIZE, i_slot)
+            let more = fn_mut(c).emit_binary(c.cur_bb, ir.IrOp.CmpLt, ty.TY_BOOL, cur_i, n_v)
+            emit_br_cond0(c, c.cur_bb, more, body_bb, exit_bb)
+            c.cur_bb = body_bb
+            let ea = fn_mut(c).emit_binary(c.cur_bb, ir.IrOp.IndexAddr, elem_pty, base, cur_i)
+            emit_store_at(c, ea, ev, et)
+            let next_i = fn_mut(c).emit_binary(c.cur_bb, ir.IrOp.WrapAdd, ty.TY_USIZE, cur_i, one)
+            fn_mut(c).emit_slot_store(c.cur_bb, i_slot, next_i)
+            emit_br0(c, c.cur_bb, cond_bb)
+            c.cur_bb = exit_bb
+            return fn_mut(c).emit_slot_load(c.cur_bb, t, tmp)
+        }
+    }
+}
+
+fn lower_comptime_or_builtin_const(c: *mut LowerCtx, expr_id: ast.ExprId, t: ty.TypeId) -> u32 {
+    if t.v == ty.TY_STR.v {
+        var sv = vec.ByteBuf.new()
+        if let er = c.statics.sema.expr_res_get(eref(c, expr_id)) {
+            if er.has_const_str {
+                let _ = sv.push_str(c.statics.sema.strings.get(er.const_str))
+            }
+        }
+        let q = quote_str_for_ir(c, sv.as_str())
+        sv.deinit()
+        return fn_mut(c).emit_const_str(c.cur_bb, ty.TY_STR, q)
+    }
+    var val: u64 = 0
+    if let er = c.statics.sema.expr_res_get(eref(c, expr_id)) {
+        if er.has_const_u64 {
+            val = er.const_u64
+        }
+    }
+    if t.v == ty.TY_BOOL.v {
+        return fn_mut(c).emit_const_bool(c.cur_bb, ty.TY_BOOL, val != 0)
+    }
+    return fn_mut(c).emit_const_int(c.cur_bb, t, val)
+}
+
+// --- Statement Lowering ---
+
+fn assign_op_to_ir(op: ast.AssignOp) -> ir.IrOp {
+    return match op {
+        ast.AssignOp.Add => ir.IrOp.Add
+        ast.AssignOp.Sub => ir.IrOp.Sub
+        ast.AssignOp.Mul => ir.IrOp.Mul
+        ast.AssignOp.Div => ir.IrOp.Div
+        ast.AssignOp.Mod => ir.IrOp.Mod
+        ast.AssignOp.BitAnd => ir.IrOp.BitAnd
+        ast.AssignOp.BitOr => ir.IrOp.BitOr
+        ast.AssignOp.BitXor => ir.IrOp.BitXor
+        ast.AssignOp.Shl => ir.IrOp.Shl
+        ast.AssignOp.Shr => ir.IrOp.Shr
+        _ => ir.IrOp.Add
+    }
+}
+
+fn lower_block_body_y(c: *mut LowerCtx, blk: ast.StmtId, y_opt: ?LowerYield) {
+    let stmts = match ast_mod(c).stmt(blk).kind {
+        ast.StmtKind.Block(l) => l
+        _ => { return }
+    }
+    let n = stmts.len as usize
+    for i in 0..n {
+        if fn_ref(c).block_is_terminated(c.cur_bb) {
+            break
+        }
+        let s = ast_mod(c).stmt_lists.get(stmts)[i]
+        lower_stmt_y(c, s, if i + 1 == n { y_opt } else { null })
+    }
+}
+
+fn lower_block_body(c: *mut LowerCtx, blk: ast.StmtId) {
+    lower_block_body_y(c, blk, null)
+}
+
+fn lower_for_iterator(
+    c: *mut LowerCtx,
+    stmt_id: ast.StmtId,
+    fs: ast.For,
+    label_id: strpool.StrId,
+    fit: sres.ForIter,
+) {
+    let iterable = fs.iterable orelse { return }
+    let bind_iv = name_text(c, fs.iter_var.name) != "_"
+    let bind_ix = fs.has_index and name_text(c, fs.index_var.name) != "_"
+    let opt_ty = fit.item_type
+    let elem_ty = match c.statics.sema.types.get(opt_ty).* {
+        ty.TypeKind.Optional(in_t) => in_t
+        _ => ty.TY_I32
+    }
+
+    let it_ptr = lower_receiver_arg(
+        c,
+        iterable,
+        fit.iter_type,
+        fit.next.self_kind,
+        fit.next.self_type,
+    )
+    var count_slot = ir.SLOT_INVALID
+    var ix_name = strpool.EMPTY
+    if bind_ix {
+        ix_name = intern_ast_name_ir(c, fs.index_var.name)
+        count_slot = slot_new_id(c, ix_name, ty.TY_USIZE)
+        let z = fn_mut(c).emit_const_int(c.cur_bb, ty.TY_USIZE, 0)
+        fn_mut(c).emit_slot_store(c.cur_bb, count_slot, z)
+    }
+
+    let cond_bb = block_new(c, "for.next")
+    let body_bb = block_new(c, "for.body")
+    let step_bb = block_new(c, "for.step")
+    let exit_bb = block_new(c, "for.exit")
+    emit_br0(c, c.cur_bb, cond_bb)
+
+    c.cur_bb = cond_bb
+    let next_sym = copy_sema_str_to_ir(c, fit.next.symbol)
+    let call_args: [1]u32 = [it_ptr]
+    let opt = emit_call_inst(c, next_sym, opt_ty, &call_args)
+    let is_some = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.OptIsSome, ty.TY_BOOL, opt)
+    emit_br_cond0(c, c.cur_bb, is_some, body_bb, exit_bb)
+
+    c.cur_bb = body_bb
+    c.scope_depth += 1
+    if bind_ix {
+        lower_push_var(c, ix_name, count_slot, ty.TY_USIZE)
+    }
+    if bind_iv {
+        let elem = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.OptUnwrap, elem_ty, opt)
+        let iv_name = intern_ast_name_ir(c, fs.iter_var.name)
+        let elem_slot = slot_new_id(c, iv_name, elem_ty)
+        fn_mut(c).emit_slot_store(c.cur_bb, elem_slot, elem)
+        lower_push_var(c, iv_name, elem_slot, elem_ty)
+    }
+    lower_push_loop(c, exit_bb, step_bb, label_id, null)
+    if let body = fs.body {
+        lower_block_body(c, body)
+    }
+    lower_pop_loop(c)
+    pop_scope(c, true)
+    if not fn_ref(c).block_is_terminated(c.cur_bb) {
+        emit_br0(c, c.cur_bb, step_bb)
+    }
+
+    c.cur_bb = step_bb
+    if bind_ix {
+        let n_cur = fn_mut(c).emit_slot_load(c.cur_bb, ty.TY_USIZE, count_slot)
+        let n_one = fn_mut(c).emit_const_int(c.cur_bb, ty.TY_USIZE, 1)
+        let n_next = fn_mut(c).emit_binary(c.cur_bb, ir.IrOp.WrapAdd, ty.TY_USIZE, n_cur, n_one)
+        fn_mut(c).emit_slot_store(c.cur_bb, count_slot, n_next)
+    }
+    emit_br0(c, c.cur_bb, cond_bb)
+    c.cur_bb = exit_bb
+    let _ = stmt_id
+}
+
+fn lower_for_stmt(c: *mut LowerCtx, stmt_id: ast.StmtId, fs: ast.For, label_id: strpool.StrId) {
+    let iterable = fs.iterable orelse { return }
+    let iter_ty = expr_type(c, iterable)
+    let bind_iv = name_text(c, fs.iter_var.name) != "_"
+    let bind_ix = fs.has_index and name_text(c, fs.index_var.name) != "_"
+
+    match ast_mod(c).expr(iterable).kind {
+        ast.ExprKind.Range(rs_opt, re_opt, inclusive) => {
+            var elem_ty = ty.TY_I32
+            match c.statics.sema.types.get(iter_ty).* {
+                ty.TypeKind.Range(r) => { elem_ty = r.elem }
+                _ => {}
+            }
+            let start_v = if let rs = rs_opt {
+                lower_expr_as(c, rs, elem_ty)
+            } else {
+                ir.VAL_INVALID
+            }
+            let end_v = if let re = re_opt { lower_expr_as(c, re, elem_ty) } else { ir.VAL_INVALID }
+            let one = fn_mut(c).emit_const_int(c.cur_bb, elem_ty, 1)
+
+            let iv_name = if bind_iv {
+                intern_ast_name_ir(c, fs.iter_var.name)
+            } else {
+                intern_ir(c, ".for_i")
+            }
+            let idx_slot = slot_new_id(c, iv_name, elem_ty)
+            fn_mut(c).emit_slot_store(c.cur_bb, idx_slot, start_v)
+            var count_slot = ir.SLOT_INVALID
+            var ix_name = strpool.EMPTY
+            if bind_ix {
+                ix_name = intern_ast_name_ir(c, fs.index_var.name)
+                count_slot = slot_new_id(c, ix_name, ty.TY_USIZE)
+                let z = fn_mut(c).emit_const_int(c.cur_bb, ty.TY_USIZE, 0)
+                fn_mut(c).emit_slot_store(c.cur_bb, count_slot, z)
+            }
+
+            let cond_bb = block_new(c, "for.cond")
+            let body_bb = block_new(c, "for.body")
+            let step_bb = block_new(c, "for.step")
+            let exit_bb = block_new(c, "for.exit")
+
+            emit_br0(c, c.cur_bb, cond_bb)
+
+            c.cur_bb = cond_bb
+            let cur_i = fn_mut(c).emit_slot_load(c.cur_bb, elem_ty, idx_slot)
+            let cmp_op = if inclusive { ir.IrOp.CmpLe } else { ir.IrOp.CmpLt }
+            let cond = fn_mut(c).emit_binary(c.cur_bb, cmp_op, ty.TY_BOOL, cur_i, end_v)
+            emit_br_cond0(c, c.cur_bb, cond, body_bb, exit_bb)
+
+            c.cur_bb = body_bb
+            c.scope_depth += 1
+            if bind_ix {
+                lower_push_var(c, ix_name, count_slot, ty.TY_USIZE)
+            }
+            if bind_iv {
+                lower_push_var(c, iv_name, idx_slot, elem_ty)
+            }
+            lower_push_loop(c, exit_bb, step_bb, label_id, null)
+            if let body = fs.body {
+                lower_block_body(c, body)
+            }
+            lower_pop_loop(c)
+            pop_scope(c, true)
+            if not fn_ref(c).block_is_terminated(c.cur_bb) {
+                emit_br0(c, c.cur_bb, step_bb)
+            }
+
+            c.cur_bb = step_bb
+            if bind_ix {
+                let n_cur = fn_mut(c).emit_slot_load(c.cur_bb, ty.TY_USIZE, count_slot)
+                let n_one = fn_mut(c).emit_const_int(c.cur_bb, ty.TY_USIZE, 1)
+                let n_next = fn_mut(c).emit_binary(
+                    c.cur_bb,
+                    ir.IrOp.WrapAdd,
+                    ty.TY_USIZE,
+                    n_cur,
+                    n_one,
+                )
+                fn_mut(c).emit_slot_store(c.cur_bb, count_slot, n_next)
+            }
+            let step_i = fn_mut(c).emit_slot_load(c.cur_bb, elem_ty, idx_slot)
+            if inclusive {
+                let incr_bb = block_new(c, "for.incr")
+                let at_end = fn_mut(c).emit_binary(
+                    c.cur_bb,
+                    ir.IrOp.CmpEq,
+                    ty.TY_BOOL,
+                    step_i,
+                    end_v,
+                )
+                emit_br_cond0(c, c.cur_bb, at_end, exit_bb, incr_bb)
+                c.cur_bb = incr_bb
+            }
+            let next_i = fn_mut(c).emit_binary(c.cur_bb, ir.IrOp.WrapAdd, elem_ty, step_i, one)
+            fn_mut(c).emit_slot_store(c.cur_bb, idx_slot, next_i)
+            emit_br0(c, c.cur_bb, cond_bb)
+
+            c.cur_bb = exit_bb
+            return
+        }
+        _ => {}
+    }
+
+    var fit_opt: ?sres.ForIterId = null
+    if let sr = c.statics.sema.stmt_res_get(sref(c, stmt_id)) {
+        fit_opt = sr.for_iter
+    }
+    if let fit_id = fit_opt {
+        let fit = c.statics.sema.for_iters.get(fit_id).*
+        lower_for_iterator(c, stmt_id, fs, label_id, fit)
+        return
+    }
+
+    // Slice / array / str iteration
+    var base_ptr = ir.VAL_INVALID
+    var len_val = ir.VAL_INVALID
+    var elem_ty = ty.TY_I32
+
+    match c.statics.sema.types.get(iter_ty).* {
+        ty.TypeKind.Slice(pi) => {
+            let sv = lower_expr(c, iterable)
+            elem_ty = pi.elem
+            let mpty = c.statics.sema.types.many_ptr(elem_ty, pi.is_mut)
+            len_val = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.SliceLen, ty.TY_USIZE, sv)
+            base_ptr = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.SlicePtr, mpty, sv)
+        }
+        ty.TypeKind.Str => {
+            let sv = lower_expr(c, iterable)
+            elem_ty = ty.TY_U8
+            let mpty = c.statics.sema.types.many_ptr(ty.TY_U8, false)
+            len_val = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.SliceLen, ty.TY_USIZE, sv)
+            base_ptr = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.SlicePtr, mpty, sv)
+        }
+        ty.TypeKind.Array(arr) => {
+            elem_ty = arr.elem
+            base_ptr = lower_lvalue_addr(c, iterable).0
+            len_val = fn_mut(c).emit_const_int(c.cur_bb, ty.TY_USIZE, arr.len)
+        }
+        _ => { return }
+    }
+
+    let zero = fn_mut(c).emit_const_int(c.cur_bb, ty.TY_USIZE, 0)
+    let one = fn_mut(c).emit_const_int(c.cur_bb, ty.TY_USIZE, 1)
+    let idx_slot = slot_new_str(c, ".iter_idx", ty.TY_USIZE)
+    fn_mut(c).emit_slot_store(c.cur_bb, idx_slot, zero)
+
+    let cond_bb = block_new(c, "for.cond")
+    let body_bb = block_new(c, "for.body")
+    let step_bb = block_new(c, "for.step")
+    let exit_bb = block_new(c, "for.exit")
+
+    emit_br0(c, c.cur_bb, cond_bb)
+
+    c.cur_bb = cond_bb
+    let cur_i = fn_mut(c).emit_slot_load(c.cur_bb, ty.TY_USIZE, idx_slot)
+    let cond = fn_mut(c).emit_binary(c.cur_bb, ir.IrOp.CmpLt, ty.TY_BOOL, cur_i, len_val)
+    emit_br_cond0(c, c.cur_bb, cond, body_bb, exit_bb)
+
+    c.cur_bb = body_bb
+    fn_mut(c).emit_bounds_check(c.cur_bb, cur_i, len_val)
+    let epty = c.statics.sema.types.ptr(elem_ty, false)
+    let ea = fn_mut(c).emit_binary(c.cur_bb, ir.IrOp.IndexAddr, epty, base_ptr, cur_i)
+    let elem = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.Load, elem_ty, ea)
+
+    c.scope_depth += 1
+    if bind_ix {
+        let ix_name = intern_ast_name_ir(c, fs.index_var.name)
+        lower_push_var(c, ix_name, idx_slot, ty.TY_USIZE)
+    }
+    if bind_iv {
+        let iv_name = intern_ast_name_ir(c, fs.iter_var.name)
+        let elem_slot = slot_new_id(c, iv_name, elem_ty)
+        fn_mut(c).emit_slot_store(c.cur_bb, elem_slot, elem)
+        lower_push_var(c, iv_name, elem_slot, elem_ty)
+    }
+    lower_push_loop(c, exit_bb, step_bb, label_id, null)
+    if let body = fs.body {
+        lower_block_body(c, body)
+    }
+    lower_pop_loop(c)
+    pop_scope(c, true)
+    if not fn_ref(c).block_is_terminated(c.cur_bb) {
+        emit_br0(c, c.cur_bb, step_bb)
+    }
+
+    c.cur_bb = step_bb
+    let step_i = fn_mut(c).emit_slot_load(c.cur_bb, ty.TY_USIZE, idx_slot)
+    let next_i = fn_mut(c).emit_binary(c.cur_bb, ir.IrOp.WrapAdd, ty.TY_USIZE, step_i, one)
+    fn_mut(c).emit_slot_store(c.cur_bb, idx_slot, next_i)
+    emit_br0(c, c.cur_bb, cond_bb)
+
+    c.cur_bb = exit_bb
+}
+
+fn lower_match_stmt(
+    c: *mut LowerCtx,
+    stmt_id: ast.StmtId,
+    subj_opt: ?ast.ExprId,
+    arms_list: ast.List,
+    y_opt: ?LowerYield,
+) {
+    let subj = if let se = subj_opt { lower_expr(c, se) } else { ir.VAL_INVALID }
+    let sty = if subj != ir.VAL_INVALID {
+        fn_ref(c).values.as_slice()[subj as usize].ty
+    } else {
+        ty.TY_I32
+    }
+    let merge_bb = block_new(c, "match.end")
+    var merge_reachable = false
+
+    var sty_is_enum = false
+    var sty_enum_id = ty.EnumId { v: 0 }
+    var sty_is_errset = false
+    var sty_is_opt = false
+    match c.statics.sema.types.get(sty).* {
+        ty.TypeKind.Enum(eid) => {
+            sty_is_enum = true
+            sty_enum_id = eid
+        }
+        ty.TypeKind.ErrorSet(_) => { sty_is_errset = true }
+        ty.TypeKind.Optional(_) => { sty_is_opt = true }
+        _ => {}
+    }
+    let sty_is_anyerr = sty.v == ty.TY_ANY_ERROR.v
+
+    let ac = arms_list.len as usize
+    for i in 0..ac {
+        if fn_ref(c).block_is_terminated(c.cur_bb) {
+            break
+        }
+        let arm = ast_mod(c).arms.get(arms_list)[i]
+        let pat = arm.pattern
+        var is_catchall = false
+        match pat.kind {
+            ast.PatternKind.Wildcard => { is_catchall = true }
+            ast.PatternKind.Path(segs, _, binds) => {
+                if not sty_is_enum and not sty_is_errset and segs.len == 1 and binds.len == 0 {
+                    is_catchall = true
+                }
+            }
+            _ => {}
+        }
+
+        let arm_bb = block_new(c, "match.arm")
+        var next_bb = ir.BLOCK_INVALID
+        var matched_vidx_opt: ?usize = null
+
+        if is_catchall {
+            emit_br0(c, c.cur_bb, arm_bb)
+        } else {
+            next_bb = block_new(c, "match.next")
+            var cond = ir.VAL_INVALID
+
+            match pat.kind {
+                ast.PatternKind.Lit(le_opt) => {
+                    if let le = le_opt {
+                        var is_null_lit = false
+                        match ast_mod(c).expr(le).kind {
+                            ast.ExprKind.NullLit => { is_null_lit = true }
+                            _ => {}
+                        }
+                        if is_null_lit and sty_is_opt {
+                            let is_some = fn_mut(c).emit_unary(
+                                c.cur_bb,
+                                ir.IrOp.OptIsSome,
+                                ty.TY_BOOL,
+                                subj,
+                            )
+                            cond = fn_mut(c).emit_unary(
+                                c.cur_bb,
+                                ir.IrOp.LogNot,
+                                ty.TY_BOOL,
+                                is_some,
+                            )
+                        } else {
+                            let lv = lower_expr_as(c, le, sty)
+                            cond = emit_compare(c, ir.IrOp.CmpEq, subj, lv)
+                        }
+                    } else {
+                        cond = fn_mut(c).emit_const_bool(c.cur_bb, ty.TY_BOOL, true)
+                    }
+                }
+                ast.PatternKind.Path(segs, _, _) => {
+                    let sc = segs.len as usize
+                    if sty_is_enum and sc > 0 {
+                        let vident = ast_mod(c).idents.get(segs)[sc - 1]
+                        let vname_s = intern_ast_name_sema(c, vident.name)
+                        matched_vidx_opt = c.statics.sema.types.enum_find_variant_idx(
+                            sty_enum_id,
+                            vname_s,
+                        )
+                        var tag_v: u32 = 0
+                        if let vidx = matched_vidx_opt {
+                            tag_v = c.statics.sema.types.variants.get(
+                                c.statics.sema.types.enum_info(sty_enum_id).variants,
+                            )[vidx].tag_value as u32
+                        }
+                        let tag = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.EnumTag, ty.TY_U32, subj)
+                        let exp_tag = fn_mut(c).emit_const_int(c.cur_bb, ty.TY_U32, tag_v as u64)
+                        cond = fn_mut(c).emit_binary(
+                            c.cur_bb,
+                            ir.IrOp.CmpEq,
+                            ty.TY_BOOL,
+                            tag,
+                            exp_tag,
+                        )
+                    } else if sty_is_anyerr and sc > 0 {
+                        let vident = ast_mod(c).idents.get(segs)[sc - 1]
+                        let vname_s = intern_ast_name_sema(c, vident.name)
+                        let pk = sres.PatternKey {
+                            mod_id: c.cur_mod_id,
+                            stmt: stmt_id,
+                            arm_idx: i as u32,
+                        }
+                        var code: u32 = 0
+                        if let es_ptr = c.statics.sema.pattern_error_sets.get(&pk) {
+                            code = c.statics.sema.types.error_code(es_ptr.*, vname_s)
+                        }
+                        let exp_err = emit_error_code(c, sty, code)
+                        cond = fn_mut(c).emit_binary(
+                            c.cur_bb,
+                            ir.IrOp.CmpEq,
+                            ty.TY_BOOL,
+                            subj,
+                            exp_err,
+                        )
+                    } else if sty_is_errset and sc > 0 {
+                        let vident = ast_mod(c).idents.get(segs)[sc - 1]
+                        let vname_s = intern_ast_name_sema(c, vident.name)
+                        let exp_err = emit_error_value(c, sty, vname_s)
+                        cond = fn_mut(c).emit_binary(
+                            c.cur_bb,
+                            ir.IrOp.CmpEq,
+                            ty.TY_BOOL,
+                            subj,
+                            exp_err,
+                        )
+                    } else {
+                        cond = fn_mut(c).emit_const_bool(c.cur_bb, ty.TY_BOOL, true)
+                    }
+                }
+                _ => { cond = fn_mut(c).emit_const_bool(c.cur_bb, ty.TY_BOOL, true) }
+            }
+
+            emit_br_cond0(c, c.cur_bb, cond, arm_bb, next_bb)
+        }
+
+        c.cur_bb = arm_bb
+        c.scope_depth += 1
+
+        match pat.kind {
+            ast.PatternKind.Path(segs, _, binds) => {
+                if let vidx = matched_vidx_opt {
+                    let vinfo = c.statics.sema.types.variants.get(
+                        c.statics.sema.types.enum_info(sty_enum_id).variants,
+                    )[vidx]
+                    let bc = binds.len as usize
+                    let pc = vinfo.payload_types.len as usize
+                    let nb = if bc < pc { bc } else { pc }
+                    for b in 0..nb {
+                        let bid = ast_mod(c).idents.get(binds)[b]
+                        if name_text(c, bid.name) == "_" {
+                            continue
+                        }
+                        let pty = c.statics.sema.types.type_lists.get(vinfo.payload_types)[b]
+                        let pval = fn_mut(c).val_new(pty, ir.ValDefKind.Inst, c.cur_bb, 0)
+                        var pi = ir.make_base_inst(ir.IrOp.EnumPayload, pval, pty)
+                        pi.op0 = subj
+                        pi.field_idx = b as u32
+                        pi.imm_u64 = vinfo.tag_value as u64
+                        let _ = fn_mut(c).block_append(c.cur_bb, pi)
+
+                        let bname = intern_ast_name_ir(c, bid.name)
+                        let pslot = slot_new_id(c, bname, pty)
+                        fn_mut(c).emit_slot_store(c.cur_bb, pslot, pval)
+                        lower_push_var(c, bname, pslot, pty)
+                    }
+                } else if is_catchall and segs.len > 0 {
+                    let bid = ast_mod(c).idents.get(segs)[0]
+                    if name_text(c, bid.name) != "_" {
+                        let bname = intern_ast_name_ir(c, bid.name)
+                        let bslot = slot_new_id(c, bname, sty)
+                        fn_mut(c).emit_slot_store(c.cur_bb, bslot, subj)
+                        lower_push_var(c, bname, bslot, sty)
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        if let bb = arm.body_block {
+            lower_block_body_y(c, bb, y_opt)
+        } else if let bs = arm.body_stmt {
+            lower_stmt(c, bs)
+        } else if let be = arm.body_expr {
+            if let y = y_opt {
+                store_yield(c, y, be)
+            } else {
+                match ast_mod(c).expr(be).kind {
+                    ast.ExprKind.Stmt(inner_s) => { lower_stmt(c, inner_s) }
+                    _ => {
+                        let _ = lower_expr(c, be)
+                    }
+                }
+            }
+        }
+
+        pop_scope(c, true)
+        if not fn_ref(c).block_is_terminated(c.cur_bb) {
+            emit_br0(c, c.cur_bb, merge_bb)
+            merge_reachable = true
+        }
+
+        if next_bb != ir.BLOCK_INVALID {
+            c.cur_bb = next_bb
+        }
+    }
+
+    if not fn_ref(c).block_is_terminated(c.cur_bb) {
+        emit_br0(c, c.cur_bb, merge_bb)
+        merge_reachable = true
+    }
+
+    c.cur_bb = merge_bb
+    if not merge_reachable {
+        fn_mut(c).emit_unreachable(c.cur_bb)
+    }
+}
+
+fn lower_stmt(c: *mut LowerCtx, stmt_id: ast.StmtId) {
+    lower_stmt_y(c, stmt_id, null)
+}
+
+fn lower_stmt_y(c: *mut LowerCtx, stmt_id: ast.StmtId, y_opt: ?LowerYield) {
+    if fn_ref(c).block_is_terminated(c.cur_bb) {
+        return
+    }
+
+    let start_bb = c.cur_bb
+    let start_inst = fn_ref(c).blocks.as_slice()[start_bb as usize].insts.len()
+    let first_new_block = fn_ref(c).blocks.len()
+    let snode = ast_mod(c).stmt(stmt_id).*
+    var stmt_line: u32 = 0
+    if let fid = c.cur_file {
+        if let f = c.statics.sources.get(fid) {
+            stmt_line = f.line_col(snode.span.start).line
+        }
+    }
+
+    match snode.kind {
+        ast.StmtKind.Block(_) => {
+            c.scope_depth += 1
+            lower_block_body_y(c, stmt_id, y_opt)
+            pop_scope(c, true)
+        }
+
+        ast.StmtKind.Let(b) => { lower_binding(c, stmt_id, b) }
+        ast.StmtKind.Var(b) => { lower_binding(c, stmt_id, b) }
+        ast.StmtKind.Const(b) => { lower_binding(c, stmt_id, b) }
+
+        ast.StmtKind.Assign(op, lhs_in, rhs_opt) => {
+            let rhs = rhs_opt orelse { return }
+            var lhs = lhs_in
+            loop {
+                match ast_mod(c).expr(lhs).kind {
+                    ast.ExprKind.Group(in_opt) => {
+                        if let inn = in_opt { lhs = inn } else { break }
+                    }
+                    _ => { break }
+                }
+            }
+            var handled = false
+            match ast_mod(c).expr(lhs).kind {
+                ast.ExprKind.Ident(id) => {
+                    if name_text(c, id.name) == "_" {
+                        let _ = lower_expr(c, rhs)
+                        handled = true
+                    } else if let lv = lower_find_var_ast(c, id.name) {
+                        if op == ast.AssignOp.Assign {
+                            let rv = lower_expr_as(c, rhs, lv.ty)
+                            if rv != ir.VAL_INVALID and
+                                    not fn_ref(c).block_is_terminated(c.cur_bb) {
+                                fn_mut(c).emit_slot_store(c.cur_bb, lv.slot, rv)
+                            }
+                        } else {
+                            let cur = fn_mut(c).emit_slot_load(c.cur_bb, lv.ty, lv.slot)
+                            let rhs_dst: ?ty.TypeId = if op == ast.AssignOp.Shl or
+                                    op == ast.AssignOp.Shr {
+                                null
+                            } else {
+                                lv.ty
+                            }
+                            let rv = lower_expr_as(c, rhs, rhs_dst)
+                            if (op == ast.AssignOp.Div or op == ast.AssignOp.Mod) and
+                                    ty.is_int(lv.ty) {
+                                fn_mut(c).emit_div_zero_check(c.cur_bb, rv)
+                            }
+                            let updated = fn_mut(c).emit_binary(
+                                c.cur_bb,
+                                assign_op_to_ir(op),
+                                lv.ty,
+                                cur,
+                                rv,
+                            )
+                            fn_mut(c).emit_slot_store(c.cur_bb, lv.slot, updated)
+                        }
+                        handled = true
+                    }
+                }
+                _ => {}
+            }
+            if not handled {
+                let lr = lower_lvalue_addr(c, lhs)
+                let addr = lr.0
+                let elem_ty = lr.1 orelse expr_type(c, lhs)
+                var val = ir.VAL_INVALID
+                if op == ast.AssignOp.Assign {
+                    val = lower_expr_as(c, rhs, elem_ty)
+                } else {
+                    let cur = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.Load, elem_ty, addr)
+                    let rhs_dst: ?ty.TypeId = if op == ast.AssignOp.Shl or op == ast.AssignOp.Shr {
+                        null
+                    } else {
+                        elem_ty
+                    }
+                    let rv = lower_expr_as(c, rhs, rhs_dst)
+                    if (op == ast.AssignOp.Div or op == ast.AssignOp.Mod) and ty.is_int(elem_ty) {
+                        fn_mut(c).emit_div_zero_check(c.cur_bb, rv)
+                    }
+                    val = fn_mut(c).emit_binary(c.cur_bb, assign_op_to_ir(op), elem_ty, cur, rv)
+                }
+                if val != ir.VAL_INVALID and not fn_ref(c).block_is_terminated(c.cur_bb) {
+                    emit_store_at(c, addr, val, elem_ty)
+                }
+            }
+        }
+
+        ast.StmtKind.Return(val_opt) => {
+            var rv = ir.VAL_INVALID
+            var is_err_return = false
+            let fn_ret = fn_ref(c).ret_type
+            if let ve = val_opt {
+                let vt = expr_type(c, ve)
+                if vt.v == ty.TY_ANY_ERROR.v {
+                    is_err_return = true
+                } else {
+                    match c.statics.sema.types.get(vt).* {
+                        ty.TypeKind.ErrorSet(_) => { is_err_return = true }
+                        _ => {}
+                    }
+                }
+                rv = lower_expr_as(c, ve, fn_ret)
+            } else {
+                match c.statics.sema.types.get(fn_ret).* {
+                    ty.TypeKind.ErrorUnion(eui) => {
+                        if eui.ok_type.v == ty.TY_VOID.v {
+                            let z = fn_mut(c).emit_const_int(c.cur_bb, ty.TY_U8, 0)
+                            rv = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.ErrOk, fn_ret, z)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            emit_defers_down_to(c, 1, is_err_return)
+            if not fn_ref(c).block_is_terminated(c.cur_bb) {
+                fn_mut(c).emit_ret(c.cur_bb, rv)
+            }
+        }
+
+        ast.StmtKind.Defer(body) => { lower_push_defer(c, body, false) }
+
+        ast.StmtKind.ErrDefer(body) => { lower_push_defer(c, body, true) }
+
+        ast.StmtKind.Break(lbl, val_opt) => {
+            let lbl_id = intern_ast_name_ir(c, lbl.name)
+            if let lt = find_loop_target(c, lbl_id) {
+                if let ve = val_opt {
+                    store_yield(c, LowerYield { slot: lt.result_slot, ty: lt.result_ty }, ve)
+                }
+                emit_defers_down_to(c, lt.scope_depth, false)
+                if not fn_ref(c).block_is_terminated(c.cur_bb) {
+                    emit_br0(c, c.cur_bb, lt.break_bb)
+                }
+            }
+        }
+
+        ast.StmtKind.Continue(lbl) => {
+            let lbl_id = intern_ast_name_ir(c, lbl.name)
+            if let lt = find_loop_target(c, lbl_id) {
+                emit_defers_down_to(c, lt.scope_depth, false)
+                if not fn_ref(c).block_is_terminated(c.cur_bb) {
+                    emit_br0(c, c.cur_bb, lt.continue_bb)
+                }
+            }
+        }
+
+        ast.StmtKind.Assert(cond_opt, msg_opt) => {
+            if let ce = cond_opt {
+                let cond = lower_expr(c, ce)
+                if cond != ir.VAL_INVALID and not fn_ref(c).block_is_terminated(c.cur_bb) {
+                    let fail_bb = block_new(c, "assert.fail")
+                    let ok_bb = block_new(c, "assert.ok")
+                    emit_br_cond0(c, c.cur_bb, cond, ok_bb, fail_bb)
+                    c.cur_bb = fail_bb
+                    var reason = vec.ByteBuf.new()
+                    let _ = reason.push_str("assertion failed")
+                    if let me = msg_opt {
+                        if let er = c.statics.sema.expr_res_get(eref(c, me)) {
+                            if er.has_const_str {
+                                let ms = c.statics.sema.strings.get(er.const_str)
+                                if ms.len > 0 {
+                                    let _ = reason.push_str(": ") and reason.push_str(ms)
+                                }
+                            }
+                        }
+                    }
+                    emit_panic(c, reason.as_str())
+                    reason.deinit()
+                    c.cur_bb = ok_bb
+                }
+            }
+        }
+
+        ast.StmtKind.If(ifs) => {
+            let then_bb = block_new(c, "if.then")
+            let else_bb = if ifs.else_branch != null {
+                block_new(c, "if.else")
+            } else {
+                ir.BLOCK_INVALID
+            }
+            let merge_bb = block_new(c, "if.end")
+            let false_target = if else_bb != ir.BLOCK_INVALID { else_bb } else { merge_bb }
+
+            var opt_val = ir.VAL_INVALID
+            var unwrapped_ty = ty.TY_I32
+
+            if ifs.is_let {
+                if let ce = ifs.cond {
+                    opt_val = lower_expr(c, ce)
+                }
+                let ot = fn_ref(c).values.as_slice()[opt_val as usize].ty
+                match c.statics.sema.types.get(ot).* {
+                    ty.TypeKind.Optional(in_t) => { unwrapped_ty = in_t }
+                    _ => {}
+                }
+                let is_some = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.OptIsSome, ty.TY_BOOL, opt_val)
+                emit_br_cond0(c, c.cur_bb, is_some, then_bb, false_target)
+            } else {
+                let cond = if let ce = ifs.cond { lower_expr(c, ce) } else { ir.VAL_INVALID }
+                emit_br_cond0(c, c.cur_bb, cond, then_bb, false_target)
+            }
+
+            var merge_reachable = else_bb == ir.BLOCK_INVALID
+
+            c.cur_bb = then_bb
+            c.scope_depth += 1
+            if ifs.is_let and name_text(c, ifs.binding.name) != "_" {
+                let uv = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.OptUnwrap, unwrapped_ty, opt_val)
+                let bname = intern_ast_name_ir(c, ifs.binding.name)
+                let s = slot_new_id(c, bname, unwrapped_ty)
+                fn_mut(c).emit_slot_store(c.cur_bb, s, uv)
+                lower_push_var(c, bname, s, unwrapped_ty)
+            }
+            if let tb = ifs.then_block {
+                lower_block_body_y(c, tb, y_opt)
+            }
+            pop_scope(c, true)
+            if not fn_ref(c).block_is_terminated(c.cur_bb) {
+                emit_br0(c, c.cur_bb, merge_bb)
+                merge_reachable = true
+            }
+
+            if else_bb != ir.BLOCK_INVALID {
+                c.cur_bb = else_bb
+                if let eb = ifs.else_branch {
+                    lower_stmt_y(c, eb, y_opt)
+                }
+                if not fn_ref(c).block_is_terminated(c.cur_bb) {
+                    emit_br0(c, c.cur_bb, merge_bb)
+                    merge_reachable = true
+                }
+            }
+
+            c.cur_bb = merge_bb
+            if not merge_reachable {
+                fn_mut(c).emit_unreachable(c.cur_bb)
+            }
+        }
+
+        ast.StmtKind.While(ws) => {
+            let cond_bb = block_new(c, "while.cond")
+            let body_bb = block_new(c, "while.body")
+            let exit_bb = block_new(c, "while.exit")
+
+            emit_br0(c, c.cur_bb, cond_bb)
+
+            c.cur_bb = cond_bb
+            var opt_val = ir.VAL_INVALID
+            if ws.is_let {
+                if let ce = ws.cond {
+                    opt_val = lower_expr(c, ce)
+                }
+                let is_some = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.OptIsSome, ty.TY_BOOL, opt_val)
+                emit_br_cond0(c, c.cur_bb, is_some, body_bb, exit_bb)
+            } else {
+                let cond = if let ce = ws.cond { lower_expr(c, ce) } else { ir.VAL_INVALID }
+                emit_br_cond0(c, c.cur_bb, cond, body_bb, exit_bb)
+            }
+
+            c.cur_bb = body_bb
+            c.scope_depth += 1
+            if ws.is_let and name_text(c, ws.binding.name) != "_" {
+                let ot = fn_ref(c).values.as_slice()[opt_val as usize].ty
+                var inner = ty.TY_I32
+                match c.statics.sema.types.get(ot).* {
+                    ty.TypeKind.Optional(in_t) => { inner = in_t }
+                    _ => {}
+                }
+                let uv = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.OptUnwrap, inner, opt_val)
+                let bname = intern_ast_name_ir(c, ws.binding.name)
+                let s = slot_new_id(c, bname, inner)
+                fn_mut(c).emit_slot_store(c.cur_bb, s, uv)
+                lower_push_var(c, bname, s, inner)
+            }
+            let lbl_id = intern_ast_name_ir(c, snode.label.name)
+            lower_push_loop(c, exit_bb, cond_bb, lbl_id, null)
+            if let body = ws.body {
+                lower_block_body(c, body)
+            }
+            lower_pop_loop(c)
+            pop_scope(c, true)
+            if not fn_ref(c).block_is_terminated(c.cur_bb) {
+                emit_br0(c, c.cur_bb, cond_bb)
+            }
+
+            c.cur_bb = exit_bb
+        }
+
+        ast.StmtKind.For(fs) => {
+            let lbl_id = intern_ast_name_ir(c, snode.label.name)
+            lower_for_stmt(c, stmt_id, fs, lbl_id)
+        }
+
+        ast.StmtKind.Loop(body_opt) => {
+            let body_bb = block_new(c, "loop.body")
+            let exit_bb = block_new(c, "loop.exit")
+
+            emit_br0(c, c.cur_bb, body_bb)
+
+            c.cur_bb = body_bb
+            c.scope_depth += 1
+            let lbl_id = intern_ast_name_ir(c, snode.label.name)
+            lower_push_loop(c, exit_bb, body_bb, lbl_id, y_opt)
+            if let body = body_opt {
+                lower_block_body(c, body)
+            }
+            lower_pop_loop(c)
+            pop_scope(c, true)
+            if not fn_ref(c).block_is_terminated(c.cur_bb) {
+                emit_br0(c, c.cur_bb, body_bb)
+            }
+
+            c.cur_bb = exit_bb
+        }
+
+        ast.StmtKind.Match(subj_opt, arms_list) => {
+            lower_match_stmt(c, stmt_id, subj_opt, arms_list, y_opt)
+        }
+
+        ast.StmtKind.Unsafe(body_opt) => {
+            c.scope_depth += 1
+            if let body = body_opt {
+                lower_block_body_y(c, body, y_opt)
+            }
+            pop_scope(c, true)
+        }
+
+        ast.StmtKind.With(bident, init_opt, body_opt) => {
+            var res_ty_opt: ?ty.TypeId = null
+            if let sr = c.statics.sema.stmt_res_get(sref(c, stmt_id)) {
+                res_ty_opt = sr.ty
+            }
+            var res_ty = ty.TY_I32
+            if let rt = res_ty_opt {
+                res_ty = rt
+            } else if let ie = init_opt {
+                res_ty = expr_type(c, ie)
+            }
+            var iv = ir.VAL_INVALID
+            if let ie = init_opt {
+                iv = lower_expr_as(c, ie, res_ty)
+            }
+
+            c.scope_depth += 1
+            let bname = intern_ast_name_ir(c, bident.name)
+            let slot = slot_new_id(c, bname, res_ty)
+            if iv != ir.VAL_INVALID {
+                fn_mut(c).emit_slot_store(c.cur_bb, slot, iv)
+            }
+            if name_text(c, bident.name) != "_" {
+                lower_push_var(c, bname, slot, res_ty)
+            }
+
+            // Register automatic `deinit(take self)` cleanup on scope exit if present
+            match c.statics.sema.types.get(res_ty).* {
+                ty.TypeKind.Struct(sid) => {
+                    let deinit_s = c.statics.sema.str_deinit
+                    var dm_ok = false
+                    var dm_name = strpool.EMPTY
+                    if let dm = c.statics.sema.types.struct_find_method(sid, deinit_s) {
+                        if not dm.is_generic and dm.self_kind == ast.SelfKind.Take {
+                            match c.statics.sema.types.get(dm.fn_type).* {
+                                ty.TypeKind.Fn(fi) => {
+                                    if fi.params.len == 0 {
+                                        dm_ok = true
+                                        dm_name = dm.name
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    if dm_ok {
+                        let si = c.statics.sema.types.struct_info(sid).*
+                        let qname = make_method_symbol_name_sema(
+                            c,
+                            si.module_prefix,
+                            struct_mangled_name(&si),
+                            dm_name,
+                        )
+                        lower_push_resource_deinit(c, slot, qname, res_ty)
+                    }
+                }
+                _ => {}
+            }
+
+            if let body = body_opt {
+                lower_block_body(c, body)
+            }
+            pop_scope(c, true)
+        }
+
+        ast.StmtKind.ComptimeIf(_, then_opt, else_opt) => {
+            var taken = false
+            if let sr = c.statics.sema.stmt_res_get(sref(c, stmt_id)) {
+                taken = sr.comptime_if_taken
+            }
+            if taken {
+                c.scope_depth += 1
+                if let tb = then_opt {
+                    lower_block_body(c, tb)
+                }
+                pop_scope(c, true)
+            } else if let eb = else_opt {
+                lower_stmt(c, eb)
+            }
+        }
+
+        ast.StmtKind.ComptimeAssert(_, _) => {}
+
+        ast.StmtKind.Expr(e) => {
+            if let y = y_opt {
+                store_yield(c, y, e)
+            } else {
+                let _ = lower_expr(c, e)
+            }
+        }
+    }
+
+    // Stamp debug_line on newly emitted instructions
+    if stmt_line > 0 and (start_bb as usize) < fn_ref(c).blocks.len() {
+        let f = fn_mut(c)
+        let blks = f.blocks.as_mut_slice()
+        {
+            let insts = blks[start_bb as usize].insts.as_mut_slice()
+            for k in start_inst..insts.len {
+                if insts[k].debug_line == 0 {
+                    insts[k].debug_line = stmt_line
+                }
+            }
+        }
+        for b in first_new_block..blks.len {
+            let ninsts = blks[b].insts.as_mut_slice()
+            for k in 0..ninsts.len {
+                if ninsts[k].debug_line == 0 {
+                    ninsts[k].debug_line = stmt_line
+                }
+            }
+        }
+    }
+}
+
+fn lower_binding(c: *mut LowerCtx, stmt_id: ast.StmtId, b: ast.Binding) {
+    let is_discard = name_text(c, b.name.name) == "_"
+    var var_ty_opt: ?ty.TypeId = null
+    if let sr = c.statics.sema.stmt_res_get(sref(c, stmt_id)) {
+        var_ty_opt = sr.ty
+    }
+    var var_ty = ty.TY_I32
+    if let vt = var_ty_opt {
+        var_ty = vt
+    } else if let ie = b.init {
+        var_ty = expr_type(c, ie)
+    }
+
+    if is_discard {
+        if let ie = b.init {
+            let _ = lower_expr(c, ie)
+        }
+        return
+    }
+
+    let bname = intern_ast_name_ir(c, b.name.name)
+    let slot = slot_new_id(c, bname, var_ty)
+    if let ie = b.init {
+        let iv = lower_expr_as(c, ie, var_ty)
+        if iv != ir.VAL_INVALID and not fn_ref(c).block_is_terminated(c.cur_bb) {
+            fn_mut(c).emit_slot_store(c.cur_bb, slot, iv)
+        }
+    }
+    lower_push_var(c, bname, slot, var_ty)
+}
+
+// --- Runtime Builtins ---
+
+fn type_bytes(c: *mut LowerCtx, t: ty.TypeId) -> u32 {
+    if let lay = c.statics.sema.types.layout(t) {
+        return lay.size as u32
+    }
+    return 0
+}
+
+fn bin_ir(c: *mut LowerCtx, op: ir.IrOp, t: ty.TypeId, a: u32, b: u32) -> u32 {
+    return fn_mut(c).emit_binary(c.cur_bb, op, t, a, b)
+}
+
+fn k64(c: *mut LowerCtx, v: u64) -> u32 {
+    return fn_mut(c).emit_const_int(c.cur_bb, ty.TY_U64, v)
+}
+
+fn unsigned_of_width(bytes: u32) -> ty.TypeId {
+    if bytes == 1 {
+        return ty.TY_U8
+    }
+    if bytes == 2 {
+        return ty.TY_U16
+    }
+    if bytes == 4 {
+        return ty.TY_U32
+    }
+    return ty.TY_U64
+}
+
+fn lower_int_bits_u64(c: *mut LowerCtx, arg: ast.ExprId) -> (u32, ty.TypeId, u32) {
+    let at = expr_type(c, arg)
+    var v = lower_expr_as(c, arg, at)
+    var bytes = type_bytes(c, at)
+    if bytes == 0 or bytes > 8 {
+        bytes = 8
+    }
+    let ut = unsigned_of_width(bytes)
+    if ut.v != at.v {
+        v = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.Cast, ut, v)
+    }
+    if ut.v != ty.TY_U64.v {
+        v = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.Cast, ty.TY_U64, v)
+    }
+    return (v, at, bytes * 8)
+}
+
+fn emit_popcount64(c: *mut LowerCtx, x_in: u32) -> u32 {
+    let u = ty.TY_U64
+    var x = x_in
+    let m55 = k64(c, 0x5555555555555555)
+    let s1 = bin_ir(c, ir.IrOp.Shr, u, x, k64(c, 1))
+    let t = bin_ir(c, ir.IrOp.BitAnd, u, s1, m55)
+    x = bin_ir(c, ir.IrOp.WrapSub, u, x, t)
+    let lo = bin_ir(c, ir.IrOp.BitAnd, u, x, k64(c, 0x3333333333333333))
+    let m33 = k64(c, 0x3333333333333333)
+    let s2 = bin_ir(c, ir.IrOp.Shr, u, x, k64(c, 2))
+    let hi = bin_ir(c, ir.IrOp.BitAnd, u, s2, m33)
+    x = bin_ir(c, ir.IrOp.WrapAdd, u, lo, hi)
+    let m0f = k64(c, 0x0F0F0F0F0F0F0F0F)
+    let s4 = bin_ir(c, ir.IrOp.Shr, u, x, k64(c, 4))
+    let a4 = bin_ir(c, ir.IrOp.WrapAdd, u, x, s4)
+    x = bin_ir(c, ir.IrOp.BitAnd, u, a4, m0f)
+    x = bin_ir(c, ir.IrOp.WrapMul, u, x, k64(c, 0x0101010101010101))
+    return bin_ir(c, ir.IrOp.Shr, u, x, k64(c, 56))
+}
+
+fn to_u32(c: *mut LowerCtx, v: u32) -> u32 {
+    return fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.Cast, ty.TY_U32, v)
+}
+
+fn ensure_c_extern(c: *mut LowerCtx, name: str, params: []ty.TypeId, ret: ty.TypeId) {
+    let nm = intern_ir(c, name)
+    let fs = c.statics.ir_mod.fns.as_slice()
+    for i in 0..fs.len {
+        if fs[i].is_extern and fs[i].name == nm {
+            return
+        }
+    }
+    let _ = c.statics.ir_mod.fn_new(name, params, ret, true, "C")
+}
+
+fn lower_overflow_op(c: *mut LowerCtx, bname: str, args_list: ast.List, tup_ty: ty.TypeId) -> u32 {
+    let sid = match c.statics.sema.types.get(tup_ty).* {
+        ty.TypeKind.Struct(s) => s
+        _ => { @panic("overflow tuple") }
+    }
+    let flist = c.statics.sema.types.struct_info(sid).fields
+    let f0 = c.statics.sema.types.fields.get(flist)[0]
+    let f1 = c.statics.sema.types.fields.get(flist)[1]
+    let t = f0.ty
+    let b = ty.TY_BOOL
+    let a0 = ast_mod(c).expr_lists.get(args_list)[0]
+    let a1 = ast_mod(c).expr_lists.get(args_list)[1]
+    let x = lower_expr_as(c, a0, t)
+    let y = lower_expr_as(c, a1, t)
+    let sgn = ty.is_signed_int(t)
+    let bits = type_bytes(c, t) * 8
+    var r = ir.VAL_INVALID
+    var ovf = ir.VAL_INVALID
+
+    if bname == "add_overflow" or bname == "sub_overflow" {
+        let is_add = bname == "add_overflow"
+        r = bin_ir(c, if is_add { ir.IrOp.WrapAdd } else { ir.IrOp.WrapSub }, t, x, y)
+        if not sgn {
+            ovf = if is_add {
+                bin_ir(c, ir.IrOp.CmpLt, b, r, x)
+            } else {
+                bin_ir(c, ir.IrOp.CmpLt, b, x, y)
+            }
+        } else {
+            let m = if is_add {
+                let x2 = bin_ir(c, ir.IrOp.BitXor, t, y, r)
+                let x1 = bin_ir(c, ir.IrOp.BitXor, t, x, r)
+                bin_ir(c, ir.IrOp.BitAnd, t, x1, x2)
+            } else {
+                let x2 = bin_ir(c, ir.IrOp.BitXor, t, x, r)
+                let x1 = bin_ir(c, ir.IrOp.BitXor, t, x, y)
+                bin_ir(c, ir.IrOp.BitAnd, t, x1, x2)
+            }
+            let z0 = fn_mut(c).emit_const_int(c.cur_bb, t, 0)
+            ovf = bin_ir(c, ir.IrOp.CmpLt, b, m, z0)
+        }
+    } else if bits < 64 {
+        let w = if sgn { ty.TY_I64 } else { ty.TY_U64 }
+        let wx = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.Cast, w, x)
+        let wy = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.Cast, w, y)
+        let wp = bin_ir(c, ir.IrOp.WrapMul, w, wx, wy)
+        r = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.Cast, t, wp)
+        let back = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.Cast, w, r)
+        ovf = bin_ir(c, ir.IrOp.CmpNe, b, back, wp)
+    } else {
+        r = bin_ir(c, ir.IrOp.WrapMul, t, x, y)
+        let os = slot_new_str(c, ".ovf", b)
+        let fls = fn_mut(c).emit_const_bool(c.cur_bb, b, false)
+        fn_mut(c).emit_slot_store(c.cur_bb, os, fls)
+        let nz_bb = block_new(c, "mulovf.nz")
+        let div_bb = block_new(c, "mulovf.div")
+        let m1_bb = block_new(c, "mulovf.m1")
+        let end_bb = block_new(c, "mulovf.end")
+        let zero = fn_mut(c).emit_const_int(c.cur_bb, t, 0)
+        let xnz = bin_ir(c, ir.IrOp.CmpNe, b, x, zero)
+        emit_br_cond0(c, c.cur_bb, xnz, nz_bb, end_bb)
+        c.cur_bb = nz_bb
+        if sgn {
+            let m1 = fn_mut(c).emit_const_int(c.cur_bb, t, 0xFFFFFFFFFFFFFFFF)
+            let is_m1 = bin_ir(c, ir.IrOp.CmpEq, b, x, m1)
+            emit_br_cond0(c, c.cur_bb, is_m1, m1_bb, div_bb)
+            c.cur_bb = m1_bb
+            let mn = fn_mut(c).emit_const_int(c.cur_bb, t, 0x8000000000000000)
+            let is_mn = bin_ir(c, ir.IrOp.CmpEq, b, y, mn)
+            fn_mut(c).emit_slot_store(c.cur_bb, os, is_mn)
+            emit_br0(c, c.cur_bb, end_bb)
+        } else {
+            emit_br0(c, c.cur_bb, div_bb)
+            c.cur_bb = m1_bb
+            emit_br0(c, c.cur_bb, end_bb)
+        }
+        c.cur_bb = div_bb
+        let q = bin_ir(c, ir.IrOp.Div, t, r, x)
+        let neq = bin_ir(c, ir.IrOp.CmpNe, b, q, y)
+        fn_mut(c).emit_slot_store(c.cur_bb, os, neq)
+        emit_br0(c, c.cur_bb, end_bb)
+        c.cur_bb = end_bb
+        ovf = fn_mut(c).emit_slot_load(c.cur_bb, b, os)
+    }
+
+    let tmp = slot_new_str(c, ".tuple", tup_ty)
+    let tpty = c.statics.sema.types.ptr(tup_ty, true)
+    let base = fn_mut(c).emit_slot_addr(c.cur_bb, tpty, tmp)
+    store_struct_field(c, base, 0, f0.offset, t, r)
+    store_struct_field(c, base, 1, f1.offset, b, ovf)
+    return fn_mut(c).emit_slot_load(c.cur_bb, tup_ty, tmp)
+}
+
+fn lower_format_builtin(c: *mut LowerCtx, expr_id: ast.ExprId, args_list: ast.List) -> u32 {
+    var fparts = ast.empty_list()
+    if let er = c.statics.sema.expr_res_get(eref(c, expr_id)) {
+        fparts = er.format_parts
+    }
+    var until_buf = vec.ByteBuf.new()
+    let _ = until_buf.push_str(c.statics.ir_mod.strings.get(c.cur_module_prefix))
+    let _ = until_buf.push_str("write_until")
+    let until = intern_ir(c, until_buf.as_str())
+    until_buf.deinit()
+
+    var ok = fn_mut(c).emit_const_bool(c.cur_bb, ty.TY_BOOL, true)
+    var pos = fn_mut(c).emit_const_int(c.cur_bb, ty.TY_USIZE, 0)
+    let n = fparts.len as usize
+    let a0 = ast_mod(c).expr_lists.get(args_list)[0]
+    let a1 = ast_mod(c).expr_lists.get(args_list)[1]
+    for i in 0..(n + 1) {
+        let c0 = lower_expr(c, a0)
+        let c1 = lower_expr_as(c, a1, ty.TY_STR)
+        let cargs: [3]u32 = [c0, c1, pos]
+        pos = emit_call_inst(c, until, ty.TY_USIZE, &cargs)
+        if i == n {
+            break
+        }
+        let part_ref = c.statics.sema.format_parts.get(fparts)[i]
+        let saved_mod = c.cur_mod_id
+        c.cur_mod_id = part_ref.mod_id
+        let r = lower_expr(c, part_ref.expr)
+        c.cur_mod_id = saved_mod
+        if r == ir.VAL_INVALID {
+            break
+        }
+        ok = fn_mut(c).emit_binary(c.cur_bb, ir.IrOp.BitAnd, ty.TY_BOOL, ok, r)
+    }
+    return ok
+}
+
+fn lower_runtime_builtin(
+    c: *mut LowerCtx,
+    expr_id: ast.ExprId,
+    bname_ast: ast.Name,
+    args_list: ast.List,
+    t: ty.TypeId,
+) -> u32 {
+    var nb = vec.ByteBuf.new()
+    defer nb.deinit()
+    let _ = nb.push_str(name_text(c, bname_ast))
+
+    if nb.as_str() == "format" {
+        return lower_format_builtin(c, expr_id, args_list)
+    }
+    if nb.as_str() == "trap" {
+        emit_panic(c, "trap")
+        start_dead_block(c)
+        return ir.VAL_INVALID
+    }
+    if nb.as_str() == "likely" or nb.as_str() == "unlikely" {
+        let a0 = ast_mod(c).expr_lists.get(args_list)[0]
+        return lower_expr_as(c, a0, ty.TY_BOOL)
+    }
+    if nb.as_str() == "error_name" {
+        let a0 = ast_mod(c).expr_lists.get(args_list)[0]
+        let e = lower_expr(c, a0)
+        return emit_error_name(c, e)
+    }
+    if nb.as_str() == "popcount" {
+        let a0 = ast_mod(c).expr_lists.get(args_list)[0]
+        let binfo = lower_int_bits_u64(c, a0)
+        return to_u32(c, emit_popcount64(c, binfo.0))
+    }
+    if nb.as_str() == "ctz" {
+        let a0 = ast_mod(c).expr_lists.get(args_list)[0]
+        let binfo = lower_int_bits_u64(c, a0)
+        var x = binfo.0
+        let bits = binfo.2
+        if bits < 64 {
+            x = bin_ir(c, ir.IrOp.BitOr, ty.TY_U64, x, k64(c, (1 as u64) << (bits as u64)))
+        }
+        let xm1 = bin_ir(c, ir.IrOp.WrapSub, ty.TY_U64, x, k64(c, 1))
+        let nx = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.BitNot, ty.TY_U64, x)
+        let low = bin_ir(c, ir.IrOp.BitAnd, ty.TY_U64, nx, xm1)
+        return to_u32(c, emit_popcount64(c, low))
+    }
+    if nb.as_str() == "clz" {
+        let a0 = ast_mod(c).expr_lists.get(args_list)[0]
+        let binfo = lower_int_bits_u64(c, a0)
+        var x = binfo.0
+        let bits = binfo.2
+        var sh: u64 = 1
+        while sh < 64 {
+            let s = bin_ir(c, ir.IrOp.Shr, ty.TY_U64, x, k64(c, sh))
+            x = bin_ir(c, ir.IrOp.BitOr, ty.TY_U64, x, s)
+            sh = sh << 1
+        }
+        let pc = emit_popcount64(c, x)
+        return to_u32(c, bin_ir(c, ir.IrOp.WrapSub, ty.TY_U64, k64(c, bits as u64), pc))
+    }
+    if nb.as_str() == "bswap" {
+        let a0 = ast_mod(c).expr_lists.get(args_list)[0]
+        let binfo = lower_int_bits_u64(c, a0)
+        var x = binfo.0
+        let at = binfo.1
+        let bits = binfo.2
+        let u = ty.TY_U64
+        if bits >= 16 {
+            let mr1 = k64(c, 0x00FF00FF00FF00FF)
+            let r1 = bin_ir(c, ir.IrOp.BitAnd, u, bin_ir(c, ir.IrOp.Shr, u, x, k64(c, 8)), mr1)
+            let ml1 = k64(c, 0xFF00FF00FF00FF00)
+            let l1 = bin_ir(c, ir.IrOp.BitAnd, u, bin_ir(c, ir.IrOp.Shl, u, x, k64(c, 8)), ml1)
+            x = bin_ir(c, ir.IrOp.BitOr, u, l1, r1)
+        }
+        if bits >= 32 {
+            let mr2 = k64(c, 0x0000FFFF0000FFFF)
+            let r2 = bin_ir(c, ir.IrOp.BitAnd, u, bin_ir(c, ir.IrOp.Shr, u, x, k64(c, 16)), mr2)
+            let ml2 = k64(c, 0xFFFF0000FFFF0000)
+            let l2 = bin_ir(c, ir.IrOp.BitAnd, u, bin_ir(c, ir.IrOp.Shl, u, x, k64(c, 16)), ml2)
+            x = bin_ir(c, ir.IrOp.BitOr, u, l2, r2)
+        }
+        if bits >= 64 {
+            let r3 = bin_ir(c, ir.IrOp.Shr, u, x, k64(c, 32))
+            let l3 = bin_ir(c, ir.IrOp.Shl, u, x, k64(c, 32))
+            x = bin_ir(c, ir.IrOp.BitOr, u, l3, r3)
+        }
+        let ut = unsigned_of_width(bits / 8)
+        let r = if ut.v == u.v { x } else { fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.Cast, ut, x) }
+        if ut.v == at.v {
+            return r
+        }
+        return fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.Cast, at, r)
+    }
+    if nb.as_str() == "add_overflow" or nb.as_str() == "sub_overflow" or
+            nb.as_str() == "mul_overflow" {
+        return lower_overflow_op(c, nb.as_str(), args_list, t)
+    }
+    if nb.as_str() == "bit_cast" {
+        let a0 = ast_mod(c).expr_lists.get(args_list)[0]
+        let from = expr_type(c, a0)
+        let v = lower_expr_as(c, a0, from)
+        let tmp = slot_new_str(c, ".bits", from)
+        fn_mut(c).emit_slot_store(c.cur_bb, tmp, v)
+        let fpty = c.statics.sema.types.ptr(from, true)
+        let tpty = c.statics.sema.types.ptr(t, false)
+        var a = fn_mut(c).emit_slot_addr(c.cur_bb, fpty, tmp)
+        a = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.Cast, tpty, a)
+        return fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.Load, t, a)
+    }
+    if nb.as_str() == "memcpy" or nb.as_str() == "memset" {
+        let cpy = nb.as_str() == "memcpy"
+        let a0 = ast_mod(c).expr_lists.get(args_list)[0]
+        let a1 = ast_mod(c).expr_lists.get(args_list)[1]
+        var dty = expr_type(c, a0)
+        match c.statics.sema.types.get(dty).* {
+            ty.TypeKind.Ptr(pi) => {
+                match c.statics.sema.types.get(pi.elem).* {
+                    ty.TypeKind.Array(arr) => { dty = c.statics.sema.types.slice(arr.elem, true) }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        let elem = match c.statics.sema.types.get(dty).* {
+            ty.TypeKind.Slice(pi) => pi.elem
+            _ => ty.TY_U8
+        }
+        var es: u64 = 0
+        if let lay = c.statics.sema.types.layout(elem) {
+            es = lay.size
+        }
+        let d = lower_expr_as(c, a0, dty)
+        let em_mut = c.statics.sema.types.many_ptr(elem, true)
+        let dptr = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.SlicePtr, em_mut, d)
+        let dlen = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.SliceLen, ty.TY_USIZE, d)
+        let bytes_mut = c.statics.sema.types.many_ptr(ty.TY_U8, true)
+        let bytes = c.statics.sema.types.many_ptr(ty.TY_U8, false)
+        let usz = ty.TY_USIZE
+
+        if cpy {
+            let sty = c.statics.sema.types.slice(elem, false)
+            let s = lower_expr_as(c, a1, sty)
+            let em_c = c.statics.sema.types.many_ptr(elem, false)
+            let sptr = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.SlicePtr, em_c, s)
+            let slen = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.SliceLen, usz, s)
+            let bad = block_new(c, "memcpy.len")
+            let go = block_new(c, "memcpy.go")
+            let len_ne = bin_ir(c, ir.IrOp.CmpNe, ty.TY_BOOL, dlen, slen)
+            emit_br_cond0(c, c.cur_bb, len_ne, bad, go)
+            c.cur_bb = bad
+            emit_panic(c, "'@memcpy' slices have different lengths")
+            c.cur_bb = go
+            let ps: [3]ty.TypeId = [bytes_mut, bytes, usz]
+            ensure_c_extern(c, "memmove", &ps, bytes_mut)
+            let es_v = fn_mut(c).emit_const_int(c.cur_bb, usz, es)
+            let nb_v = bin_ir(c, ir.IrOp.WrapMul, usz, dlen, es_v)
+            let do_copy = block_new(c, "memcpy.run")
+            let copy_done = block_new(c, "memcpy.done")
+            let z = fn_mut(c).emit_const_int(c.cur_bb, usz, 0)
+            let nz = bin_ir(c, ir.IrOp.CmpNe, ty.TY_BOOL, nb_v, z)
+            emit_br_cond0(c, c.cur_bb, nz, do_copy, copy_done)
+            c.cur_bb = do_copy
+            let c0 = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.Cast, bytes_mut, dptr)
+            let c1 = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.Cast, bytes, sptr)
+            let cargs: [3]u32 = [c0, c1, nb_v]
+            let mm_id = intern_ir(c, "memmove")
+            let _ = emit_call_inst(c, mm_id, bytes_mut, &cargs)
+            emit_br0(c, c.cur_bb, copy_done)
+            c.cur_bb = copy_done
+            return ir.VAL_INVALID
+        }
+
+        let v = lower_expr_as(c, a1, elem)
+        if es == 1 and (ty.is_int(elem) or elem.v == ty.TY_BOOL.v) {
+            let ps: [3]ty.TypeId = [bytes_mut, ty.TY_I32, usz]
+            ensure_c_extern(c, "memset", &ps, bytes_mut)
+            let do_set = block_new(c, "memset.run")
+            let set_done = block_new(c, "memset.done")
+            let z = fn_mut(c).emit_const_int(c.cur_bb, usz, 0)
+            let nz = bin_ir(c, ir.IrOp.CmpNe, ty.TY_BOOL, dlen, z)
+            emit_br_cond0(c, c.cur_bb, nz, do_set, set_done)
+            c.cur_bb = do_set
+            let bv = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.Cast, ty.TY_U8, v)
+            let c0 = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.Cast, bytes_mut, dptr)
+            let c1 = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.Cast, ty.TY_I32, bv)
+            let cargs: [3]u32 = [c0, c1, dlen]
+            let ms_id = intern_ir(c, "memset")
+            let _ = emit_call_inst(c, ms_id, bytes_mut, &cargs)
+            emit_br0(c, c.cur_bb, set_done)
+            c.cur_bb = set_done
+            return ir.VAL_INVALID
+        }
+
+        let islot = slot_new_str(c, ".i", usz)
+        let z0 = fn_mut(c).emit_const_int(c.cur_bb, usz, 0)
+        fn_mut(c).emit_slot_store(c.cur_bb, islot, z0)
+        let cond_bb = block_new(c, "memset.cond")
+        let body_bb = block_new(c, "memset.body")
+        let exit_bb = block_new(c, "memset.end")
+        emit_br0(c, c.cur_bb, cond_bb)
+        c.cur_bb = cond_bb
+        let iv = fn_mut(c).emit_slot_load(c.cur_bb, usz, islot)
+        let lt = bin_ir(c, ir.IrOp.CmpLt, ty.TY_BOOL, iv, dlen)
+        emit_br_cond0(c, c.cur_bb, lt, body_bb, exit_bb)
+        c.cur_bb = body_bb
+        let eptr = c.statics.sema.types.ptr(elem, true)
+        let ad = bin_ir(c, ir.IrOp.IndexAddr, eptr, dptr, iv)
+        emit_store_at(c, ad, v, elem)
+        let one = fn_mut(c).emit_const_int(c.cur_bb, usz, 1)
+        let ni = bin_ir(c, ir.IrOp.WrapAdd, usz, iv, one)
+        fn_mut(c).emit_slot_store(c.cur_bb, islot, ni)
+        emit_br0(c, c.cur_bb, cond_bb)
+        c.cur_bb = exit_bb
+        return ir.VAL_INVALID
+    }
+
+    return ir.VAL_INVALID
+}
+
+// --- Program Entry ---
+
+fn call_os_fn(c: *mut LowerCtx, name: str, ret: ty.TypeId, args: []u32) -> u32 {
+    var sb = vec.ByteBuf.new()
+    let _ = sb.push_str(c.statics.ir_mod.strings.get(c.os_prefix))
+    let _ = sb.push_str(name)
+    let sym = intern_ir(c, sb.as_str())
+    sb.deinit()
+    return emit_call_inst(c, sym, ret, args)
+}
+
+fn store_os_global(c: *mut LowerCtx, name: str, v: u32) {
+    let sc = c.os_scope orelse { return }
+    let nid = c.statics.sema.strings.intern(name)
+    let gsid = c.statics.sema.symtab.lookup_local(sc, nid) orelse { return }
+    if not istatic.is_global_var(c.statics.sema, c.statics.prog, gsid) {
+        return
+    }
+    let gty = c.statics.sema.symtab.sym(gsid).ty orelse { return }
+    let addr = static_addr(c, gsid)
+    emit_store_at(c, addr, v, gty)
+}
+
+fn lower_entry_wrapper(c: *mut LowerCtx, fty: ty.TypeId, user_name: strpool.StrId) {
+    let u8_mp = c.statics.sema.types.many_ptr(ty.TY_U8, false)
+    let argv_mp = c.statics.sema.types.many_ptr(u8_mp, false)
+    let argv_ty = c.statics.sema.types.optional(argv_mp)
+    let ptypes: [2]ty.TypeId = [ty.TY_I32, argv_ty]
+    let w_idx = c.statics.ir_mod.fn_new("main", &ptypes, ty.TY_I32, false, "")
+    c.statics.ir_mod.fns.as_mut_slice()[w_idx].source_file = c.cur_file
+    c.fn_idx = w_idx
+    let entry = block_new(c, "entry")
+    let argc = fn_mut(c).block_add_param(entry, ty.TY_I32)
+    let argv = fn_mut(c).block_add_param(entry, argv_ty)
+    c.cur_bb = entry
+
+    if c.os_scope != null {
+        store_os_global(c, "entry_argc", argc)
+        store_os_global(c, "entry_argv", argv)
+    }
+
+    let fi = match c.statics.sema.types.get(fty).* {
+        ty.TypeKind.Fn(f) => f
+        _ => { @panic("entry fn type") }
+    }
+    var uargs = vec.Vec[u32].new()
+    if fi.params.len == 1 and c.os_scope != null {
+        let p0 = c.statics.sema.types.type_lists.get(fi.params)[0]
+        let empty: []u32 = []
+        let av = call_os_fn(c, "args", p0, empty)
+        let _ = uargs.push(av)
+    }
+    let ret = fi.ret_type
+    let r = emit_call_inst(c, user_name, ret, uargs.as_slice())
+    uargs.deinit()
+    let zero = fn_mut(c).emit_const_int(c.cur_bb, ty.TY_I32, 0)
+    if ret.v == ty.TY_VOID.v {
+        fn_mut(c).emit_ret(c.cur_bb, zero)
+        return
+    }
+    var ret_eu_ok: ?ty.TypeId = null
+    match c.statics.sema.types.get(ret).* {
+        ty.TypeKind.ErrorUnion(eui) => { ret_eu_ok = eui.ok_type }
+        _ => {}
+    }
+    let ok_ty = ret_eu_ok orelse {
+        fn_mut(c).emit_ret(c.cur_bb, r)
+        return
+    }
+    let is_err = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.ErrIsErr, ty.TY_BOOL, r)
+    let err_bb = block_new(c, "entry.err")
+    let ok_bb = block_new(c, "entry.ok")
+    emit_br_cond0(c, c.cur_bb, is_err, err_bb, ok_bb)
+    c.cur_bb = err_bb
+    let e = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.ErrUnwrapErr, ty.TY_ANY_ERROR, r)
+    var status = ir.VAL_INVALID
+    if c.os_scope != null {
+        let ea: [1]u32 = [e]
+        status = call_os_fn(c, "report_main_error", ty.TY_I32, &ea)
+    } else {
+        status = fn_mut(c).emit_const_int(c.cur_bb, ty.TY_I32, 1)
+    }
+    fn_mut(c).emit_ret(c.cur_bb, status)
+    c.cur_bb = ok_bb
+    if ok_ty.v == ty.TY_VOID.v {
+        let z2 = fn_mut(c).emit_const_int(c.cur_bb, ty.TY_I32, 0)
+        fn_mut(c).emit_ret(c.cur_bb, z2)
+    } else {
+        let v = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.ErrUnwrapOk, ty.TY_I32, r)
+        fn_mut(c).emit_ret(c.cur_bb, v)
+    }
+}
+
+// --- Function & Module Lowering ---
+
+fn collect_link_attrs(c: *mut LowerCtx, attrs_list: ast.List) {
+    let ac = attrs_list.len as usize
+    for a in 0..ac {
+        let attr = ast_mod(c).attrs.get(attrs_list)[a]
+        if name_text(c, attr.name.name) != "link" or attr.args.len != 1 {
+            continue
+        }
+        let a0 = ast_mod(c).expr_lists.get(attr.args)[0]
+        let a0_node = ast_mod(c).expr(a0).*
+        var is_str = false
+        match a0_node.kind {
+            ast.ExprKind.StringLit => { is_str = true }
+            _ => {}
+        }
+        if not is_str {
+            continue
+        }
+        var lib_buf = vec.ByteBuf.new()
+        var ok_len = false
+        {
+            let txt = span_text(c, a0_node.span)
+            if txt.len >= 2 {
+                let _ = lib_buf.push_str(txt[1..txt.len - 1])
+                ok_len = true
+            }
+        }
+        if not ok_len {
+            lib_buf.deinit()
+            continue
+        }
+        let lib_id = intern_ir(c, lib_buf.as_str())
+        lib_buf.deinit()
+        var seen = false
+        for existing in c.statics.ir_mod.link_libs.as_slice() {
+            if existing == lib_id {
+                seen = true
+                break
+            }
+        }
+        if not seen {
+            let _ = c.statics.ir_mod.link_libs.push(lib_id)
+        }
+    }
+}
+
+fn lower_fn_item_ex(
+    c: *mut LowerCtx,
+    item_id: ast.ItemId,
+    owner_struct: ?ty.StructId,
+    symbol_name_sema: strpool.StrId,
+    impl_self_type: ?ty.TypeId,
+) {
+    let fty_opt = c.statics.sema.item_type(iref(c, item_id))
+    let fty = fty_opt orelse { return }
+    let fi = match c.statics.sema.types.get(fty).* {
+        ty.TypeKind.Fn(f) => f
+        _ => { return }
+    }
+
+    let item = ast_mod(c).item(item_id).*
+    var is_extern = false
+    let fd = match item.kind {
+        ast.ItemKind.Fn(f) => f
+        ast.ItemKind.ExternFn(f) => {
+            is_extern = true
+            f
+        }
+        _ => { return }
+    }
+
+    var orig_name_buf = vec.ByteBuf.new()
+    let _ = orig_name_buf.push_str(name_text(c, fd.name.name))
+    let is_main_name = orig_name_buf.as_str() == "main"
+    let void_main = c.lowering_root and owner_struct == null and not is_extern and
+        symbol_name_sema == strpool.EMPTY and is_main_name and
+        (fi.params.len > 0 or fi.ret_type.v != ty.TY_I32.v or c.os_scope != null)
+
+    var fn_name = strpool.EMPTY
+    if symbol_name_sema != strpool.EMPTY {
+        fn_name = copy_sema_str_to_ir(c, symbol_name_sema)
+    } else if void_main {
+        fn_name = intern_ir(c, "__oc_main")
+    } else if let osid = owner_struct {
+        let si = c.statics.sema.types.struct_info(osid).*
+        fn_name = make_method_symbol_name(
+            c,
+            si.module_prefix,
+            struct_mangled_name(&si),
+            orig_name_buf.as_str(),
+        )
+    } else if not is_extern and not fd.is_export {
+        var pre = vec.ByteBuf.new()
+        let _ = pre.push_str(c.statics.ir_mod.strings.get(c.cur_module_prefix))
+        fn_name = make_prefixed_symbol_name(c, pre.as_str(), orig_name_buf.as_str())
+        pre.deinit()
+    } else {
+        fn_name = intern_ir(c, orig_name_buf.as_str())
+    }
+    orig_name_buf.deinit()
+
+    if is_extern {
+        collect_link_attrs(c, item.attrs)
+        // Deduplicate extern C declarations shared across modules
+        let fs = c.statics.ir_mod.fns.as_slice()
+        for i in 0..fs.len {
+            if fs[i].is_extern and fs[i].name == fn_name {
+                return
+            }
+        }
+    }
+
+    var self_kind = ast.SelfKind.NotSelf
+    let pc_ast = fd.params.len as usize
+    if (owner_struct != null or impl_self_type != null) and pc_ast > 0 {
+        let p0 = ast_mod(c).params.get(fd.params)[0]
+        if p0.self_kind != ast.SelfKind.NotSelf {
+            self_kind = p0.self_kind
+        }
+    }
+    let has_self = self_kind != ast.SelfKind.NotSelf
+    let self_is_ptr = self_kind == ast.SelfKind.Ref or self_kind == ast.SelfKind.MutRef
+
+    let sig_pc = fi.params.len as usize
+    var ptypes = vec.Vec[ty.TypeId].with_capacity(sig_pc + (if has_self { 1 } else { 0 }))
+    if has_self {
+        var st = ty.TY_I32
+        if let ist = impl_self_type {
+            st = ist
+        } else if let osid = owner_struct {
+            let si = c.statics.sema.types.struct_info(osid).*
+            if si.self_type.v != ty.TY_ERROR.v {
+                st = si.self_type
+            } else if let msc = c.cur_module_scope {
+                if let ssym_id = c.statics.sema.symtab.lookup(msc, si.name) {
+                    if let ssty = c.statics.sema.symtab.sym(ssym_id).ty {
+                        st = ssty
+                    }
+                }
+            }
+        }
+        let self_param_ty = if self_kind == ast.SelfKind.MutRef {
+            c.statics.sema.types.ptr(st, true)
+        } else if self_kind == ast.SelfKind.Ref {
+            c.statics.sema.types.ptr(st, false)
+        } else {
+            st
+        }
+        let _ = ptypes.push(self_param_ty)
+    }
+    for i in 0..sig_pc {
+        let _ = ptypes.push(c.statics.sema.types.type_lists.get(fi.params)[i])
+    }
+
+    var fn_name_copy = vec.ByteBuf.new()
+    let _ = fn_name_copy.push_str(c.statics.ir_mod.strings.get(fn_name))
+    var abi_copy = vec.ByteBuf.new()
+    let _ = abi_copy.push_str(name_text(c, fd.abi))
+    let fidx = c.statics.ir_mod.fn_new(
+        fn_name_copy.as_str(),
+        ptypes.as_slice(),
+        fi.ret_type,
+        is_extern,
+        abi_copy.as_str(),
+    )
+    fn_name_copy.deinit()
+    abi_copy.deinit()
+    ptypes.deinit()
+    c.statics.ir_mod.fns.as_mut_slice()[fidx].source_file = c.cur_file
+
+    if is_extern {
+        return
+    }
+    let body = fd.body orelse { return }
+
+    c.fn_idx = fidx
+    c.cur_struct = owner_struct
+    c.cur_self_slot = ir.SLOT_INVALID
+    c.cur_self_type = null
+    c.cur_self_is_ptr = false
+    c.vars.clear()
+    c.defers.clear()
+    c.loops.clear()
+    c.scope_depth = 1
+
+    let entry = block_new(c, "entry")
+    c.cur_bb = entry
+
+    var p_idx: usize = 0
+    for i in 0..pc_ast {
+        let p = ast_mod(c).params.get(fd.params)[i]
+        let pt = fn_ref(c).param_types.as_slice()[p_idx]
+        let pval = fn_mut(c).block_add_param(entry, pt)
+        p_idx += 1
+
+        if p.self_kind != ast.SelfKind.NotSelf {
+            let sname = intern_ir(c, "self")
+            let slot = slot_new_id(c, sname, pt)
+            fn_mut(c).emit_slot_store(entry, slot, pval)
+            c.cur_self_slot = slot
+            c.cur_self_type = pt
+            c.cur_self_is_ptr = self_is_ptr
+            lower_push_var(c, sname, slot, pt)
+        } else if name_text(c, p.name.name) != "_" {
+            let pname = intern_ast_name_ir(c, p.name.name)
+            let slot = slot_new_id(c, pname, pt)
+            fn_mut(c).emit_slot_store(entry, slot, pval)
+            lower_push_var(c, pname, slot, pt)
+        }
+    }
+
+    lower_block_body(c, body)
+
+    if not fn_ref(c).block_is_terminated(c.cur_bb) {
+        emit_defers_down_to(c, 1, false)
+        if not fn_ref(c).block_is_terminated(c.cur_bb) {
+            let fn_ret = fn_ref(c).ret_type
+            if fn_ret.v == ty.TY_VOID.v {
+                fn_mut(c).emit_ret(c.cur_bb, ir.VAL_INVALID)
+            } else {
+                var void_eu = false
+                match c.statics.sema.types.get(fn_ret).* {
+                    ty.TypeKind.ErrorUnion(eui) => {
+                        if eui.ok_type.v == ty.TY_VOID.v {
+                            void_eu = true
+                        }
+                    }
+                    _ => {}
+                }
+                if void_eu {
+                    let z = fn_mut(c).emit_const_int(c.cur_bb, ty.TY_U8, 0)
+                    let okv = fn_mut(c).emit_unary(c.cur_bb, ir.IrOp.ErrOk, fn_ret, z)
+                    fn_mut(c).emit_ret(c.cur_bb, okv)
+                } else {
+                    fn_mut(c).emit_unreachable(c.cur_bb)
+                }
+            }
+        }
+    }
+
+    c.vars.clear()
+    c.defers.clear()
+    c.loops.clear()
+    c.scope_depth = 0
+
+    if void_main {
+        lower_entry_wrapper(c, fty, fn_name)
+        c.fn_idx = fidx
+    }
+}
+
+fn lower_ast_items(
+    c: *mut LowerCtx,
+    mod_id: ty.AstModId,
+    mod_scope: ?ty.ScopeId,
+    mod_prefix: strpool.StrId,
+) {
+    c.cur_mod_id = mod_id
+    c.cur_module_scope = mod_scope
+    c.cur_module_prefix = mod_prefix
+
+    let items_list = ast_mod(c).items
+    let ic = items_list.len as usize
+    for i in 0..ic {
+        let item_id = ast_mod(c).item_lists.get(items_list)[i]
+        match ast_mod(c).item(item_id).kind {
+            ast.ItemKind.Fn(fd) => {
+                if fd.generic_params.len == 0 {
+                    lower_fn_item_ex(c, item_id, null, strpool.EMPTY, null)
+                }
+            }
+            ast.ItemKind.ExternFn(fd) => {
+                if fd.generic_params.len == 0 {
+                    lower_fn_item_ex(c, item_id, null, strpool.EMPTY, null)
+                }
+            }
+            ast.ItemKind.Struct(sd) => {
+                if sd.generic_params.len == 0 {
+                    if let st = c.statics.sema.item_type(iref(c, item_id)) {
+                        match c.statics.sema.types.get(st).* {
+                            ty.TypeKind.Struct(sid) => {
+                                let mlist = c.statics.sema.types.struct_info(sid).methods
+                                let mc = mlist.len as usize
+                                for m in 0..mc {
+                                    let mi = c.statics.sema.types.methods.get(mlist)[m]
+                                    if mi.is_generic {
+                                        continue
+                                    }
+                                    let saved_mod = c.cur_mod_id
+                                    c.cur_mod_id = mi.item.mod_id
+                                    lower_fn_item_ex(c, mi.item.item, sid, strpool.EMPTY, null)
+                                    c.cur_mod_id = saved_mod
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn lower_instantiated_fns(c: *mut LowerCtx) {
+    let count = c.statics.sema.inst_fns.len()
+    for i in 0..count {
+        let e = c.statics.sema.inst_fns.as_slice()[i]
+        c.cur_mod_id = e.item.mod_id
+        c.cur_file = e.file
+        c.cur_module_scope = e.mod_scope
+        c.cur_module_prefix = copy_sema_str_to_ir(c, e.mod_prefix)
+        lower_fn_item_ex(c, e.item.item, e.owner_struct, e.symbol_name, e.self_type)
+    }
+
+    // Copy vtables of `*dyn` coercions
+    let vc = c.statics.sema.vtables.len()
+    for i in 0..vc {
+        let vt = c.statics.sema.vtables.get(sres.VtableId { v: i as u32 }).*
+        let lbl = copy_sema_str_to_ir(c, vt.label)
+        var ir_vt = ir.IrVtable.new(lbl)
+        let ec = vt.entries.len as usize
+        for k in 0..ec {
+            let ent_s = c.statics.sema.str_lists.get(vt.entries)[k]
+            let _ = ir_vt.entries.push(copy_sema_str_to_ir(c, ent_s))
+        }
+        let _ = c.statics.ir_mod.vtables.push(ir_vt)
+    }
+}
+
+pub fn lower_program(
+    prog: *loader.Program,
+    sources: *source.SourceMap,
+    sema: *mut sres.SemaResult,
+    diags: *mut diag.DiagEngine,
+    out_ir: *mut ir.IrModule,
+) -> bool {
+    let mcount = prog.len()
+    if mcount == 0 {
+        return true
+    }
+    out_ir.source_file = prog.module(prog.root).file
+
+    var ctx = LowerCtx {
+        statics: istatic.StaticEnv.new(out_ir, prog, sources, sema, diags),
+        cur_mod_id: ty.AstModId { v: 0 },
+        cur_module_scope: null,
+        cur_module_prefix: strpool.EMPTY,
+        cur_file: null,
+        fn_idx: 0,
+        cur_bb: 0,
+        cur_struct: null,
+        cur_self_slot: ir.SLOT_INVALID,
+        cur_self_type: null,
+        cur_self_is_ptr: false,
+        scope_depth: 0,
+        vars: vec.Vec[LowerVar].new(),
+        defers: vec.Vec[DeferEntry].new(),
+        loops: vec.Vec[LoopTarget].new(),
+        error_names_sym: strpool.EMPTY,
+        next_call_variadic: false,
+        os_scope: null,
+        os_prefix: strpool.EMPTY,
+        lowering_root: false,
+    }
+    defer ctx.deinit()
+
+    for m in 0..mcount {
+        let mid = loader.ModuleId { v: m as u32 }
+        if prog.module_name(mid) == "std.os" {
+            if m < ctx.statics.sema.module_scopes.len() {
+                ctx.os_scope = ctx.statics.sema.module_scopes.as_slice()[m]
+            }
+            ctx.os_prefix = intern_ir(&mut ctx, prog.symbol_prefix(mid))
+        }
+    }
+
+    for m in 0..mcount {
+        let mid = loader.ModuleId { v: m as u32 }
+        var ms: ?ty.ScopeId = ctx.statics.sema.module_scope
+        if m < ctx.statics.sema.module_scopes.len() {
+            ms = ctx.statics.sema.module_scopes.as_slice()[m]
+        }
+        ctx.cur_file = prog.module(mid).file
+        ctx.lowering_root = (m as u32) == prog.root.v
+        let pre = intern_ir(&mut ctx, prog.symbol_prefix(mid))
+        lower_ast_items(&mut ctx, ty.AstModId { v: m as u32 }, ms, pre)
+    }
+    ctx.lowering_root = false
+    lower_instantiated_fns(&mut ctx)
+    istatic.finish(&mut ctx.statics)
+
+    return iverify.verify_module(ctx.statics.ir_mod, &ctx.statics.sema.types, ctx.statics.diags)
+}

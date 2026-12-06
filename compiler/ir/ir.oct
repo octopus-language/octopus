@@ -1,0 +1,1112 @@
+import std.vec
+import compiler.common.source
+import compiler.common.strpool
+import compiler.common.text
+import compiler.sema.types as ty
+
+extern "C" fn snprintf(buf: [*]mut u8, n: usize, fmt: [*]u8, ...) -> i32
+extern "C" fn strtod(s: [*]u8, end: ?[*]mut u8) -> f64
+
+pub const VAL_INVALID: u32 = 0xFFFFFFFF
+pub const BLOCK_INVALID: u32 = 0xFFFFFFFF
+pub const SLOT_INVALID: u32 = 0xFFFFFFFF
+pub const LIST_NONE: u32 = 0xFFFFFFFF
+
+@derive(Eq)
+pub enum IrOp: u8 {
+    // Constants
+    ConstInt,
+    ConstFloat,
+    ConstBool,
+    ConstNull,
+    ConstStr,
+    ConstFn,
+    GlobalAddr,
+
+    // SSA Copy
+    Copy,
+
+    // Arithmetic
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    WrapAdd,
+    WrapSub,
+    WrapMul,
+    Neg,
+
+    // Bitwise & Shift
+    BitAnd,
+    BitOr,
+    BitXor,
+    BitNot,
+    Shl,
+    Shr,
+
+    // Logical
+    LogNot,
+
+    // Comparisons (result: bool)
+    CmpEq,
+    CmpNe,
+    CmpLt,
+    CmpLe,
+    CmpGt,
+    CmpGe,
+
+    // Casts
+    Cast,
+
+    // Stack Slots & Memory
+    SlotAddr,
+    SlotLoad,
+    SlotStore,
+    Load,
+    Store,
+    FieldAddr,
+    IndexAddr,
+    PtrAdd,
+
+    // Slices, Optionals, Error Unions, Enums
+    SliceLen,
+    SlicePtr,
+    SliceMake,
+    OptSome,
+    OptIsSome,
+    OptUnwrap,
+    ErrOk,
+    ErrFail,
+    ErrIsErr,
+    ErrUnwrapOk,
+    ErrUnwrapErr,
+    EnumTag,
+    EnumMake,
+    EnumPayload,
+
+    // Explicit Runtime Safety Checks
+    BoundsCheck,
+    NullCheck,
+    DivZeroCheck,
+
+    // Calls
+    Call,
+    CallIndirect,
+
+    // Block Terminators
+    Br,
+    BrCond,
+    Ret,
+    Unreachable,
+}
+
+@derive(Eq)
+pub enum ValDefKind: u8 {
+    BlockParam,
+    Inst,
+}
+
+pub struct IrBranch {
+    pub target: u32,
+    pub args: u32, // index into IrFn.arg_lists, or LIST_NONE
+}
+
+pub fn branch_none() -> IrBranch {
+    return IrBranch { target: BLOCK_INVALID, args: LIST_NONE }
+}
+
+pub struct IrInst {
+    pub op: IrOp,
+    pub result: u32, // VAL_INVALID if no value
+    pub ty: ?ty.TypeId,
+
+    pub op0: u32,
+    pub op1: u32,
+
+    pub imm_u64: u64,
+    pub imm_f64: f64,
+    pub imm_bool: bool,
+    pub str_val: strpool.StrId,
+    pub slot: u32,
+    pub field_idx: u32,
+
+    pub args: u32, // index into IrFn.arg_lists, or LIST_NONE
+    pub br_true: IrBranch,
+    pub br_false: IrBranch,
+
+    pub debug_line: u32,
+    pub is_dead: bool,
+}
+
+pub fn make_base_inst(op: IrOp, res: u32, t: ?ty.TypeId) -> IrInst {
+    return IrInst {
+        op: op,
+        result: res,
+        ty: t,
+        op0: VAL_INVALID,
+        op1: VAL_INVALID,
+        imm_u64: 0,
+        imm_f64: 0.0,
+        imm_bool: false,
+        str_val: strpool.EMPTY,
+        slot: SLOT_INVALID,
+        field_idx: 0,
+        args: LIST_NONE,
+        br_true: branch_none(),
+        br_false: branch_none(),
+        debug_line: 0,
+        is_dead: false,
+    }
+}
+
+pub struct IrValue {
+    pub id: u32,
+    pub ty: ty.TypeId,
+    pub def_kind: ValDefKind,
+    pub def_block: u32,
+    pub def_index: u32,
+    pub is_dead: bool,
+}
+
+pub struct IrSlot {
+    pub id: u32,
+    pub name: strpool.StrId,
+    pub ty: ty.TypeId,
+    pub addr_taken: bool,
+    pub promoted: bool,
+}
+
+pub struct IrBlock {
+    pub id: u32,
+    pub label: strpool.StrId,
+    pub params: vec.Vec[u32],
+    pub insts: vec.Vec[IrInst],
+    pub removed: bool,
+
+    pub fn new(id: u32, label: strpool.StrId) -> IrBlock {
+        return IrBlock {
+            id: id,
+            label: label,
+            params: vec.Vec[u32].new(),
+            insts: vec.Vec[IrInst].new(),
+            removed: false,
+        }
+    }
+
+    pub fn deinit(take self) {
+        self.params.deinit()
+        self.insts.deinit()
+    }
+}
+
+pub struct IrFn {
+    pub name: strpool.StrId,
+    pub ret_type: ty.TypeId,
+    pub param_types: vec.Vec[ty.TypeId],
+    pub is_extern: bool,
+    pub abi: strpool.StrId,
+    pub source_file: ?source.FileId,
+    pub debug_line: u32,
+
+    pub slots: vec.Vec[IrSlot],
+    pub values: vec.Vec[IrValue],
+    pub blocks: vec.Vec[IrBlock],
+    pub arg_lists: vec.Vec[vec.Vec[u32]],
+
+    pub fn new(
+        name: strpool.StrId,
+        param_types: []ty.TypeId,
+        ret_type: ty.TypeId,
+        is_extern: bool,
+        abi: strpool.StrId,
+    ) -> IrFn {
+        var pts = vec.Vec[ty.TypeId].with_capacity(param_types.len)
+        for pt in param_types {
+            let _ = pts.push(pt)
+        }
+        return IrFn {
+            name: name,
+            ret_type: ret_type,
+            param_types: pts,
+            is_extern: is_extern,
+            abi: abi,
+            source_file: null,
+            debug_line: 0,
+            slots: vec.Vec[IrSlot].new(),
+            values: vec.Vec[IrValue].new(),
+            blocks: vec.Vec[IrBlock].new(),
+            arg_lists: vec.Vec[vec.Vec[u32]].new(),
+        }
+    }
+
+    pub fn deinit(take self) {
+        self.param_types.deinit()
+        self.slots.deinit()
+        self.values.deinit()
+        self.blocks.deinit()
+        self.arg_lists.deinit()
+    }
+
+    pub fn new_arg_list(mut self, items: []u32) -> u32 {
+        if items.len == 0 {
+            return LIST_NONE
+        }
+        let id = self.arg_lists.len() as u32
+        var v = vec.Vec[u32].with_capacity(items.len)
+        for x in items {
+            let _ = v.push(x)
+        }
+        let _ = self.arg_lists.push(v)
+        return id
+    }
+
+    pub fn ensure_arg_list(mut self, cur: u32) -> u32 {
+        if cur != LIST_NONE {
+            return cur
+        }
+        let id = self.arg_lists.len() as u32
+        let _ = self.arg_lists.push(vec.Vec[u32].new())
+        return id
+    }
+
+    pub fn args_slice(self, list_id: u32) -> []u32 {
+        if list_id == LIST_NONE {
+            let empty: []u32 = []
+            return empty
+        }
+        return self.arg_lists.as_slice()[list_id as usize].as_slice()
+    }
+
+    pub fn args_len(self, list_id: u32) -> usize {
+        if list_id == LIST_NONE {
+            return 0
+        }
+        return self.arg_lists.as_slice()[list_id as usize].len()
+    }
+
+    pub fn args_push(mut self, list_id: u32, val: u32) -> u32 {
+        let id = self.ensure_arg_list(list_id)
+        let _ = self.arg_lists.as_mut_slice()[id as usize].push(val)
+        return id
+    }
+
+    pub fn args_set(mut self, list_id: u32, items: []u32) -> u32 {
+        if list_id == LIST_NONE {
+            return self.new_arg_list(items)
+        }
+        let v = &mut self.arg_lists.as_mut_slice()[list_id as usize]
+        v.clear()
+        for x in items {
+            let _ = v.push(x)
+        }
+        return list_id
+    }
+
+    pub fn block_new(mut self, label: strpool.StrId) -> u32 {
+        let id = self.blocks.len() as u32
+        let _ = self.blocks.push(IrBlock.new(id, label))
+        return id
+    }
+
+    pub fn val_new(
+        mut self,
+        t: ty.TypeId,
+        def_kind: ValDefKind,
+        def_block: u32,
+        def_index: u32,
+    ) -> u32 {
+        let id = self.values.len() as u32
+        let _ = self.values.push(
+            IrValue {
+                id: id,
+                ty: t,
+                def_kind: def_kind,
+                def_block: def_block,
+                def_index: def_index,
+                is_dead: false,
+            },
+        )
+        return id
+    }
+
+    pub fn block_add_param(mut self, bid: u32, t: ty.TypeId) -> u32 {
+        let p_idx = self.blocks.as_slice()[bid as usize].params.len() as u32
+        let vid = self.val_new(t, ValDefKind.BlockParam, bid, p_idx)
+        let _ = self.blocks.as_mut_slice()[bid as usize].params.push(vid)
+        return vid
+    }
+
+    pub fn slot_new(mut self, name: strpool.StrId, t: ty.TypeId) -> u32 {
+        let sid = self.slots.len() as u32
+        let _ = self.slots.push(
+            IrSlot { id: sid, name: name, ty: t, addr_taken: false, promoted: false },
+        )
+        return sid
+    }
+
+    pub fn block_append(mut self, bid: u32, inst: IrInst) -> u32 {
+        let idx = self.blocks.as_slice()[bid as usize].insts.len() as u32
+        if inst.result != VAL_INVALID and (inst.result as usize) < self.values.len() {
+            let v = &mut self.values.as_mut_slice()[inst.result as usize]
+            v.def_kind = ValDefKind.Inst
+            v.def_block = bid
+            v.def_index = idx
+        }
+        let _ = self.blocks.as_mut_slice()[bid as usize].insts.push(inst)
+        return idx
+    }
+
+    pub fn block_is_terminated(self, bid: u32) -> bool {
+        let b = &self.blocks.as_slice()[bid as usize]
+        let n = b.insts.len()
+        if n == 0 {
+            return false
+        }
+        return op_is_terminator(b.insts.as_slice()[n - 1].op)
+    }
+
+    pub fn emit_const_int(mut self, bid: u32, t: ty.TypeId, val: u64) -> u32 {
+        let id = self.val_new(t, ValDefKind.Inst, bid, 0)
+        var inst = make_base_inst(IrOp.ConstInt, id, t)
+        inst.imm_u64 = val
+        let _ = self.block_append(bid, inst)
+        return id
+    }
+
+    pub fn emit_const_float(mut self, bid: u32, t: ty.TypeId, val: f64) -> u32 {
+        let id = self.val_new(t, ValDefKind.Inst, bid, 0)
+        var inst = make_base_inst(IrOp.ConstFloat, id, t)
+        inst.imm_f64 = val
+        let _ = self.block_append(bid, inst)
+        return id
+    }
+
+    pub fn emit_const_bool(mut self, bid: u32, bool_ty: ty.TypeId, val: bool) -> u32 {
+        let id = self.val_new(bool_ty, ValDefKind.Inst, bid, 0)
+        var inst = make_base_inst(IrOp.ConstBool, id, bool_ty)
+        inst.imm_bool = val
+        let _ = self.block_append(bid, inst)
+        return id
+    }
+
+    pub fn emit_const_null(mut self, bid: u32, opt_ty: ty.TypeId) -> u32 {
+        let id = self.val_new(opt_ty, ValDefKind.Inst, bid, 0)
+        let inst = make_base_inst(IrOp.ConstNull, id, opt_ty)
+        let _ = self.block_append(bid, inst)
+        return id
+    }
+
+    pub fn emit_const_str(mut self, bid: u32, str_ty: ty.TypeId, text_id: strpool.StrId) -> u32 {
+        let id = self.val_new(str_ty, ValDefKind.Inst, bid, 0)
+        var inst = make_base_inst(IrOp.ConstStr, id, str_ty)
+        inst.str_val = text_id
+        let _ = self.block_append(bid, inst)
+        return id
+    }
+
+    pub fn emit_const_fn(mut self, bid: u32, fn_ty: ty.TypeId, fn_name: strpool.StrId) -> u32 {
+        let id = self.val_new(fn_ty, ValDefKind.Inst, bid, 0)
+        var inst = make_base_inst(IrOp.ConstFn, id, fn_ty)
+        inst.str_val = fn_name
+        let _ = self.block_append(bid, inst)
+        return id
+    }
+
+    pub fn emit_global_addr(
+        mut self,
+        bid: u32,
+        ptr_ty: ty.TypeId,
+        global_name: strpool.StrId,
+    ) -> u32 {
+        let idx = self.blocks.as_slice()[bid as usize].insts.len() as u32
+        let id = self.val_new(ptr_ty, ValDefKind.Inst, bid, idx)
+        var inst = make_base_inst(IrOp.GlobalAddr, id, ptr_ty)
+        inst.str_val = global_name
+        let _ = self.block_append(bid, inst)
+        return id
+    }
+
+    pub fn emit_unary(mut self, bid: u32, op: IrOp, t: ty.TypeId, op0: u32) -> u32 {
+        let id = self.val_new(t, ValDefKind.Inst, bid, 0)
+        var inst = make_base_inst(op, id, t)
+        inst.op0 = op0
+        let _ = self.block_append(bid, inst)
+        return id
+    }
+
+    pub fn emit_binary(mut self, bid: u32, op: IrOp, t: ty.TypeId, op0: u32, op1: u32) -> u32 {
+        let id = self.val_new(t, ValDefKind.Inst, bid, 0)
+        var inst = make_base_inst(op, id, t)
+        inst.op0 = op0
+        inst.op1 = op1
+        let _ = self.block_append(bid, inst)
+        return id
+    }
+
+    pub fn emit_slot_addr(mut self, bid: u32, ptr_ty: ty.TypeId, slot: u32) -> u32 {
+        self.slots.as_mut_slice()[slot as usize].addr_taken = true
+        let id = self.val_new(ptr_ty, ValDefKind.Inst, bid, 0)
+        var inst = make_base_inst(IrOp.SlotAddr, id, ptr_ty)
+        inst.slot = slot
+        let _ = self.block_append(bid, inst)
+        return id
+    }
+
+    pub fn emit_slot_load(mut self, bid: u32, t: ty.TypeId, slot: u32) -> u32 {
+        let id = self.val_new(t, ValDefKind.Inst, bid, 0)
+        var inst = make_base_inst(IrOp.SlotLoad, id, t)
+        inst.slot = slot
+        let _ = self.block_append(bid, inst)
+        return id
+    }
+
+    pub fn emit_slot_store(mut self, bid: u32, slot: u32, val: u32) {
+        let st = self.slots.as_slice()[slot as usize].ty
+        var inst = make_base_inst(IrOp.SlotStore, VAL_INVALID, st)
+        inst.slot = slot
+        inst.op0 = val
+        let _ = self.block_append(bid, inst)
+    }
+
+    pub fn emit_bounds_check(mut self, bid: u32, idx: u32, len: u32) {
+        var inst = make_base_inst(IrOp.BoundsCheck, VAL_INVALID, null)
+        inst.op0 = idx
+        inst.op1 = len
+        let _ = self.block_append(bid, inst)
+    }
+
+    pub fn emit_null_check(mut self, bid: u32, opt_val: u32) {
+        var inst = make_base_inst(IrOp.NullCheck, VAL_INVALID, null)
+        inst.op0 = opt_val
+        let _ = self.block_append(bid, inst)
+    }
+
+    pub fn emit_div_zero_check(mut self, bid: u32, divisor: u32) {
+        var inst = make_base_inst(IrOp.DivZeroCheck, VAL_INVALID, null)
+        inst.op0 = divisor
+        let _ = self.block_append(bid, inst)
+    }
+
+    pub fn emit_br(mut self, bid: u32, target: u32, args: []u32) {
+        var inst = make_base_inst(IrOp.Br, VAL_INVALID, null)
+        inst.br_true = IrBranch { target: target, args: self.new_arg_list(args) }
+        let _ = self.block_append(bid, inst)
+    }
+
+    pub fn emit_br_cond(
+        mut self,
+        bid: u32,
+        cond: u32,
+        then_bb: u32,
+        then_args: []u32,
+        else_bb: u32,
+        else_args: []u32,
+    ) {
+        var inst = make_base_inst(IrOp.BrCond, VAL_INVALID, null)
+        inst.op0 = cond
+        inst.br_true = IrBranch { target: then_bb, args: self.new_arg_list(then_args) }
+        inst.br_false = IrBranch { target: else_bb, args: self.new_arg_list(else_args) }
+        let _ = self.block_append(bid, inst)
+    }
+
+    pub fn emit_ret(mut self, bid: u32, val: u32) {
+        var inst = make_base_inst(IrOp.Ret, VAL_INVALID, self.ret_type)
+        inst.op0 = val
+        let _ = self.block_append(bid, inst)
+    }
+
+    pub fn emit_unreachable(mut self, bid: u32) {
+        let inst = make_base_inst(IrOp.Unreachable, VAL_INVALID, null)
+        let _ = self.block_append(bid, inst)
+    }
+
+    pub fn emit_panic(mut self, bid: u32, msg: strpool.StrId) {
+        var inst = make_base_inst(IrOp.Unreachable, VAL_INVALID, null)
+        inst.str_val = msg
+        let _ = self.block_append(bid, inst)
+    }
+
+    pub fn emit_panic_value(mut self, bid: u32, msg: u32) {
+        var inst = make_base_inst(IrOp.Unreachable, VAL_INVALID, null)
+        inst.op0 = msg
+        let _ = self.block_append(bid, inst)
+    }
+
+    pub fn reindex_defs(mut self) {
+        let vc = self.values.len()
+        for v in 0..vc {
+            self.values.as_mut_slice()[v].is_dead = true
+        }
+        let bc = self.blocks.len()
+        for b in 0..bc {
+            if self.blocks.as_slice()[b].removed {
+                continue
+            }
+            let pc = self.blocks.as_slice()[b].params.len()
+            for p in 0..pc {
+                let vid = self.blocks.as_slice()[b].params.as_slice()[p]
+                if (vid as usize) < vc {
+                    let val = &mut self.values.as_mut_slice()[vid as usize]
+                    val.def_kind = ValDefKind.BlockParam
+                    val.def_block = b as u32
+                    val.def_index = p as u32
+                    val.is_dead = false
+                }
+            }
+            let ic = self.blocks.as_slice()[b].insts.len()
+            for i in 0..ic {
+                let inst = self.blocks.as_slice()[b].insts.as_slice()[i]
+                let vid = inst.result
+                if vid != VAL_INVALID and (vid as usize) < vc and not inst.is_dead {
+                    let val = &mut self.values.as_mut_slice()[vid as usize]
+                    val.def_kind = ValDefKind.Inst
+                    val.def_block = b as u32
+                    val.def_index = i as u32
+                    val.is_dead = false
+                }
+            }
+        }
+    }
+}
+
+pub struct IrVtable {
+    pub label: strpool.StrId,
+    pub entries: vec.Vec[strpool.StrId],
+
+    pub fn new(label: strpool.StrId) -> IrVtable {
+        return IrVtable { label: label, entries: vec.Vec[strpool.StrId].new() }
+    }
+
+    pub fn deinit(take self) {
+        self.entries.deinit()
+    }
+}
+
+pub struct IrDataReloc {
+    pub offset: u64,
+    pub sym: strpool.StrId,
+    pub addend: i64,
+}
+
+pub struct IrGlobal {
+    pub name: strpool.StrId,
+    pub ty: ?ty.TypeId,
+    pub is_mut: bool,
+    pub bytes: vec.ByteBuf,
+    pub size: u64,
+    pub align: u32,
+    pub relocs: vec.Vec[IrDataReloc],
+
+    pub fn deinit(take self) {
+        self.bytes.deinit()
+        self.relocs.deinit()
+    }
+}
+
+pub struct IrModule {
+    pub source_file: ?source.FileId,
+    pub strings: strpool.StrPool,
+    pub fns: vec.Vec[IrFn],
+    pub vtables: vec.Vec[IrVtable],
+    pub globals: vec.Vec[IrGlobal],
+    pub link_libs: vec.Vec[strpool.StrId],
+
+    pub fn new(source_file: ?source.FileId) -> IrModule {
+        return IrModule {
+            source_file: source_file,
+            strings: strpool.StrPool.new(),
+            fns: vec.Vec[IrFn].new(),
+            vtables: vec.Vec[IrVtable].new(),
+            globals: vec.Vec[IrGlobal].new(),
+            link_libs: vec.Vec[strpool.StrId].new(),
+        }
+    }
+
+    pub fn deinit(take self) {
+        self.strings.deinit()
+        self.fns.deinit()
+        self.vtables.deinit()
+        self.globals.deinit()
+        self.link_libs.deinit()
+    }
+
+    pub fn fn_new(
+        mut self,
+        name: str,
+        param_types: []ty.TypeId,
+        ret_type: ty.TypeId,
+        is_extern: bool,
+        abi: str,
+    ) -> usize {
+        let name_id = self.strings.intern(name)
+        let abi_id = self.strings.intern(abi)
+        let idx = self.fns.len()
+        let _ = self.fns.push(IrFn.new(name_id, param_types, ret_type, is_extern, abi_id))
+        return idx
+    }
+
+    pub fn global_add(mut self, g: IrGlobal) -> usize {
+        let idx = self.globals.len()
+        let _ = self.globals.push(g)
+        return idx
+    }
+
+    pub fn find_global(self, name: strpool.StrId) -> ?usize {
+        let gs = self.globals.as_slice()
+        for i in 0..gs.len {
+            if gs[i].name == name {
+                return i
+            }
+        }
+        return null
+    }
+
+    pub fn has_main(self) -> bool {
+        let fs = self.fns.as_slice()
+        for i in 0..fs.len {
+            if not fs[i].is_extern and self.strings.get(fs[i].name) == "main" {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+pub fn op_is_terminator(op: IrOp) -> bool {
+    return op == IrOp.Br or op == IrOp.BrCond or op == IrOp.Ret or op == IrOp.Unreachable
+}
+
+pub fn op_is_cmp(op: IrOp) -> bool {
+    let v = op as u8
+    return v >= (IrOp.CmpEq as u8) and v <= (IrOp.CmpGe as u8)
+}
+
+pub fn op_has_side_effects(op: IrOp) -> bool {
+    return match op {
+        IrOp.SlotStore => true
+        IrOp.Store => true
+        IrOp.BoundsCheck => true
+        IrOp.NullCheck => true
+        IrOp.DivZeroCheck => true
+        IrOp.Call => true
+        IrOp.CallIndirect => true
+        IrOp.Br => true
+        IrOp.BrCond => true
+        IrOp.Ret => true
+        IrOp.Unreachable => true
+        _ => false
+    }
+}
+
+pub fn op_name(op: IrOp) -> str {
+    return match op {
+        IrOp.ConstInt => "const.int"
+        IrOp.ConstFloat => "const.float"
+        IrOp.ConstBool => "const.bool"
+        IrOp.ConstNull => "const.null"
+        IrOp.ConstStr => "const.str"
+        IrOp.ConstFn => "const.fn"
+        IrOp.GlobalAddr => "global.addr"
+        IrOp.Copy => "copy"
+        IrOp.Add => "add"
+        IrOp.Sub => "sub"
+        IrOp.Mul => "mul"
+        IrOp.Div => "div"
+        IrOp.Mod => "mod"
+        IrOp.WrapAdd => "wadd"
+        IrOp.WrapSub => "wsub"
+        IrOp.WrapMul => "wmul"
+        IrOp.Neg => "neg"
+        IrOp.BitAnd => "and"
+        IrOp.BitOr => "or"
+        IrOp.BitXor => "xor"
+        IrOp.BitNot => "bnot"
+        IrOp.Shl => "shl"
+        IrOp.Shr => "shr"
+        IrOp.LogNot => "not"
+        IrOp.CmpEq => "cmp.eq"
+        IrOp.CmpNe => "cmp.ne"
+        IrOp.CmpLt => "cmp.lt"
+        IrOp.CmpLe => "cmp.le"
+        IrOp.CmpGt => "cmp.gt"
+        IrOp.CmpGe => "cmp.ge"
+        IrOp.Cast => "cast"
+        IrOp.SlotAddr => "slot.addr"
+        IrOp.SlotLoad => "slot.load"
+        IrOp.SlotStore => "slot.store"
+        IrOp.Load => "load"
+        IrOp.Store => "store"
+        IrOp.FieldAddr => "field.addr"
+        IrOp.IndexAddr => "index.addr"
+        IrOp.PtrAdd => "ptr.add"
+        IrOp.SliceLen => "slice.len"
+        IrOp.SlicePtr => "slice.ptr"
+        IrOp.SliceMake => "slice.make"
+        IrOp.OptSome => "opt.some"
+        IrOp.OptIsSome => "opt.is_some"
+        IrOp.OptUnwrap => "opt.unwrap"
+        IrOp.ErrOk => "err.ok"
+        IrOp.ErrFail => "err.fail"
+        IrOp.ErrIsErr => "err.is_err"
+        IrOp.ErrUnwrapOk => "err.unwrap_ok"
+        IrOp.ErrUnwrapErr => "err.unwrap_err"
+        IrOp.EnumTag => "enum.tag"
+        IrOp.EnumMake => "enum.make"
+        IrOp.EnumPayload => "enum.payload"
+        IrOp.BoundsCheck => "bounds_check"
+        IrOp.NullCheck => "null_check"
+        IrOp.DivZeroCheck => "div_zero_check"
+        IrOp.Call => "call"
+        IrOp.CallIndirect => "call.ind"
+        IrOp.Br => "br"
+        IrOp.BrCond => "br_cond"
+        IrOp.Ret => "ret"
+        IrOp.Unreachable => "unreachable"
+    }
+}
+
+// --- Float parsing and C `%g` formatting helpers ---
+
+pub fn parse_f64_lit(lex: str) -> f64 {
+    var buf: [128]u8 = [0; 128]
+    var n: usize = 0
+    for i in 0..lex.len {
+        let ch = lex[i]
+        if ch != '_' and n + 1 < 128 {
+            buf[n] = ch
+            n += 1
+        }
+    }
+    buf[n] = 0
+    let sl: []mut u8 = &mut buf
+    return unsafe { strtod(sl.ptr, null) }
+}
+
+pub fn push_f64_g(out: *mut vec.ByteBuf, val: f64) {
+    var buf: [64]u8 = [0; 64]
+    let sl: []mut u8 = &mut buf
+    let n = unsafe { snprintf(sl.ptr, 64, "%g\0".ptr, val) }
+    if n > 0 {
+        let k = if (n as usize) < 64 { n as usize } else { 63 }
+        let _ = out.push_bytes(sl[0..k])
+    }
+}
+
+fn push_i64(out: *mut vec.ByteBuf, val: i64) {
+    if val < 0 {
+        let _ = out.push('-')
+        let mag: u64 = 0 -% (val as u64)
+        let _ = text.push_u64(out, mag)
+    } else {
+        let _ = text.push_u64(out, val as u64)
+    }
+}
+
+// --- IR Pretty Printer ---
+
+fn format_branch(f: *IrFn, br: IrBranch, out: *mut vec.ByteBuf) {
+    let _ = out.push('b')
+    let _ = text.push_u64(out, br.target as u64)
+    let args = f.args_slice(br.args)
+    if args.len > 0 {
+        let _ = out.push('(')
+        for i in 0..args.len {
+            if i > 0 {
+                let _ = out.push_str(", ")
+            }
+            let _ = out.push('v')
+            let _ = text.push_u64(out, args[i] as u64)
+        }
+        let _ = out.push(')')
+    }
+}
+
+fn format_inst(
+    m: *IrModule,
+    f: *IrFn,
+    inst: *IrInst,
+    types: *ty.TypeTable,
+    type_strings: *strpool.StrPool,
+    out: *mut vec.ByteBuf,
+) {
+    let _ = out.push_str("    ")
+    if inst.result != VAL_INVALID {
+        let _ = out.push('v')
+        let _ = text.push_u64(out, inst.result as u64)
+        let _ = out.push_str(": ")
+        if let t = inst.ty {
+            types.format(type_strings, t, out)
+        } else {
+            let _ = out.push_str("<null>")
+        }
+        let _ = out.push_str(" = ")
+    }
+    let _ = out.push_str(op_name(inst.op))
+
+    match inst.op {
+        IrOp.ConstInt => {
+            let _ = out.push(' ')
+            var is_signed = false
+            if let t = inst.ty {
+                is_signed = ty.is_signed_int(t)
+            }
+            if is_signed {
+                push_i64(out, inst.imm_u64 as i64)
+            } else {
+                let _ = text.push_u64(out, inst.imm_u64)
+            }
+        }
+        IrOp.ConstFloat => {
+            let _ = out.push(' ')
+            push_f64_g(out, inst.imm_f64)
+        }
+        IrOp.ConstBool => {
+            let _ = out.push_str(if inst.imm_bool { " true" } else { " false" })
+        }
+        IrOp.ConstNull => {}
+        IrOp.ConstStr => {
+            let _ = out.push(' ')
+            let _ = text.push_until_nul(out, m.strings.get(inst.str_val))
+        }
+        IrOp.ConstFn => {
+            let _ = out.push_str(" @")
+            let _ = text.push_until_nul(out, m.strings.get(inst.str_val))
+        }
+        IrOp.GlobalAddr => {
+            let _ = out.push_str(" @")
+            let _ = text.push_until_nul(out, m.strings.get(inst.str_val))
+        }
+        IrOp.SlotAddr => {
+            let _ = out.push_str(" s")
+            let _ = text.push_u64(out, inst.slot as u64)
+        }
+        IrOp.SlotLoad => {
+            let _ = out.push_str(" s")
+            let _ = text.push_u64(out, inst.slot as u64)
+        }
+        IrOp.SlotStore => {
+            let _ = out.push_str(" s")
+            let _ = text.push_u64(out, inst.slot as u64)
+            let _ = out.push_str(", v")
+            let _ = text.push_u64(out, inst.op0 as u64)
+        }
+        IrOp.FieldAddr => {
+            let _ = out.push_str(" v")
+            let _ = text.push_u64(out, inst.op0 as u64)
+            let _ = out.push_str(", #")
+            let _ = text.push_u64(out, inst.field_idx as u64)
+            let _ = out.push_str(" (+")
+            let _ = text.push_u64(out, inst.imm_u64)
+            let _ = out.push(')')
+        }
+        IrOp.EnumMake => {
+            let _ = out.push_str(" tag=")
+            let _ = text.push_u64(out, inst.field_idx as u64)
+            let args = f.args_slice(inst.args)
+            for a in args {
+                let _ = out.push_str(", v")
+                let _ = text.push_u64(out, a as u64)
+            }
+        }
+        IrOp.EnumPayload => {
+            let _ = out.push_str(" v")
+            let _ = text.push_u64(out, inst.op0 as u64)
+            let _ = out.push_str(", #")
+            let _ = text.push_u64(out, inst.field_idx as u64)
+        }
+        IrOp.ErrFail => {
+            let _ = out.push_str(" tag=")
+            let _ = text.push_u64(out, inst.field_idx as u64)
+        }
+        IrOp.Call => {
+            let _ = out.push_str(" @")
+            let _ = text.push_until_nul(out, m.strings.get(inst.str_val))
+            let _ = out.push('(')
+            let args = f.args_slice(inst.args)
+            for i in 0..args.len {
+                if i > 0 {
+                    let _ = out.push_str(", ")
+                }
+                let _ = out.push('v')
+                let _ = text.push_u64(out, args[i] as u64)
+            }
+            let _ = out.push(')')
+        }
+        IrOp.CallIndirect => {
+            let _ = out.push_str(" v")
+            let _ = text.push_u64(out, inst.op0 as u64)
+            let _ = out.push('(')
+            let args = f.args_slice(inst.args)
+            for i in 0..args.len {
+                if i > 0 {
+                    let _ = out.push_str(", ")
+                }
+                let _ = out.push('v')
+                let _ = text.push_u64(out, args[i] as u64)
+            }
+            let _ = out.push(')')
+        }
+        IrOp.Br => {
+            let _ = out.push(' ')
+            format_branch(f, inst.br_true, out)
+        }
+        IrOp.BrCond => {
+            let _ = out.push_str(" v")
+            let _ = text.push_u64(out, inst.op0 as u64)
+            let _ = out.push_str(", ")
+            format_branch(f, inst.br_true, out)
+            let _ = out.push_str(", ")
+            format_branch(f, inst.br_false, out)
+        }
+        IrOp.Ret => {
+            if inst.op0 != VAL_INVALID {
+                let _ = out.push_str(" v")
+                let _ = text.push_u64(out, inst.op0 as u64)
+            }
+        }
+        IrOp.Unreachable => {
+            if inst.op0 != VAL_INVALID {
+                let _ = out.push_str(" v")
+                let _ = text.push_u64(out, inst.op0 as u64)
+            }
+            let s = m.strings.get(inst.str_val)
+            if s.len > 0 {
+                let _ = out.push_str(" \"")
+                let _ = text.push_until_nul(out, s)
+                let _ = out.push('"')
+            }
+        }
+        _ => {
+            if inst.op0 != VAL_INVALID {
+                let _ = out.push_str(" v")
+                let _ = text.push_u64(out, inst.op0 as u64)
+                if inst.op1 != VAL_INVALID {
+                    let _ = out.push_str(", v")
+                    let _ = text.push_u64(out, inst.op1 as u64)
+                }
+            }
+        }
+    }
+    let _ = out.push('\n')
+}
+
+pub fn format_fn(
+    m: *IrModule,
+    f: *IrFn,
+    types: *ty.TypeTable,
+    type_strings: *strpool.StrPool,
+    out: *mut vec.ByteBuf,
+) {
+    if f.is_extern {
+        let _ = out.push_str("extern ")
+        let abi = m.strings.get(f.abi)
+        if abi.len > 0 {
+            let _ = out.push_str(abi)
+            let _ = out.push(' ')
+        }
+    }
+    let _ = out.push_str("fn @")
+    let _ = text.push_until_nul(out, m.strings.get(f.name))
+    let _ = out.push('(')
+    let pts = f.param_types.as_slice()
+    let blks = f.blocks.as_slice()
+    for i in 0..pts.len {
+        if i > 0 {
+            let _ = out.push_str(", ")
+        }
+        if not f.is_extern and blks.len > 0 and i < blks[0].params.len() {
+            let _ = out.push('v')
+            let _ = text.push_u64(out, blks[0].params.as_slice()[i] as u64)
+            let _ = out.push_str(": ")
+        }
+        types.format(type_strings, pts[i], out)
+    }
+    let _ = out.push_str(") -> ")
+    types.format(type_strings, f.ret_type, out)
+
+    if f.is_extern {
+        let _ = out.push('\n')
+        return
+    }
+
+    let _ = out.push_str(" {\n")
+
+    let slots = f.slots.as_slice()
+    for s in slots {
+        if s.promoted {
+            continue
+        }
+        let _ = out.push_str("  slot s")
+        let _ = text.push_u64(out, s.id as u64)
+        let _ = out.push_str(" : ")
+        types.format(type_strings, s.ty, out)
+        let sname = m.strings.get(s.name)
+        if sname.len > 0 {
+            let _ = out.push_str("    ; ")
+            let _ = text.push_until_nul(out, sname)
+        }
+        let _ = out.push('\n')
+    }
+
+    let vals = f.values.as_slice()
+    for b in 0..blks.len {
+        let blk = &blks[b]
+        if blk.removed {
+            continue
+        }
+        let _ = out.push_str("  b")
+        let _ = text.push_u64(out, blk.id as u64)
+        let params = blk.params.as_slice()
+        if params.len > 0 {
+            let _ = out.push('(')
+            for p in 0..params.len {
+                if p > 0 {
+                    let _ = out.push_str(", ")
+                }
+                let vid = params[p]
+                let _ = out.push('v')
+                let _ = text.push_u64(out, vid as u64)
+                let _ = out.push_str(": ")
+                if (vid as usize) < vals.len {
+                    types.format(type_strings, vals[vid as usize].ty, out)
+                } else {
+                    let _ = out.push_str("<invalid>")
+                }
+            }
+            let _ = out.push(')')
+        }
+        let _ = out.push(':')
+        let lbl = m.strings.get(blk.label)
+        if lbl.len > 0 {
+            let _ = out.push_str("    ; ")
+            let _ = text.push_until_nul(out, lbl)
+        }
+        let _ = out.push('\n')
+
+        let insts = blk.insts.as_slice()
+        for i in 0..insts.len {
+            if insts[i].is_dead {
+                continue
+            }
+            format_inst(m, f, &insts[i], types, type_strings, out)
+        }
+    }
+
+    let _ = out.push_str("}\n")
+}
+
+pub fn format_module(
+    m: *IrModule,
+    types: *ty.TypeTable,
+    type_strings: *strpool.StrPool,
+    out: *mut vec.ByteBuf,
+) {
+    let fs = m.fns.as_slice()
+    for i in 0..fs.len {
+        if i > 0 {
+            let _ = out.push('\n')
+        }
+        format_fn(m, &fs[i], types, type_strings, out)
+    }
+}
